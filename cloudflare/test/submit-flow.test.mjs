@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { ed25519 } from '@noble/curves/ed25519.js'
-import { loadGatewayConfig } from '../src/config.ts'
+import { getTrustedFreezeAuthorityMints, loadGatewayConfig, loadRelayerSigners } from '../src/config.ts'
+import { computeFeeQuoteDraft } from '../src/pricing.ts'
 import { reconcilePendingBroadcasts } from '../src/cron/reconcile.ts'
 import { createTieredTollHook } from '../src/hooks/examples/tiered-toll.ts'
 import {
@@ -717,12 +718,16 @@ test('Security regressions: recipient ATA siphon blocked in free mode, hybrid ju
     assert.equal(hybridRes.status, 402)
     assert.equal((await hybridRes.json()).code, 'FEE_REQUIRED')
 
-    // 4. Operator typos in CLUSTER / FEE_MODEL / AUTH_MODE / FEE_SCHEDULE_JSON fail closed 503 POLICY_ERROR
+    // 4. Operator typos in CLUSTER / FEE_MODEL / AUTH_MODE / FEE_SCHEDULE_JSON / PROGRAM_ID / ALLOWED_POOL_IDS / JWT_JWKS_URL / bps>maxFeeBps fail closed 503 POLICY_ERROR
     for (const badPatch of [
       { CLUSTER: 'mainnet-beta' },
       { FEE_MODEL: 'on-chain' },
       { AUTH_MODE: 'api-key' },
       { FEE_SCHEDULE_JSON: '{bad-json' },
+      { PROGRAM_ID: 'not-a-pubkey' },
+      { ALLOWED_POOL_IDS: 'pool-zero' },
+      { AUTH_MODE: 'jwt', JWT_JWKS_URL: 'https://<your-idp>/.well-known/jwks.json' },
+      { FEE_SCHEDULE_JSON: JSON.stringify({ [WSOL_MINT_STR]: { bps: 500, maxFeeBps: 450 } }) },
     ]) {
       const badRes = await handleGatewayRequest(
         new Request('https://gw.test/v1/info'),
@@ -736,4 +741,165 @@ test('Security regressions: recipient ATA siphon blocked in free mode, hybrid ju
   } finally {
     mock.restore()
   }
+})
+
+test('Pass 1 security & parity regressions: zero-seed rejection, Devnet USDC freeze trust, batch toll scaling, CORS expose-headers, unwrapWsol mint guard, exempt budget & maxFeeBps', async () => {
+  // 1. All-zero 32-byte placeholder seed MUST be rejected by loadRelayerSigners
+  const zeroSeedB64 = toBase64(new Uint8Array(32))
+  assert.equal(loadRelayerSigners({ RELAYER_SECRETS_JSON: JSON.stringify([zeroSeedB64]) }).length, 0)
+
+  // 2. Cluster-aware trusted FreezeAuthority mints: Devnet USDC trusted ONLY on devnet
+  const devnetUsdc = '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU'
+  assert.equal(getTrustedFreezeAuthorityMints('devnet').has(devnetUsdc), true)
+  assert.equal(getTrustedFreezeAuthorityMints('mainnet').has(devnetUsdc), false)
+
+  // 3. Zero-floor non-WSOL mint without PRICE_FEED_URL is NOT advertised in acceptedFeeMints
+  const zeroUsdcCfg = loadGatewayConfig({
+    CLUSTER: 'mainnet',
+    FEE_MODEL: 'onchain',
+    FEE_SCHEDULE_JSON: JSON.stringify({
+      EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v: { minFeeBaseUnits: '0', bps: 25 },
+    }),
+  })
+  assert.equal(zeroUsdcCfg.acceptedFeeMints.has('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'), false)
+
+  // 4. Multi-instruction private batch scales commercial minFeeBaseUnits & flatTollBaseUnits by instructionCount
+  const batchCfg = loadGatewayConfig({
+    CLUSTER: 'mainnet',
+    FEE_MODEL: 'onchain',
+    FEE_SCHEDULE_JSON: JSON.stringify({
+      [WSOL_MINT_STR]: { minFeeBaseUnits: '2000000', flatTollBaseUnits: '500000', costMultiplierBps: 11000 },
+    }),
+  })
+  const q1 = computeFeeQuoteDraft({
+    cfg: batchCfg,
+    op: 'transfer',
+    feeMint: WSOL_MINT_STR,
+    feeDecimals: 9,
+    basisAmount: null,
+    estimatedCostLamports: 1_000_000n,
+    missingAtaCount: 0,
+    instructionCount: 1,
+    feeExempt: false,
+    mintSafeForSelfPay: true,
+    hasShieldedFvk: true,
+    callerOverride: null,
+    solPriceUsd: null,
+    feeTokenPriceUsd: null,
+  })
+  const q4 = computeFeeQuoteDraft({
+    cfg: batchCfg,
+    op: 'transfer',
+    feeMint: WSOL_MINT_STR,
+    feeDecimals: 9,
+    basisAmount: null,
+    estimatedCostLamports: 1_000_000n,
+    missingAtaCount: 0,
+    instructionCount: 4,
+    feeExempt: false,
+    mintSafeForSelfPay: true,
+    hasShieldedFvk: true,
+    callerOverride: null,
+    solPriceUsd: null,
+    feeTokenPriceUsd: null,
+  })
+  assert.equal(q1.ok, true)
+  assert.equal(q4.ok, true)
+  if (q1.ok && q4.ok) {
+    assert.equal(q1.draft.requiredNetUnits, 2_500_000n)
+    assert.equal(q4.draft.requiredNetUnits, 10_000_000n)
+  }
+
+  // 5. CORS exposes retry-after, www-authenticate, payment-required; unwrapWsol rejects non-WSOL mint; fee-quote returns maxFeeBps
+  const { rpc } = createSqliteGuard()
+  const mock = installMockRpc(buildStandardRpcHandler())
+  try {
+    const env = {
+      CLUSTER: 'devnet',
+      RPC_URL,
+      RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+      FEE_MODEL: 'onchain',
+      FEE_SCHEDULE_JSON: JSON.stringify({
+        [WSOL_MINT_STR]: { minFeeBaseUnits: '2000000', bps: 25, maxFeeBps: 450 },
+      }),
+    }
+    const optRes = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', { method: 'OPTIONS' }),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    const exposed = (optRes.headers.get('access-control-expose-headers') ?? '').toLowerCase()
+    assert.ok(exposed.includes('payment-required'))
+    assert.ok(exposed.includes('www-authenticate'))
+
+    const badUnwrap = await handleGatewayRequest(
+      new Request(`https://gw.test/v1/fee-quote?op=withdraw&unwrapWsol=true&mint=${devnetUsdc}`),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(badUnwrap.status, 400)
+    assert.equal((await badUnwrap.json()).code, 'INVALID_REQUEST')
+
+    const okQuote = await handleGatewayRequest(
+      new Request(`https://gw.test/v1/fee-quote?op=withdraw&mint=${WSOL_MINT_STR}&amount=1000000000`),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(okQuote.status, 200)
+    assert.equal((await okQuote.json()).maxFeeBps, 450)
+  } finally {
+    mock.restore()
+  }
+
+  // 6. Fee-exempt reservations use kind=2 (never pollute hasActiveSelfPay) and respect maxDailyExemptLamports
+  const { rpc: guardRpc } = createSqliteGuard()
+  const b1 = await guardRpc.begin({ clientIp: '198.51.100.77', nullifiers: ['aa'.repeat(32)] })
+  assert.equal(b1.allowed, true)
+  const exAuth = await guardRpc.authorizeSpend({
+    ipHash: b1.ipHash,
+    opKind: 'transfer',
+    nullifiers: ['aa'.repeat(32)],
+    lockOwner: b1.lockOwner,
+    sponsoredLamports: 0,
+    exemptLamports: 6_000_000,
+    selfPaying: false,
+    feeExempt: true,
+    limits: {
+      maxDailySponsoredLamports: 50_000_000,
+      maxDailyExemptLamports: 10_000_000,
+      ipMaxSponsoredPerHour: 10,
+      ipMaxSponsoredPerDay: 20,
+      ipCooldownSec: 0,
+      selfPayPerIpPer10m: 40,
+    },
+  })
+  assert.equal(exAuth.allowed, true)
+  // Concurrent request from same backend IP MUST NOT see hasActiveSelfPay=true
+  const b2 = await guardRpc.begin({ clientIp: '198.51.100.77', nullifiers: ['bb'.repeat(32)] })
+  assert.equal(b2.allowed, true)
+  assert.equal(b2.hasActiveSelfPay, false)
+  // Second exempt spend exceeding 10M daily cap MUST be denied 429 RATE_LIMITED
+  const exDenied = await guardRpc.authorizeSpend({
+    ipHash: b2.ipHash,
+    opKind: 'transfer',
+    nullifiers: ['bb'.repeat(32)],
+    lockOwner: b2.lockOwner,
+    sponsoredLamports: 0,
+    exemptLamports: 6_000_000,
+    selfPaying: false,
+    feeExempt: true,
+    limits: {
+      maxDailySponsoredLamports: 50_000_000,
+      maxDailyExemptLamports: 10_000_000,
+      ipMaxSponsoredPerHour: 10,
+      ipMaxSponsoredPerDay: 20,
+      ipCooldownSec: 0,
+      selfPayPerIpPer10m: 40,
+    },
+  })
+  assert.equal(exDenied.allowed, false)
+  assert.equal(exDenied.status, 429)
 })

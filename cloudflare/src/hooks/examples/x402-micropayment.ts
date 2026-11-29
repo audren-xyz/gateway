@@ -4,6 +4,8 @@ import type { GatewayHooks, GatewayRequestContext, HookDecision } from '../../ty
 export interface X402MicropaymentOptions {
   /** Facilitator verify endpoint (must be public HTTPS). */
   facilitatorVerifyUrl: string
+  /** Optional facilitator settle endpoint called in `onBeforeBroadcast` to prevent payment replay. */
+  facilitatorSettleUrl?: string
   /** Optional bearer token for the facilitator API. */
   facilitatorAuthHeader?: string
   /** Asset mint accepted by the x402 payment requirement (e.g. USDC mint). */
@@ -14,6 +16,8 @@ export interface X402MicropaymentOptions {
   amountBaseUnits: string
   /** Network identifier in CAIP-2 / x402 notation (e.g. `"solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp"`). */
   network: string
+  /** Maximum simulated Solana cost in lamports covered by one x402 micropayment (default `15_000_000n` = 0.015 SOL). */
+  maxSimulatedCostLamports?: bigint
   /** Routes that require x402 payment (`['submit']` by default). */
   protectedRoutes?: readonly GatewayRequestContext['route'][]
 }
@@ -31,6 +35,10 @@ export interface X402MicropaymentOptions {
  */
 export function createX402MicropaymentHook(options: X402MicropaymentOptions): GatewayHooks {
   const routes = new Set<GatewayRequestContext['route']>(options.protectedRoutes ?? ['submit'])
+  const maxCostLamports = options.maxSimulatedCostLamports ?? 15_000_000n
+  // Isolate-level replay guard; production operators should additionally pass `facilitatorSettleUrl`
+  // so the x402 facilitator atomically settles and invalidates the payment nonce across isolates.
+  const seenPaymentSigs = new Set<string>()
 
   const challengePayload = btoa(
     JSON.stringify({
@@ -59,6 +67,15 @@ export function createX402MicropaymentHook(options: X402MicropaymentOptions): Ga
           headers: {
             'payment-required': challengePayload,
           },
+        }
+      }
+      if (seenPaymentSigs.has(paymentSig)) {
+        return {
+          allow: false,
+          status: 402,
+          code: 'PAYMENT_REQUIRED',
+          error: 'Payment signature has already been redeemed.',
+          headers: { 'payment-required': challengePayload },
         }
       }
 
@@ -114,7 +131,7 @@ export function createX402MicropaymentHook(options: X402MicropaymentOptions): Ga
           allow: true,
           callerId: ctx.callerId ?? (payerStr ? `x402:${payerStr}` : 'x402-payer'),
           feeExempt: true,
-          metadata: { paymentRail: 'x402' },
+          metadata: { paymentRail: 'x402', paymentSig },
         }
       } catch {
         return {
@@ -124,6 +141,56 @@ export function createX402MicropaymentHook(options: X402MicropaymentOptions): Ga
           error: 'Payment verification service unavailable.',
         }
       }
+    },
+
+    async onBeforeBroadcast(ctx, tx): Promise<HookDecision> {
+      if (ctx.metadata.paymentRail !== 'x402') return { allow: true }
+      // Prevent micropayment-vs-rent arbitrage (e.g. $0.01 covering a 0.05 SOL batch/ATA burst)
+      if (tx.simulatedCostLamports > maxCostLamports) {
+        return {
+          allow: false,
+          status: 403,
+          code: 'POLICY_DENIED',
+          error: 'Simulated transaction cost exceeds x402 micropayment allowance.',
+        }
+      }
+      const paymentSig = ctx.metadata.paymentSig ?? ''
+      if (!paymentSig || seenPaymentSigs.has(paymentSig)) {
+        return { allow: false, status: 403, code: 'POLICY_DENIED' }
+      }
+      if (options.facilitatorSettleUrl) {
+        if (!isSafePublicHttpsUrl(options.facilitatorSettleUrl)) {
+          return { allow: false, status: 503, code: 'POLICY_ERROR' }
+        }
+        try {
+          const settleRes = await fetch(options.facilitatorSettleUrl, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              ...(options.facilitatorAuthHeader
+                ? { authorization: options.facilitatorAuthHeader }
+                : {}),
+            },
+            body: JSON.stringify({
+              paymentSignature: paymentSig,
+              network: options.network,
+              asset: options.assetMint,
+              payTo: options.payToAddress,
+              amount: options.amountBaseUnits,
+            }),
+            redirect: 'error',
+            signal: AbortSignal.timeout(4_000),
+          })
+          if (!settleRes.ok) {
+            return { allow: false, status: 403, code: 'POLICY_DENIED' }
+          }
+        } catch {
+          return { allow: false, status: 503, code: 'POLICY_ERROR' }
+        }
+      }
+      if (seenPaymentSigs.size >= 4_096) seenPaymentSigs.clear()
+      seenPaymentSigs.add(paymentSig)
+      return { allow: true }
     },
   }
 }

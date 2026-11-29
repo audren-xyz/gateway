@@ -249,6 +249,8 @@ export function computeFeeQuoteDraft(params: {
   basisAmount: bigint | null
   estimatedCostLamports: bigint
   missingAtaCount: number
+  /** Number of Audren instructions in this submission (1..4); scales commercial per-tx floors/tolls. */
+  instructionCount?: number
   feeExempt: boolean
   mintSafeForSelfPay: boolean
   hasShieldedFvk: boolean
@@ -266,6 +268,7 @@ export function computeFeeQuoteDraft(params: {
     basisAmount,
     estimatedCostLamports,
     missingAtaCount,
+    instructionCount = 1,
     feeExempt,
     mintSafeForSelfPay,
     hasShieldedFvk,
@@ -376,14 +379,18 @@ export function computeFeeQuoteDraft(params: {
       ? 0n
       : (basisAmount * BigInt(bps) + 9_999n) / 10_000n
 
+  const batchScale = BigInt(Math.max(1, Math.min(4, Math.trunc(instructionCount))))
+  const scaledMinFee = rules.minFeeBaseUnits * batchScale
+  const scaledFlatToll = rules.flatTollBaseUnits * batchScale
+
   let baseFloor: bigint
   if (feeMint === WSOL_MINT_STR) {
     const costFloor =
       (estimatedCostLamports * BigInt(effectiveMarginBps) + 9_999n) / 10_000n
-    baseFloor = rules.minFeeBaseUnits > costFloor ? rules.minFeeBaseUnits : costFloor
+    baseFloor = scaledMinFee > costFloor ? scaledMinFee : costFloor
   } else {
     const staticFloor =
-      rules.minFeeBaseUnits +
+      scaledMinFee +
       BigInt(Math.max(0, missingAtaCount)) * rules.perMissingAtaBaseUnits
     const dynamicFloor = lamportsToNetTokenUnits({
       costLamports: estimatedCostLamports,
@@ -417,9 +424,9 @@ export function computeFeeQuoteDraft(params: {
     }
   }
 
-  const minFlatFeeUnits = baseFloor + rules.flatTollBaseUnits
+  const minFlatFeeUnits = baseFloor + scaledFlatToll
   const coreRequired = bpsFee > baseFloor ? bpsFee : baseFloor
-  const requiredNetUnits = coreRequired + rules.flatTollBaseUnits
+  const requiredNetUnits = coreRequired + scaledFlatToll
 
   if (op !== 'transfer' && basisAmount !== null && basisAmount > 0n && rules.maxFeeBps !== null) {
     const maxAllowed = (basisAmount * BigInt(rules.maxFeeBps)) / 10_000n
@@ -457,7 +464,7 @@ export function computeFeeQuoteDraft(params: {
       requiredNetUnits,
       minFlatFeeUnits,
       feeBps: bps,
-      flatTollUnits: rules.flatTollBaseUnits,
+      flatTollUnits: scaledFlatToll,
       maxFeeBps: rules.maxFeeBps,
       subsidyKind: 'none',
       reason:

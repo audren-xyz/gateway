@@ -38,6 +38,10 @@ paths:
     get:
       summary: Gateway capabilities, fee policy, and active fee-payer discovery
       operationId: getInfo
+      security:
+        - {}
+        - apiKeyAuth: []
+        - bearerAuth: []
       parameters:
         - name: cluster
           in: query
@@ -92,6 +96,10 @@ paths:
     get:
       summary: Optional fee quote endpoint for on-chain/hybrid billing models
       operationId: getFeeQuote
+      security:
+        - {}
+        - apiKeyAuth: []
+        - bearerAuth: []
       parameters:
         - name: op
           in: query
@@ -195,6 +203,10 @@ paths:
     post:
       summary: Validate, simulate, sign as fee payer, and broadcast Audren Tag 5 or Tag 6 transaction
       operationId: submitRelayedTransaction
+      security:
+        - {}
+        - apiKeyAuth: []
+        - bearerAuth: []
       requestBody:
         required: true
         content:
@@ -426,7 +438,7 @@ components:
         innocenceProof: { $ref: '#/components/schemas/InnocenceProof' }
     SubmitResponse:
       type: object
-      required: [ok, status, signature, cluster, relayerPubkey, openedPagesCount]
+      required: [ok, status, signature, cluster, relayerPubkey, openedPagesCount, feeMode]
       properties:
         ok: { type: boolean }
         status: { type: string, enum: [confirmed, sent_unconfirmed] }
@@ -465,7 +477,7 @@ components:
         auth:
           type: object
           properties:
-            mode: { type: string }
+            mode: { type: string, enum: [none, apikey, jwt, either] }
             required: { type: boolean }
             infoRequiresAuth: { type: boolean }
         limits:
@@ -524,6 +536,7 @@ components:
         relayerFee: { type: string }
         minFlatFeeUnits: { type: string }
         feeBps: { type: integer }
+        maxFeeBps: { type: [integer, 'null'] }
         estimatedRelayCostLamports: { type: string }
         estimatedRelayCostUsd: { type: [number, 'null'] }
         validUntilUnix: { type: integer }

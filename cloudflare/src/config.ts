@@ -31,12 +31,24 @@ export const INFO_BALANCE_CACHE_TTL_MS = 30_000
 export const RENT_CACHE_TTL_MS = 300_000
 export const OPEN_PAGE_GRACE_TTL_MS = 12_000
 
-/** Trusted regulated stablecoins whose issuer FreezeAuthority is accepted for self-pay credit. */
+/** Trusted regulated stablecoins whose issuer FreezeAuthority is accepted for self-pay credit on Mainnet. */
 export const TRUSTED_FREEZE_AUTHORITY_MINTS: ReadonlySet<string> = new Set([
-  'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', // USDC
-  'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', // USDT
-  'HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr', // EURC
+  'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', // USDC (Mainnet)
+  'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', // USDT (Mainnet)
+  'HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr', // EURC (Mainnet)
 ])
+
+/** Cluster-aware trusted FreezeAuthority mints (Devnet adds Circle's official Devnet USDC). */
+export const DEVNET_TRUSTED_FREEZE_AUTHORITY_MINTS: ReadonlySet<string> = new Set([
+  ...TRUSTED_FREEZE_AUTHORITY_MINTS,
+  '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU', // USDC (Devnet)
+])
+
+export function getTrustedFreezeAuthorityMints(cluster: Cluster): ReadonlySet<string> {
+  return cluster === 'devnet'
+    ? DEVNET_TRUSTED_FREEZE_AUTHORITY_MINTS
+    : TRUSTED_FREEZE_AUTHORITY_MINTS
+}
 
 /** Unconditionally blocked canonical SPL ElGamal Registry Program ID (imported from @audren-xyz/sdk). */
 export { ELGAMAL_REGISTRY_PROGRAM_ID }
@@ -104,6 +116,7 @@ export interface GatewayConfig {
   allowPublicOnboardingSubsidy: boolean
   allowMicroSubsidy: boolean
   maxDailySponsoredLamports: bigint
+  maxDailyExemptLamports: bigint
   maxDailyRevertBurnLamports: bigint
   sponsoredPerIpPerHour: number
   sponsoredPerIpPerDay: number
@@ -126,6 +139,7 @@ export interface GatewayConfig {
   jwtIssuer: string | null
   jwtAudience: string | null
   jwtRequiredClaims: Readonly<Record<string, unknown>>
+  jwtRateLimitPerMin: number
   screeningEnabled: boolean
   screeningListUrl: string | null
   screeningSigningPubkeyHex: string | null
@@ -258,6 +272,22 @@ function parseFeeSchedule(
         : typeof obj.maxFeeBps === 'number' && Number.isFinite(obj.maxFeeBps)
           ? Math.min(5_000, Math.max(1, Math.trunc(obj.maxFeeBps)))
           : null
+    const bps =
+      typeof obj.bps === 'number' && Number.isFinite(obj.bps)
+        ? Math.min(2_000, Math.max(0, Math.trunc(obj.bps)))
+        : 0
+    if (maxFeeBps !== null && bps > maxFeeBps) {
+      configErrors.push(`FEE_SCHEDULE_JSON mint ${mint} has bps (${bps}) > maxFeeBps (${maxFeeBps})`)
+    }
+    for (const [opKey, opVal] of Object.entries(ops)) {
+      const effBps = opVal?.bps ?? bps
+      const effMax = opVal && 'maxFeeBps' in opVal ? (opVal.maxFeeBps ?? null) : maxFeeBps
+      if (effMax !== null && effBps > effMax) {
+        configErrors.push(
+          `FEE_SCHEDULE_JSON mint ${mint} op ${opKey} has bps (${effBps}) > maxFeeBps (${effMax})`,
+        )
+      }
+    }
     const costMultiplierBps =
       typeof obj.costMultiplierBps === 'number' && Number.isFinite(obj.costMultiplierBps)
         ? Math.max(10_000, Math.trunc(obj.costMultiplierBps))
@@ -265,10 +295,7 @@ function parseFeeSchedule(
     map.set(mint, {
       minFeeBaseUnits: parseBigIntNonNeg(obj.minFeeBaseUnits, 0n),
       flatTollBaseUnits: parseBigIntNonNeg(obj.flatTollBaseUnits, 0n),
-      bps:
-        typeof obj.bps === 'number' && Number.isFinite(obj.bps)
-          ? Math.min(2_000, Math.max(0, Math.trunc(obj.bps)))
-          : 0,
+      bps,
       maxFeeBps,
       ...(costMultiplierBps !== undefined ? { costMultiplierBps } : {}),
       perMissingAtaBaseUnits: parseBigIntNonNeg(obj.perMissingAtaBaseUnits, 0n),
@@ -355,13 +382,31 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
   const environment: 'production' | 'local' =
     env.ENVIRONMENT?.trim().toLowerCase() === 'local' ? 'local' : 'production'
 
-  const rawProgramId = env.PROGRAM_ID?.trim() || AUDREN_PROGRAM_ID
-  const programId = isValidPubkey32(rawProgramId) ? rawProgramId : AUDREN_PROGRAM_ID
+  const rawProgramIdInput = env.PROGRAM_ID?.trim() ?? ''
+  let programId: string = AUDREN_PROGRAM_ID
+  if (rawProgramIdInput) {
+    if (isValidPubkey32(rawProgramIdInput)) {
+      programId = rawProgramIdInput
+    } else {
+      configErrors.push('Invalid PROGRAM_ID (must be a valid 32-byte Base58 Solana public key)')
+    }
+  }
   const programIdBytes = base58Decode(programId)
 
-  const poolIds = parseCsvList(env.ALLOWED_POOL_IDS)
-    .map((s) => Number(s))
-    .filter((n) => Number.isInteger(n) && n >= 0 && n <= 0xffff_ffff)
+  const rawPoolTokens = parseCsvList(env.ALLOWED_POOL_IDS)
+  const poolIds: number[] = []
+  for (const tok of rawPoolTokens) {
+    if (!/^\d+$/.test(tok)) {
+      configErrors.push(`Invalid ALLOWED_POOL_IDS entry "${tok}"`)
+      continue
+    }
+    const n = Number(tok)
+    if (!Number.isInteger(n) || n < 0 || n > 0xffff_ffff) {
+      configErrors.push(`Out-of-range ALLOWED_POOL_IDS entry "${tok}"`)
+      continue
+    }
+    poolIds.push(n)
+  }
   const allowedPoolIdList = poolIds.length > 0 ? Array.from(new Set(poolIds)).sort((a, b) => a - b) : [0]
   const allowedPoolIds = new Set<number>(allowedPoolIdList)
 
@@ -392,10 +437,15 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
   const priceFeedUrl = rawPriceUrl && isSafePublicHttpsUrl(rawPriceUrl) ? rawPriceUrl.replace(/\/+$/, '') : null
 
   const feeSchedule = parseFeeSchedule(env.FEE_SCHEDULE_JSON, configErrors)
-  const acceptedFeeMints = new Set<string>(feeSchedule.keys())
+  const acceptedFeeMints = new Set<string>()
+  for (const [m, entry] of feeSchedule.entries()) {
+    // Non-WSOL mints require either a live PRICE_FEED_URL or an explicit non-zero static floor
+    if (m === WSOL_MINT || priceFeedUrl !== null || entry.minFeeBaseUnits > 0n) {
+      acceptedFeeMints.add(m)
+    }
+  }
   for (const m of parseCsvList(env.SELF_PAY_FEE_MINTS)) {
     if (!isValidPubkey32(m)) continue
-    // Non-WSOL mints require either a live PRICE_FEED_URL or an explicit non-zero static floor
     if (m === WSOL_MINT || priceFeedUrl !== null || (feeSchedule.get(m)?.minFeeBaseUnits ?? 0n) > 0n) {
       acceptedFeeMints.add(m)
     }
@@ -408,6 +458,11 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
 
   const defaultDailySponsored = cluster === 'devnet' ? 1.0 : 0.05
   const maxDailySponsoredLamports = parseSolToLamports(env.MAX_DAILY_SPONSORED_SOL, defaultDailySponsored)
+  const defaultDailyExempt = cluster === 'devnet' ? 2.0 : 0.5
+  const maxDailyExemptLamports =
+    env.MAX_DAILY_EXEMPT_SOL !== undefined && env.MAX_DAILY_EXEMPT_SOL.trim() !== ''
+      ? parseSolToLamports(env.MAX_DAILY_EXEMPT_SOL, defaultDailyExempt)
+      : BigInt(Math.round(defaultDailyExempt * 1e9))
   const defaultRevertFloor = cluster === 'devnet' ? 250_000_000n : 50_000_000n
   const parsedRevertCap =
     env.MAX_DAILY_REVERT_BURN_SOL !== undefined && env.MAX_DAILY_REVERT_BURN_SOL.trim() !== ''
@@ -468,6 +523,18 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
   const rpcUrl = env.RPC_URL?.trim() || null
   const sendRpcUrl = env.SEND_RPC_URL?.trim() || rpcUrl
 
+  const rawJwtJwksUrl = env.JWT_JWKS_URL?.trim() ?? ''
+  let jwtJwksUrl: string | null = null
+  if (rawJwtJwksUrl) {
+    if (isSafePublicHttpsUrl(rawJwtJwksUrl)) {
+      jwtJwksUrl = rawJwtJwksUrl
+    } else {
+      configErrors.push('Invalid JWT_JWKS_URL (must be a safe public https:// URL)')
+    }
+  } else if (authMode === 'jwt' || authMode === 'either') {
+    configErrors.push(`AUTH_MODE="${authMode}" requires a valid public https:// JWT_JWKS_URL`)
+  }
+
   return {
     cluster,
     environment,
@@ -487,6 +554,7 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
     allowPublicOnboardingSubsidy: parseBool(env.ALLOW_PUBLIC_ONBOARDING_SUBSIDY, false),
     allowMicroSubsidy: parseBool(env.ALLOW_MICRO_SUBSIDY, false),
     maxDailySponsoredLamports,
+    maxDailyExemptLamports,
     maxDailyRevertBurnLamports: parsedRevertCap,
     sponsoredPerIpPerHour: parseIntClamped(
       env.SPONSORED_PER_IP_PER_HOUR,
@@ -520,13 +588,11 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
     authMode,
     authRequired,
     requireAuthOnInfo: parseBool(env.REQUIRE_AUTH_ON_INFO, false),
-    jwtJwksUrl:
-      env.JWT_JWKS_URL?.trim() && isSafePublicHttpsUrl(env.JWT_JWKS_URL.trim())
-        ? env.JWT_JWKS_URL.trim()
-        : null,
+    jwtJwksUrl,
     jwtIssuer: env.JWT_ISSUER?.trim() || null,
     jwtAudience: env.JWT_AUDIENCE?.trim() || null,
     jwtRequiredClaims,
+    jwtRateLimitPerMin: parseIntClamped(env.JWT_RATE_LIMIT_PER_MIN, 60, 1, 10_000),
     screeningEnabled: parseBool(env.SCREENING_ENABLED, false),
     screeningListUrl: env.SCREENING_LIST_URL?.trim() || null,
     screeningSigningPubkeyHex: env.SCREENING_SIGNING_PUBKEY_HEX?.trim() || null,
@@ -571,6 +637,8 @@ export function loadRelayerSigners(env: GatewayEnv): RelayerSigner[] {
       const bytes = fromBase64Strict(entry)
       if (bytes.byteLength !== 32 && bytes.byteLength !== 64) continue
       const secret32 = bytes.slice(0, 32)
+      // Reject all-zero placeholder seeds (e.g. accidental template copy) so nobody funds a publicly known key!
+      if (secret32.every((b) => b === 0)) continue
       const pubkey = ed25519.getPublicKey(secret32)
       if (bytes.byteLength === 64) {
         let match = true

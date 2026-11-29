@@ -286,7 +286,7 @@ async function fetchOfacSdnXml(urls: string[]): Promise<string> {
   for (const url of urls) {
     try {
       const res = await fetch(url, {
-        headers: { 'user-agent': 'audren-gateway-screening-publisher/1.0.0' },
+        headers: { 'user-agent': 'audren-gateway-screening-publisher/1.0.2' },
         signal: AbortSignal.timeout(30_000),
       })
       if (!res.ok) {

@@ -300,6 +300,7 @@ export function createAuthHook(cfg: GatewayConfig) {
           allow: true,
           callerId: verified.callerId,
           feeExempt: cfg.feeModel === 'offchain',
+          rateLimitPerMin: cfg.jwtRateLimitPerMin,
           metadata: verified.metadata,
         }
       }

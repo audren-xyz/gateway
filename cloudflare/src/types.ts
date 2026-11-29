@@ -107,6 +107,7 @@ export interface GatewayFeeQuoteContext extends GatewayRequestContext {
   readonly unwrapWsol: boolean
   readonly targetProgramId: string | null
   readonly outputCount: number
+  readonly instructionCount: number
   readonly missingAtaCount: number
 }
 
@@ -206,6 +207,7 @@ export interface GatewayEnv {
   ALLOW_PUBLIC_ONBOARDING_SUBSIDY?: string
   ALLOW_MICRO_SUBSIDY?: string
   MAX_DAILY_SPONSORED_SOL?: string
+  MAX_DAILY_EXEMPT_SOL?: string
   MAX_DAILY_REVERT_BURN_SOL?: string
   SPONSORED_PER_IP_PER_HOUR?: string
   SPONSORED_PER_IP_PER_DAY?: string
@@ -228,6 +230,7 @@ export interface GatewayEnv {
   JWT_ISSUER?: string
   JWT_AUDIENCE?: string
   JWT_REQUIRED_CLAIMS_JSON?: string
+  JWT_RATE_LIMIT_PER_MIN?: string
   SCREENING_ENABLED?: string
   SCREENING_LIST_URL?: string
   SCREENING_SIGNING_PUBKEY_HEX?: string

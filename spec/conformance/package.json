@@ -1,6 +1,6 @@
 {
   "name": "@audren-xyz/gateway-conformance",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Language-agnostic 24-check conformance verification CLI for Audren Gateway v1 (audren-gateway/v1)",
   "homepage": "https://audren.xyz/gateways/",
   "bugs": {
@@ -39,7 +39,7 @@
     "test": "tsx --test test/*.test.mjs"
   },
   "dependencies": {
-    "@audren-xyz/sdk": "^1.3.0"
+    "@audren-xyz/sdk": "^1.3.1"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

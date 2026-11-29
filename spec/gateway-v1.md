@@ -65,7 +65,7 @@ Every conforming Gateway MUST enforce these 15 invariants before signing any tra
 10. **Confidential-transfer / ElGamal block & Target allowlist:** Unconditionally reject `ELGAMAL_REGISTRY_PROGRAM_ID` (`regVYJW7tcT8zipN5YiBvHsvR5jXW1uLFxaHSbugABg`) as `Tag 6` target, `router_accounts`, `trailingHookAccounts`, or `preInstruction`; enforce optional `ALLOWED_TARGET_PROGRAMS` allowlist; classify routers outside `AUDITED_SWAP_ROUTER_PROGRAMS` as untrusted CPI targets (clamping priority fee to `<= 5,000` lamports and serializing revert-burn exposure).
 11. **Calibrated tight CU clamping:** Clamp `computeUnitLimit` strictly per op (`280k` single private, `210k` full exit, `300k` withdraw, `450k` Token-2022/hook, `1,400,000` max on `Tag 6` / multi-ix batches) plus exact bump-aware `OpenPage` and `setupAtas` allowances, protecting `GlobalRootHistory`'s per-account CU ceiling.
 12. **Canonical page verification & split exact/proactive `OpenPage`:** Reject unopened page PDAs that do not match `(poolId, outLaneId, nextLeaf, nfCount)` or premature rollover flags with `400 INVALID_PAGE_PDA`. Acquire mandatory `open_page_locks` (`60 s` TTL, renewed pre-broadcast) on exact rollover lanes; drop optional `>= 90%` proactive pages if busy, skewed, or deficit `> 0`.
-13. **Slot-pinned simulation & H-1/H-2 convergence:** Pin `preCtx.slot === sim.slot` (up to 3 parallel attempts); strip any `setupAtas` proven initialized across up to 3 convergence passes (fail-closed `503 SLOT_SKEW`); tighten exact `OpenPage` `max_payer_deficit` to simulated deficit before final sign.
+13. **Slot-pinned simulation & H-1/H-2 convergence:** Pin `preCtx.slot === sim.slot` across a 5-pass sequential convergence loop (fail-closed `503 SLOT_SKEW`), stripping any `setupAtas` proven initialized and tightening exact `OpenPage` `max_payer_deficit` to simulated deficit before final sign.
 14. **Mint safety & Token-2022 fee haircuts:** Only allowlisted mints passing `parseMintSafetyInfo` (rejecting untrusted `FreezeAuthority`, `Pausable`, `DefaultAccountState=Frozen`, `NonTransferable`, `PermanentDelegate`, `TransferHook`, `ScaledUiAmount`, `InterestBearingConfig` TLV 10, mutable `TransferFeeConfig`, or `> 500 bps`) earn self-pay credit. Apply `2x` hop haircut on Mode 1 `cm2` notes and `1x` liquidation haircut on Mode 2/3 post-sim ATA deltas.
 15. **Per-tx outflow ceiling, revert-burn circuit breaker & anti-oracle privacy:** Enforce `MAX_TX_OUTFLOW_LAMPORTS = 50_000_000n` (`300_000_000n` strictly for self-pay exact `OpenPage` rollover), global & per-IP revert-burn circuit breaker (`429 REVERT_BURN_CIRCUIT_BREAKER`), zero IP-nullifier SQLite linkage, and opaque `403 POLICY_DENIED` normalization on `onBeforeBroadcast`.
 
@@ -128,7 +128,8 @@ Cloudflare Workers (`cloudflare/`) is the zero-ops reference implementation, not
 | 429 | `RATE_LIMITED` | Per-IP / per-caller / sponsor / burst rate limit exceeded |
 | 429 | `REVERT_BURN_CIRCUIT_BREAKER` | Global daily on-chain revert-burn safety ceiling reached |
 | 500 | `INTERNAL_ERROR` | Unexpected internal gateway error |
-| 503 | `LANE_ROLLOVER_BUSY` | Concurrent `OpenPage` rollover in progress on lane (`Retry-After: 2`) |
+| 503 | `LANE_ROLLOVER_BUSY` | Concurrent `OpenPage` rollover in progress on lane (dynamic `Retry-After` `1..15`s) |
+| 503 | `RPC_UNAVAILABLE` | Upstream Solana RPC transport or timeout failure |
 | 503 | `SLOT_SKEW` | Pre-simulation account state slot did not match simulation slot |
 | 503 | `SCREENING_UNAVAILABLE` | Screening enabled but signed snapshot missing, stale, or invalid |
 | 503 | `PRICE_FEED_UNAVAILABLE` | Non-WSOL self-pay fee cannot be priced without a live price feed or sufficient static floor |

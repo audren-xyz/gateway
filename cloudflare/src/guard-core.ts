@@ -49,10 +49,12 @@ export interface GuardAuthorizeRequest {
   sponsoredLamports: number
   selfPaying: boolean
   feeExempt?: boolean
+  exemptLamports?: number
   hasUntrustedCpiTarget?: boolean
   maxRevertBurnLamports?: number
   limits: {
     maxDailySponsoredLamports: number
+    maxDailyExemptLamports?: number
     maxDailyRevertBurnLamports?: number
     ipMaxSponsoredPerHour: number
     ipMaxSponsoredPerDay: number
@@ -81,6 +83,7 @@ export interface GuardCommitRequest {
   opKind: AudrenOpKind
   nullifiers: string[]
   sponsoredLamports: number
+  exemptLamports?: number
   selfPaying: boolean
   feeExempt?: boolean
   recordFailure?: boolean
@@ -305,6 +308,7 @@ export class RelayGuardCore {
       CREATE TABLE IF NOT EXISTS daily_spend (
         utc_day            TEXT PRIMARY KEY,
         sponsored_lamports TEXT NOT NULL,
+        exempt_lamports    TEXT NOT NULL DEFAULT '0',
         sponsored_txs      INTEGER NOT NULL DEFAULT 0,
         self_paying_txs    INTEGER NOT NULL DEFAULT 0,
         exempt_txs         INTEGER NOT NULL DEFAULT 0,
@@ -322,6 +326,7 @@ export class RelayGuardCore {
         utc_day            TEXT NOT NULL,
         ip_hash            TEXT NOT NULL,
         sponsored_lamports INTEGER NOT NULL,
+        exempt_lamports    INTEGER NOT NULL DEFAULT 0,
         burn_risk_lamports INTEGER NOT NULL DEFAULT 0,
         self_paying        INTEGER NOT NULL,
         created_at_ms      INTEGER NOT NULL,
@@ -350,6 +355,17 @@ export class RelayGuardCore {
         expires_at_ms INTEGER NOT NULL
       );
     `)
+    // Forward-compatible column migrations for existing Durable Object SQLite instances
+    try {
+      this.sql.exec("ALTER TABLE daily_spend ADD COLUMN exempt_lamports TEXT NOT NULL DEFAULT '0'")
+    } catch {
+      // already exists
+    }
+    try {
+      this.sql.exec('ALTER TABLE pending_reservations ADD COLUMN exempt_lamports INTEGER NOT NULL DEFAULT 0')
+    } catch {
+      // already exists
+    }
   }
 
   private maybeScheduleMidnightAlarm(nowMs: number): void {
@@ -455,6 +471,13 @@ export class RelayGuardCore {
       .exec('SELECT sponsored_lamports FROM daily_spend WHERE utc_day = ?', day)
       .toArray()
     return BigInt(String(rows[0]?.sponsored_lamports ?? '0'))
+  }
+
+  private getDailyExemptLamports(day: string): bigint {
+    const rows = this.sql
+      .exec('SELECT exempt_lamports FROM daily_spend WHERE utc_day = ?', day)
+      .toArray()
+    return BigInt(String(rows[0]?.exempt_lamports ?? '0'))
   }
 
   private getDailyBurnedLamports(day: string): bigint {
@@ -881,14 +904,49 @@ export class RelayGuardCore {
       })
       if (globalBreaker) return deny(globalBreaker)
 
+      const exemptLamports =
+        req.feeExempt &&
+        typeof req.exemptLamports === 'number' &&
+        Number.isFinite(req.exemptLamports) &&
+        req.exemptLamports > 0
+          ? Math.trunc(req.exemptLamports)
+          : 0
+      const maxDailyExemptLamports = req.limits.maxDailyExemptLamports ?? 0
+      if (req.feeExempt && maxDailyExemptLamports > 0 && exemptLamports > 0) {
+        const spentExempt = Number(this.getDailyExemptLamports(day))
+        const pendingExempt = Number(
+          this.sql
+            .exec(
+              'SELECT COALESCE(SUM(exempt_lamports), 0) AS lamports FROM pending_reservations WHERE utc_day = ?',
+              day,
+            )
+            .one().lamports ?? 0,
+        )
+        if (spentExempt + pendingExempt + exemptLamports > maxDailyExemptLamports) {
+          return deny({
+            allowed: false,
+            status: 429,
+            code: 'RATE_LIMITED',
+            reason: 'Daily fee-exempt gateway SOL budget cap reached; try again after UTC midnight.',
+            retryAfterSec: 3600,
+          })
+        }
+      }
+
+      // Use self_paying = 2 for feeExempt so backend/offchain exempt traffic NEVER sets
+      // hasActiveSelfPay (which clamps priority fees to 5,000 lamports) or counts against
+      // non-exempt NAT peers' self-pay concurrency / burst counters (self_paying = 1).
+      const reservationKind = req.feeExempt ? 2 : 1
       const reservationId = crypto.randomUUID()
       this.sql.exec(
-        'INSERT INTO pending_reservations (id, utc_day, ip_hash, sponsored_lamports, burn_risk_lamports, self_paying, created_at_ms, expires_at_ms) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+        'INSERT INTO pending_reservations (id, utc_day, ip_hash, sponsored_lamports, exempt_lamports, burn_risk_lamports, self_paying, created_at_ms, expires_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
         reservationId,
         day,
         req.ipHash,
         burnRiskLamports,
+        exemptLamports,
         txBurnRiskLamports,
+        reservationKind,
         nowMs,
         nowMs + AUTHORIZED_RESERVATION_TTL_MS,
       )
@@ -1041,21 +1099,33 @@ export class RelayGuardCore {
 
     const prevSponsored = this.getDailySponsoredLamports(day)
     const nextSponsored = (prevSponsored + lamports).toString()
+    const exemptSpend =
+      isExempt &&
+      typeof req.exemptLamports === 'number' &&
+      Number.isFinite(req.exemptLamports) &&
+      req.exemptLamports > 0
+        ? BigInt(Math.trunc(req.exemptLamports))
+        : 0n
+    const prevExempt = this.getDailyExemptLamports(day)
+    const nextExempt = (prevExempt + exemptSpend).toString()
     this.sql.exec(
-      `INSERT INTO daily_spend (utc_day, sponsored_lamports, sponsored_txs, self_paying_txs, exempt_txs, tx_count)
-       VALUES (?, ?, ?, ?, ?, 1)
+      `INSERT INTO daily_spend (utc_day, sponsored_lamports, exempt_lamports, sponsored_txs, self_paying_txs, exempt_txs, tx_count)
+       VALUES (?, ?, ?, ?, ?, ?, 1)
        ON CONFLICT (utc_day) DO UPDATE SET
          sponsored_lamports = ?,
+         exempt_lamports = ?,
          sponsored_txs = sponsored_txs + ?,
          self_paying_txs = self_paying_txs + ?,
          exempt_txs = exempt_txs + ?,
          tx_count = tx_count + 1`,
       day,
       lamports.toString(),
+      exemptSpend.toString(),
       isSponsored && lamports > 0n ? 1 : 0,
       isSelf ? 1 : 0,
       isExempt ? 1 : 0,
       nextSponsored,
+      nextExempt,
       isSponsored && lamports > 0n ? 1 : 0,
       isSelf ? 1 : 0,
       isExempt ? 1 : 0,

@@ -144,6 +144,7 @@ function getCorsHeaders(request: Request, cfg: GatewayConfig): Record<string, st
   const base: Record<string, string> = {
     'access-control-allow-methods': 'GET, POST, OPTIONS',
     'access-control-allow-headers': allowHeaders,
+    'access-control-expose-headers': 'retry-after, www-authenticate, payment-required',
     'access-control-max-age': '86400',
     'x-content-type-options': 'nosniff',
     'cache-control': 'no-store',
@@ -743,6 +744,15 @@ async function handleFeeQuote(
   }
 
   const unwrapWsol = url.searchParams.get('unwrapWsol') === 'true'
+  if (op === 'withdraw' && unwrapWsol && rawMint !== WSOL_MINT_STR) {
+    return errorResponse(
+      request,
+      cfg,
+      400,
+      'INVALID_REQUEST',
+      'unwrapWsol=true is only valid when mint is WSOL.',
+    )
+  }
   const feeOnOutput = url.searchParams.get('feeOnOutput') === 'true'
   const omitNf1 = url.searchParams.get('omitNf1') === 'true'
   const outputCount = Math.max(
@@ -777,15 +787,23 @@ async function handleFeeQuote(
   }
 
   const mintsToFetch = Array.from(new Set([rawMint, ...extraAtaMints]))
-  const [rentSchedule, mintMetas, pricesUsd, currentEpoch] = await Promise.all([
-    fetchLiveRentSchedule(cfg.rpcUrl, cfg.programId, cfg.allowedPoolIdList[0] ?? 0),
-    fetchMintMetasWithData(cfg.rpcUrl, mintsToFetch),
-    fetchOptInMintPricesUsd(
-      cfg,
-      rawMint === WSOL_MINT_STR ? [WSOL_MINT_STR] : [WSOL_MINT_STR, rawMint],
-    ),
-    fetchCurrentEpoch(cfg.rpcUrl).catch(() => null),
-  ])
+  let rentSchedule: Awaited<ReturnType<typeof fetchLiveRentSchedule>>
+  let mintMetas: Awaited<ReturnType<typeof fetchMintMetasWithData>>
+  let pricesUsd: Awaited<ReturnType<typeof fetchOptInMintPricesUsd>>
+  let currentEpoch: bigint | null
+  try {
+    ;[rentSchedule, mintMetas, pricesUsd, currentEpoch] = await Promise.all([
+      fetchLiveRentSchedule(cfg.rpcUrl, cfg.programId, cfg.allowedPoolIdList[0] ?? 0),
+      fetchMintMetasWithData(cfg.rpcUrl, mintsToFetch, cfg.cluster),
+      fetchOptInMintPricesUsd(
+        cfg,
+        rawMint === WSOL_MINT_STR ? [WSOL_MINT_STR] : [WSOL_MINT_STR, rawMint],
+      ),
+      fetchCurrentEpoch(cfg.rpcUrl).catch(() => null),
+    ])
+  } catch {
+    return errorResponse(request, cfg, 503, 'RPC_UNAVAILABLE', 'Upstream Solana RPC unavailable; retry.')
+  }
 
   const feeMintEntry = mintMetas[rawMint]
   const feeDecimals = rawMint === WSOL_MINT_STR ? 9 : (feeMintEntry?.meta.decimals ?? 6)
@@ -811,9 +829,14 @@ async function handleFeeQuote(
     feeRecipient = base58Encode(
       deriveAta(base58Decode(feeOwner), base58Decode(feeTokenProg), base58Decode(rawMint)),
     )
-    const ataInfos = await fetchMultipleAccounts(cfg.rpcUrl, [feeRecipient], {
-      dataSlice: { offset: 0, length: 0 },
-    })
+    let ataInfos: Awaited<ReturnType<typeof fetchMultipleAccounts>>
+    try {
+      ataInfos = await fetchMultipleAccounts(cfg.rpcUrl, [feeRecipient], {
+        dataSlice: { offset: 0, length: 0 },
+      })
+    } catch {
+      return errorResponse(request, cfg, 503, 'RPC_UNAVAILABLE', 'Upstream Solana RPC unavailable; retry.')
+    }
     feeRecipientExists = Boolean(ataInfos[0])
     needsFeeAtaSetup = !feeRecipientExists
   }
@@ -877,6 +900,7 @@ async function handleFeeQuote(
     unwrapWsol,
     targetProgramId: rawTargetProgram,
     outputCount,
+    instructionCount: 1,
     missingAtaCount,
   }
   const hookDraftRes = await runOnQuoteFeeHooks(hooks, quoteCtx, draftRes.draft)
@@ -932,6 +956,7 @@ async function handleFeeQuote(
     relayerFee: relayerFee.toString(),
     minFlatFeeUnits: minFlatFeeUnits.toString(),
     feeBps: finalDraft.feeBps,
+    maxFeeBps: finalDraft.maxFeeBps,
     estimatedRelayCostLamports: estimatedCostLamports.toString(),
     estimatedRelayCostUsd,
     validUntilUnix: Math.floor(Date.now() / 1000) + QUOTE_TTL_SEC,
@@ -1139,10 +1164,12 @@ async function handleSubmit(
     )
   }
 
+  const effectiveCallerRateLimit =
+    reqCtx.rateLimitPerMin ?? (reqCtx.feeExempt ? cfg.jwtRateLimitPerMin : null)
   const beginRes = await guard.begin({
     clientIp: reqCtx.clientIp,
     callerId: reqCtx.callerId,
-    callerRateLimitPerMin: reqCtx.rateLimitPerMin,
+    callerRateLimitPerMin: effectiveCallerRateLimit,
     nullifiers: verdict.nullifiers,
     hasUntrustedCpiTarget: verdict.hasUntrustedCpiTarget,
     limits: {
@@ -1253,13 +1280,24 @@ async function handleSubmit(
     }
 
     const preFetchList = Array.from(preFetchSet)
-    const [rentSchedule, initialPreInfos, mintMetas, currentEpoch, pricesUsd] = await Promise.all([
-      fetchLiveRentSchedule(cfg.rpcUrl, cfg.programId, verdict.poolId),
-      fetchMultipleAccounts(cfg.rpcUrl, preFetchList),
-      fetchMintMetasWithData(cfg.rpcUrl, uniqueMintsToFetch),
-      fetchCurrentEpoch(cfg.rpcUrl).catch(() => null),
-      fetchOptInMintPricesUsd(cfg, uniqueMintsToFetch),
-    ])
+    let rentSchedule: Awaited<ReturnType<typeof fetchLiveRentSchedule>>
+    let initialPreInfos: Awaited<ReturnType<typeof fetchMultipleAccounts>>
+    let mintMetas: Awaited<ReturnType<typeof fetchMintMetasWithData>>
+    let currentEpoch: bigint | null
+    let pricesUsd: Awaited<ReturnType<typeof fetchOptInMintPricesUsd>>
+    try {
+      ;[rentSchedule, initialPreInfos, mintMetas, currentEpoch, pricesUsd] = await Promise.all([
+        fetchLiveRentSchedule(cfg.rpcUrl, cfg.programId, verdict.poolId),
+        fetchMultipleAccounts(cfg.rpcUrl, preFetchList),
+        fetchMintMetasWithData(cfg.rpcUrl, uniqueMintsToFetch, cfg.cluster),
+        fetchCurrentEpoch(cfg.rpcUrl).catch(() => null),
+        fetchOptInMintPricesUsd(cfg, uniqueMintsToFetch),
+      ])
+    } catch {
+      await releaseAll(false)
+      emitRejectedOutcome(503, 'RPC_UNAVAILABLE')
+      return errorResponse(request, cfg, 503, 'RPC_UNAVAILABLE', 'Upstream Solana RPC unavailable; retry.')
+    }
 
     const preInfoMap = new Map<string, RpcAccountInfo | null>()
     const fetchedPageMap = new Map<string, FetchedAccountMeta | null>()
@@ -1436,7 +1474,7 @@ async function handleSubmit(
     let finalWatchAddresses: string[] = []
     let slotSkewed = false
 
-    for (let pass = 0; pass < 4; pass++) {
+    for (let pass = 0; pass < 5; pass++) {
       const setupIxs = activeSetupAtas.map((s) =>
         buildCreateAtaIdempotentIx({
           payer: signer.pubkey,
@@ -1523,12 +1561,31 @@ async function handleSubmit(
       for (const spl of watchedSplAccounts) watchSet.add(spl)
       const watchAddresses = Array.from(watchSet)
 
-      const [preCtx, sim] = await Promise.all([
-        fetchMultipleAccountsWithContext(cfg.rpcUrl, watchAddresses, {
-          dataSlice: { offset: 0, length: 165 },
-        }),
-        simulateV1Transaction(cfg.rpcUrl, signed.wireBytes, watchAddresses),
-      ])
+      let preCtx: Awaited<ReturnType<typeof fetchMultipleAccountsWithContext>>
+      let sim: Awaited<ReturnType<typeof simulateV1Transaction>>
+      try {
+        ;[preCtx, sim] = await Promise.all([
+          fetchMultipleAccountsWithContext(cfg.rpcUrl, watchAddresses, {
+            dataSlice: { offset: 0, length: 165 },
+          }),
+          simulateV1Transaction(cfg.rpcUrl, signed.wireBytes, watchAddresses),
+        ])
+      } catch (err) {
+        if (err instanceof SolanaRpcJsonError) {
+          await releaseAll(true)
+          emitRejectedOutcome(422, 'SIMULATION_FAILED')
+          return errorResponse(
+            request,
+            cfg,
+            422,
+            'SIMULATION_FAILED',
+            'Pre-flight transaction simulation rejected by RPC.',
+          )
+        }
+        await releaseAll(false)
+        emitRejectedOutcome(503, 'RPC_UNAVAILABLE')
+        return errorResponse(request, cfg, 503, 'RPC_UNAVAILABLE', 'Upstream Solana RPC unavailable; retry.')
+      }
 
       if (sim.err) {
         await releaseAll(true)
@@ -1584,7 +1641,7 @@ async function handleSubmit(
           if (prevDeficit !== targetDeficit) tightened = true
           return withOpenPageMaxPayerDeficit(ix, targetDeficit)
         })
-        if (tightened && pass < 3) {
+        if (tightened && pass < 4) {
           continue
         }
       }
@@ -1744,6 +1801,7 @@ async function handleSubmit(
       basisAmount,
       estimatedCostLamports: grossCostLamports,
       missingAtaCount: activeSetupAtas.length,
+      instructionCount: verdict.audrenInstructions.length,
       feeExempt: reqCtx.feeExempt,
       mintSafeForSelfPay: pricingMintSafe,
       hasShieldedFvk: Boolean(fvkBundle),
@@ -1768,6 +1826,7 @@ async function handleSubmit(
         unwrapWsol: verdict.transactMeta?.unwrapWsol ?? false,
         targetProgramId: verdict.execMeta?.targetProgramId ?? null,
         outputCount: verdict.audrenInstructions[0]?.outputCount ?? 0,
+        instructionCount: verdict.audrenInstructions.length,
         missingAtaCount: activeSetupAtas.length,
       }
       const hooked = await runOnQuoteFeeHooks(hooks, submitQuoteCtx, draftRes.draft)
@@ -1788,13 +1847,13 @@ async function handleSubmit(
 
     let isSelfPaying = false
     let feeMode: SubmitOutcome['feeMode'] = 'sponsored'
+    const hasActiveWithdrawRecipientAta = activeSetupAtas.some((s) => s.isWithdrawRecipientAta === true)
     const isSinglePrivateOnboardingEligible =
       cfg.feeModel === 'hybrid' &&
       cfg.allowPublicOnboardingSubsidy &&
       verdict.opKind === 'transfer' &&
-      !verdict.isBatch &&
       verdict.audrenInstructions.length === 1 &&
-      !verdict.hasWithdrawRecipientAta
+      !hasActiveWithdrawRecipientAta
 
     if (reqCtx.feeExempt) {
       feeMode = 'exempt'
@@ -1845,7 +1904,7 @@ async function handleSubmit(
 
     // Unconditional anti-siphon rule across ALL fee models (free, offchain, feeExempt, hybrid, onchain):
     // NEVER fund creation of a withdraw recipient ATA (closeable by recipient for liquid SOL) without verified self-pay.
-    if (verdict.hasWithdrawRecipientAta && !isSelfPaying) {
+    if (hasActiveWithdrawRecipientAta && !isSelfPaying) {
       await releaseAll(true)
       emitRejectedOutcome(402, 'FEE_REQUIRED')
       return errorResponse(
@@ -1942,18 +2001,21 @@ async function handleSubmit(
     // Authorize spend & reserve budget + revert-burn circuit breaker
     const maxRevertBurnLamports = Number(5_000n + priorityFeeLamports)
     const sponsoredLamports = isSelfPaying || feeMode === 'exempt' ? 0 : Number(netOutflowLamports)
+    const exemptLamports = feeMode === 'exempt' ? Number(netOutflowLamports) : 0
     const authRes = await guard.authorizeSpend({
       ipHash,
       opKind: verdict.opKind,
       nullifiers: verdict.nullifiers,
       lockOwner,
       sponsoredLamports,
+      exemptLamports,
       selfPaying: isSelfPaying,
       feeExempt: feeMode === 'exempt',
       hasUntrustedCpiTarget: verdict.hasUntrustedCpiTarget,
       maxRevertBurnLamports,
       limits: {
         maxDailySponsoredLamports: Number(cfg.maxDailySponsoredLamports),
+        maxDailyExemptLamports: Number(cfg.maxDailyExemptLamports),
         maxDailyRevertBurnLamports: Number(cfg.maxDailyRevertBurnLamports),
         ipMaxSponsoredPerHour: cfg.sponsoredPerIpPerHour,
         ipMaxSponsoredPerDay: cfg.sponsoredPerIpPerDay,
@@ -2024,20 +2086,22 @@ async function handleSubmit(
       // Ambiguous network error after dispatch: treat as sent_unconfirmed so cron reconciles safely
       signature = finalTx.signature
       guardSettled = true
-      await guard.recordPendingBroadcast({
-        signature,
-        payerPubkey: signer.pubkeyB58,
-        ipHash,
-        opKind: verdict.opKind,
-        selfPaying: isSelfPaying,
-        feeExempt: feeMode === 'exempt',
-        sponsoredLamports,
-        burnedFeeLamports: maxRevertBurnLamports,
-        lastValidBlockHeight: finalLastValidBlockHeight,
-        reservationId,
-        nullifiers: verdict.nullifiers,
-        lockOwner,
-      })
+      await guard
+        .recordPendingBroadcast({
+          signature,
+          payerPubkey: signer.pubkeyB58,
+          ipHash,
+          opKind: verdict.opKind,
+          selfPaying: isSelfPaying,
+          feeExempt: feeMode === 'exempt',
+          sponsoredLamports,
+          burnedFeeLamports: maxRevertBurnLamports,
+          lastValidBlockHeight: finalLastValidBlockHeight,
+          reservationId,
+          nullifiers: verdict.nullifiers,
+          lockOwner,
+        })
+        .catch(() => {})
       if (heldOpenPageLanes.length > 0) {
         await guard
           .releaseOpenPageLock({
@@ -2088,16 +2152,19 @@ async function handleSubmit(
     const confirm = await confirmSignature(cfg.rpcUrl, signature)
     if (confirm.status === 'confirmed') {
       guardSettled = true
-      await guard.commit({
-        reservationId,
-        lockOwner,
-        ipHash,
-        opKind: verdict.opKind,
-        nullifiers: verdict.nullifiers,
-        sponsoredLamports,
-        selfPaying: isSelfPaying,
-        feeExempt: feeMode === 'exempt',
-      })
+      await guard
+        .commit({
+          reservationId,
+          lockOwner,
+          ipHash,
+          opKind: verdict.opKind,
+          nullifiers: verdict.nullifiers,
+          sponsoredLamports,
+          exemptLamports,
+          selfPaying: isSelfPaying,
+          feeExempt: feeMode === 'exempt',
+        })
+        .catch(() => {})
       if (heldOpenPageLanes.length > 0) {
         await guard
           .releaseOpenPageLock({
@@ -2195,20 +2262,22 @@ async function handleSubmit(
 
     // Timeout (ambiguous confirmation): persist pending_broadcasts + 12s open_page_locks grace -> HTTP 202
     guardSettled = true
-    await guard.recordPendingBroadcast({
-      signature,
-      payerPubkey: signer.pubkeyB58,
-      ipHash,
-      opKind: verdict.opKind,
-      selfPaying: isSelfPaying,
-      feeExempt: feeMode === 'exempt',
-      sponsoredLamports,
-      burnedFeeLamports: maxRevertBurnLamports,
-      lastValidBlockHeight: finalLastValidBlockHeight,
-      reservationId,
-      nullifiers: verdict.nullifiers,
-      lockOwner,
-    })
+    await guard
+      .recordPendingBroadcast({
+        signature,
+        payerPubkey: signer.pubkeyB58,
+        ipHash,
+        opKind: verdict.opKind,
+        selfPaying: isSelfPaying,
+        feeExempt: feeMode === 'exempt',
+        sponsoredLamports,
+        burnedFeeLamports: maxRevertBurnLamports,
+        lastValidBlockHeight: finalLastValidBlockHeight,
+        reservationId,
+        nullifiers: verdict.nullifiers,
+        lockOwner,
+      })
+      .catch(() => {})
     if (heldOpenPageLanes.length > 0) {
       await guard
         .releaseOpenPageLock({

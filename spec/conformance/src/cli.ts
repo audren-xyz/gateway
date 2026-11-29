@@ -674,6 +674,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
 
   // Check 15: Valid Tag 6 ExecViaEscrow (input fee & feeOnOutput)
   {
+    const tag6DeniedByPolicy = Array.isArray(allowedTargetPrograms) && allowedTargetPrograms.length === 0
     const exIn = buildExecEscrowPayload({
       payerB58: safePayer,
       programId: safeProg,
@@ -696,8 +697,17 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     })
     const r1 = await postSubmit({ cluster: options.cluster, ...exIn })
     const r2 = await postSubmit({ cluster: options.cluster, ...exOut })
-    const ok = acceptSubmitStatus(r1) && acceptSubmitStatus(r2)
-    record(15, 'Valid Tag 6 ExecViaEscrow (input & feeOnOutput) accepted', ok, `in=${r1.status} out=${r2.status}`)
+    const ok = tag6DeniedByPolicy
+      ? r1.status === 400 && r1.json.code === 'FIREWALL_REJECTED' && r2.status === 400 && r2.json.code === 'FIREWALL_REJECTED'
+      : acceptSubmitStatus(r1) && acceptSubmitStatus(r2)
+    record(
+      15,
+      tag6DeniedByPolicy
+        ? 'Tag 6 ExecViaEscrow denied cleanly when ALLOWED_TARGET_PROGRAMS is empty'
+        : 'Valid Tag 6 ExecViaEscrow (input & feeOnOutput) accepted',
+      ok,
+      `in=${r1.status} out=${r2.status}`,
+    )
   }
 
   // Check 16: Concurrent duplicate nf0 returns 409 NULLIFIER_IN_FLIGHT with Retry-After

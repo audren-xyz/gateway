@@ -66,6 +66,7 @@ export interface ValidatedSetupAta {
   mint: Uint8Array
   tokenProgram: Uint8Array
   ata: Uint8Array
+  isWithdrawRecipientAta?: boolean
 }
 
 export interface ShieldedCm2Fee {
@@ -820,7 +821,13 @@ export function validateGatewaySubmission(
       }
       if (isWithdrawRecipientAta) hasWithdrawRecipientAta = true
       seenSetupAtas.add(ataB58)
-      setupAtas.push({ owner: ownerBytes, mint: mintBytes, tokenProgram: tpBytes, ata })
+      setupAtas.push({
+        owner: ownerBytes,
+        mint: mintBytes,
+        tokenProgram: tpBytes,
+        ata,
+        ...(isWithdrawRecipientAta ? { isWithdrawRecipientAta: true } : {}),
+      })
     }
   }
 

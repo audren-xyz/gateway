@@ -180,6 +180,7 @@ test('FEE_MODEL=onchain rejects unaccepted mints and non-WSOL price-feed outage 
   const cfg = loadGatewayConfig({
     CLUSTER: 'mainnet',
     FEE_MODEL: 'onchain',
+    PRICE_FEED_URL: 'https://api.jup.ag/price/v3',
     FEE_SCHEDULE_JSON: JSON.stringify({
       [WSOL_MINT_STR]: { minFeeBaseUnits: '2000000' },
       [USDC_MINT]: { minFeeBaseUnits: '0', bps: 25 },

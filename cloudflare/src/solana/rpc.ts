@@ -7,7 +7,9 @@ import {
   CONFIRM_POLL_INTERVAL_MS,
   CONFIRM_TIMEOUT_MS,
   RENT_CACHE_TTL_MS,
+  getTrustedFreezeAuthorityMints,
 } from '../config'
+import type { Cluster } from '../types'
 import {
   CLASSIC_TOKEN_PROGRAM_ID_STR,
   TOKEN_2022_PROGRAM_ID_STR,
@@ -157,12 +159,14 @@ const MINT_META_MAX_ENTRIES = 512
 export async function fetchMintMetasWithData(
   rpcUrl: string,
   mints: string[],
+  cluster: Cluster = 'mainnet',
 ): Promise<Record<string, OnChainMintMetaWithData>> {
   const now = Date.now()
   const out: Record<string, OnChainMintMetaWithData> = {}
   const missing: string[] = []
+  const trustedFreezeMints = getTrustedFreezeAuthorityMints(cluster)
   for (const m of mints) {
-    const key = `${rpcUrl}:${m}`
+    const key = `${cluster}:${rpcUrl}:${m}`
     const cached = MINT_META_CACHE.get(key)
     if (cached && now - cached.fetchedAt < MINT_META_TTL_MS) {
       out[m] = cached.entry
@@ -193,7 +197,7 @@ export async function fetchMintMetasWithData(
       const tokenProgram = isT22 ? TOKEN_2022_PROGRAM_ID_STR : CLASSIC_TOKEN_PROGRAM_ID_STR
       const decimals = isValidMint ? bytes![44]! : 0
       const safety = isValidMint
-        ? parseMintSafetyInfo(mint, tokenProgram, bytes)
+        ? parseMintSafetyInfo(mint, tokenProgram, bytes, trustedFreezeMints)
         : {
             safeForSelfPay: false,
             hasFreezeAuthority: false,
@@ -221,7 +225,7 @@ export async function fetchMintMetasWithData(
           const oldest = MINT_META_CACHE.keys().next().value
           if (oldest !== undefined) MINT_META_CACHE.delete(oldest)
         }
-        MINT_META_CACHE.set(`${rpcUrl}:${mint}`, { entry, fetchedAt: now })
+        MINT_META_CACHE.set(`${cluster}:${rpcUrl}:${mint}`, { entry, fetchedAt: now })
       }
       out[mint] = entry
     })
