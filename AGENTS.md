@@ -1,0 +1,72 @@
+# Audren Gateway — Agent & Maintainer Handbook
+
+Standalone open-source repository for the **Audren Gateway v1** specification (`audren-gateway/v1`), 24-check conformance CLI (`@audren-xyz/gateway-conformance`), signed OFAC/multi-feed screening publisher (`tools/screening-publisher/`), and 100% standalone Cloudflare Workers reference implementation (`cloudflare/`).
+
+---
+
+## 1. Hard Architectural & Security Invariants
+
+1. **Strict Standalone Boundary (`cloudflare/`):**
+   - `cloudflare/` MUST remain 100% self-contained so the Cloudflare one-click Deploy button (`https://deploy.workers.cloudflare.com/?url=https://github.com/audren-xyz/gateway/tree/main/cloudflare`) works on a fresh subdirectory clone.
+   - NEVER add `workspace:*`, `file:..`, or any relative import escaping `cloudflare/` (no `../` pointing above `cloudflare/`).
+   - `cloudflare/package.json` depends on published `"@audren-xyz/sdk": "^1.3.0"` from npm.
+   - Keep `wrangler deploy --dry-run` gzipped Worker bundle strictly **`< 150 KiB`**.
+2. **Strict Solana Terminology:**
+   - Never use EVM fee terminology anywhere in code, config keys, tests, error messages, or docs.
+   - Always use **transaction fees**, **priority fees**, **rent**, **fee-sponsored**, **zero-SOL UX**, and **`costMultiplierBps`**.
+3. **Neutral Default Configuration (`cloudflare/wrangler.jsonc`):**
+   - Ship neutral defaults: `CLUSTER="devnet"`, `FEE_MODEL="free"`, `observability.enabled=false`, `ALLOWED_PRE_IX_RULES_JSON="[]"`, `LEGACY_RETIRED_ROUTES_410="false"`, all 4 compliance/audit hooks disabled, and `ADMIN_TOKEN` unset (`GET /v1/stats` & `POST /v1/admin/refill` return `404`).
+   - NEVER commit private RPC URLs, `account_id`, custom routes, R2 production buckets, or secrets. Keep operator overrides in gitignored `wrangler.prod.jsonc` and `.dev.vars`.
+4. **15 Non-Overridable Core Firewall Invariants (`cloudflare/src/firewall.ts`):**
+   - Operator hooks MUST NEVER bypass or weaken any of the 15 invariants documented in [`spec/gateway-v1.md`](spec/gateway-v1.md).
+   - `onBeforeBroadcast` denials MUST ALWAYS be force-normalized by `cloudflare/src/router.ts` into opaque `403 POLICY_DENIED` (zero oracle leakage) or fail-closed `503 SCREENING_UNAVAILABLE` / `503 POLICY_ERROR`.
+   - `POST /v1/relay/submit` MUST enforce a streaming `32,768 B` body cap (`413 PAYLOAD_TOO_LARGE`) before JSON parsing.
+   - `GET /v1/info` MUST ALWAYS return `balanceSol: null`.
+   - `RelayGuard` SQLite (`cloudflare/src/guard-core.ts`) MUST keep all 8 tables strictly unjoined (zero `ip_hash` column on `inflight_nullifiers` or `open_page_locks`) and keep the UTC-day CSPRNG IP salt strictly in RAM (never on disk).
+5. **Signed Screening Snapshot Parity (`audren-gateway-screen-v1`):**
+   - `tools/screening-publisher/src/publish.ts` and `cloudflare/src/hooks/screen.ts` MUST stay byte-for-byte synchronized on the canonical `audren-gateway-screen-v1\n` Ed25519 signing preimage.
+
+---
+
+## 2. Package Layout & Verification Commands
+
+| Package | Purpose | Verification Commands |
+| :--- | :--- | :--- |
+| `cloudflare/` | Standalone Cloudflare Workers reference Gateway | `pnpm --dir cloudflare typecheck && pnpm --dir cloudflare test && pnpm --dir cloudflare exec wrangler deploy --dry-run` |
+| `tools/screening-publisher/` | Official US Treasury OFAC SDN XML + multi-feed Ed25519 publisher | `pnpm --dir tools/screening-publisher typecheck && pnpm --dir tools/screening-publisher test` |
+| `spec/conformance/` | 24-check `@audren-xyz/gateway-conformance` CLI (integration test requires `pnpm --dir cloudflare install` first) | `pnpm --dir spec/conformance typecheck && pnpm --dir spec/conformance build && pnpm --dir spec/conformance test` |
+
+---
+
+## 3. Pure Portable Architecture (`guard-core.ts` & `router.ts`)
+
+- `cloudflare/src/guard-core.ts` and `cloudflare/src/router.ts` contain ZERO `cloudflare:workers` imports so all unit tests (`cloudflare/test/*.test.mjs`) and the 24-check conformance integration test (`spec/conformance/test/conformance.test.mjs`) execute directly in Node 22+ against real in-memory SQLite (`node:sqlite` `DatabaseSync`).
+- `cloudflare/src/guard-do.ts` and `cloudflare/src/index.ts` are thin Cloudflare Workers / Durable Object wrappers around those pure modules.
+
+---
+
+## 4. Upgrading `@audren-xyz/sdk` & Publishing Gateway CLIs
+
+- **Upgrading `@audren-xyz/sdk` across this repository:** After a new version of `@audren-xyz/sdk` is published from `audren-xyz/audren`, upgrade both consumers using CI-pinned **`pnpm 10`** (never commit `file:` or `workspace:` specifiers):
+  ```bash
+  CI=1 npx --yes pnpm@10 --dir cloudflare update @audren-xyz/sdk --latest
+  CI=1 npx --yes pnpm@10 --dir spec/conformance update @audren-xyz/sdk --latest
+  CI=1 npx --yes pnpm@10 --dir cloudflare typecheck && CI=1 npx --yes pnpm@10 --dir cloudflare test
+  CI=1 npx --yes pnpm@10 --dir cloudflare exec wrangler deploy --dry-run --outdir /tmp/gw-dry && rm -rf /tmp/gw-dry
+  CI=1 npx --yes pnpm@10 --dir spec/conformance typecheck && CI=1 npx --yes pnpm@10 --dir spec/conformance build && CI=1 npx --yes pnpm@10 --dir spec/conformance test
+  ```
+- **Publishing `@audren-xyz/gateway-conformance` & `@audren-xyz/gateway-screening-publisher` to npm:**
+  1. Bump `"version"` in `spec/conformance/package.json` and/or `tools/screening-publisher/package.json`.
+  2. Run `typecheck`, `build`, `test`, and `npm pack --dry-run` inside the package directory to verify only `dist/`, `README.md`, `LICENSE`, and `package.json` are included.
+  3. Publish publicly with the gitignored `@audren-xyz` publish token config:
+     ```bash
+     npm --userconfig /path/to/.credentials/npm-publish.npmrc publish --access public
+     ```
+  4. Verify live availability (`npm view @audren-xyz/gateway-conformance version` / `npx --yes @audren-xyz/gateway-conformance --help`).
+
+---
+
+## 5. Open-Source Hygiene
+
+- Never commit `.dev.vars`, `wrangler.prod.jsonc`, `.npmrc` pointing to local registries, or raw keypair files.
+- Before opening a PR or releasing, verify strict Solana fee terminology, zero `../` escapes in `cloudflare/src/`, valid OpenAPI 3.1 YAML in `spec/openapi.yaml`, and 24/24 green conformance tests.

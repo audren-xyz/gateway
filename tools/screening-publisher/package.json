@@ -1,0 +1,55 @@
+{
+  "name": "@audren-xyz/gateway-screening-publisher",
+  "version": "1.0.1",
+  "type": "module",
+  "description": "Turnkey US Treasury OFAC SDN XML + multi-feed Ed25519 signed-snapshot publisher for Audren Gateways (audren-gateway-screen-v1)",
+  "homepage": "https://audren.xyz/gateways/",
+  "bugs": {
+    "url": "https://github.com/audren-xyz/gateway/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/audren-xyz/gateway.git",
+    "directory": "tools/screening-publisher"
+  },
+  "keywords": [
+    "solana",
+    "audren",
+    "gateway",
+    "ofac",
+    "screening"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "bin": {
+    "audren-gateway-screening-publisher": "dist/publish.js"
+  },
+  "main": "./dist/publish.js",
+  "types": "./dist/publish.d.ts",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && node -e \"import('node:fs').then(fs => fs.chmodSync('dist/publish.js', 0o755))\"",
+    "prepack": "pnpm build",
+    "start": "tsx src/publish.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test test/*.test.mjs",
+    "publish:snapshot": "tsx src/publish.ts"
+  },
+  "dependencies": {
+    "@noble/curves": "^2.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "tsx": "^4.21.0",
+    "typescript": "^5.9.3"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "Apache-2.0"
+}

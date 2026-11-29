@@ -1,0 +1,53 @@
+{
+  "name": "@audren-xyz/gateway-conformance",
+  "version": "1.0.1",
+  "description": "Language-agnostic 24-check conformance verification CLI for Audren Gateway v1 (audren-gateway/v1)",
+  "homepage": "https://audren.xyz/gateways/",
+  "bugs": {
+    "url": "https://github.com/audren-xyz/gateway/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/audren-xyz/gateway.git",
+    "directory": "spec/conformance"
+  },
+  "keywords": [
+    "solana",
+    "audren",
+    "gateway",
+    "conformance",
+    "privacy"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "bin": {
+    "audren-gateway-conformance": "dist/cli.js"
+  },
+  "main": "./dist/cli.js",
+  "types": "./dist/cli.d.ts",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node -e \"import('node:fs').then(fs => fs.chmodSync('dist/cli.js', 0o755))\"",
+    "prepack": "pnpm build",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@audren-xyz/sdk": "^1.3.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "tsx": "^4.21.0",
+    "typescript": "^5.9.3"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "Apache-2.0"
+}

@@ -1,0 +1,19 @@
+# Local development secrets for `wrangler dev` (copy to `.dev.vars`, never commit)
+ENVIRONMENT=local
+CLUSTER=devnet
+RPC_URL=https://your-solana-devnet-rpc.example
+# Optional dedicated SWQoS / Jito / Sender broadcast endpoint
+# SEND_RPC_URL=https://your-staked-sender.example
+# JSON array of base64 32-byte Ed25519 seeds or 64-byte Solana keypairs
+RELAYER_SECRETS_JSON=["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]
+# Optional read-only FullViewingKey JSON for Mode 1 shielded cm2 transfer fees
+# RELAYER_FVK_JSON={"spendPkHex":"...","nkHex":"...","viewSkHex":"...","viewPkHex":"..."}
+# Optional API keys JSON array: [{"keySha256Hex":"...","callerId":"partner-1","feeExempt":true}]
+# API_KEYS_JSON=[]
+# Optional API key for opt-in PRICE_FEED_URL
+# PRICE_FEED_API_KEY=
+# Optional async zero-PII audit webhook destination & Authorization header
+# AUDIT_WEBHOOK_URL=https://siem.example.com/audren-audit
+# AUDIT_WEBHOOK_AUTH=Bearer your-webhook-token
+# Optional Bearer secret unlocking GET /v1/stats and POST /v1/admin/refill
+# ADMIN_TOKEN=change-me

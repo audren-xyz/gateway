@@ -1,0 +1,739 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { ed25519 } from '@noble/curves/ed25519.js'
+import { loadGatewayConfig } from '../src/config.ts'
+import { reconcilePendingBroadcasts } from '../src/cron/reconcile.ts'
+import { createTieredTollHook } from '../src/hooks/examples/tiered-toll.ts'
+import {
+  SCREENING_SCHEMA,
+  canonicalScreeningSigningBytes,
+  clearScreeningCache,
+} from '../src/hooks/screen.ts'
+import { clearGatewayRuntimeCaches, handleGatewayRequest } from '../src/router.ts'
+import {
+  ASSET_MODE_PUBLIC,
+  DEFAULT_AUDREN_PROGRAM_ID_STR,
+  WITHDRAW_FLAG_UNWRAP_WSOL,
+} from '../src/solana/audren.ts'
+import {
+  CLASSIC_TOKEN_PROGRAM_ID_STR,
+  WSOL_MINT_STR,
+  base58Decode,
+  base58Encode,
+  deriveAta,
+  toBase64,
+  toHex,
+} from '../src/solana/codec.ts'
+import {
+  createSqliteGuard,
+  makeClassicWsolAtaB58,
+  makeMockExecCtx,
+  makePubkey,
+  makeSigner,
+  makeSplTokenAccountBytes,
+  makeValidTransactPayload,
+} from './helpers.mjs'
+
+const signer = makeSigner(12)
+const coldFeeOwner = makePubkey(88)
+const RPC_URL = 'https://mock-rpc.audren.test'
+
+function installMockRpc(handler) {
+  const orig = globalThis.fetch
+  const calls = []
+  globalThis.fetch = async (url, init) => {
+    const u = String(url)
+    if (u === RPC_URL) {
+      const req = JSON.parse(String(init?.body ?? '{}'))
+      calls.push(req.method)
+      const result = await handler(req.method, req.params)
+      if (result && result.__rpcError) {
+        return new Response(
+          JSON.stringify({ jsonrpc: '2.0', id: req.id, error: result.__rpcError }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: req.id, result }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    return orig(url, init)
+  }
+  return {
+    calls,
+    restore() {
+      globalThis.fetch = orig
+    },
+  }
+}
+
+function defaultAccountMock(addr, opts = {}) {
+  if (opts.accounts && addr in opts.accounts) return opts.accounts[addr]
+  if (addr === signer.pubkeyB58) {
+    return {
+      lamports: opts.payerLamports ?? 5_000_000_000,
+      owner: '11111111111111111111111111111111',
+      data: ['', 'base64'],
+    }
+  }
+  // Treat Audren page accounts as already initialized by default
+  return {
+    lamports: 10_000_000,
+    owner: DEFAULT_AUDREN_PROGRAM_ID_STR,
+    data: [toBase64(new Uint8Array(64).fill(1)), 'base64'],
+  }
+}
+
+function buildStandardRpcHandler(opts = {}) {
+  const slot = opts.slot ?? 500
+  return (method, params) => {
+    if (method === 'getMinimumBalanceForRentExemption') {
+      const len = params[0] ?? 0
+      return Math.max(890_880, (len + 128) * 6_960)
+    }
+    if (method === 'getEpochInfo') return { epoch: 800 }
+    if (method === 'getLatestBlockhash') {
+      return {
+        value: {
+          blockhash: base58Encode(new Uint8Array(32).fill(33)),
+          lastValidBlockHeight: 10_000,
+        },
+      }
+    }
+    if (method === 'getMultipleAccounts') {
+      const addrs = params[0]
+      return {
+        context: { slot: opts.preSlot ?? slot },
+        value: addrs.map((a) => defaultAccountMock(a, opts)),
+      }
+    }
+    if (method === 'simulateTransaction') {
+      if (opts.simErr) {
+        return { context: { slot: opts.simSlot ?? slot }, value: { err: opts.simErr, logs: [], accounts: [] } }
+      }
+      const watch = params[1]?.accounts?.addresses ?? []
+      return {
+        context: { slot: opts.simSlot ?? slot },
+        value: {
+          err: null,
+          logs: ['Program log: ok'],
+          unitsConsumed: 150_000,
+          accounts: watch.map((a) => {
+            if (opts.postAccounts && a in opts.postAccounts) return opts.postAccounts[a]
+            if (a === signer.pubkeyB58) {
+              return {
+                lamports: (opts.payerLamports ?? 5_000_000_000) - (opts.simCostLamports ?? 2_000_000),
+                owner: '11111111111111111111111111111111',
+                data: ['', 'base64'],
+              }
+            }
+            return defaultAccountMock(a, opts)
+          }),
+        },
+      }
+    }
+    if (method === 'sendTransaction') {
+      if (opts.sendError) return { __rpcError: opts.sendError }
+      return opts.signature ?? base58Encode(new Uint8Array(64).fill(77))
+    }
+    if (method === 'getSignatureStatuses') {
+      if (opts.confirmStatus === 'timeout') return { value: [null] }
+      if (opts.confirmStatus === 'reverted') {
+        return { value: [{ confirmationStatus: 'confirmed', err: { InstructionError: [0, 'Custom'] }, slot: slot + 1 }] }
+      }
+      return { value: [{ confirmationStatus: 'confirmed', err: null, slot: slot + 1 }] }
+    }
+    if (method === 'getBlockHeight') return opts.blockHeight ?? 10_005
+    throw new Error(`Unhandled RPC method: ${method}`)
+  }
+}
+
+test('GET /health, GET /v1/info, OPTIONS CORS, 413 body cap, retired routes toggle, and ADMIN_TOKEN isolation', async () => {
+  clearGatewayRuntimeCaches()
+  const { rpc } = createSqliteGuard()
+  const mock = installMockRpc(buildStandardRpcHandler())
+  try {
+    const env = {
+      CLUSTER: 'devnet',
+      RPC_URL: RPC_URL,
+      RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+      FEE_OWNER_PUBKEY: coldFeeOwner.b58,
+      CORS_EXTRA_ALLOW_HEADERS: 'payment-signature',
+    }
+    const ctx = makeMockExecCtx()
+
+    // OPTIONS CORS
+    const optRes = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', { method: 'OPTIONS' }),
+      env,
+      ctx,
+      { guardOverride: rpc },
+    )
+    assert.equal(optRes.status, 204)
+    const allowHeaders = optRes.headers.get('access-control-allow-headers') ?? ''
+    assert.ok(allowHeaders.includes('content-type'))
+    assert.ok(allowHeaders.includes('authorization'))
+    assert.ok(allowHeaders.includes('x-api-key'))
+    assert.ok(allowHeaders.includes('payment-signature'))
+
+    // GET /health
+    const healthRes = await handleGatewayRequest(
+      new Request('https://gw.test/health'),
+      env,
+      ctx,
+      { guardOverride: rpc },
+    )
+    assert.equal(healthRes.status, 200)
+    const health = await healthRes.json()
+    assert.equal(health.spec, 'audren-gateway/v1')
+    assert.equal(health.cluster, 'devnet')
+    assert.equal(healthRes.headers.get('x-content-type-options'), 'nosniff')
+
+    // GET /v1/info exposes feeOwner and strictly balanceSol: null
+    const infoRes = await handleGatewayRequest(
+      new Request('https://gw.test/v1/info'),
+      env,
+      ctx,
+      { guardOverride: rpc },
+    )
+    assert.equal(infoRes.status, 200)
+    const info = await infoRes.json()
+    assert.equal(info.balanceSol, null)
+    assert.equal(info.feeOwner, coldFeeOwner.b58)
+    assert.equal(info.relayerPubkey, signer.pubkeyB58)
+
+    // Cluster mismatch -> 400 CLUSTER_MISMATCH
+    const badCluster = await handleGatewayRequest(
+      new Request('https://gw.test/v1/info?cluster=mainnet'),
+      env,
+      ctx,
+      { guardOverride: rpc },
+    )
+    assert.equal(badCluster.status, 400)
+    assert.equal((await badCluster.json()).code, 'CLUSTER_MISMATCH')
+
+    // 413 PAYLOAD_TOO_LARGE before JSON parsing
+    const bigRes = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        body: 'x'.repeat(33_000),
+      }),
+      env,
+      ctx,
+      { guardOverride: rpc },
+    )
+    assert.equal(bigRes.status, 413)
+    assert.equal((await bigRes.json()).code, 'PAYLOAD_TOO_LARGE')
+
+    // Legacy retired routes: 404 by default, 410 when LEGACY_RETIRED_ROUTES_410=true
+    const legacy404 = await handleGatewayRequest(
+      new Request('https://gw.test/v1/swap/quote'),
+      env,
+      ctx,
+      { guardOverride: rpc },
+    )
+    assert.equal(legacy404.status, 404)
+
+    const legacy410 = await handleGatewayRequest(
+      new Request('https://gw.test/v1/swap/quote'),
+      { ...env, LEGACY_RETIRED_ROUTES_410: 'true' },
+      ctx,
+      { guardOverride: rpc },
+    )
+    assert.equal(legacy410.status, 410)
+    assert.equal((await legacy410.json()).code, 'ENDPOINT_RETIRED')
+
+    // /v1/stats returns 404 when ADMIN_TOKEN unset, 401 on wrong token, 200 on valid token
+    const stats404 = await handleGatewayRequest(
+      new Request('https://gw.test/v1/stats'),
+      env,
+      ctx,
+      { guardOverride: rpc },
+    )
+    assert.equal(stats404.status, 404)
+
+    const envAdmin = { ...env, ADMIN_TOKEN: 'super-secret-admin' }
+    const stats401 = await handleGatewayRequest(
+      new Request('https://gw.test/v1/stats', { headers: { authorization: 'Bearer wrong' } }),
+      envAdmin,
+      ctx,
+      { guardOverride: rpc },
+    )
+    assert.equal(stats401.status, 401)
+
+    const stats200 = await handleGatewayRequest(
+      new Request('https://gw.test/v1/stats', {
+        headers: { authorization: 'Bearer super-secret-admin' },
+      }),
+      envAdmin,
+      ctx,
+      { guardOverride: rpc },
+    )
+    assert.equal(stats200.status, 200)
+    assert.equal((await stats200.json()).ok, true)
+  } finally {
+    mock.restore()
+  }
+})
+
+test('POST /v1/relay/submit confirmed 200, cold FEE_OWNER_PUBKEY onchain fee check, and anti-oracle SPL owner screening', async () => {
+  clearGatewayRuntimeCaches()
+  clearScreeningCache()
+  const { rpc } = createSqliteGuard()
+
+  // 1. Confirmed 200 on free mode private Transact
+  let mock = installMockRpc(buildStandardRpcHandler())
+  try {
+    const env = {
+      CLUSTER: 'devnet',
+      RPC_URL: RPC_URL,
+      RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+      FEE_MODEL: 'free',
+    }
+    const payload = makeValidTransactPayload({ payerB58: signer.pubkeyB58, nf0Byte: 31 })
+    const res = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.1' },
+        body: JSON.stringify({ cluster: 'devnet', ...payload }),
+      }),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(res.status, 200)
+    const body = await res.json()
+    assert.equal(body.status, 'confirmed')
+    assert.equal(body.relayerPubkey, signer.pubkeyB58)
+  } finally {
+    mock.restore()
+  }
+
+  // 2. SPL recipient token account whose real `owner` is sanctioned triggers opaque 403 POLICY_DENIED
+  const sanctionedWallet = makePubkey(210).b58
+  const recipientAta = base58Encode(
+    deriveAta(base58Decode(sanctionedWallet), base58Decode(CLASSIC_TOKEN_PROGRAM_ID_STR), base58Decode(WSOL_MINT_STR)),
+  )
+  const splBytes = makeSplTokenAccountBytes({
+    mintB58: WSOL_MINT_STR,
+    ownerB58: sanctionedWallet,
+    amount: 5_000_000n,
+  })
+  const screenSeed = new Uint8Array(32).fill(9)
+  const screenPubHex = toHex(ed25519.getPublicKey(screenSeed))
+  const nowSec = Math.floor(Date.now() / 1000)
+  const snapPayload = {
+    schema: SCREENING_SCHEMA,
+    version: 1,
+    updatedAt: nowSec - 10,
+    verifiedAt: nowSec - 5,
+    sources: ['ofac-sdn'],
+    addresses: [sanctionedWallet],
+  }
+  const snapJson = JSON.stringify({
+    ...snapPayload,
+    signatureHex: toHex(ed25519.sign(canonicalScreeningSigningBytes(snapPayload), screenSeed)),
+  })
+
+  mock = installMockRpc(
+    buildStandardRpcHandler({
+      accounts: {
+        [recipientAta]: {
+          lamports: 2_039_280,
+          owner: CLASSIC_TOKEN_PROGRAM_ID_STR,
+          data: [toBase64(splBytes), 'base64'],
+        },
+      },
+      postAccounts: {
+        [recipientAta]: {
+          lamports: 2_039_280,
+          owner: CLASSIC_TOKEN_PROGRAM_ID_STR,
+          data: [toBase64(splBytes), 'base64'],
+        },
+      },
+    }),
+  )
+  try {
+    const env = {
+      CLUSTER: 'devnet',
+      RPC_URL: RPC_URL,
+      RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+      FEE_MODEL: 'free',
+      SCREENING_ENABLED: 'true',
+      SCREENING_LIST_URL: 'r2://ofac.json',
+      SCREENING_SIGNING_PUBKEY_HEX: screenPubHex,
+      SCREENING_BUCKET: {
+        async get() {
+          return { text: async () => snapJson }
+        },
+        async put() {},
+      },
+    }
+    const withdrawPayload = makeValidTransactPayload({
+      payerB58: signer.pubkeyB58,
+      nf0Byte: 32,
+      outputMask: 0,
+      assetMode: ASSET_MODE_PUBLIC,
+      flags: 0,
+      publicAmountOut: 1_000_000n,
+      relayerFee: 0n,
+      recipientAccountB58: recipientAta,
+    })
+    const res = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.2' },
+        body: JSON.stringify(withdrawPayload),
+      }),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(res.status, 403)
+    const body = await res.json()
+    assert.equal(body.code, 'POLICY_DENIED')
+    assert.equal(body.error, 'Request denied by operator policy.')
+  } finally {
+    mock.restore()
+  }
+
+  // 3. Core force-normalizes leaky custom onBeforeBroadcast 403 messages into opaque 403 POLICY_DENIED
+  mock = installMockRpc(buildStandardRpcHandler())
+  try {
+    const env = {
+      CLUSTER: 'devnet',
+      RPC_URL: RPC_URL,
+      RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+      FEE_MODEL: 'free',
+    }
+    const payload = makeValidTransactPayload({ payerB58: signer.pubkeyB58, nf0Byte: 33 })
+    const res = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.3' },
+        body: JSON.stringify(payload),
+      }),
+      env,
+      makeMockExecCtx(),
+      {
+        guardOverride: rpc,
+        extraHooks: [
+          {
+            onBeforeBroadcast() {
+              return {
+                allow: false,
+                status: 403,
+                code: 'LEAKY_OFAC_MATCH',
+                error: 'Secret matched wallet XYZ on SDN list!',
+              }
+            },
+          },
+        ],
+      },
+    )
+    assert.equal(res.status, 403)
+    const body = await res.json()
+    assert.equal(body.code, 'POLICY_DENIED')
+    assert.equal(body.error, 'Request denied by operator policy.')
+  } finally {
+    mock.restore()
+  }
+
+  // 4. Onchain mode verifies cold FEE_OWNER_PUBKEY native SOL delta and rejects 402 when insufficient
+  mock = installMockRpc(
+    buildStandardRpcHandler({
+      accounts: {
+        [coldFeeOwner.b58]: { lamports: 1_000_000, owner: '11111111111111111111111111111111', data: ['', 'base64'] },
+      },
+      postAccounts: {
+        [coldFeeOwner.b58]: { lamports: 4_000_000, owner: '11111111111111111111111111111111', data: ['', 'base64'] },
+      },
+    }),
+  )
+  try {
+    const env = {
+      CLUSTER: 'devnet',
+      RPC_URL: RPC_URL,
+      RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+      FEE_MODEL: 'onchain',
+      FEE_OWNER_PUBKEY: coldFeeOwner.b58,
+      FEE_SCHEDULE_JSON: JSON.stringify({
+        [WSOL_MINT_STR]: { minFeeBaseUnits: '2500000', costMultiplierBps: 11000 },
+      }),
+    }
+    const okWithdraw = makeValidTransactPayload({
+      payerB58: signer.pubkeyB58,
+      nf0Byte: 34,
+      outputMask: 0,
+      assetMode: ASSET_MODE_PUBLIC,
+      flags: WITHDRAW_FLAG_UNWRAP_WSOL,
+      publicAmountOut: 100_000_000n,
+      relayerFee: 3_000_000n,
+      feeRecipientB58: coldFeeOwner.b58,
+    })
+    const res = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.4' },
+        body: JSON.stringify(okWithdraw),
+      }),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(res.status, 200)
+    assert.equal((await res.json()).feeMode, 'self_paying')
+  } finally {
+    mock.restore()
+  }
+})
+
+test('Slot skew returns 503 SLOT_SKEW, revert returns 422 TRANSACTION_REVERTED, and reconcile makes 0 RPC calls when idle', async () => {
+  clearGatewayRuntimeCaches()
+  const { rpc } = createSqliteGuard()
+
+  // Reconcile makes ZERO RPC calls when pending_broadcasts is empty
+  let mock = installMockRpc(buildStandardRpcHandler())
+  try {
+    const cfg = loadGatewayConfig({ CLUSTER: 'devnet', RPC_URL })
+    const summary = await reconcilePendingBroadcasts(cfg, rpc)
+    assert.equal(summary.checked, 0)
+    assert.equal(mock.calls.length, 0)
+  } finally {
+    mock.restore()
+  }
+
+  // Slot skew -> 503 SLOT_SKEW
+  mock = installMockRpc(buildStandardRpcHandler({ preSlot: 100, simSlot: 101 }))
+  try {
+    const env = {
+      CLUSTER: 'devnet',
+      RPC_URL: RPC_URL,
+      RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+      FEE_MODEL: 'free',
+    }
+    const payload = makeValidTransactPayload({ payerB58: signer.pubkeyB58, nf0Byte: 41 })
+    const res = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.5' },
+        body: JSON.stringify(payload),
+      }),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(res.status, 503)
+    assert.equal((await res.json()).code, 'SLOT_SKEW')
+  } finally {
+    mock.restore()
+  }
+
+  // On-chain revert -> 422 TRANSACTION_REVERTED with signature
+  mock = installMockRpc(buildStandardRpcHandler({ confirmStatus: 'reverted' }))
+  try {
+    const env = {
+      CLUSTER: 'devnet',
+      RPC_URL: RPC_URL,
+      RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+      FEE_MODEL: 'free',
+    }
+    const payload = makeValidTransactPayload({ payerB58: signer.pubkeyB58, nf0Byte: 42 })
+    const res = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.6' },
+        body: JSON.stringify(payload),
+      }),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(res.status, 422)
+    const body = await res.json()
+    assert.equal(body.code, 'TRANSACTION_REVERTED')
+    assert.ok(body.signature)
+  } finally {
+    mock.restore()
+  }
+
+  // Fee quote with targetProgramId triggers tiered-toll hook & admin refill unwraps WSOL
+  const wsolAta = makeClassicWsolAtaB58(signer.pubkeyB58)
+  const wsolBytes = makeSplTokenAccountBytes({
+    mintB58: WSOL_MINT_STR,
+    ownerB58: signer.pubkeyB58,
+    amount: 20_000_000n,
+  })
+  mock = installMockRpc(
+    buildStandardRpcHandler({
+      payerLamports: 30_000_000,
+      accounts: {
+        [wsolAta]: {
+          lamports: 22_039_280,
+          owner: CLASSIC_TOKEN_PROGRAM_ID_STR,
+          data: [toBase64(wsolBytes), 'base64'],
+        },
+      },
+      postAccounts: {
+        [signer.pubkeyB58]: {
+          lamports: 49_994_000,
+          owner: '11111111111111111111111111111111',
+          data: ['', 'base64'],
+        },
+      },
+    }),
+  )
+  try {
+    const partnerProg = 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4'
+    const env = {
+      CLUSTER: 'devnet',
+      RPC_URL: RPC_URL,
+      RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+      FEE_MODEL: 'onchain',
+      ADMIN_TOKEN: 'refill-secret',
+      FEE_SCHEDULE_JSON: JSON.stringify({
+        [WSOL_MINT_STR]: { minFeeBaseUnits: '1000000', bps: 25 },
+      }),
+    }
+    const qRes = await handleGatewayRequest(
+      new Request(
+        `https://gw.test/v1/fee-quote?op=exec_escrow&mint=${WSOL_MINT_STR}&amount=1000000000&targetProgramId=${partnerProg}`,
+      ),
+      env,
+      makeMockExecCtx(),
+      {
+        guardOverride: rpc,
+        extraHooks: [createTieredTollHook({ partnerRouterProgramIds: [partnerProg] })],
+      },
+    )
+    assert.equal(qRes.status, 200)
+    const qBody = await qRes.json()
+    assert.equal(qBody.feeBps, 0)
+
+    const refillRes = await handleGatewayRequest(
+      new Request('https://gw.test/v1/admin/refill', {
+        method: 'POST',
+        headers: { authorization: 'Bearer refill-secret' },
+      }),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(refillRes.status, 200)
+    const rBody = await refillRes.json()
+    assert.equal(rBody.results[0].action, 'unwrapped')
+  } finally {
+    mock.restore()
+  }
+})
+
+test('Security regressions: recipient ATA siphon blocked in free mode, hybrid junk-mint blocked, invalid config fails closed 503', async () => {
+  clearGatewayRuntimeCaches()
+  const { rpc } = createSqliteGuard()
+
+  // 1. Invalid FEE_OWNER_PUBKEY fails closed 503 POLICY_ERROR
+  const badCfgRes = await handleGatewayRequest(
+    new Request('https://gw.test/v1/info'),
+    {
+      CLUSTER: 'devnet',
+      RPC_URL,
+      RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+      FEE_OWNER_PUBKEY: 'not-a-valid-pubkey',
+    },
+    makeMockExecCtx(),
+    { guardOverride: rpc },
+  )
+  assert.equal(badCfgRes.status, 503)
+  assert.equal((await badCfgRes.json()).code, 'POLICY_ERROR')
+
+  // 2. Withdraw recipient setupAta blocked with 402 FEE_REQUIRED in free mode (prevents liquid SOL close-account siphon)
+  const recipOwner = makePubkey(144)
+  const recipAta = base58Encode(
+    deriveAta(recipOwner.bytes, base58Decode(CLASSIC_TOKEN_PROGRAM_ID_STR), base58Decode(WSOL_MINT_STR)),
+  )
+  const mock = installMockRpc(
+    buildStandardRpcHandler({
+      accounts: {
+        [recipAta]: null,
+      },
+    }),
+  )
+  try {
+    const envFree = {
+      CLUSTER: 'devnet',
+      RPC_URL,
+      RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+      FEE_MODEL: 'free',
+    }
+    const withdrawWithSetup = makeValidTransactPayload({
+      payerB58: signer.pubkeyB58,
+      nf0Byte: 71,
+      outputMask: 0,
+      assetMode: ASSET_MODE_PUBLIC,
+      flags: 0,
+      publicAmountOut: 1_000n,
+      relayerFee: 0n,
+      recipientAccountB58: recipAta,
+    })
+    const siphonRes = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.88' },
+        body: JSON.stringify({
+          ...withdrawWithSetup,
+          setupAtas: [
+            { owner: recipOwner.b58, mint: WSOL_MINT_STR, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID_STR },
+          ],
+        }),
+      }),
+      envFree,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(siphonRes.status, 402)
+    assert.equal((await siphonRes.json()).code, 'FEE_REQUIRED')
+
+    // 3. Hybrid mode without onboarding subsidy rejects unpaid transfer (no silent fallthrough)
+    const envHybrid = {
+      CLUSTER: 'devnet',
+      RPC_URL,
+      RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+      FEE_MODEL: 'hybrid',
+      ALLOW_PUBLIC_ONBOARDING_SUBSIDY: 'false',
+      FEE_SCHEDULE_JSON: JSON.stringify({ [WSOL_MINT_STR]: { minFeeBaseUnits: '2000000' } }),
+    }
+    const unpaidTransfer = makeValidTransactPayload({ payerB58: signer.pubkeyB58, nf0Byte: 72 })
+    const hybridRes = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.89' },
+        body: JSON.stringify(unpaidTransfer),
+      }),
+      envHybrid,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(hybridRes.status, 402)
+    assert.equal((await hybridRes.json()).code, 'FEE_REQUIRED')
+
+    // 4. Operator typos in CLUSTER / FEE_MODEL / AUTH_MODE / FEE_SCHEDULE_JSON fail closed 503 POLICY_ERROR
+    for (const badPatch of [
+      { CLUSTER: 'mainnet-beta' },
+      { FEE_MODEL: 'on-chain' },
+      { AUTH_MODE: 'api-key' },
+      { FEE_SCHEDULE_JSON: '{bad-json' },
+    ]) {
+      const badRes = await handleGatewayRequest(
+        new Request('https://gw.test/v1/info'),
+        { ...envFree, ...badPatch },
+        makeMockExecCtx(),
+        { guardOverride: rpc },
+      )
+      assert.equal(badRes.status, 503)
+      assert.equal((await badRes.json()).code, 'POLICY_ERROR')
+    }
+  } finally {
+    mock.restore()
+  }
+})

@@ -1,0 +1,99 @@
+import { DurableObject } from 'cloudflare:workers'
+import {
+  RelayGuardCore,
+  type GuardAuthorizeRequest,
+  type GuardBeginRequest,
+  type GuardCommitRequest,
+  type GuardDecision,
+  type GuardReleaseRequest,
+  type GuardStatsResponse,
+  type OpenPageLockAcquireRequest,
+  type OpenPageLockAcquireResult,
+  type OpenPageLockReleaseRequest,
+  type PendingBroadcastRecord,
+} from './guard-core'
+import type { GatewayEnv } from './types'
+
+export * from './guard-core'
+
+export class RelayGuard extends DurableObject<GatewayEnv> {
+  private core!: RelayGuardCore
+
+  constructor(ctx: DurableObjectState, env: GatewayEnv) {
+    super(ctx, env)
+    ctx.blockConcurrencyWhile(async () => {
+      this.core = new RelayGuardCore(ctx.storage.sql, async (tsMs) => {
+        await ctx.storage.setAlarm(tsMs).catch(() => {})
+      })
+      this.core.runUtcRolloverMaintenance(Date.now())
+    })
+  }
+
+  async alarm(): Promise<void> {
+    this.core.runUtcRolloverMaintenance(Date.now())
+  }
+
+  async hashClientIp(clientIp: string): Promise<string> {
+    return this.core.hashClientIp(clientIp)
+  }
+
+  async begin(req: GuardBeginRequest): Promise<GuardDecision> {
+    return this.core.begin(req)
+  }
+
+  async authorizeSpend(req: GuardAuthorizeRequest): Promise<GuardDecision> {
+    return this.core.authorizeSpend(req)
+  }
+
+  async commit(req: GuardCommitRequest): Promise<void> {
+    this.core.commit(req)
+  }
+
+  async release(req: GuardReleaseRequest): Promise<void> {
+    this.core.release(req)
+  }
+
+  async recordPendingBroadcast(
+    req: Omit<PendingBroadcastRecord, 'createdAtMs'> & {
+      nullifiers?: string[]
+      lockOwner?: string
+    },
+  ): Promise<void> {
+    this.core.recordPendingBroadcast(req)
+  }
+
+  async listPendingBroadcasts(): Promise<PendingBroadcastRecord[]> {
+    return this.core.listPendingBroadcasts()
+  }
+
+  async settlePendingBroadcast(req: {
+    signature: string
+    outcome: 'confirmed' | 'failed' | 'expired'
+  }): Promise<boolean> {
+    return this.core.settlePendingBroadcast(req)
+  }
+
+  async acquireOpenPageLock(req: OpenPageLockAcquireRequest): Promise<OpenPageLockAcquireResult> {
+    return this.core.acquireOpenPageLock(req)
+  }
+
+  async renewOpenPageLock(req: OpenPageLockAcquireRequest): Promise<OpenPageLockAcquireResult> {
+    return this.core.renewOpenPageLock(req)
+  }
+
+  async releaseOpenPageLock(req: OpenPageLockReleaseRequest): Promise<void> {
+    this.core.releaseOpenPageLock(req)
+  }
+
+  async acquireRefillLock(req: { lockKey: string; leaseId: string; ttlMs?: number }): Promise<boolean> {
+    return this.core.acquireRefillLock(req)
+  }
+
+  async releaseRefillLock(req: { lockKey: string; leaseId: string; graceTtlMs?: number }): Promise<void> {
+    this.core.releaseRefillLock(req)
+  }
+
+  async stats(dailyBudgetLamports: string): Promise<GuardStatsResponse> {
+    return this.core.stats(BigInt(dailyBudgetLamports))
+  }
+}

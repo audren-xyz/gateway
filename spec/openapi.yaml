@@ -1,0 +1,538 @@
+openapi: 3.1.0
+info:
+  title: Audren Gateway v1 API
+  version: 1.0.0
+  description: >
+    Language-agnostic HTTP specification for Audren Gateways (optional third-party
+    Solana fee payers and transaction signers for Audren Protocol v1.3.0).
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0.html
+servers:
+  - url: https://relay.audren.xyz
+    description: Audren Hosted Mainnet Reference Gateway
+  - url: https://gateway.audren.xyz
+    description: Audren Hosted Mainnet Reference Gateway (alias)
+  - url: https://devnet-relay.audren.xyz
+    description: Audren Isolated Devnet Gateway
+paths:
+  /health:
+    get:
+      summary: Gateway liveness and cluster identity probe
+      operationId: getHealth
+      responses:
+        '200':
+          description: Gateway healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, spec, cluster, programId, rootsPda]
+                properties:
+                  ok: { type: boolean }
+                  spec: { type: string, const: audren-gateway/v1 }
+                  cluster: { type: string, enum: [mainnet, devnet] }
+                  programId: { type: string }
+                  rootsPda: { type: string }
+  /v1/info:
+    get:
+      summary: Gateway capabilities, fee policy, and active fee-payer discovery
+      operationId: getInfo
+      parameters:
+        - name: cluster
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [mainnet, devnet]
+      responses:
+        '200':
+          description: Gateway metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InfoResponse'
+        '400':
+          description: Cluster mismatch
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Authentication required when REQUIRE_AUTH_ON_INFO=true
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '402':
+          description: Custom payment proof required on info route
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: GeoIP blocked when GEO_BLOCK_INFO=true
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Fail-closed policy or configuration error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /v1/fee-quote:
+    get:
+      summary: Optional fee quote endpoint for on-chain/hybrid billing models
+      operationId: getFeeQuote
+      parameters:
+        - name: op
+          in: query
+          required: false
+          schema: { type: string, enum: [transfer, withdraw, exec_escrow] }
+        - name: action
+          in: query
+          required: false
+          description: Alias for op
+          schema: { type: string, enum: [transfer, withdraw, exec_escrow] }
+        - name: cluster
+          in: query
+          required: false
+          schema: { type: string, enum: [mainnet, devnet] }
+        - name: mint
+          in: query
+          required: false
+          schema: { type: string }
+        - name: amount
+          in: query
+          required: false
+          description: Non-negative u64 integer string (ignored for private transfer)
+          schema: { type: string }
+        - name: unwrapWsol
+          in: query
+          required: false
+          schema: { type: boolean }
+        - name: feeOnOutput
+          in: query
+          required: false
+          schema: { type: boolean }
+        - name: outputCount
+          in: query
+          required: false
+          schema: { type: integer, minimum: 0, maximum: 3 }
+        - name: omitNf1
+          in: query
+          required: false
+          schema: { type: boolean }
+        - name: missingAtaCount
+          in: query
+          required: false
+          schema: { type: integer, minimum: 0, maximum: 5 }
+        - name: extraAtaMints
+          in: query
+          required: false
+          schema: { type: string }
+        - name: relayerPubkey
+          in: query
+          required: false
+          schema: { type: string }
+        - name: targetProgramId
+          in: query
+          required: false
+          description: Optional Tag 6 target program ID for per-protocol pricing hooks
+          schema: { type: string }
+      responses:
+        '200':
+          description: Fee quote
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FeeQuoteResponse'
+        '400':
+          description: Invalid quote parameters or amount too small
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '402':
+          description: On-chain fee or payment proof required for quote
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: GeoIP blocked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Fee payer not configured, price feed unavailable, or policy error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /v1/relay/submit:
+    post:
+      summary: Validate, simulate, sign as fee payer, and broadcast Audren Tag 5 or Tag 6 transaction
+      operationId: submitRelayedTransaction
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubmitRequest'
+      responses:
+        '200':
+          description: Transaction confirmed on Solana
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubmitResponse'
+        '202':
+          description: Transaction broadcast succeeded but confirmation timed out (reconciling asynchronously)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubmitResponse'
+        '400':
+          description: Firewall rejection, cluster mismatch, or invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing or invalid authentication credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '402':
+          description: On-chain fee or custom payment proof required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: GeoIP blocked or opaque POLICY_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Nullifier already in flight
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          description: Request body exceeds 32,768 bytes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Pre-flight simulation failed or transaction reverted on-chain
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Rate limit or revert-burn circuit breaker triggered
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Lane rollover busy, slot skew, low payer balance, price feed unavailable, screening unavailable, or policy/configuration error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /v1/stats:
+    get:
+      summary: Operator-private telemetry (returns 404 unless ADMIN_TOKEN is configured)
+      operationId: getAdminStats
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Daily spend and in-flight stats
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, cluster, stats]
+                properties:
+                  ok: { type: boolean }
+                  cluster: { type: string, enum: [mainnet, devnet] }
+                  stats:
+                    type: object
+                    required: [utcDay, totalTxs, sponsoredTxs, selfPayingTxs, exemptTxs, sponsoredLamports, dailyBudgetLamports, burnedRevertLamports, revertCount, activeInflightNullifiers, pendingBroadcasts]
+                    properties:
+                      utcDay: { type: string }
+                      totalTxs: { type: integer }
+                      sponsoredTxs: { type: integer }
+                      selfPayingTxs: { type: integer }
+                      exemptTxs: { type: integer }
+                      sponsoredLamports: { type: string }
+                      dailyBudgetLamports: { type: string }
+                      burnedRevertLamports: { type: string }
+                      revertCount: { type: integer }
+                      activeInflightNullifiers: { type: integer }
+                      pendingBroadcasts: { type: integer }
+        '401':
+          description: Missing or invalid ADMIN_TOKEN
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Admin stats disabled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /v1/admin/refill:
+    post:
+      summary: Operator-private manual WSOL unwrap refill (returns 404 unless ADMIN_TOKEN is configured)
+      operationId: postAdminRefill
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Refill result
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, cluster, results]
+                properties:
+                  ok: { type: boolean }
+                  cluster: { type: string, enum: [mainnet, devnet] }
+                  results:
+                    type: array
+                    items:
+                      type: object
+                      required: [payerPubkey, action]
+                      properties:
+                        payerPubkey: { type: string }
+                        action: { type: string, enum: [unwrapped, sent_unconfirmed, skipped_healthy, skipped_low_wsol, skipped_locked, failed] }
+                        signature: { type: string }
+                        netGainLamports: { type: string }
+                        reason: { type: string }
+        '401':
+          description: Missing or invalid ADMIN_TOKEN
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Admin refill disabled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+components:
+  securitySchemes:
+    apiKeyAuth:
+      type: apiKey
+      in: header
+      name: x-api-key
+    bearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    AccountMeta:
+      type: object
+      required: [pubkey, isSigner, isWritable]
+      properties:
+        pubkey: { type: string }
+        isSigner: { type: boolean }
+        isWritable: { type: boolean }
+    InstructionPayload:
+      type: object
+      required: [instructionDataB64, accounts]
+      properties:
+        instructionDataB64: { type: string }
+        accounts:
+          type: array
+          items: { $ref: '#/components/schemas/AccountMeta' }
+    SetupAta:
+      type: object
+      required: [owner, mint, tokenProgram]
+      properties:
+        owner: { type: string }
+        mint: { type: string }
+        tokenProgram: { type: string }
+    PreInstruction:
+      type: object
+      required: [programId, accounts, data]
+      properties:
+        programId: { type: string }
+        accounts:
+          type: array
+          items: { $ref: '#/components/schemas/AccountMeta' }
+        data: { type: string }
+    InnocenceProof:
+      type: object
+      required: [aspId, aspRootHex, proofB64]
+      properties:
+        aspId: { type: string }
+        aspRootHex: { type: string }
+        proofB64: { type: string }
+    SubmitRequest:
+      type: object
+      properties:
+        cluster: { type: string, enum: [mainnet, devnet] }
+        instructionDataB64: { type: string }
+        accounts:
+          type: array
+          items: { $ref: '#/components/schemas/AccountMeta' }
+        instructions:
+          type: array
+          minItems: 1
+          maxItems: 4
+          items: { $ref: '#/components/schemas/InstructionPayload' }
+        setupAtas:
+          type: array
+          maxItems: 5
+          items: { $ref: '#/components/schemas/SetupAta' }
+        preInstructions:
+          type: array
+          maxItems: 2
+          items: { $ref: '#/components/schemas/PreInstruction' }
+        computeUnitLimit: { type: integer }
+        priorityFeeLamports: { type: string }
+        innocenceProof: { $ref: '#/components/schemas/InnocenceProof' }
+    SubmitResponse:
+      type: object
+      required: [ok, status, signature, cluster, relayerPubkey, openedPagesCount]
+      properties:
+        ok: { type: boolean }
+        status: { type: string, enum: [confirmed, sent_unconfirmed] }
+        signature: { type: string }
+        cluster: { type: string, enum: [mainnet, devnet] }
+        relayerPubkey: { type: string }
+        slot: { type: integer }
+        openedPagesCount: { type: integer }
+        feeMode: { type: string, enum: [self_paying, sponsored, exempt] }
+        warning: { type: string }
+    InfoResponse:
+      type: object
+      required:
+        [spec, configured, protocolVersion, cluster, programId, allowedPoolIds, rootsPda, relayerPubkey, feeOwner, feeModel, acceptedFeeMints, auth, limits, policy, capabilities, balanceSol]
+      properties:
+        spec: { type: string, const: audren-gateway/v1 }
+        configured: { type: boolean }
+        protocolVersion: { type: integer, const: 1 }
+        cluster: { type: string, enum: [mainnet, devnet] }
+        programId: { type: string }
+        allowedPoolIds:
+          type: array
+          items: { type: integer }
+        rootsPda: { type: string }
+        relayerPubkey: { type: [string, 'null'] }
+        relayerPubkeys:
+          type: array
+          items: { type: string }
+        feeOwner: { type: [string, 'null'] }
+        relayerShieldedAddress: { type: [string, 'null'] }
+        feeModel: { type: string, enum: [free, offchain, onchain, hybrid] }
+        acceptedFeeMints:
+          type: array
+          items: { type: string }
+        balanceSol: { type: 'null' }
+        auth:
+          type: object
+          properties:
+            mode: { type: string }
+            required: { type: boolean }
+            infoRequiresAuth: { type: boolean }
+        limits:
+          type: object
+          properties:
+            maxBodyBytes: { type: integer }
+            maxTxOutflowLamports: { type: string }
+            maxPriorityFeeLamports: { type: string }
+            sponsoredPerIpPerHour: { type: integer }
+            sponsoredPerIpPerDay: { type: integer }
+            sponsoredCooldownSec: { type: integer }
+            selfPayPerIpPer10m: { type: integer }
+        policy:
+          type: object
+          properties:
+            geoRestricted: { type: boolean }
+            addressScreening: { type: boolean }
+            screeningEnabled: { type: boolean }
+            allowPublicOnboardingSubsidy: { type: boolean }
+            allowMicroSubsidy: { type: boolean }
+            allowedTargetPrograms:
+              type: [array, 'null']
+              items: { type: string }
+        capabilities:
+          type: array
+          items: { type: string }
+        rentSchedule:
+          type: [object, 'null']
+          properties:
+            nullifierRentLamports: { type: string }
+            nfPageRentPerNfLamports: { type: string }
+            noteRentPerLeafLamports: { type: string }
+            pageRentPerNoteLamports: { type: string }
+            ataRentLamports: { type: string }
+            swapBaselineLamports: { type: string }
+        termsUrl: { type: [string, 'null'] }
+        policyUrl: { type: [string, 'null'] }
+    FeeQuoteResponse:
+      type: object
+      required: [ok, cluster, op, billingMode, feeSide, feeMint, relayerFee, feeBps, estimatedRelayCostLamports, validUntilUnix, reason]
+      properties:
+        ok: { type: boolean }
+        cluster: { type: string, enum: [mainnet, devnet] }
+        op: { type: string, enum: [transfer, withdraw, exec_escrow] }
+        relayerPubkey: { type: [string, 'null'] }
+        feeOwner: { type: [string, 'null'] }
+        billingMode: { type: string, enum: [self_paying, sponsored] }
+        feeSide: { type: string, enum: [in, out, shielded_cm2] }
+        feeMint: { type: string }
+        feeTokenProgram: { type: [string, 'null'] }
+        feeDecimals: { type: integer }
+        feeRecipient: { type: [string, 'null'] }
+        feeShieldedAddress: { type: [string, 'null'] }
+        feeRecipientExists: { type: boolean }
+        needsFeeAtaSetup: { type: boolean }
+        relayerFee: { type: string }
+        minFlatFeeUnits: { type: string }
+        feeBps: { type: integer }
+        estimatedRelayCostLamports: { type: string }
+        estimatedRelayCostUsd: { type: [number, 'null'] }
+        validUntilUnix: { type: integer }
+        reason: { type: string }
+    ErrorResponse:
+      type: object
+      required: [error, code]
+      properties:
+        error: { type: string }
+        code: { type: string }
+        retryAfterSec: { type: integer }
+        signature: { type: string }

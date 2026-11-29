@@ -1,0 +1,47 @@
+name: Deploy Production Gateway
+
+on:
+  workflow_dispatch:
+    inputs:
+      cluster:
+        description: Target cluster deployment
+        required: true
+        default: devnet
+        type: choice
+        options:
+          - devnet
+          - mainnet
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy Cloudflare Gateway (${{ inputs.cluster }})
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: pnpm --dir cloudflare install --frozen-lockfile
+      - run: pnpm --dir cloudflare typecheck
+      - run: pnpm --dir cloudflare test
+      - name: Deploy Worker with operator production config
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_PROD_CONFIG: ${{ inputs.cluster == 'mainnet' && secrets.WRANGLER_MAINNET_CONFIG || secrets.WRANGLER_DEVNET_CONFIG }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ] || [ -z "$WRANGLER_PROD_CONFIG" ]; then
+            echo "Missing CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, or cluster Wrangler production config secret." >&2
+            exit 1
+          fi
+          umask 077
+          printf '%s\n' "$WRANGLER_PROD_CONFIG" > cloudflare/wrangler.prod.jsonc
+          trap 'rm -f cloudflare/wrangler.prod.jsonc' EXIT
+          pnpm --dir cloudflare deploy:prod

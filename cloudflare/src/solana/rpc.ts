@@ -1,0 +1,534 @@
+import {
+  computeToken2022NetAmount,
+  parseToken2022TransferFeeConfig,
+  type Token2022TransferFee,
+} from '@audren-xyz/sdk'
+import {
+  CONFIRM_POLL_INTERVAL_MS,
+  CONFIRM_TIMEOUT_MS,
+  RENT_CACHE_TTL_MS,
+} from '../config'
+import {
+  CLASSIC_TOKEN_PROGRAM_ID_STR,
+  TOKEN_2022_PROGRAM_ID_STR,
+  fromBase64,
+  toBase64,
+} from './codec'
+import {
+  CLASSIC_SPL_ATA_LEN,
+  MEMO_NOTES_PER_PAGE,
+  MEMO_PAGE_LEN,
+  NF_PAGE_LEN,
+  NF_PER_PAGE,
+  SUBROOTS_PER_PAGE,
+  SUBROOT_PAGE_LEN,
+  SUBTREE_LEAVES,
+  SUBTREE_PAGE_LEN,
+  TOKEN_2022_BASE_ATA_LEN,
+  decodePoolState,
+  derivePoolPda,
+  deterministicNoteRentFee,
+  parseMintSafetyInfo,
+  type MintSafetyInfo,
+} from './audren'
+import { base58Encode } from './codec'
+
+export class SolanaRpcJsonError extends Error {
+  readonly code?: number
+  readonly data?: unknown
+  constructor(message: string, code?: number, data?: unknown) {
+    super(message)
+    this.name = 'SolanaRpcJsonError'
+    this.code = code
+    this.data = data
+  }
+}
+
+export async function rpcCall<T>(
+  rpcUrl: string,
+  method: string,
+  params: unknown[],
+  timeoutMs = 15_000,
+): Promise<T> {
+  const res = await fetch(rpcUrl, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    signal: AbortSignal.timeout(Math.max(1_000, Math.min(15_000, Math.trunc(timeoutMs)))),
+  })
+  if (!res.ok) throw new Error(`Solana RPC HTTP ${res.status}`)
+  const body = (await res.json()) as {
+    result?: T
+    error?: { message?: string; code?: number; data?: unknown }
+  }
+  if (body.error) {
+    const baseMsg = body.error.message ?? `Solana RPC error ${body.error.code ?? ''}`.trim()
+    throw new SolanaRpcJsonError(baseMsg, body.error.code, body.error.data)
+  }
+  return body.result as T
+}
+
+export async function fetchBalance(rpcUrl: string, addressB58: string): Promise<number> {
+  const res = await rpcCall<{ value: number }>(rpcUrl, 'getBalance', [
+    addressB58,
+    { commitment: 'confirmed' },
+  ])
+  return res.value
+}
+
+export interface RpcAccountInfo {
+  bytes: Uint8Array
+  lamports: number
+  owner: string
+}
+
+export interface MultipleAccountsContextResult {
+  slot: number | null
+  accounts: Array<RpcAccountInfo | null>
+}
+
+export async function fetchMultipleAccountsWithContext(
+  rpcUrl: string,
+  addresses: string[],
+  opts?: { dataSlice?: { offset: number; length: number }; commitment?: 'processed' | 'confirmed' },
+): Promise<MultipleAccountsContextResult> {
+  if (addresses.length === 0) return { slot: null, accounts: [] }
+  const out: Array<RpcAccountInfo | null> = []
+  let contextSlot: number | null = null
+  let slotMismatch = false
+  for (let offset = 0; offset < addresses.length; offset += 100) {
+    const chunk = addresses.slice(offset, offset + 100)
+    const res = await rpcCall<{
+      context?: { slot?: number }
+      value: Array<{ data: [string, string]; lamports: number; owner: string } | null>
+    }>(rpcUrl, 'getMultipleAccounts', [
+      chunk,
+      {
+        encoding: 'base64',
+        commitment: opts?.commitment ?? 'confirmed',
+        ...(opts?.dataSlice ? { dataSlice: opts.dataSlice } : {}),
+      },
+    ])
+    const chunkSlot = typeof res.context?.slot === 'number' ? res.context.slot : null
+    if (offset === 0) contextSlot = chunkSlot
+    else if (chunkSlot !== contextSlot) slotMismatch = true
+    for (const acc of res.value ?? []) {
+      out.push(
+        acc
+          ? {
+              bytes: fromBase64(acc.data[0]),
+              lamports: acc.lamports,
+              owner: acc.owner,
+            }
+          : null,
+      )
+    }
+  }
+  return { slot: slotMismatch ? null : contextSlot, accounts: out }
+}
+
+export async function fetchMultipleAccounts(
+  rpcUrl: string,
+  addresses: string[],
+  opts?: { dataSlice?: { offset: number; length: number }; commitment?: 'processed' | 'confirmed' },
+): Promise<Array<RpcAccountInfo | null>> {
+  const res = await fetchMultipleAccountsWithContext(rpcUrl, addresses, opts)
+  return res.accounts
+}
+
+export interface OnChainMintMeta {
+  mint: string
+  tokenProgram: string
+  decimals: number
+  isValidMint: boolean
+  hasUnsafeSelfPayExt: boolean
+  safety: MintSafetyInfo
+}
+
+export interface OnChainMintMetaWithData {
+  meta: OnChainMintMeta
+  rawBytes: Uint8Array | null
+}
+
+const MINT_META_CACHE = new Map<string, { entry: OnChainMintMetaWithData; fetchedAt: number }>()
+const MINT_META_TTL_MS = 60_000
+const MINT_META_MAX_ENTRIES = 512
+
+export async function fetchMintMetasWithData(
+  rpcUrl: string,
+  mints: string[],
+): Promise<Record<string, OnChainMintMetaWithData>> {
+  const now = Date.now()
+  const out: Record<string, OnChainMintMetaWithData> = {}
+  const missing: string[] = []
+  for (const m of mints) {
+    const key = `${rpcUrl}:${m}`
+    const cached = MINT_META_CACHE.get(key)
+    if (cached && now - cached.fetchedAt < MINT_META_TTL_MS) {
+      out[m] = cached.entry
+    } else {
+      if (cached) MINT_META_CACHE.delete(key)
+      if (!missing.includes(m)) missing.push(m)
+    }
+  }
+  if (missing.length > 0) {
+    const infos = await fetchMultipleAccounts(rpcUrl, missing)
+    missing.forEach((mint, idx) => {
+      const info = infos[idx]
+      const isClassic = info?.owner === CLASSIC_TOKEN_PROGRAM_ID_STR
+      const isT22 = info?.owner === TOKEN_2022_PROGRAM_ID_STR
+      const bytes = info?.bytes ?? null
+      const isValidClassic = Boolean(isClassic && bytes && bytes.length === 82 && bytes[45] === 1)
+      const isValidT22 = Boolean(
+        isT22 &&
+          bytes &&
+          bytes.length >= 82 &&
+          bytes[45] === 1 &&
+          (bytes.length === 82 ||
+            (bytes.length > 165 &&
+              bytes[165] === 1 &&
+              bytes.subarray(82, 165).every((b) => b === 0))),
+      )
+      const isValidMint = isValidClassic || isValidT22
+      const tokenProgram = isT22 ? TOKEN_2022_PROGRAM_ID_STR : CLASSIC_TOKEN_PROGRAM_ID_STR
+      const decimals = isValidMint ? bytes![44]! : 0
+      const safety = isValidMint
+        ? parseMintSafetyInfo(mint, tokenProgram, bytes)
+        : {
+            safeForSelfPay: false,
+            hasFreezeAuthority: false,
+            hasUntrustedFreezeAuthority: false,
+            hasPausableExt: false,
+            hasMutableTransferFeeAuthority: false,
+            hasUnsafeToken2022Ext: true,
+            hasTransferFeeConfigExt: false,
+            ataByteLen: isT22 ? TOKEN_2022_BASE_ATA_LEN : CLASSIC_SPL_ATA_LEN,
+            reason: 'Invalid or uninitialized mint account',
+          }
+      const entry: OnChainMintMetaWithData = {
+        meta: {
+          mint,
+          tokenProgram,
+          decimals,
+          isValidMint,
+          hasUnsafeSelfPayExt: !safety.safeForSelfPay,
+          safety,
+        },
+        rawBytes: isValidMint ? bytes : null,
+      }
+      if (isValidMint) {
+        if (MINT_META_CACHE.size >= MINT_META_MAX_ENTRIES) {
+          const oldest = MINT_META_CACHE.keys().next().value
+          if (oldest !== undefined) MINT_META_CACHE.delete(oldest)
+        }
+        MINT_META_CACHE.set(`${rpcUrl}:${mint}`, { entry, fetchedAt: now })
+      }
+      out[mint] = entry
+    })
+  }
+  return out
+}
+
+const EPOCH_CACHE = new Map<string, { epoch: bigint; fetchedAt: number }>()
+
+export async function fetchCurrentEpoch(rpcUrl: string): Promise<bigint> {
+  const now = Date.now()
+  const cached = EPOCH_CACHE.get(rpcUrl)
+  if (cached && now - cached.fetchedAt < 60_000) return cached.epoch
+  const info = await rpcCall<{ epoch: number }>(rpcUrl, 'getEpochInfo', [{ commitment: 'confirmed' }])
+  const epoch = BigInt(info.epoch)
+  EPOCH_CACHE.set(rpcUrl, { epoch, fetchedAt: now })
+  return epoch
+}
+
+/**
+ * Extract conservative worst-case Token-2022 `TransferFeeConfig` across current and upcoming
+ * epochs so `getEpochInfo` outages (`currentEpoch === null`) or imminent epoch transitions
+ * cannot under-collect Token-2022 transfer fee haircuts.
+ */
+export function parseWorstCaseToken2022TransferFee(
+  mintData: Uint8Array | null | undefined,
+  currentEpoch: bigint | number | null,
+): Token2022TransferFee | null {
+  if (!mintData || mintData.byteLength <= 166) return null
+  // Check epoch 0 (older_transfer_fee) and u64::MAX (newer_transfer_fee)
+  const older = parseToken2022TransferFeeConfig(mintData, 0n)
+  const newer = parseToken2022TransferFeeConfig(mintData, 0xffff_ffff_ffff_ffffn)
+  if (!older && !newer) return null
+  if (currentEpoch === null) {
+    // Unknown epoch: fail conservatively by taking the higher fee schedule
+    if (!older) return newer
+    if (!newer) return older
+    return {
+      epoch: newer.epoch >= older.epoch ? newer.epoch : older.epoch,
+      bps: older.bps > newer.bps ? older.bps : newer.bps,
+      maxFee: older.maxFee > newer.maxFee ? older.maxFee : newer.maxFee,
+    }
+  }
+  const active = parseToken2022TransferFeeConfig(mintData, currentEpoch)
+  if (!active) return newer ?? older
+  if (!newer) return active
+  // Take conservative max(active, newer) so an imminent next-epoch spike before liquidation is priced
+  return {
+    epoch: newer.epoch >= active.epoch ? newer.epoch : active.epoch,
+    bps: active.bps > newer.bps ? active.bps : newer.bps,
+    maxFee: active.maxFee > newer.maxFee ? active.maxFee : newer.maxFee,
+  }
+}
+
+/**
+ * Apply active Token-2022 `TransferFeeConfig` haircut at submit time:
+ *   - `hops = 2` (Mode 1 pre-receipt `cm2` notes): deducts receipt + liquidation hops.
+ *   - `hops = 1` (Mode 2/3 post-sim ATA balance delta): already net of receipt hop, deducts liquidation hop.
+ */
+export function applyToken2022FeeHaircut(params: {
+  tokenProgram: string
+  mintData: Uint8Array | null | undefined
+  currentEpoch: bigint | number | null
+  grossAmount: bigint
+  hops?: 1 | 2
+}): { netAmount: bigint; activeTransferFeeBps: number; haircutAmount: bigint } {
+  const { tokenProgram, mintData, currentEpoch, grossAmount, hops = 2 } = params
+  if (
+    tokenProgram !== TOKEN_2022_PROGRAM_ID_STR ||
+    !mintData ||
+    mintData.byteLength <= 166 ||
+    grossAmount <= 0n
+  ) {
+    return {
+      netAmount: grossAmount > 0n ? grossAmount : 0n,
+      activeTransferFeeBps: 0,
+      haircutAmount: 0n,
+    }
+  }
+  const activeFee = parseWorstCaseToken2022TransferFee(mintData, currentEpoch)
+  if (!activeFee || activeFee.bps <= 0n) {
+    return { netAmount: grossAmount, activeTransferFeeBps: 0, haircutAmount: 0n }
+  }
+  const afterOne = computeToken2022NetAmount(grossAmount, activeFee)
+  const singleFee = grossAmount > afterOne ? grossAmount - afterOne : 0n
+  const totalFee = hops === 1 ? singleFee : singleFee * 2n
+  const netAmount = grossAmount > totalFee ? grossAmount - totalFee : 0n
+  return {
+    netAmount,
+    activeTransferFeeBps: Number(activeFee.bps),
+    haircutAmount: grossAmount - netAmount,
+  }
+}
+
+export interface LiveRentSchedule {
+  nullifierRentLamports: bigint
+  nfPageRentPerNfLamports: bigint
+  noteRentPerLeafLamports: bigint
+  pageRentPerNoteLamports: bigint
+  ataRentLamports: bigint
+  swapBaselineLamports: bigint
+  laneRentVaultReserveLamports: bigint
+  subtreePageRentLamports: bigint
+  subrootPageRentLamports: bigint
+  memoPageRentLamports: bigint
+  nfPageRentLamports: bigint
+}
+
+const RENT_CACHE = new Map<string, { schedule: LiveRentSchedule; fetchedAt: number }>()
+
+export function getCachedLiveRentSchedule(rpcUrl: string, programId: string): LiveRentSchedule | null {
+  return RENT_CACHE.get(`${rpcUrl}|${programId}`)?.schedule ?? null
+}
+
+export async function fetchLiveRentSchedule(
+  rpcUrl: string,
+  programId: string,
+  poolId = 0,
+): Promise<LiveRentSchedule> {
+  const key = `${rpcUrl}|${programId}|${poolId}`
+  const now = Date.now()
+  const cached = RENT_CACHE.get(key)
+  if (cached && now - cached.fetchedAt < RENT_CACHE_TTL_MS) return cached.schedule
+
+  const divCeil = (a: bigint, b: bigint) => (a + b - 1n) / b
+  const poolPdaB58 = base58Encode(derivePoolPda(poolId, programId).address)
+  const [nfRent, ataRent, sentinelRent, subRent, srRent, memoRent, nfPageRent, poolRes] =
+    await Promise.all([
+      rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [0]),
+      rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [CLASSIC_SPL_ATA_LEN]),
+      rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [16]),
+      rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [SUBTREE_PAGE_LEN]),
+      rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [SUBROOT_PAGE_LEN]),
+      rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [MEMO_PAGE_LEN]),
+      rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [NF_PAGE_LEN]),
+      fetchMultipleAccounts(rpcUrl, [poolPdaB58]).catch(() => [null]),
+    ])
+
+  const clamp1 = (n: number) => {
+    const v = BigInt(Math.max(0, Math.trunc(n)))
+    return v > 0n ? v : 1n
+  }
+  const nullifierRentLamports = clamp1(nfRent)
+  const ataRentLamports = clamp1(ataRent)
+  const laneRentVaultReserveLamports = clamp1(sentinelRent)
+  const subtreePageRentLamports = clamp1(subRent)
+  const subrootPageRentLamports = clamp1(srRent)
+  const memoPageRentLamports = clamp1(memoRent)
+  const nfPageRentLamports = clamp1(nfPageRent)
+
+  const livePerNote =
+    divCeil(subtreePageRentLamports, BigInt(SUBTREE_LEAVES)) +
+    divCeil(subrootPageRentLamports, BigInt(SUBTREE_LEAVES * SUBROOTS_PER_PAGE)) +
+    divCeil(memoPageRentLamports, BigInt(MEMO_NOTES_PER_PAGE))
+  const livePerNf = divCeil(nfPageRentLamports, BigInt(NF_PER_PAGE))
+
+  let pageRentPerNoteLamports = livePerNote
+  let nfPageRentPerNfLamports = livePerNf
+  const poolAcc = poolRes[0]
+  if (poolAcc && poolAcc.owner === programId && poolAcc.bytes.length > 0) {
+    try {
+      const pool = decodePoolState(poolAcc.bytes)
+      pageRentPerNoteLamports =
+        pool.noteRentFee > 0n
+          ? deterministicNoteRentFee(
+              pool.noteRentFee,
+              subtreePageRentLamports,
+              subrootPageRentLamports,
+              memoPageRentLamports,
+            )
+          : 0n
+      nfPageRentPerNfLamports = pool.nfRentFee < livePerNf ? pool.nfRentFee : livePerNf
+    } catch {
+      // keep live fallback
+    }
+  }
+
+  const swapBaselineLamports =
+    2n * (nullifierRentLamports + nfPageRentPerNfLamports) +
+    2n * pageRentPerNoteLamports +
+    20_000n
+
+  const schedule: LiveRentSchedule = {
+    nullifierRentLamports,
+    nfPageRentPerNfLamports,
+    noteRentPerLeafLamports: pageRentPerNoteLamports,
+    pageRentPerNoteLamports,
+    ataRentLamports,
+    swapBaselineLamports,
+    laneRentVaultReserveLamports,
+    subtreePageRentLamports,
+    subrootPageRentLamports,
+    memoPageRentLamports,
+    nfPageRentLamports,
+  }
+  RENT_CACHE.set(key, { schedule, fetchedAt: now })
+  RENT_CACHE.set(`${rpcUrl}|${programId}`, { schedule, fetchedAt: now })
+  return schedule
+}
+
+export interface SimulationAccountState {
+  lamports: number
+  owner: string
+  bytes: Uint8Array
+}
+
+export interface SimulationResult {
+  slot: number | null
+  err: unknown
+  logs: string[]
+  unitsConsumed: number
+  accounts: Array<SimulationAccountState | null>
+}
+
+export async function simulateV1Transaction(
+  rpcUrl: string,
+  wireBytes: Uint8Array,
+  watchAddresses: string[],
+  opts?: { commitment?: 'processed' | 'confirmed' },
+): Promise<SimulationResult> {
+  const res = await rpcCall<{
+    context?: { slot?: number }
+    value: {
+      err: unknown
+      logs?: string[] | null
+      unitsConsumed?: number | null
+      accounts?: Array<{
+        lamports: number
+        owner: string
+        data: [string, string]
+      } | null> | null
+    }
+  }>(rpcUrl, 'simulateTransaction', [
+    toBase64(wireBytes),
+    {
+      encoding: 'base64',
+      sigVerify: false,
+      replaceRecentBlockhash: false,
+      commitment: opts?.commitment ?? 'confirmed',
+      ...(watchAddresses.length > 0
+        ? {
+            accounts: {
+              encoding: 'base64',
+              addresses: watchAddresses,
+            },
+          }
+        : {}),
+    },
+  ])
+  const val = res.value
+  const accounts = (val.accounts ?? []).map((a) =>
+    a
+      ? {
+          lamports: a.lamports,
+          owner: a.owner,
+          bytes: a.data?.[0] ? fromBase64(a.data[0]) : new Uint8Array(0),
+        }
+      : null,
+  )
+  return {
+    slot: typeof res.context?.slot === 'number' ? res.context.slot : null,
+    err: val.err ?? null,
+    logs: Array.isArray(val.logs) ? val.logs : [],
+    unitsConsumed: typeof val.unitsConsumed === 'number' ? val.unitsConsumed : 0,
+    accounts,
+  }
+}
+
+export async function sendSignedTransaction(
+  sendRpcUrl: string,
+  wireBytes: Uint8Array,
+): Promise<string> {
+  return rpcCall<string>(sendRpcUrl, 'sendTransaction', [
+    toBase64(wireBytes),
+    { encoding: 'base64', skipPreflight: true, maxRetries: 3 },
+  ])
+}
+
+export type ConfirmOutcome =
+  | { status: 'confirmed'; slot: number }
+  | { status: 'reverted'; err: unknown; slot: number }
+  | { status: 'timeout' }
+
+export async function confirmSignature(
+  rpcUrl: string,
+  signature: string,
+  timeoutMs = CONFIRM_TIMEOUT_MS,
+  pollIntervalMs = CONFIRM_POLL_INTERVAL_MS,
+): Promise<ConfirmOutcome> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, pollIntervalMs))
+    try {
+      const st = await rpcCall<{
+        value: Array<{ confirmationStatus?: string | null; err?: unknown; slot?: number } | null>
+      }>(rpcUrl, 'getSignatureStatuses', [[signature]])
+      const cur = st.value?.[0]
+      if (!cur) continue
+      if (cur.err) {
+        return { status: 'reverted', err: cur.err, slot: cur.slot ?? 0 }
+      }
+      if (cur.confirmationStatus === 'confirmed' || cur.confirmationStatus === 'finalized') {
+        return { status: 'confirmed', slot: cur.slot ?? 0 }
+      }
+    } catch {
+      // retry transient status poll error
+    }
+  }
+  return { status: 'timeout' }
+}

@@ -1,0 +1,471 @@
+#!/usr/bin/env node
+import { realpathSync } from 'node:fs'
+import { readFile, writeFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
+import { randomBytes } from 'node:crypto'
+import { ed25519 } from '@noble/curves/ed25519.js'
+
+export const SCREENING_SCHEMA = 'audren-gateway-screen-v1' as const
+export const SCREENING_SIGNING_DOMAIN = `${SCREENING_SCHEMA}\n`
+export const OFAC_SDN_PRIMARY_URL = 'https://www.treasury.gov/ofac/downloads/sdn.xml'
+export const OFAC_SDN_FALLBACK_URL = 'https://sanctionslistservice.ofac.treas.gov/entities/sdn.xml'
+
+const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
+const BASE58_MAP = new Uint8Array(128).fill(255)
+for (let i = 0; i < BASE58_ALPHABET.length; i++) {
+  BASE58_MAP[BASE58_ALPHABET.charCodeAt(i)] = i
+}
+
+export interface SignedScreeningSnapshot {
+  schema: typeof SCREENING_SCHEMA
+  version: 1
+  updatedAt: number
+  verifiedAt: number
+  sources: string[]
+  addresses: string[]
+  signatureHex: string
+}
+
+export function decodeBase58Strict(input: string): Uint8Array | null {
+  if (!input || input.length < 32 || input.length > 44) return null
+  const digits: number[] = []
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i)
+    if (code >= 128) return null
+    const val = BASE58_MAP[code]!
+    if (val === 255) return null
+    let carry = val
+    for (let j = 0; j < digits.length; j++) {
+      carry += digits[j]! * 58
+      digits[j] = carry & 0xff
+      carry >>= 8
+    }
+    while (carry > 0) {
+      digits.push(carry & 0xff)
+      carry >>= 8
+    }
+  }
+  let leadingZeros = 0
+  while (leadingZeros < input.length && input[leadingZeros] === '1') {
+    leadingZeros += 1
+  }
+  const out = new Uint8Array(leadingZeros + digits.length)
+  for (let i = 0; i < digits.length; i++) {
+    out[leadingZeros + i] = digits[digits.length - 1 - i]!
+  }
+  return out
+}
+
+export function isValidSolanaPubkey(addr: string): boolean {
+  const bytes = decodeBase58Strict(addr.trim())
+  return bytes !== null && bytes.byteLength === 32
+}
+
+function safeFromCodePoint(cp: number, fallback: string): string {
+  return Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : fallback
+}
+
+function decodeXmlEntities(s: string): string {
+  const unwrapped = s.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+  return unwrapped
+    .replace(/&#x([0-9a-fA-F]+);/g, (m, hex: string) =>
+      safeFromCodePoint(Number.parseInt(hex, 16), m),
+    )
+    .replace(/&#(\d+);/g, (m, dec: string) =>
+      safeFromCodePoint(Number.parseInt(dec, 10), m),
+    )
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&')
+}
+
+/**
+ * Extract canonical 32-byte Base58 Solana (`Digital Currency Address - SOL`) entries and
+ * `<Publish_Date>` from official US Treasury OFAC SDN XML (`sdn.xml`).
+ */
+export function parseOfacSdnSolanaXml(xml: string): {
+  publishDate: string | null
+  addresses: string[]
+} {
+  // Strip XML comments before scanning tags
+  const cleanXml = xml.replace(/<!--[\s\S]*?-->/g, '')
+  const pubMatch = cleanXml.match(/<Publish_Date\b[^>]*>([\s\S]*?)<\/Publish_Date>/i)
+  const publishDate = pubMatch?.[1] ? decodeXmlEntities(pubMatch[1]).trim() : null
+
+  const found = new Set<string>()
+  const idBlockRe = /<id\b[^>]*>([\s\S]*?)<\/id>/gi
+  let match: RegExpExecArray | null
+  while ((match = idBlockRe.exec(cleanXml)) !== null) {
+    const block = match[1]!
+    const typeMatch = block.match(/<idType\b[^>]*>([\s\S]*?)<\/idType>/i)
+    if (!typeMatch?.[1]) continue
+    const idType = decodeXmlEntities(typeMatch[1]).trim()
+    if (!/^Digital\s+Currency\s+Address\s*-\s*SOL$/i.test(idType)) continue
+    const numMatch = block.match(/<idNumber\b[^>]*>([\s\S]*?)<\/idNumber>/i)
+    if (!numMatch?.[1]) continue
+    const candidate = decodeXmlEntities(numMatch[1]).trim()
+    if (isValidSolanaPubkey(candidate)) {
+      found.add(candidate)
+    }
+  }
+  return {
+    publishDate,
+    addresses: Array.from(found).sort(),
+  }
+}
+
+/**
+ * Parse a supplementary feed payload (JSON `{ addresses: string[] }`, JSON `string[]`,
+ * or newline-separated Base58 addresses with optional `#` comments).
+ */
+export function parseExtraFeedText(raw: string): string[] {
+  const trimmed = raw.trim()
+  if (!trimmed) return []
+  const found = new Set<string>()
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    const parsed = JSON.parse(trimmed) as unknown
+    const list = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === 'object' && Array.isArray((parsed as { addresses?: unknown }).addresses)
+        ? (parsed as { addresses: unknown[] }).addresses
+        : []
+    for (const item of list) {
+      if (typeof item === 'string' && isValidSolanaPubkey(item.trim())) {
+        found.add(item.trim())
+      }
+    }
+  } else {
+    for (const line of trimmed.split(/\r?\n/)) {
+      const clean = line.split('#', 1)[0]?.trim() ?? ''
+      if (clean && isValidSolanaPubkey(clean)) {
+        found.add(clean)
+      }
+    }
+  }
+  return Array.from(found).sort()
+}
+
+function parseHexBytes(hex: string, expectedBytes: number): Uint8Array | null {
+  const clean = hex.trim().replace(/^0x/i, '')
+  if (clean.length !== expectedBytes * 2 || !/^[0-9a-fA-F]+$/.test(clean)) return null
+  const out = new Uint8Array(expectedBytes)
+  for (let i = 0; i < expectedBytes; i++) {
+    out[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16)
+  }
+  return out
+}
+
+function toHex(bytes: Uint8Array): string {
+  return Buffer.from(bytes).toString('hex')
+}
+
+export function canonicalScreeningSigningBytes(
+  payload: Omit<SignedScreeningSnapshot, 'signatureHex'>,
+): Uint8Array {
+  const canonical = JSON.stringify({
+    addresses: payload.addresses,
+    schema: payload.schema,
+    sources: payload.sources,
+    updatedAt: payload.updatedAt,
+    verifiedAt: payload.verifiedAt,
+    version: payload.version,
+  })
+  return new TextEncoder().encode(`${SCREENING_SIGNING_DOMAIN}${canonical}`)
+}
+
+export function signScreeningSnapshot(params: {
+  addresses: readonly string[]
+  sources: readonly string[]
+  updatedAt: number
+  verifiedAt?: number
+  signingSeed32: Uint8Array
+}): { snapshot: SignedScreeningSnapshot; publicKeyHex: string } {
+  if (params.signingSeed32.byteLength !== 32) {
+    throw new Error('signingSeed32 must be exactly 32 bytes')
+  }
+  const uniqueSortedAddresses = Array.from(
+    new Set(params.addresses.map((a) => a.trim()).filter((a) => isValidSolanaPubkey(a))),
+  ).sort()
+  const uniqueSortedSources = Array.from(
+    new Set(params.sources.map((s) => s.trim()).filter(Boolean)),
+  ).sort()
+  const verifiedAt = params.verifiedAt ?? Math.floor(Date.now() / 1000)
+  const unsigned: Omit<SignedScreeningSnapshot, 'signatureHex'> = {
+    schema: SCREENING_SCHEMA,
+    version: 1,
+    updatedAt: Math.trunc(params.updatedAt),
+    verifiedAt: Math.trunc(verifiedAt),
+    sources: uniqueSortedSources,
+    addresses: uniqueSortedAddresses,
+  }
+  const msg = canonicalScreeningSigningBytes(unsigned)
+  const sig = ed25519.sign(msg, params.signingSeed32)
+  const pub = ed25519.getPublicKey(params.signingSeed32)
+  const snapshot: SignedScreeningSnapshot = {
+    ...unsigned,
+    signatureHex: toHex(sig),
+  }
+  return { snapshot, publicKeyHex: toHex(pub) }
+}
+
+export function verifyScreeningSnapshot(
+  rawJson: string,
+  signingPubkeyHex: string,
+  maxAgeSec = 86_400,
+  nowSec = Math.floor(Date.now() / 1000),
+): { ok: true; snapshot: SignedScreeningSnapshot } | { ok: false; reason: string } {
+  const pub = parseHexBytes(signingPubkeyHex, 32)
+  if (!pub) return { ok: false, reason: 'Invalid signing public key hex' }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawJson)
+  } catch {
+    return { ok: false, reason: 'Invalid JSON' }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, reason: 'Snapshot must be a JSON object' }
+  }
+  const snap = parsed as Partial<SignedScreeningSnapshot>
+  if (snap.schema !== SCREENING_SCHEMA || snap.version !== 1) {
+    return { ok: false, reason: 'Unsupported schema or version' }
+  }
+  if (
+    typeof snap.updatedAt !== 'number' ||
+    !Number.isSafeInteger(snap.updatedAt) ||
+    typeof snap.verifiedAt !== 'number' ||
+    !Number.isSafeInteger(snap.verifiedAt)
+  ) {
+    return { ok: false, reason: 'Invalid updatedAt/verifiedAt timestamps' }
+  }
+  if (snap.verifiedAt > nowSec + 300 || nowSec - snap.verifiedAt > maxAgeSec) {
+    return { ok: false, reason: 'Snapshot verifiedAt is stale or future-dated' }
+  }
+  if (
+    !Array.isArray(snap.sources) ||
+    !snap.sources.every((s) => typeof s === 'string') ||
+    !Array.isArray(snap.addresses) ||
+    !snap.addresses.every((a) => typeof a === 'string' && isValidSolanaPubkey(a))
+  ) {
+    return { ok: false, reason: 'Invalid sources or addresses array' }
+  }
+  if (typeof snap.signatureHex !== 'string') {
+    return { ok: false, reason: 'Missing signatureHex' }
+  }
+  const sig = parseHexBytes(snap.signatureHex, 64)
+  if (!sig) return { ok: false, reason: 'Invalid 64-byte signatureHex' }
+  const msg = canonicalScreeningSigningBytes({
+    schema: snap.schema,
+    version: snap.version,
+    updatedAt: snap.updatedAt,
+    verifiedAt: snap.verifiedAt,
+    sources: snap.sources,
+    addresses: snap.addresses,
+  })
+  if (!ed25519.verify(sig, msg, pub)) {
+    return { ok: false, reason: 'Ed25519 signature verification failed' }
+  }
+  return { ok: true, snapshot: snap as SignedScreeningSnapshot }
+}
+
+function parsePublishDateToUnixSec(publishDate: string | null, fallbackSec: number): number {
+  if (!publishDate) return fallbackSec
+  // US Treasury format is typically MM/DD/YYYY
+  const mdy = publishDate.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/)
+  if (mdy) {
+    const ms = Date.UTC(Number(mdy[3]), Number(mdy[1]) - 1, Number(mdy[2]), 0, 0, 0)
+    if (Number.isFinite(ms)) return Math.floor(ms / 1000)
+  }
+  const parsed = Date.parse(publishDate)
+  return Number.isFinite(parsed) ? Math.floor(parsed / 1000) : fallbackSec
+}
+
+async function fetchOfacSdnXml(urls: string[]): Promise<string> {
+  let lastErr: unknown
+  for (const url of urls) {
+    try {
+      const res = await fetch(url, {
+        headers: { 'user-agent': 'audren-gateway-screening-publisher/1.0.0' },
+        signal: AbortSignal.timeout(30_000),
+      })
+      if (!res.ok) {
+        lastErr = new Error(`OFAC fetch HTTP ${res.status} from ${url}`)
+        continue
+      }
+      const text = await res.text()
+      if (text.includes('<sdnList') || text.includes('<sdnEntry')) {
+        return text
+      }
+      lastErr = new Error(`Unexpected XML root from ${url}`)
+    } catch (err) {
+      lastErr = err
+    }
+  }
+  throw lastErr ?? new Error('Failed to fetch OFAC SDN XML')
+}
+
+async function loadExtraFeed(spec: string): Promise<{ name: string; addresses: string[] }> {
+  if (spec.startsWith('https://')) {
+    const res = await fetch(spec, { signal: AbortSignal.timeout(15_000) })
+    if (!res.ok) throw new Error(`Extra feed HTTP ${res.status}: ${spec}`)
+    const text = await res.text()
+    const host = new URL(spec).hostname
+    return { name: `extra:${host}`, addresses: parseExtraFeedText(text) }
+  }
+  const text = await readFile(spec, 'utf8')
+  const base = spec.split(/[\\/]/).pop() || 'extra-file'
+  return { name: `extra:${base}`, addresses: parseExtraFeedText(text) }
+}
+
+function parseSigningSeedFromHex(rawHex: string): Uint8Array {
+  const clean = rawHex.trim().replace(/^0x/i, '')
+  if (clean.length === 64) {
+    const seed = parseHexBytes(clean, 32)
+    if (!seed) throw new Error('Invalid 32-byte signing key hex')
+    return seed
+  }
+  if (clean.length === 128) {
+    const full = parseHexBytes(clean, 64)
+    if (!full) throw new Error('Invalid 64-byte signing keypair hex')
+    const seed = full.subarray(0, 32)
+    const derivedPub = ed25519.getPublicKey(seed)
+    const embeddedPub = full.subarray(32, 64)
+    for (let i = 0; i < 32; i++) {
+      if (derivedPub[i] !== embeddedPub[i]) {
+        throw new Error('64-byte signing keypair public key does not match seed')
+      }
+    }
+    return seed
+  }
+  throw new Error('SCREENING_SIGNING_KEY_HEX must be 64 hex chars (32B seed) or 128 hex chars (64B keypair)')
+}
+
+export async function runCli(argv: string[]): Promise<void> {
+  let outPath = ''
+  let minAddresses = 1
+  let skipOfac = false
+  let ofacFile = ''
+  let signingKeyHex = process.env.SCREENING_SIGNING_KEY_HEX ?? ''
+  let generateKey = false
+  const extraFeeds: string[] = []
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!
+    if (arg === '--help' || arg === '-h') {
+      console.log(
+        'Usage: audren-gateway-screening-publisher [--generate-key] [--out <path>] [--min-addresses <n>] [--extra-feed <url>] [--ofac-file <path>] [--skip-ofac] [--signing-key-hex <64-hex>]',
+      )
+      console.log('\nFetches official US Treasury OFAC SDN XML (plus optional supplementary feeds) and emits an Ed25519-signed audren-gateway-screen-v1 JSON snapshot.')
+      return
+    }
+    if (arg === '--generate-key' || arg === '--keygen') {
+      generateKey = true
+    } else if (arg === '--out') {
+      outPath = argv[++i] ?? ''
+    } else if (arg === '--min-addresses') {
+      const rawMin = argv[++i] ?? ''
+      if (!/^\d+$/.test(rawMin)) {
+        throw new Error(`Invalid --min-addresses value "${rawMin}" (must be a non-negative integer)`)
+      }
+      minAddresses = Number.parseInt(rawMin, 10)
+    } else if (arg === '--skip-ofac') {
+      skipOfac = true
+    } else if (arg === '--ofac-file') {
+      ofacFile = argv[++i] ?? ''
+    } else if (arg === '--signing-key-hex') {
+      signingKeyHex = argv[++i] ?? ''
+    } else if (arg === '--extra-feed') {
+      const f = argv[++i]
+      if (f) extraFeeds.push(f)
+    }
+  }
+
+  if (generateKey) {
+    const seed = randomBytes(32)
+    const pub = ed25519.getPublicKey(seed)
+    console.log(
+      JSON.stringify(
+        {
+          signingKeySeedHex: toHex(seed),
+          signingPubkeyHex: toHex(pub),
+        },
+        null,
+        2,
+      ),
+    )
+    return
+  }
+
+  if (!signingKeyHex.trim()) {
+    throw new Error('Provide --signing-key-hex or set SCREENING_SIGNING_KEY_HEX (or run --generate-key)')
+  }
+  const signingSeed32 = parseSigningSeedFromHex(signingKeyHex)
+  const nowSec = Math.floor(Date.now() / 1000)
+
+  const sources: string[] = []
+  const merged = new Set<string>()
+  let updatedAt = nowSec
+
+  if (!skipOfac) {
+    const xml = ofacFile
+      ? await readFile(ofacFile, 'utf8')
+      : await fetchOfacSdnXml([OFAC_SDN_PRIMARY_URL, OFAC_SDN_FALLBACK_URL])
+    const parsed = parseOfacSdnSolanaXml(xml)
+    sources.push('ofac-sdn')
+    updatedAt = parsePublishDateToUnixSec(parsed.publishDate, nowSec)
+    for (const addr of parsed.addresses) merged.add(addr)
+  }
+
+  for (const feedSpec of extraFeeds) {
+    const loaded = await loadExtraFeed(feedSpec)
+    sources.push(loaded.name)
+    for (const addr of loaded.addresses) merged.add(addr)
+  }
+
+  if (merged.size < minAddresses) {
+    throw new Error(
+      `Refusing to publish screening snapshot: extracted ${merged.size} addresses (< --min-addresses ${minAddresses})`,
+    )
+  }
+
+  const { snapshot, publicKeyHex } = signScreeningSnapshot({
+    addresses: Array.from(merged),
+    sources,
+    updatedAt,
+    verifiedAt: nowSec,
+    signingSeed32,
+  })
+  const serialized = `${JSON.stringify(snapshot, null, 2)}\n`
+
+  // Mandatory post-sign self-verification before writing
+  const check = verifyScreeningSnapshot(serialized, publicKeyHex, 3600, nowSec)
+  if (!check.ok) {
+    throw new Error(`Post-sign self-verification failed: ${check.reason}`)
+  }
+
+  if (outPath) {
+    await writeFile(outPath, serialized, 'utf8')
+    console.log(
+      `Published signed screening snapshot (${snapshot.addresses.length} addresses, sources=${snapshot.sources.join(',')}, pubkey=${publicKeyHex}) -> ${outPath}`,
+    )
+  } else {
+    process.stdout.write(serialized)
+  }
+}
+
+function isDirectEntrypoint(): boolean {
+  if (!process.argv[1]) return false
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])
+  } catch {
+    return fileURLToPath(import.meta.url) === process.argv[1]
+  }
+}
+
+if (isDirectEntrypoint()) {
+  runCli(process.argv.slice(2)).catch((err) => {
+    console.error(err instanceof Error ? err.message : String(err))
+    process.exit(1)
+  })
+}

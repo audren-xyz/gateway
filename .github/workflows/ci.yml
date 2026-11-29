@@ -1,0 +1,115 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene-and-spec:
+    name: Spec, OpenAPI & Hygiene Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install PyYAML
+        run: python3 -m pip install --quiet pyyaml
+      - name: Validate OpenAPI 3.1 YAML & enforce Solana terminology and standalone boundary
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys, yaml
+
+          spec = yaml.safe_load(pathlib.Path("spec/openapi.yaml").read_text())
+          assert spec.get("openapi") == "3.1.0", f"unexpected openapi version: {spec.get('openapi')}"
+          for p in ("/health", "/v1/info", "/v1/fee-quote", "/v1/relay/submit", "/v1/stats", "/v1/admin/refill"):
+              assert p in spec["paths"], f"missing path {p}"
+
+          cf_dir = pathlib.Path("cloudflare").resolve()
+          cf_pkg = (cf_dir / "package.json").read_text()
+          assert "workspace:" not in cf_pkg, "cloudflare/package.json must not use workspace:*"
+          assert "file:" not in cf_pkg, "cloudflare/package.json must not use file: local deps"
+
+          import_re = re.compile(r"""(?:from|import)\s+['"](\.\.?/[^'"]+)['"]""")
+          for ts in (cf_dir / "src").rglob("*.ts"):
+              txt = ts.read_text()
+              for m in import_re.finditer(txt):
+                  target = (ts.parent / m.group(1)).resolve()
+                  try:
+                      target.relative_to(cf_dir)
+                  except ValueError:
+                      sys.exit(f"Relative import escapes cloudflare/ in {ts}: {m.group(1)}")
+
+          gas_re = re.compile(r"\bgas\b|gasless|gasMultiplier|gas_multiplier", re.IGNORECASE)
+          hits = []
+          for p in pathlib.Path(".").rglob("*"):
+              if not p.is_file():
+                  continue
+              if any(part in {".git", "node_modules", "dist"} for part in p.parts):
+                  continue
+              if p.name == "ci.yml":
+                  continue
+              try:
+                  text = p.read_text(encoding="utf-8")
+              except UnicodeDecodeError:
+                  continue
+              for idx, line in enumerate(text.splitlines(), 1):
+                  if gas_re.search(line):
+                      hits.append(f"{p}:{idx}: {line.strip()}")
+          if hits:
+              sys.exit("Forbidden terminology found:\n" + "\n".join(hits))
+          print("OpenAPI 3.1, standalone boundary, and Solana terminology checks passed.")
+          PY
+
+  screening-publisher:
+    name: Screening Publisher CLI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: pnpm --dir tools/screening-publisher install --frozen-lockfile
+      - run: pnpm --dir tools/screening-publisher typecheck
+      - run: pnpm --dir tools/screening-publisher build
+      - run: pnpm --dir tools/screening-publisher test
+
+  cloudflare-and-conformance:
+    name: Cloudflare Reference & 24-Check Conformance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: pnpm --dir cloudflare install --frozen-lockfile
+      - run: pnpm --dir cloudflare typecheck
+      - run: pnpm --dir cloudflare test
+      - name: Verify Cloudflare Worker bundle (< 150 KiB gzipped)
+        run: |
+          OUT=$(pnpm --dir cloudflare exec wrangler deploy --dry-run 2>&1)
+          echo "$OUT"
+          python3 - "$OUT" <<'PY'
+          import re, sys
+          m = re.search(r"gzip:\s*([0-9.]+)\s*KiB", sys.argv[1])
+          assert m, "Could not parse gzipped bundle size from wrangler output"
+          kb = float(m.group(1))
+          assert kb < 150.0, f"Worker gzipped bundle {kb} KiB exceeds 150 KiB cap"
+          print(f"Worker gzipped bundle verified: {kb} KiB (< 150 KiB)")
+          PY
+      - run: pnpm --dir spec/conformance install --frozen-lockfile
+      - run: pnpm --dir spec/conformance typecheck
+      - run: pnpm --dir spec/conformance build
+      - run: pnpm --dir spec/conformance test

@@ -1,0 +1,30 @@
+{
+  "name": "@audren-xyz/gateway-cloudflare",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone, non-opinionated Cloudflare Workers reference implementation of Audren Gateway v1 (audren-gateway/v1)",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "deploy:prod": "wrangler deploy --config wrangler.prod.jsonc",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@audren-xyz/sdk": "^1.3.0",
+    "@noble/curves": "^2.4.0",
+    "@noble/hashes": "^2.4.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261128.1",
+    "@types/node": "^22.15.0",
+    "tsx": "^4.21.0",
+    "typescript": "^5.9.3",
+    "wrangler": "^4.166.0"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "Apache-2.0"
+}

@@ -1,0 +1,63 @@
+name: Publish Signed Screening Snapshot
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Fetch OFAC SDN XML, Sign & Upload to R2
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check credentials
+        id: creds
+        env:
+          SIGNING_KEY: ${{ secrets.SCREENING_SIGNING_KEY_HEX }}
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.SCREENING_R2_BUCKET }}
+        run: |
+          if [ -z "$SIGNING_KEY" ] || [ -z "$CF_TOKEN" ] || [ -z "$CF_ACCOUNT" ] || [ -z "$R2_BUCKET" ]; then
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+              echo "Missing SCREENING_SIGNING_KEY_HEX, CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, or SCREENING_R2_BUCKET secret." >&2
+              exit 1
+            fi
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.creds.outputs.ready == 'true'
+        run: pnpm --dir tools/screening-publisher install --frozen-lockfile
+      - if: steps.creds.outputs.ready == 'true'
+        name: Build & sign audren-gateway-screen-v1 snapshot
+        env:
+          SCREENING_SIGNING_KEY_HEX: ${{ secrets.SCREENING_SIGNING_KEY_HEX }}
+        run: |
+          pnpm --dir tools/screening-publisher publish:snapshot -- \
+            --out /tmp/ofac-solana.json \
+            --min-addresses 1
+      - if: steps.creds.outputs.ready == 'true'
+        name: Upload signed snapshot to Cloudflare R2
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          SCREENING_R2_BUCKET: ${{ secrets.SCREENING_R2_BUCKET }}
+          SCREENING_R2_KEY: ${{ vars.SCREENING_R2_KEY || 'screening/ofac-solana.json' }}
+        run: |
+          npx --yes wrangler@4 r2 object put \
+            "${SCREENING_R2_BUCKET}/${SCREENING_R2_KEY}" \
+            --file /tmp/ofac-solana.json \
+            --content-type application/json \
+            --remote

@@ -1,0 +1,136 @@
+# Audren Gateway v1 Specification (`audren-gateway/v1`)
+
+**Status:** Normative (`v1.0.0`) · **Target Protocol:** Audren `v1.3.0` (`PROTOCOL_VERSION = 1`) · **License:** Apache-2.0
+
+---
+
+## 1. Purpose & Optionality Invariant
+
+On Solana, every transaction requires a fee payer (`accounts[0]`) to pay the base transaction fee, priority fee, and any account rent. When a user submits an Audren shielded spend (`Tag 5 Transact`) or private DeFi call (`Tag 6 ExecViaEscrow`), paying those fees from their own main public wallet links that wallet to the transaction on-chain even though the Groth16 proof conceals sender, recipient, asset, and amount.
+
+An **Audren Gateway** acts strictly as that optional third-party fee payer and sole on-chain transaction signer (`accounts[0]`). No user wallet signature is needed on-chain because spending authority is proven inside the BN254 Groth16 proof.
+
+**Gateways are 100% optional.** Because Audren `v1.3.0` updates `GlobalRootHistory` (`AUD1RT01`) inline on every note-appending write and lets any caller prepend idempotent `Tag 2 OpenPage` instructions directly, users always have three permissionless submission modes:
+
+1. **Mode A (Direct Self-Pay):** User signs and pays Solana transaction fees, priority fees, and rent directly from their connected public wallet.
+2. **Mode B (One-Time Burner Wallet):** User funds a fresh disposable wallet or `DefiSessionKeypair` from inside Audren (`Tag 5 WITHDRAW_FLAG_UNWRAP_WSOL`) to pay their own fees and rent with zero gateway involvement.
+3. **Mode C (Any Audren Gateway):** User selects any operator's Gateway (hosted reference, RPC provider, wallet, institution, or self-hosted) implementing this specification.
+
+Any HTTP service (Cloudflare Workers, Rust, Go, Node.js, Bun) that implements this specification and passes all **24 checks** in `@audren-xyz/gateway-conformance` interoperates seamlessly with all four Audren SDKs (TypeScript, Rust, Swift, Kotlin) and the Audren Web Vault.
+
+---
+
+## 2. HTTP Surface (3 Required Endpoints + 1 Optional Extension)
+
+Every Gateway instance MUST bind to a **single Solana cluster** (`"mainnet"` or `"devnet"`). Gateways ship **zero** DEX swap proxy endpoints (`/v1/swap/*`, `/v1/aggregators`) and **zero** root-checkpoint crank endpoints (`/v1/checkpoint`).
+
+| Endpoint | Requirement | Auth | Purpose |
+| :--- | :---: | :--- | :--- |
+| `GET /health` | **Required** | None | Liveness probe returning `spec: "audren-gateway/v1"`, `cluster`, `programId`, `rootsPda`, `ok: true`. |
+| `GET /v1/info` | **Required** | Optional (`REQUIRE_AUTH_ON_INFO`) | Advertises `programId`, `allowedPoolIds`, `rootsPda`, `relayerPubkey`, `relayerPubkeys`, `feeOwner`, `relayerShieldedAddress`, `feeModel`, `acceptedFeeMints`, `auth`, `limits`, `policy`, `capabilities`, `rentSchedule`, `termsUrl`, `policyUrl`, and `balanceSol: null` (never exposing exact hot-wallet SOL balance publicly). |
+| `POST /v1/relay/submit` | **Required** | Per operator (`AUTH_REQUIRED`) | Validates Audren `Tag 5` (single or `1..=4` private merge batch) or `Tag 6` instructions through the 15-invariant Core Firewall, runs operator hooks, auto-prepends idempotent `Tag 2 OpenPage` instructions, simulates slot-pinned, and broadcasts Solana Transaction v1 (`0x81`). |
+| `GET /v1/fee-quote` | **Optional** | Per operator (`AUTH_REQUIRED`) | Prices fees for `op` (`transfer`, `withdraw`, `exec_escrow`; alias `action`), optional `targetProgramId`, `mint`, `amount` (MUST be ignored/omitted for `transfer`), `unwrapWsol`, `feeOnOutput`, `outputCount`, `omitNf1`, `missingAtaCount`, `extraAtaMints`, `relayerPubkey`. Advertised via `capabilities: ["fee-quote", ...]`. |
+| `GET /v1/stats` | **Operator Private** | `ADMIN_TOKEN` Bearer | Returns `404` when `ADMIN_TOKEN` is unset; returns `401` if Bearer token is missing/invalid. |
+| `POST /v1/admin/refill` | **Operator Private** | `ADMIN_TOKEN` Bearer | Returns `404` when `ADMIN_TOKEN` is unset; manually triggers WSOL-to-SOL unwrap refill. |
+
+### 2.1 CORS & Headers
+
+- `OPTIONS` preflight MUST return `204` allowing at minimum `content-type`, `authorization`, and `x-api-key` (plus any operator-configured `CORS_EXTRA_ALLOW_HEADERS`, e.g., `payment-signature`, `x-kyc-token`).
+- `POST /v1/relay/submit` enforces a streaming body cap of **`32,768 B` (`32 KiB`)**, rejecting larger payloads with `413 PAYLOAD_TOO_LARGE` before JSON parsing.
+- Responses MUST include `x-content-type-options: nosniff`, `cache-control: no-store`, and `referrer-policy: no-referrer`.
+
+### 2.2 Submit Outcomes (`200` / `202` / `422`)
+
+- **`200 OK` (`status: "confirmed"`):** Transaction confirmed on Solana within `CONFIRM_TIMEOUT_MS` (`25,000 ms`, polled every `500 ms`). Includes `signature`, `cluster`, `relayerPubkey`, `slot`, `openedPagesCount`, `feeMode`.
+- **`202 Accepted` (`status: "sent_unconfirmed"`):** Transaction broadcast succeeded (or network confirmation timed out ambiguously), returning deterministic `signature`. Gateway persists a durable `pending_broadcasts` entry for asynchronous reconciliation, extends in-flight nullifier locks (`90 s`), and transitions held `open_page_locks` to a `12,000 ms` grace TTL so clients do not re-prove and double-submit.
+- **`422 Unprocessable Entity`:**
+  - `SIMULATION_FAILED` — Pre-flight simulation rejected with zero payer SOL outflow.
+  - `TRANSACTION_REVERTED` — Transaction landed on-chain with a runtime error; includes `signature` and debits the revert-burn circuit breaker.
+
+---
+
+## 3. Fifteen Non-Overridable Core Firewall Invariants
+
+Every conforming Gateway MUST enforce these 15 invariants before signing any transaction. Custom operator hooks MUST NOT bypass or weaken any of them:
+
+1. **Cluster lock & body cap:** Reject mismatched `body.cluster` with `400 CLUSTER_MISMATCH`; reject bodies `> 32,768 B` with `413 PAYLOAD_TOO_LARGE`.
+2. **Tag restriction:** Permit ONLY Audren `Tag 5` (`Transact`) and `Tag 6` (`ExecViaEscrow`) targeting configured `PROGRAM_ID` and `ALLOWED_POOL_IDS`. Reject Tags `0..4`, `7`, `8` with `400 FIREWALL_REJECTED`.
+3. **Single-signer isolation:** `accounts[0]` MUST equal an active configured hot fee-payer pubkey (`isSigner: true, isWritable: true`). Every other account across all Audren instructions and `preInstructions` MUST have `isSigner: false`.
+4. **Canonical Pool, `GlobalRootHistory` & `vk_id` binding:** `accounts[1]` MUST equal `derivePoolPda(poolId, PROGRAM_ID)`; `accounts[2]` MUST equal `deriveRootsPda(poolId, PROGRAM_ID)`; `vk_id` MUST equal `0`; `root_ring_kind` MUST be `0` (`< 128`) or `1` (`< 89`).
+5. **`GlobalRootHistory` writability & non-duplication:** On `Tag 5` full exits (`output_mask === 0`), `accounts[2]` MUST be `isWritable: false`; on note-appending writes (`Tag 5 output_mask !== 0` and `Tag 6`), `accounts[2]` MUST be `isWritable: true`. `rootsPda` MUST NEVER appear anywhere outside `accounts[2]` (including `router_accounts`, `preInstructions`, or `setupAtas`).
+6. **Nullifier, Lane, Rent Vault & Unwrap PDA binding:** `accounts[3]` (`nf0_pda`), `accounts[4]` (`nf1_pda` or `SystemProgram` when `nf1 == 0`), `accounts[5]` (`LaneTreeState`), `accounts[6]` (`LaneRentVault`), `accounts[11]`/`accounts[13]` (`SystemProgram`), `vault_auth`, canonical vault/escrow ATAs, and `audren_unwrap` PDA (`WITHDRAW_FLAG_UNWRAP_WSOL`) MUST match exact wire-derived PDAs.
+7. **Batch constraints:** Multi-instruction `body.instructions` permits `1..=4` `Tag 5 ASSET_MODE_PRIVATE` instructions, zero `setupAtas`, zero `preInstructions`, at most `2` outputs per instruction when `length > 1`, and zero intra-batch duplicate nullifiers (`400 DUPLICATE_NULLIFIER`).
+8. **Strict `setupAtas` ceiling & scope:** At most `5` entries; forbidden on `Tag 5 PRIVATE`, `Tag 5 unwrapWsol`, and batches; each entry MUST be an active `Tag 6` vault/escrow ATA, an allowlisted `feeOwner` / relayer fee ATA, or a `Tag 5` SPL/Token-2022 withdraw recipient ATA (never funded without full self-pay coverage).
+9. **Discriminator-locked `preInstructions`:** At most `2` entries, permitted ONLY before `Tag 6`, default allowlist empty (`ALLOWED_PRE_IX_RULES_JSON="[]"`), enforcing `{ programId, discriminatorPrefixHex, maxDataLen }`, zero signers, and forbidding all hot fee payers, `feeOwner`, their ATAs, Audren PDAs, `rootsPda`, and `ELGAMAL_REGISTRY_PROGRAM_ID`.
+10. **Confidential-transfer / ElGamal block & Target allowlist:** Unconditionally reject `ELGAMAL_REGISTRY_PROGRAM_ID` (`regVYJW7tcT8zipN5YiBvHsvR5jXW1uLFxaHSbugABg`) as `Tag 6` target, `router_accounts`, `trailingHookAccounts`, or `preInstruction`; enforce optional `ALLOWED_TARGET_PROGRAMS` allowlist; classify routers outside `AUDITED_SWAP_ROUTER_PROGRAMS` as untrusted CPI targets (clamping priority fee to `<= 5,000` lamports and serializing revert-burn exposure).
+11. **Calibrated tight CU clamping:** Clamp `computeUnitLimit` strictly per op (`280k` single private, `210k` full exit, `300k` withdraw, `450k` Token-2022/hook, `1,400,000` max on `Tag 6` / multi-ix batches) plus exact bump-aware `OpenPage` and `setupAtas` allowances, protecting `GlobalRootHistory`'s per-account CU ceiling.
+12. **Canonical page verification & split exact/proactive `OpenPage`:** Reject unopened page PDAs that do not match `(poolId, outLaneId, nextLeaf, nfCount)` or premature rollover flags with `400 INVALID_PAGE_PDA`. Acquire mandatory `open_page_locks` (`60 s` TTL, renewed pre-broadcast) on exact rollover lanes; drop optional `>= 90%` proactive pages if busy, skewed, or deficit `> 0`.
+13. **Slot-pinned simulation & H-1/H-2 convergence:** Pin `preCtx.slot === sim.slot` (up to 3 parallel attempts); strip any `setupAtas` proven initialized across up to 3 convergence passes (fail-closed `503 SLOT_SKEW`); tighten exact `OpenPage` `max_payer_deficit` to simulated deficit before final sign.
+14. **Mint safety & Token-2022 fee haircuts:** Only allowlisted mints passing `parseMintSafetyInfo` (rejecting untrusted `FreezeAuthority`, `Pausable`, `DefaultAccountState=Frozen`, `NonTransferable`, `PermanentDelegate`, `TransferHook`, `ScaledUiAmount`, `InterestBearingConfig` TLV 10, mutable `TransferFeeConfig`, or `> 500 bps`) earn self-pay credit. Apply `2x` hop haircut on Mode 1 `cm2` notes and `1x` liquidation haircut on Mode 2/3 post-sim ATA deltas.
+15. **Per-tx outflow ceiling, revert-burn circuit breaker & anti-oracle privacy:** Enforce `MAX_TX_OUTFLOW_LAMPORTS = 50_000_000n` (`300_000_000n` strictly for self-pay exact `OpenPage` rollover), global & per-IP revert-burn circuit breaker (`429 REVERT_BURN_CIRCUIT_BREAKER`), zero IP-nullifier SQLite linkage, and opaque `403 POLICY_DENIED` normalization on `onBeforeBroadcast`.
+
+---
+
+## 4. Signed Screening Snapshot Format (`audren-gateway-screen-v1`)
+
+Operators opting into address screening verify Ed25519-signed snapshots with canonical UTF-8 domain prefix `"audren-gateway-screen-v1\n"` followed by compact JSON with alphabetically sorted top-level keys (`addresses`, `schema`, `sources`, `updatedAt`, `verifiedAt`, `version`):
+
+```json
+{
+  "schema": "audren-gateway-screen-v1",
+  "version": 1,
+  "updatedAt": 1764000000,
+  "verifiedAt": 1764000005,
+  "sources": ["ofac-sdn"],
+  "addresses": ["...sorted unique canonical 32-byte Base58 Solana pubkeys..."],
+  "signatureHex": "<128-char hex Ed25519 signature>"
+}
+```
+
+When `SCREENING_ENABLED="true"`, Gateways MUST fail closed (`503 SCREENING_UNAVAILABLE`) if the snapshot is unreachable, invalid, signature-corrupted, or older than `SCREENING_MAX_AGE_SEC`.
+
+---
+
+## 5. Implementing in Rust, Go, Node.js, or Bun
+
+Cloudflare Workers (`cloudflare/`) is the zero-ops reference implementation, not a platform requirement:
+
+- **Rust:** Import `audren-core` (wire layouts, PDAs, `CU_LIMIT_*`, error codes) and `audren-client` (`FullViewingKey`, `try_decrypt_memo`, `plan_auto_open_pages`) directly from `audren-xyz/audren`. Back `RelayGuard` with Redis Lua atomic scripts or PostgreSQL enforcing the same 8 unjoined tables and RAM-only UTC-day IP salt.
+- **Node.js / Bun:** Import `@audren-xyz/sdk` directly and run the exact same firewall, pricing, and hook pipeline over Fastify, Hono, or `Bun.serve`, backed by Redis/PostgreSQL.
+- **Go:** Verify wire and PDA derivation against `audren-xyz/audren/spec/test-vectors.json` and `spec/openapi.yaml`, implement the 3 required endpoints + 15 invariants, and run `npx @audren-xyz/gateway-conformance` until 24/24 pass.
+
+---
+
+## 6. Canonical Error Codes
+
+| HTTP | Code | Meaning |
+| :-: | :--- | :--- |
+| 400 | `INVALID_REQUEST` | Malformed JSON or missing required fields |
+| 400 | `CLUSTER_MISMATCH` | `body.cluster` does not match Gateway's `CLUSTER` |
+| 400 | `FIREWALL_REJECTED` | Core 15-invariant firewall rejected instruction or accounts |
+| 400 | `DUPLICATE_NULLIFIER` | Intra-batch duplicate nullifier PDA |
+| 400 | `INVALID_PAGE_PDA` | Spoofed or premature rollover page PDA |
+| 400 | `AMOUNT_TOO_SMALL` | Fee exceeds `maxFeeBps` or amount |
+| 400 | `COST_CEILING_EXCEEDED` | Simulated SOL outflow exceeds hard per-tx safety cap |
+| 400 | `TX_TOO_LARGE` | Compiled Solana Transaction v1 exceeds `4,096 B` or `64` accounts |
+| 401 | `AUTH_REQUIRED` | Missing/invalid API key or JWT (`WWW-Authenticate` header set) |
+| 402 | `FEE_REQUIRED` | Self-pay fee required in `onchain`/`hybrid` mode |
+| 402 | `INSUFFICIENT_FEE` | Attached fee below required floor (after 10% jitter tolerance) |
+| 402 | `PAYMENT_REQUIRED` | Custom hook (e.g. x402) requires payment proof |
+| 403 | `GEO_BLOCKED` | Client country/state/Tor exit blocked by `geo.ts` |
+| 403 | `POLICY_DENIED` | Opaque denial from `onBeforeBroadcast` (zero oracle details) |
+| 404 | `NOT_FOUND` | Unknown route or disabled admin endpoint |
+| 409 | `NULLIFIER_IN_FLIGHT` | Concurrent duplicate submission of active nullifier (`Retry-After`) |
+| 410 | `ENDPOINT_RETIRED` | Optional transition response for legacy `/v1/swap/*`, `/v1/aggregators`, `/v1/checkpoint` |
+| 413 | `PAYLOAD_TOO_LARGE` | Request body exceeded `32,768 B` |
+| 422 | `SIMULATION_FAILED` | Pre-flight RPC simulation failed (zero payer SOL outflow) |
+| 422 | `TRANSACTION_REVERTED` | Broadcast tx reverted on-chain (includes `signature`) |
+| 429 | `RATE_LIMITED` | Per-IP / per-caller / sponsor / burst rate limit exceeded |
+| 429 | `REVERT_BURN_CIRCUIT_BREAKER` | Global daily on-chain revert-burn safety ceiling reached |
+| 500 | `INTERNAL_ERROR` | Unexpected internal gateway error |
+| 503 | `LANE_ROLLOVER_BUSY` | Concurrent `OpenPage` rollover in progress on lane (`Retry-After: 2`) |
+| 503 | `SLOT_SKEW` | Pre-simulation account state slot did not match simulation slot |
+| 503 | `SCREENING_UNAVAILABLE` | Screening enabled but signed snapshot missing, stale, or invalid |
+| 503 | `PRICE_FEED_UNAVAILABLE` | Non-WSOL self-pay fee cannot be priced without a live price feed or sufficient static floor |
+| 503 | `POLICY_ERROR` | Fail-closed policy hook or invalid configuration error |
+| 503 | `LOW_BALANCE` | All configured hot fee payers below `LOW_BALANCE_LAMPORTS` |

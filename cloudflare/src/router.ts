@@ -1,0 +1,2379 @@
+import {
+  GATEWAY_SPEC_VERSION,
+  INFO_BALANCE_CACHE_TTL_MS,
+  LOW_BALANCE_LAMPORTS,
+  MAX_POST_BODY_BYTES,
+  MAX_PRIORITY_FEE_LAMPORTS,
+  MAX_SELF_PAY_OPEN_PAGE_OUTFLOW_LAMPORTS,
+  MAX_TX_OUTFLOW_LAMPORTS,
+  MAX_UNTRUSTED_CPI_PRIORITY_FEE_LAMPORTS,
+  OPEN_PAGE_GRACE_TTL_MS,
+  loadGatewayConfig,
+  loadRelayerFvk,
+  loadRelayerSigners,
+  type GatewayConfig,
+  type RelayerFvkBundle,
+  type RelayerSigner,
+} from './config'
+import { runOpenPageLookahead } from './cron/open-page-lookahead'
+import { reconcilePendingBroadcasts } from './cron/reconcile'
+import { runWsolRefill } from './cron/refill'
+import {
+  CU_LIMIT_SETUP_ATA_CLASSIC,
+  CU_LIMIT_SETUP_ATA_TOKEN_2022,
+  FirewallError,
+  MAX_CU_TX_CEILING,
+  computeCalibratedAudrenCu,
+  resolveShieldedCm2Fees,
+  validateGatewaySubmission,
+  type FirewallVerdict,
+  type ValidatedSetupAta,
+} from './firewall'
+import { OPEN_PAGE_LOCK_TTL_MS, type RelayGuardRpc } from './guard-core'
+import { resolveGatewayHooks } from './hooks'
+import {
+  QUOTE_TTL_SEC,
+  computeFeeQuoteDraft,
+  estimateAtaRentLamports,
+  estimateTxCostLamports,
+  fetchOptInMintPricesUsd,
+  grossUpToken2022Amount,
+} from './pricing'
+import {
+  ASSET_MODE_PRIVATE,
+  ASSET_MODE_PUBLIC,
+  PROTOCOL_VERSION,
+  TAG_EXEC_VIA_ESCROW,
+  computeOpenPageIxCuLimit,
+  deriveLanePda,
+  deriveLaneRentVaultPda,
+  derivePoolPda,
+  deriveRootsPda,
+  deriveVaultAuthPda,
+  listReferencedPageSlots,
+} from './solana/audren'
+import {
+  CLASSIC_TOKEN_PROGRAM_ID_STR,
+  SOLANA_TX_V1_MAX_ACCOUNTS,
+  SOLANA_TX_V1_MAX_SIZE,
+  SYSTEM_PROGRAM_ID_STR,
+  TOKEN_2022_PROGRAM_ID_STR,
+  WSOL_MINT_STR,
+  base58Decode,
+  base58Encode,
+  buildAndSignV1Transaction,
+  buildCreateAtaIdempotentIx,
+  deriveAta,
+  estimateV1TxWireLen,
+  isValidPubkey,
+  readSplTokenAccountAmount,
+  timingSafeEqualStr,
+} from './solana/codec'
+import {
+  PROACTIVE_OPEN_PAGE_WIRE_BYTES,
+  computeOpenPageDeficits,
+  planBatchMissingOpenPageIxs,
+  planRolloverOpenPages,
+  withOpenPageMaxPayerDeficit,
+  type FetchedAccountMeta,
+  type RentFloors,
+} from './solana/open-page'
+import {
+  SolanaRpcJsonError,
+  applyToken2022FeeHaircut,
+  confirmSignature,
+  fetchCurrentEpoch,
+  fetchLiveRentSchedule,
+  fetchMintMetasWithData,
+  fetchMultipleAccounts,
+  fetchMultipleAccountsWithContext,
+  getCachedLiveRentSchedule,
+  parseWorstCaseToken2022TransferFee,
+  rpcCall,
+  sendSignedTransaction,
+  simulateV1Transaction,
+  type LiveRentSchedule,
+  type RpcAccountInfo,
+  type SimulationResult,
+} from './solana/rpc'
+import { buildInvolvedAddresses, filterSplAccountsForScreening } from './solana/spl-decode'
+import type {
+  AudrenOpKind,
+  CallerFeeOverride,
+  FeeQuoteDraft,
+  GatewayEnv,
+  GatewayFeeQuoteContext,
+  GatewayHooks,
+  GatewayRequestContext,
+  GatewayRoute,
+  HookDecision,
+  InnocenceProofPayload,
+  PreBroadcastTxSummary,
+  RelaySubmitRequest,
+  SolanaInstruction,
+  SubmitOutcome,
+} from './types'
+
+
+interface BalanceCacheEntry {
+  lamports: bigint
+  fetchedAtMs: number
+}
+
+const PAYER_BALANCE_CACHE = new Map<string, BalanceCacheEntry>()
+const PAYER_BALANCE_INFLIGHT = new Map<string, Promise<Map<string, bigint>>>()
+
+export function clearGatewayRuntimeCaches(): void {
+  PAYER_BALANCE_CACHE.clear()
+  PAYER_BALANCE_INFLIGHT.clear()
+}
+
+export interface HandleGatewayOptions {
+  extraHooks?: readonly GatewayHooks[]
+  guardOverride?: RelayGuardRpc
+}
+
+interface ExecutionCtxLike {
+  waitUntil(promise: Promise<unknown>): void
+}
+
+function getCorsHeaders(request: Request, cfg: GatewayConfig): Record<string, string> {
+  const allowHeaders = Array.from(
+    new Set(['content-type', 'authorization', 'x-api-key', ...cfg.corsExtraAllowHeaders]),
+  ).join(', ')
+  const base: Record<string, string> = {
+    'access-control-allow-methods': 'GET, POST, OPTIONS',
+    'access-control-allow-headers': allowHeaders,
+    'access-control-max-age': '86400',
+    'x-content-type-options': 'nosniff',
+    'cache-control': 'no-store',
+    'referrer-policy': 'no-referrer',
+  }
+  if (cfg.corsOrigins === '*') {
+    base['access-control-allow-origin'] = '*'
+  } else {
+    const origin = request.headers.get('origin')?.trim().replace(/\/+$/, '') ?? ''
+    if (origin && cfg.corsOrigins.includes(origin)) {
+      base['access-control-allow-origin'] = origin
+      base.vary = 'Origin'
+    }
+  }
+  return base
+}
+
+function jsonResponse(
+  request: Request,
+  cfg: GatewayConfig,
+  body: unknown,
+  status = 200,
+  extraHeaders?: Readonly<Record<string, string>>,
+): Response {
+  const headers: Record<string, string> = {
+    ...getCorsHeaders(request, cfg),
+    'content-type': 'application/json; charset=utf-8',
+    ...(extraHeaders ?? {}),
+  }
+  return new Response(JSON.stringify(body), { status, headers })
+}
+
+function errorResponse(
+  request: Request,
+  cfg: GatewayConfig,
+  status: number,
+  code: string,
+  error: string,
+  extra?: {
+    retryAfterSec?: number
+    signature?: string
+    headers?: Readonly<Record<string, string>>
+  },
+): Response {
+  const headers: Record<string, string> = { ...(extra?.headers ?? {}) }
+  if (extra?.retryAfterSec && extra.retryAfterSec > 0) {
+    headers['retry-after'] = String(Math.trunc(extra.retryAfterSec))
+  }
+  return jsonResponse(
+    request,
+    cfg,
+    {
+      error,
+      code,
+      ...(extra?.retryAfterSec ? { retryAfterSec: Math.trunc(extra.retryAfterSec) } : {}),
+      ...(extra?.signature ? { signature: extra.signature } : {}),
+    },
+    status,
+    headers,
+  )
+}
+
+function getGuardStub(env: GatewayEnv, opts?: HandleGatewayOptions): RelayGuardRpc {
+  if (opts?.guardOverride) return opts.guardOverride
+  const id = env.RELAY_GUARD.idFromName('global')
+  return env.RELAY_GUARD.get(id) as unknown as RelayGuardRpc
+}
+
+function buildInitialRequestContext(
+  request: Request,
+  env: GatewayEnv,
+  cfg: GatewayConfig,
+  route: GatewayRoute,
+): GatewayRequestContext {
+  const cf = (request as Request & { cf?: { country?: string; regionCode?: string } }).cf
+  return {
+    requestId: crypto.randomUUID(),
+    route,
+    cluster: cfg.cluster,
+    request,
+    env,
+    country: typeof cf?.country === 'string' ? cf.country : null,
+    regionCode: typeof cf?.regionCode === 'string' ? cf.regionCode : null,
+    clientIp: request.headers.get('cf-connecting-ip')?.trim() || 'unknown',
+    callerId: null,
+    feeExempt: false,
+    rateLimitPerMin: null,
+    feeOverride: null,
+    metadata: Object.freeze({}),
+  }
+}
+
+async function runOnRequestHooks(
+  hooks: readonly GatewayHooks[],
+  initialCtx: GatewayRequestContext,
+): Promise<{ ok: true; ctx: GatewayRequestContext } | { ok: false; decision: Extract<HookDecision, { allow: false }> }> {
+  let ctx = initialCtx
+  for (const hook of hooks) {
+    if (!hook.onRequest) continue
+    let decision: HookDecision
+    try {
+      decision = await hook.onRequest(ctx)
+    } catch {
+      return {
+        ok: false,
+        decision: {
+          allow: false,
+          status: 503,
+          code: 'POLICY_ERROR',
+          error: 'Policy hook failed.',
+        },
+      }
+    }
+    if (!decision.allow) {
+      return { ok: false, decision }
+    }
+    const mergedMetadata = decision.metadata
+      ? Object.freeze({ ...ctx.metadata, ...decision.metadata })
+      : ctx.metadata
+    const mergedOverride: CallerFeeOverride | null = decision.feeOverride
+      ? { ...(ctx.feeOverride ?? {}), ...decision.feeOverride }
+      : ctx.feeOverride
+    ctx = {
+      ...ctx,
+      callerId: decision.callerId ?? ctx.callerId,
+      feeExempt: decision.feeExempt !== undefined ? decision.feeExempt : ctx.feeExempt,
+      rateLimitPerMin: decision.rateLimitPerMin ?? ctx.rateLimitPerMin,
+      feeOverride: mergedOverride,
+      metadata: mergedMetadata,
+    }
+  }
+  return { ok: true, ctx }
+}
+
+async function runOnQuoteFeeHooks(
+  hooks: readonly GatewayHooks[],
+  quoteCtx: GatewayFeeQuoteContext,
+  initialDraft: FeeQuoteDraft,
+): Promise<{ ok: true; draft: FeeQuoteDraft } | { ok: false; decision: Extract<HookDecision, { allow: false }> }> {
+  let draft = initialDraft
+  for (const hook of hooks) {
+    if (!hook.onQuoteFee) continue
+    let result: FeeQuoteDraft | HookDecision
+    try {
+      result = await hook.onQuoteFee(quoteCtx, draft)
+    } catch {
+      return {
+        ok: false,
+        decision: {
+          allow: false,
+          status: 503,
+          code: 'POLICY_ERROR',
+          error: 'Fee quote hook failed.',
+        },
+      }
+    }
+    if ('allow' in result) {
+      if (!result.allow) return { ok: false, decision: result }
+    } else {
+      draft = result
+    }
+  }
+  return { ok: true, draft }
+}
+
+/**
+ * Run `onBeforeBroadcast` hooks with mandatory core anti-oracle normalization:
+ *   - Any non-503 denial is force-normalized to opaque `403 POLICY_DENIED`.
+ *   - Any 503 / thrown error fails closed with `503 SCREENING_UNAVAILABLE` or `503 POLICY_ERROR`.
+ */
+async function runOnBeforeBroadcastHooks(
+  hooks: readonly GatewayHooks[],
+  ctx: GatewayRequestContext,
+  tx: PreBroadcastTxSummary,
+): Promise<
+  | { ok: true }
+  | { ok: false; status: 403 | 503; code: 'POLICY_DENIED' | 'SCREENING_UNAVAILABLE' | 'POLICY_ERROR'; error: string }
+> {
+  for (const hook of hooks) {
+    if (!hook.onBeforeBroadcast) continue
+    let decision: HookDecision
+    try {
+      decision = await hook.onBeforeBroadcast(ctx, tx)
+    } catch {
+      return {
+        ok: false,
+        status: 503,
+        code: 'POLICY_ERROR',
+        error: 'Policy evaluation failed.',
+      }
+    }
+    if (!decision.allow) {
+      if (decision.status === 503) {
+        const isScreening = decision.code === 'SCREENING_UNAVAILABLE'
+        return {
+          ok: false,
+          status: 503,
+          code: isScreening ? 'SCREENING_UNAVAILABLE' : 'POLICY_ERROR',
+          error: isScreening ? 'Screening service unavailable.' : 'Policy evaluation unavailable.',
+        }
+      }
+      return {
+        ok: false,
+        status: 403,
+        code: 'POLICY_DENIED',
+        error: 'Request denied by operator policy.',
+      }
+    }
+  }
+  return { ok: true }
+}
+
+function scheduleAfterSubmitHooks(
+  hooks: readonly GatewayHooks[],
+  ctx: GatewayRequestContext,
+  outcome: SubmitOutcome,
+  execCtx: ExecutionCtxLike,
+): void {
+  const afterHooks = hooks.filter((h) => typeof h.onAfterSubmit === 'function')
+  if (afterHooks.length === 0) return
+  execCtx.waitUntil(
+    Promise.allSettled(afterHooks.map((h) => Promise.resolve(h.onAfterSubmit!(ctx, outcome)))),
+  )
+}
+
+async function fetchPayerBalancesCached(
+  rpcUrl: string,
+  signers: readonly RelayerSigner[],
+): Promise<Map<string, bigint>> {
+  const nowMs = Date.now()
+  const out = new Map<string, bigint>()
+  const missing: string[] = []
+  for (const s of signers) {
+    const key = `${rpcUrl}|${s.pubkeyB58}`
+    const cached = PAYER_BALANCE_CACHE.get(key)
+    if (cached && nowMs - cached.fetchedAtMs < INFO_BALANCE_CACHE_TTL_MS) {
+      out.set(s.pubkeyB58, cached.lamports)
+    } else {
+      missing.push(s.pubkeyB58)
+    }
+  }
+  if (missing.length === 0) return out
+
+  const inflightKey = `${rpcUrl}|${missing.join(',')}`
+  let inflight = PAYER_BALANCE_INFLIGHT.get(inflightKey)
+  if (!inflight) {
+    inflight = (async () => {
+      const fetched = new Map<string, bigint>()
+      try {
+        const infos = await fetchMultipleAccounts(rpcUrl, missing, {
+          dataSlice: { offset: 0, length: 0 },
+        })
+        const ts = Date.now()
+        missing.forEach((pk, idx) => {
+          const lamports = BigInt(infos[idx]?.lamports ?? 0)
+          fetched.set(pk, lamports)
+          PAYER_BALANCE_CACHE.set(`${rpcUrl}|${pk}`, { lamports, fetchedAtMs: ts })
+        })
+      } catch {
+        // Leave unknown on transient RPC error
+      } finally {
+        PAYER_BALANCE_INFLIGHT.delete(inflightKey)
+      }
+      return fetched
+    })()
+    PAYER_BALANCE_INFLIGHT.set(inflightKey, inflight)
+  }
+  const fresh = await inflight
+  for (const [k, v] of fresh.entries()) out.set(k, v)
+  return out
+}
+
+async function readLimitedJsonBody(
+  request: Request,
+): Promise<{ ok: true; body: unknown } | { ok: false; status: 400 | 413; code: string; error: string }> {
+  const declaredLen = request.headers.get('content-length')
+  if (declaredLen !== null) {
+    const n = Number(declaredLen)
+    if (Number.isFinite(n) && n > MAX_POST_BODY_BYTES) {
+      return {
+        ok: false,
+        status: 413,
+        code: 'PAYLOAD_TOO_LARGE',
+        error: `Request body exceeds ${MAX_POST_BODY_BYTES} bytes.`,
+      }
+    }
+  }
+
+  let rawBytes: Uint8Array
+  if (request.body) {
+    const reader = request.body.getReader()
+    const chunks: Uint8Array[] = []
+    let total = 0
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (!value) continue
+        total += value.byteLength
+        if (total > MAX_POST_BODY_BYTES) {
+          await reader.cancel().catch(() => {})
+          return {
+            ok: false,
+            status: 413,
+            code: 'PAYLOAD_TOO_LARGE',
+            error: `Request body exceeds ${MAX_POST_BODY_BYTES} bytes.`,
+          }
+        }
+        chunks.push(value)
+      }
+    } catch {
+      return {
+        ok: false,
+        status: 400,
+        code: 'INVALID_REQUEST',
+        error: 'Failed to read request body.',
+      }
+    }
+    rawBytes = new Uint8Array(total)
+    let off = 0
+    for (const c of chunks) {
+      rawBytes.set(c, off)
+      off += c.byteLength
+    }
+  } else {
+    const ab = await request.arrayBuffer()
+    if (ab.byteLength > MAX_POST_BODY_BYTES) {
+      return {
+        ok: false,
+        status: 413,
+        code: 'PAYLOAD_TOO_LARGE',
+        error: `Request body exceeds ${MAX_POST_BODY_BYTES} bytes.`,
+      }
+    }
+    rawBytes = new Uint8Array(ab)
+  }
+
+  let text: string
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(rawBytes)
+  } catch {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_REQUEST',
+      error: 'Request body must be valid UTF-8 JSON.',
+    }
+  }
+  try {
+    return { ok: true, body: JSON.parse(text) }
+  } catch {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_REQUEST',
+      error: 'Request body must be valid JSON.',
+    }
+  }
+}
+
+function parseOptionalInnocenceProof(raw: unknown): InnocenceProofPayload | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const obj = raw as Record<string, unknown>
+  if (
+    typeof obj.aspId === 'string' &&
+    obj.aspId.trim().length > 0 &&
+    typeof obj.aspRootHex === 'string' &&
+    typeof obj.proofB64 === 'string' &&
+    obj.proofB64.length > 0
+  ) {
+    return {
+      aspId: obj.aspId.trim(),
+      aspRootHex: obj.aspRootHex.trim(),
+      proofB64: obj.proofB64.trim(),
+    }
+  }
+  return null
+}
+
+function parsePriorityFeeLamports(
+  raw: string | undefined,
+  maxCap: bigint,
+): bigint {
+  if (!raw || !/^\d+$/.test(raw.trim())) return 1_000n > maxCap ? maxCap : 1_000n
+  const v = BigInt(raw.trim())
+  return v > maxCap ? maxCap : v
+}
+
+function isRetiredLegacyPath(pathname: string): boolean {
+  return (
+    pathname === '/v1/aggregators' ||
+    pathname === '/v1/checkpoint' ||
+    pathname === '/v1/swap' ||
+    pathname.startsWith('/v1/swap/')
+  )
+}
+
+function verifyAdminBearer(request: Request, cfg: GatewayConfig): boolean {
+  if (!cfg.adminToken) return false
+  const raw = request.headers.get('authorization')?.trim() ?? ''
+  const m = raw.match(/^Bearer\s+(.+)$/i)
+  if (!m?.[1]) return false
+  return timingSafeEqualStr(m[1].trim(), cfg.adminToken)
+}
+
+async function handleHealth(
+  request: Request,
+  cfg: GatewayConfig,
+): Promise<Response> {
+  const rootsPda = base58Encode(deriveRootsPda(cfg.allowedPoolIdList[0] ?? 0, cfg.programId).address)
+  return jsonResponse(request, cfg, {
+    ok: true,
+    spec: GATEWAY_SPEC_VERSION,
+    cluster: cfg.cluster,
+    programId: cfg.programId,
+    rootsPda,
+  })
+}
+
+async function handleInfo(
+  request: Request,
+  env: GatewayEnv,
+  cfg: GatewayConfig,
+  signers: readonly RelayerSigner[],
+  fvkBundle: RelayerFvkBundle | null,
+  hooks: readonly GatewayHooks[],
+): Promise<Response> {
+  const url = new URL(request.url)
+  const reqCluster = url.searchParams.get('cluster')?.trim().toLowerCase()
+  if (reqCluster && reqCluster !== cfg.cluster) {
+    return errorResponse(
+      request,
+      cfg,
+      400,
+      'CLUSTER_MISMATCH',
+      `This gateway serves cluster "${cfg.cluster}", not "${reqCluster}".`,
+    )
+  }
+
+  const hookRes = await runOnRequestHooks(
+    hooks,
+    buildInitialRequestContext(request, env, cfg, 'info'),
+  )
+  if (!hookRes.ok) {
+    return errorResponse(
+      request,
+      cfg,
+      hookRes.decision.status,
+      hookRes.decision.code,
+      hookRes.decision.error ?? 'Request denied.',
+      { retryAfterSec: hookRes.decision.retryAfterSec, headers: hookRes.decision.headers },
+    )
+  }
+
+  let healthySigners = signers
+  let rentSchedule: LiveRentSchedule | null = null
+  if (cfg.rpcUrl && signers.length > 0) {
+    const [balances, liveRent] = await Promise.all([
+      fetchPayerBalancesCached(cfg.rpcUrl, signers),
+      fetchLiveRentSchedule(cfg.rpcUrl, cfg.programId, cfg.allowedPoolIdList[0] ?? 0).catch(
+        () => getCachedLiveRentSchedule(cfg.rpcUrl!, cfg.programId),
+      ),
+    ])
+    rentSchedule = liveRent
+    const aboveFloor = signers.filter((s) => {
+      const bal = balances.get(s.pubkeyB58)
+      return bal === undefined || bal >= LOW_BALANCE_LAMPORTS
+    })
+    if (aboveFloor.length > 0) healthySigners = aboveFloor
+  }
+
+  const activePubkey = healthySigners[0]?.pubkeyB58 ?? signers[0]?.pubkeyB58 ?? null
+  const feeOwner = cfg.feeOwnerPubkey ?? activePubkey
+  const rootsPda = base58Encode(deriveRootsPda(cfg.allowedPoolIdList[0] ?? 0, cfg.programId).address)
+  const capabilities = ['fee-quote', 'batch-private', 'auto-open-page', 'v1-tx']
+  if (fvkBundle) capabilities.push('shielded-cm2-fee')
+
+  return jsonResponse(request, cfg, {
+    spec: GATEWAY_SPEC_VERSION,
+    configured: Boolean(cfg.rpcUrl && signers.length > 0),
+    protocolVersion: PROTOCOL_VERSION,
+    cluster: cfg.cluster,
+    programId: cfg.programId,
+    allowedPoolIds: cfg.allowedPoolIdList,
+    rootsPda,
+    relayerPubkey: activePubkey,
+    relayerPubkeys: healthySigners.map((s) => s.pubkeyB58),
+    feeOwner,
+    relayerShieldedAddress: fvkBundle?.shieldedAddress ?? null,
+    feeModel: cfg.feeModel,
+    acceptedFeeMints: Array.from(cfg.acceptedFeeMints),
+    balanceSol: null,
+    auth: {
+      mode: cfg.authMode,
+      required: cfg.authRequired,
+      infoRequiresAuth: cfg.requireAuthOnInfo,
+    },
+    limits: {
+      maxBodyBytes: MAX_POST_BODY_BYTES,
+      maxTxOutflowLamports: MAX_TX_OUTFLOW_LAMPORTS.toString(),
+      maxPriorityFeeLamports: MAX_PRIORITY_FEE_LAMPORTS.toString(),
+      sponsoredPerIpPerHour: cfg.sponsoredPerIpPerHour,
+      sponsoredPerIpPerDay: cfg.sponsoredPerIpPerDay,
+      sponsoredCooldownSec: cfg.sponsoredCooldownSec,
+      selfPayPerIpPer10m: cfg.selfPayPerIpPer10m,
+    },
+    policy: {
+      geoRestricted:
+        cfg.blockedCountries.size > 0 || cfg.blockedUsStates.size > 0 || cfg.blockTorExit,
+      addressScreening: cfg.screeningEnabled,
+      screeningEnabled: cfg.screeningEnabled,
+      allowPublicOnboardingSubsidy: cfg.allowPublicOnboardingSubsidy,
+      allowMicroSubsidy: cfg.allowMicroSubsidy,
+      allowedTargetPrograms: cfg.allowedTargetPrograms
+        ? Array.from(cfg.allowedTargetPrograms)
+        : null,
+    },
+    capabilities,
+    rentSchedule: rentSchedule
+      ? {
+          nullifierRentLamports: rentSchedule.nullifierRentLamports.toString(),
+          nfPageRentPerNfLamports: rentSchedule.nfPageRentPerNfLamports.toString(),
+          noteRentPerLeafLamports: rentSchedule.noteRentPerLeafLamports.toString(),
+          pageRentPerNoteLamports: rentSchedule.pageRentPerNoteLamports.toString(),
+          ataRentLamports: rentSchedule.ataRentLamports.toString(),
+          swapBaselineLamports: rentSchedule.swapBaselineLamports.toString(),
+        }
+      : null,
+    termsUrl: cfg.termsUrl,
+    policyUrl: cfg.policyUrl,
+  })
+}
+
+async function handleFeeQuote(
+  request: Request,
+  env: GatewayEnv,
+  cfg: GatewayConfig,
+  signers: readonly RelayerSigner[],
+  fvkBundle: RelayerFvkBundle | null,
+  hooks: readonly GatewayHooks[],
+): Promise<Response> {
+  const url = new URL(request.url)
+  const reqCluster = url.searchParams.get('cluster')?.trim().toLowerCase()
+  if (reqCluster && reqCluster !== cfg.cluster) {
+    return errorResponse(
+      request,
+      cfg,
+      400,
+      'CLUSTER_MISMATCH',
+      `This gateway serves cluster "${cfg.cluster}", not "${reqCluster}".`,
+    )
+  }
+
+  const hookRes = await runOnRequestHooks(
+    hooks,
+    buildInitialRequestContext(request, env, cfg, 'fee-quote'),
+  )
+  if (!hookRes.ok) {
+    return errorResponse(
+      request,
+      cfg,
+      hookRes.decision.status,
+      hookRes.decision.code,
+      hookRes.decision.error ?? 'Request denied.',
+      { retryAfterSec: hookRes.decision.retryAfterSec, headers: hookRes.decision.headers },
+    )
+  }
+  const reqCtx = hookRes.ctx
+
+  const rawOp = (url.searchParams.get('op') ?? url.searchParams.get('action') ?? 'transfer')
+    .trim()
+    .toLowerCase()
+  if (rawOp !== 'transfer' && rawOp !== 'withdraw' && rawOp !== 'exec_escrow') {
+    return errorResponse(
+      request,
+      cfg,
+      400,
+      'INVALID_REQUEST',
+      'Query param op must be transfer, withdraw, or exec_escrow.',
+    )
+  }
+  const op: AudrenOpKind = rawOp
+
+  const rawMint = url.searchParams.get('mint')?.trim() || WSOL_MINT_STR
+  if (!isValidPubkey(rawMint)) {
+    return errorResponse(request, cfg, 400, 'INVALID_REQUEST', 'Invalid mint pubkey.')
+  }
+
+  // Enforce private transfer amount privacy: ignore `amount` on `transfer`
+  const rawAmount = url.searchParams.get('amount')?.trim()
+  let basisAmount: bigint | null = null
+  if (op !== 'transfer' && rawAmount) {
+    if (!/^\d+$/.test(rawAmount)) {
+      return errorResponse(request, cfg, 400, 'INVALID_REQUEST', 'Invalid integer amount.')
+    }
+    basisAmount = BigInt(rawAmount)
+  }
+
+  const unwrapWsol = url.searchParams.get('unwrapWsol') === 'true'
+  const feeOnOutput = url.searchParams.get('feeOnOutput') === 'true'
+  const omitNf1 = url.searchParams.get('omitNf1') === 'true'
+  const outputCount = Math.max(
+    0,
+    Math.min(3, Math.trunc(Number(url.searchParams.get('outputCount') ?? (op === 'withdraw' ? 1 : 2)) || 0)),
+  )
+  const missingAtaCount = Math.max(
+    0,
+    Math.min(5, Math.trunc(Number(url.searchParams.get('missingAtaCount') ?? '0') || 0)),
+  )
+  const rawTargetProgram = url.searchParams.get('targetProgramId')?.trim() || null
+  if (rawTargetProgram && !isValidPubkey(rawTargetProgram)) {
+    return errorResponse(request, cfg, 400, 'INVALID_REQUEST', 'Invalid targetProgramId pubkey.')
+  }
+
+  const extraAtaMints = (url.searchParams.get('extraAtaMints') ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => isValidPubkey(s))
+    .slice(0, 5)
+
+  const preferredRelayer = url.searchParams.get('relayerPubkey')?.trim()
+  const activeSigner =
+    (preferredRelayer ? signers.find((s) => s.pubkeyB58 === preferredRelayer) : null) ??
+    signers[0] ??
+    null
+  const relayerPubkey = activeSigner?.pubkeyB58 ?? null
+  const feeOwner = cfg.feeOwnerPubkey ?? relayerPubkey
+
+  if (!cfg.rpcUrl || !activeSigner || !feeOwner) {
+    return errorResponse(request, cfg, 503, 'LOW_BALANCE', 'Gateway fee payer is not configured.')
+  }
+
+  const mintsToFetch = Array.from(new Set([rawMint, ...extraAtaMints]))
+  const [rentSchedule, mintMetas, pricesUsd, currentEpoch] = await Promise.all([
+    fetchLiveRentSchedule(cfg.rpcUrl, cfg.programId, cfg.allowedPoolIdList[0] ?? 0),
+    fetchMintMetasWithData(cfg.rpcUrl, mintsToFetch),
+    fetchOptInMintPricesUsd(
+      cfg,
+      rawMint === WSOL_MINT_STR ? [WSOL_MINT_STR] : [WSOL_MINT_STR, rawMint],
+    ),
+    fetchCurrentEpoch(cfg.rpcUrl).catch(() => null),
+  ])
+
+  const feeMintEntry = mintMetas[rawMint]
+  const feeDecimals = rawMint === WSOL_MINT_STR ? 9 : (feeMintEntry?.meta.decimals ?? 6)
+  const feeTokenProg =
+    rawMint === WSOL_MINT_STR
+      ? CLASSIC_TOKEN_PROGRAM_ID_STR
+      : (feeMintEntry?.meta.tokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID_STR)
+  const mintSafeForSelfPay =
+    rawMint === WSOL_MINT_STR || Boolean(feeMintEntry?.meta.isValidMint && !feeMintEntry.meta.hasUnsafeSelfPayExt)
+
+  const feeSide: 'in' | 'out' | 'shielded_cm2' =
+    op === 'transfer' ? 'shielded_cm2' : op === 'exec_escrow' && feeOnOutput ? 'out' : 'in'
+
+  let feeRecipient: string | null = null
+  let feeRecipientExists = true
+  let needsFeeAtaSetup = false
+
+  if (op === 'withdraw' && unwrapWsol) {
+    feeRecipient = feeOwner
+    feeRecipientExists = true
+    needsFeeAtaSetup = false
+  } else if (op !== 'transfer') {
+    feeRecipient = base58Encode(
+      deriveAta(base58Decode(feeOwner), base58Decode(feeTokenProg), base58Decode(rawMint)),
+    )
+    const ataInfos = await fetchMultipleAccounts(cfg.rpcUrl, [feeRecipient], {
+      dataSlice: { offset: 0, length: 0 },
+    })
+    feeRecipientExists = Boolean(ataInfos[0])
+    needsFeeAtaSetup = !feeRecipientExists
+  }
+
+  const extraAtaRentLamports =
+    extraAtaMints.length > 0
+      ? extraAtaMints.reduce((sum, m) => {
+          const entry = mintMetas[m]
+          return (
+            sum +
+            estimateAtaRentLamports(
+              rentSchedule.ataRentLamports,
+              entry?.meta.tokenProgram,
+              entry?.meta.safety.ataByteLen ?? 165,
+            )
+          )
+        }, 0n)
+      : undefined
+  const feeAtaRentLamports = estimateAtaRentLamports(
+    rentSchedule.ataRentLamports,
+    feeTokenProg,
+    feeMintEntry?.meta.safety.ataByteLen ?? 165,
+  )
+
+  const estimatedCostLamports = estimateTxCostLamports({
+    rentSchedule,
+    op,
+    omitNf1,
+    outputCount,
+    missingAtaCount,
+    extraAtaRentLamports,
+    feeAtaRentLamports,
+    needsFeeAtaSetup,
+  })
+
+  const draftRes = computeFeeQuoteDraft({
+    cfg,
+    op,
+    feeMint: rawMint,
+    feeDecimals,
+    basisAmount,
+    estimatedCostLamports,
+    missingAtaCount,
+    feeExempt: reqCtx.feeExempt,
+    mintSafeForSelfPay,
+    hasShieldedFvk: Boolean(fvkBundle),
+    callerOverride: reqCtx.feeOverride,
+    solPriceUsd: pricesUsd[WSOL_MINT_STR] ?? null,
+    feeTokenPriceUsd: pricesUsd[rawMint] ?? null,
+  })
+  if (!draftRes.ok) {
+    return errorResponse(request, cfg, draftRes.status, draftRes.code, draftRes.error)
+  }
+
+  const quoteCtx: GatewayFeeQuoteContext = {
+    ...reqCtx,
+    op,
+    feeMint: rawMint,
+    amount: basisAmount,
+    feeOnOutput,
+    unwrapWsol,
+    targetProgramId: rawTargetProgram,
+    outputCount,
+    missingAtaCount,
+  }
+  const hookDraftRes = await runOnQuoteFeeHooks(hooks, quoteCtx, draftRes.draft)
+  if (!hookDraftRes.ok) {
+    return errorResponse(
+      request,
+      cfg,
+      hookDraftRes.decision.status,
+      hookDraftRes.decision.code,
+      hookDraftRes.decision.error ?? 'Fee quote denied.',
+      { retryAfterSec: hookDraftRes.decision.retryAfterSec, headers: hookDraftRes.decision.headers },
+    )
+  }
+  const finalDraft = hookDraftRes.draft
+
+  let relayerFee = finalDraft.requiredNetUnits
+  let minFlatFeeUnits = finalDraft.minFlatFeeUnits
+  if (
+    finalDraft.billingMode === 'self_paying' &&
+    feeTokenProg === TOKEN_2022_PROGRAM_ID_STR &&
+    feeMintEntry?.rawBytes
+  ) {
+    const activeFee = parseWorstCaseToken2022TransferFee(feeMintEntry.rawBytes, currentEpoch)
+    if (activeFee && activeFee.bps > 0n) {
+      if (relayerFee > 0n) {
+        relayerFee = grossUpToken2022Amount(relayerFee, activeFee, 2)
+      }
+      if (minFlatFeeUnits > 0n) {
+        minFlatFeeUnits = grossUpToken2022Amount(minFlatFeeUnits, activeFee, 2)
+      }
+    }
+  }
+
+  const solUsd = pricesUsd[WSOL_MINT_STR] ?? null
+  const estimatedRelayCostUsd =
+    solUsd !== null ? Number(((Number(estimatedCostLamports) / 1e9) * solUsd).toFixed(6)) : null
+
+  return jsonResponse(request, cfg, {
+    ok: true,
+    cluster: cfg.cluster,
+    op,
+    relayerPubkey,
+    feeOwner,
+    billingMode: finalDraft.billingMode,
+    feeSide,
+    feeMint: rawMint,
+    feeTokenProgram: feeTokenProg,
+    feeDecimals,
+    feeRecipient,
+    feeShieldedAddress: op === 'transfer' ? (fvkBundle?.shieldedAddress ?? null) : null,
+    feeRecipientExists,
+    needsFeeAtaSetup,
+    relayerFee: relayerFee.toString(),
+    minFlatFeeUnits: minFlatFeeUnits.toString(),
+    feeBps: finalDraft.feeBps,
+    estimatedRelayCostLamports: estimatedCostLamports.toString(),
+    estimatedRelayCostUsd,
+    validUntilUnix: Math.floor(Date.now() / 1000) + QUOTE_TTL_SEC,
+    reason: finalDraft.reason,
+  })
+}
+
+function collectExcludedProtocolAddresses(
+  cfg: GatewayConfig,
+  verdict: FirewallVerdict,
+  signers: readonly RelayerSigner[],
+): Set<string> {
+  const excluded = new Set<string>([
+    cfg.programId,
+    SYSTEM_PROGRAM_ID_STR,
+    CLASSIC_TOKEN_PROGRAM_ID_STR,
+    TOKEN_2022_PROGRAM_ID_STR,
+  ])
+  for (const s of signers) excluded.add(s.pubkeyB58)
+  if (cfg.feeOwnerPubkey) excluded.add(cfg.feeOwnerPubkey)
+  if (verdict.watchedRelayerFeeAta) excluded.add(verdict.watchedRelayerFeeAta)
+  if (verdict.nativeSolFeeRecipient) excluded.add(verdict.nativeSolFeeRecipient)
+  for (const ix of verdict.audrenInstructions) {
+    excluded.add(base58Encode(derivePoolPda(ix.poolId, cfg.programId).address))
+    excluded.add(base58Encode(deriveRootsPda(ix.poolId, cfg.programId).address))
+    excluded.add(base58Encode(deriveVaultAuthPda(ix.poolId, cfg.programId).address))
+    excluded.add(base58Encode(deriveLanePda(ix.poolId, ix.outLaneId, cfg.programId).address))
+    excluded.add(base58Encode(deriveLaneRentVaultPda(ix.poolId, ix.outLaneId, cfg.programId).address))
+    for (const nf of ix.nullifiers) excluded.add(nf)
+    for (const slot of listReferencedPageSlots(ix.pages)) excluded.add(slot.pda)
+    if (ix.transactMeta?.vaultAta) excluded.add(ix.transactMeta.vaultAta)
+    if (ix.execMeta) {
+      excluded.add(ix.execMeta.escrowPda)
+      excluded.add(ix.execMeta.vaultIn)
+      excluded.add(ix.execMeta.escrowIn)
+      excluded.add(ix.execMeta.vaultOut)
+      excluded.add(ix.execMeta.escrowOut)
+    }
+  }
+  return excluded
+}
+
+function collectExternalCandidateAddresses(verdict: FirewallVerdict): {
+  direct: string[]
+  splCandidates: string[]
+  writableCandidates: Set<string>
+  alwaysWatchSpl: string[]
+} {
+  const direct: string[] = []
+  const splCandidates: string[] = []
+  const writableCandidates = new Set<string>()
+  const alwaysWatchSpl: string[] = []
+
+  if (verdict.transactMeta && verdict.transactMeta.assetMode === ASSET_MODE_PUBLIC) {
+    const m = verdict.transactMeta
+    if (m.recipientAccount) {
+      direct.push(m.recipientAccount)
+      writableCandidates.add(m.recipientAccount)
+      // Always watch recipientAccount (even on unwrapWsol) so SOL payouts to a sanctioned
+      // owner's SPL/Token-2022 account (sweepable via SyncNative/CloseAccount) are screened.
+      alwaysWatchSpl.push(m.recipientAccount)
+    }
+    if (m.mint) direct.push(m.mint)
+    if (m.hasTrailingHookAccounts) {
+      for (let i = m.trailingHookAccountsStartIdx; i < verdict.decodedAccounts.length; i++) {
+        const meta = verdict.decodedAccounts[i]!
+        const pk = base58Encode(meta.pubkey)
+        direct.push(pk)
+        splCandidates.push(pk)
+        if (meta.isWritable) writableCandidates.add(pk)
+      }
+    }
+  }
+
+  if (verdict.execMeta) {
+    const e = verdict.execMeta
+    direct.push(e.targetProgramId, e.mintIn, e.mintOut)
+    for (let i = e.routerAccountsStartIdx; i < verdict.decodedAccounts.length; i++) {
+      const meta = verdict.decodedAccounts[i]!
+      const pk = base58Encode(meta.pubkey)
+      direct.push(pk)
+      splCandidates.push(pk)
+      if (meta.isWritable) writableCandidates.add(pk)
+    }
+  }
+
+  for (const pre of verdict.preInstructions) {
+    direct.push(base58Encode(pre.programId))
+    for (const a of pre.accounts) {
+      const pk = base58Encode(a.pubkey)
+      direct.push(pk)
+      splCandidates.push(pk)
+      if (a.isWritable) writableCandidates.add(pk)
+    }
+  }
+
+  for (const setup of verdict.setupAtas) {
+    direct.push(base58Encode(setup.owner))
+  }
+
+  return { direct, splCandidates, writableCandidates, alwaysWatchSpl }
+}
+
+function pickRequestedSigner(
+  body: RelaySubmitRequest,
+  signers: readonly RelayerSigner[],
+): RelayerSigner {
+  const requestedPayer =
+    Array.isArray(body.instructions) && body.instructions.length > 0
+      ? body.instructions[0]?.accounts?.[0]?.pubkey
+      : body.accounts?.[0]?.pubkey
+  if (typeof requestedPayer === 'string') {
+    const matched = signers.find((s) => s.pubkeyB58 === requestedPayer)
+    if (matched) return matched
+  }
+  return signers[0]!
+}
+
+function buildAudrenSolanaInstructions(
+  verdict: FirewallVerdict,
+  programIdBytes: Uint8Array,
+): SolanaInstruction[] {
+  return verdict.audrenInstructions.map((ix) => ({
+    programId: programIdBytes,
+    accounts: ix.decodedAccounts,
+    data: ix.ixData,
+  }))
+}
+
+async function handleSubmit(
+  request: Request,
+  env: GatewayEnv,
+  cfg: GatewayConfig,
+  signers: readonly RelayerSigner[],
+  fvkBundle: RelayerFvkBundle | null,
+  hooks: readonly GatewayHooks[],
+  guard: RelayGuardRpc,
+  execCtx: ExecutionCtxLike,
+): Promise<Response> {
+  const parsedBody = await readLimitedJsonBody(request)
+  if (!parsedBody.ok) {
+    return errorResponse(request, cfg, parsedBody.status, parsedBody.code, parsedBody.error)
+  }
+  if (!parsedBody.body || typeof parsedBody.body !== 'object' || Array.isArray(parsedBody.body)) {
+    return errorResponse(request, cfg, 400, 'INVALID_REQUEST', 'Request body must be a JSON object.')
+  }
+  const body = parsedBody.body as RelaySubmitRequest
+
+  if (body.cluster !== undefined && body.cluster !== cfg.cluster) {
+    return errorResponse(
+      request,
+      cfg,
+      400,
+      'CLUSTER_MISMATCH',
+      `This gateway serves cluster "${cfg.cluster}", not "${String(body.cluster)}".`,
+    )
+  }
+
+  const hookReqRes = await runOnRequestHooks(
+    hooks,
+    buildInitialRequestContext(request, env, cfg, 'submit'),
+  )
+  if (!hookReqRes.ok) {
+    return errorResponse(
+      request,
+      cfg,
+      hookReqRes.decision.status,
+      hookReqRes.decision.code,
+      hookReqRes.decision.error ?? 'Request denied.',
+      {
+        retryAfterSec: hookReqRes.decision.retryAfterSec,
+        headers: hookReqRes.decision.headers,
+      },
+    )
+  }
+  const reqCtx = hookReqRes.ctx
+
+  if (!cfg.rpcUrl || !cfg.sendRpcUrl || signers.length === 0) {
+    return errorResponse(request, cfg, 503, 'LOW_BALANCE', 'Gateway fee payer is not configured.')
+  }
+
+  const signer = pickRequestedSigner(body, signers)
+  let verdict: FirewallVerdict
+  try {
+    verdict = validateGatewaySubmission(body, signer.pubkey, cfg, fvkBundle?.fvk ?? null, {
+      relayerPoolPubkeys: signers.map((s) => s.pubkey),
+      deferCm2Verification: true,
+    })
+  } catch (err) {
+    if (err instanceof FirewallError) {
+      return errorResponse(request, cfg, err.status, err.code, err.message)
+    }
+    return errorResponse(request, cfg, 400, 'FIREWALL_REJECTED', 'Invalid submission payload.')
+  }
+
+  const balances = await fetchPayerBalancesCached(cfg.rpcUrl, [signer])
+  const knownBal = balances.get(signer.pubkeyB58)
+  if (knownBal !== undefined && knownBal < LOW_BALANCE_LAMPORTS) {
+    return errorResponse(
+      request,
+      cfg,
+      503,
+      'LOW_BALANCE',
+      'Selected gateway fee payer balance is below operational threshold.',
+    )
+  }
+
+  const beginRes = await guard.begin({
+    clientIp: reqCtx.clientIp,
+    callerId: reqCtx.callerId,
+    callerRateLimitPerMin: reqCtx.rateLimitPerMin,
+    nullifiers: verdict.nullifiers,
+    hasUntrustedCpiTarget: verdict.hasUntrustedCpiTarget,
+    limits: {
+      ipCooldownSec: cfg.sponsoredCooldownSec,
+      ipMaxSponsoredPerHour: cfg.sponsoredPerIpPerHour,
+      ipMaxSponsoredPerDay: cfg.sponsoredPerIpPerDay,
+      maxDailySponsoredLamports: Number(cfg.maxDailySponsoredLamports),
+      maxDailyRevertBurnLamports: Number(cfg.maxDailyRevertBurnLamports),
+    },
+  })
+  if (!beginRes.allowed) {
+    return errorResponse(
+      request,
+      cfg,
+      beginRes.status ?? 429,
+      beginRes.code ?? 'RATE_LIMITED',
+      beginRes.reason ?? 'Request rejected by rate limiter.',
+      { retryAfterSec: beginRes.retryAfterSec },
+    )
+  }
+
+  const ipHash = beginRes.ipHash!
+  const lockOwner = beginRes.lockOwner
+  const hasRecentRevert = beginRes.hasRecentRevert === true
+  const hasActiveSelfPay = beginRes.hasActiveSelfPay === true
+  const openPageLeaseId = crypto.randomUUID()
+  let heldOpenPageLanes: number[] = []
+  let reservationId: string | undefined
+  let guardSettled = false
+
+  const releaseAll = async (recordFailure: boolean) => {
+    if (heldOpenPageLanes.length > 0) {
+      await guard
+        .releaseOpenPageLock({
+          poolId: verdict.poolId,
+          laneIds: heldOpenPageLanes,
+          leaseId: openPageLeaseId,
+        })
+        .catch(() => {})
+      heldOpenPageLanes = []
+    }
+    if (!guardSettled) {
+      guardSettled = true
+      await guard
+        .release({
+          reservationId,
+          lockOwner,
+          ipHash,
+          nullifiers: verdict.nullifiers,
+          recordFailure,
+        })
+        .catch(() => {})
+    }
+  }
+
+  const emitRejectedOutcome = (
+    httpStatus: number,
+    errorCode: string,
+    feeMode: SubmitOutcome['feeMode'] = 'sponsored',
+  ) => {
+    scheduleAfterSubmitHooks(
+      hooks,
+      reqCtx,
+      {
+        op: verdict.opKind,
+        status: 'rejected',
+        httpStatus,
+        signature: null,
+        relayerPubkey: signer.pubkeyB58,
+        feeMode,
+        feeMint: null,
+        feePaidUnits: null,
+        simulatedCostLamports: null,
+        openedPagesCount: 0,
+        errorCode,
+      },
+      execCtx,
+    )
+  }
+
+  try {
+    // Deferred X25519 + Poseidon cm2 fee decryption (only after guard.begin succeeds)
+    resolveShieldedCm2Fees(verdict, fvkBundle?.fvk ?? null)
+
+    const feeMintCandidate =
+      verdict.opKind === 'transfer'
+        ? (verdict.shieldedCm2Fee?.mint ?? null)
+        : verdict.transactMeta?.unwrapWsol
+          ? WSOL_MINT_STR
+          : verdict.watchedRelayerFeeMint ??
+            verdict.execMeta?.feeMint ??
+            verdict.transactMeta?.mint ??
+            null
+
+    const uniqueMintsToFetch = Array.from(
+      new Set([feeMintCandidate, WSOL_MINT_STR].filter((m): m is string => Boolean(m))),
+    )
+
+    // Build initial pre-fetch set (lanes, lane rent vaults, referenced page PDAs, setupAtas, fee ATA, payer)
+    const preFetchSet = new Set<string>([signer.pubkeyB58])
+    if (verdict.watchedRelayerFeeAta) preFetchSet.add(verdict.watchedRelayerFeeAta)
+    if (verdict.nativeSolFeeRecipient) preFetchSet.add(verdict.nativeSolFeeRecipient)
+    for (const s of verdict.setupAtas) preFetchSet.add(base58Encode(s.ata))
+    for (const ix of verdict.audrenInstructions) {
+      preFetchSet.add(base58Encode(deriveLanePda(ix.poolId, ix.outLaneId, cfg.programId).address))
+      preFetchSet.add(base58Encode(deriveLaneRentVaultPda(ix.poolId, ix.outLaneId, cfg.programId).address))
+      for (const slot of listReferencedPageSlots(ix.pages)) preFetchSet.add(slot.pda)
+    }
+
+    const preFetchList = Array.from(preFetchSet)
+    const [rentSchedule, initialPreInfos, mintMetas, currentEpoch, pricesUsd] = await Promise.all([
+      fetchLiveRentSchedule(cfg.rpcUrl, cfg.programId, verdict.poolId),
+      fetchMultipleAccounts(cfg.rpcUrl, preFetchList),
+      fetchMintMetasWithData(cfg.rpcUrl, uniqueMintsToFetch),
+      fetchCurrentEpoch(cfg.rpcUrl).catch(() => null),
+      fetchOptInMintPricesUsd(cfg, uniqueMintsToFetch),
+    ])
+
+    const preInfoMap = new Map<string, RpcAccountInfo | null>()
+    const fetchedPageMap = new Map<string, FetchedAccountMeta | null>()
+    preFetchList.forEach((addr, idx) => {
+      const acc = initialPreInfos[idx] ?? null
+      preInfoMap.set(addr, acc)
+      fetchedPageMap.set(addr, acc ? { bytes: acc.bytes, owner: acc.owner } : null)
+    })
+
+    const batchPageEntries = verdict.audrenInstructions.map((ix) => ({
+      poolId: ix.poolId,
+      outLaneId: ix.outLaneId,
+      outputCount: ix.outputCount,
+      nullifierCount: ix.nullifiers.length,
+      pages: ix.pages,
+    }))
+
+    // Pass MAX_SELF_PAY_OPEN_PAGE_OUTFLOW_LAMPORTS initially so exact rollover simulation succeeds
+    // when LaneRentVault has a deficit; H-1 tightens each ix to its exact simulated deficit before signing.
+    const exactPlan = planBatchMissingOpenPageIxs({
+      payerB58: signer.pubkeyB58,
+      programId: cfg.programId,
+      entries: batchPageEntries,
+      fetchedAccounts: fetchedPageMap,
+      maxPayerDeficit: MAX_SELF_PAY_OPEN_PAGE_OUTFLOW_LAMPORTS,
+    })
+    if (!exactPlan.ok) {
+      await releaseAll(true)
+      emitRejectedOutcome(400, 'INVALID_PAGE_PDA')
+      return errorResponse(request, cfg, 400, 'INVALID_PAGE_PDA', exactPlan.error)
+    }
+
+    const rentFloors: RentFloors = {
+      laneRentVaultReserveFloor: rentSchedule.laneRentVaultReserveLamports,
+      subRentFloor: rentSchedule.subtreePageRentLamports,
+      srRentFloor: rentSchedule.subrootPageRentLamports,
+      memoRentFloor: rentSchedule.memoPageRentLamports,
+      nfPageRentFloor: rentSchedule.nfPageRentLamports,
+    }
+
+    const { baseCu } = computeCalibratedAudrenCu(verdict, body.computeUnitLimit)
+    const setupAtaCu = verdict.setupAtas.reduce(
+      (sum, s) =>
+        sum +
+        (base58Encode(s.tokenProgram) === TOKEN_2022_PROGRAM_ID_STR
+          ? CU_LIMIT_SETUP_ATA_TOKEN_2022
+          : CU_LIMIT_SETUP_ATA_CLASSIC),
+      0,
+    )
+    const exactOpenCu = exactPlan.openPageIxs.reduce(
+      (sum, ix) => sum + computeOpenPageIxCuLimit(ix, cfg.programId),
+      0,
+    )
+    const audrenIxs = buildAudrenSolanaInstructions(verdict, cfg.programIdBytes)
+    const initialSetupIxs = verdict.setupAtas.map((s) =>
+      buildCreateAtaIdempotentIx({
+        payer: signer.pubkey,
+        ata: s.ata,
+        owner: s.owner,
+        mint: s.mint,
+        tokenProgram: s.tokenProgram,
+      }),
+    )
+    const baseTxEstimate = estimateV1TxWireLen(signer.pubkey, [
+      ...exactPlan.openPageIxs,
+      ...initialSetupIxs,
+      ...verdict.preInstructions,
+      ...audrenIxs,
+    ])
+    const maxExtraAccounts = Math.max(0, SOLANA_TX_V1_MAX_ACCOUNTS - baseTxEstimate.uniqueAccountCount)
+    const maxExtraByBytes = Math.max(
+      0,
+      Math.floor((SOLANA_TX_V1_MAX_SIZE - baseTxEstimate.wireLen) / PROACTIVE_OPEN_PAGE_WIRE_BYTES),
+    )
+    const maxExtraCu = Math.max(0, MAX_CU_TX_CEILING - (baseCu + setupAtaCu + exactOpenCu))
+
+    const rolloverPlan = await planRolloverOpenPages({
+      rpcUrl: cfg.rpcUrl,
+      payerB58: signer.pubkeyB58,
+      programId: cfg.programId,
+      entries: batchPageEntries,
+      fetchedAccounts: fetchedPageMap,
+      preAccountInfoMap: preInfoMap,
+      rentFloors,
+      exactPlan,
+      allowProactive: true,
+      maxExtraAccounts,
+      maxExtraByBytes,
+      maxExtraCu,
+    })
+
+    // Acquire mandatory open_page_locks for exact rollover lanes
+    if (rolloverPlan.exactLaneIds.length > 0) {
+      const lock = await guard.acquireOpenPageLock({
+        poolId: verdict.poolId,
+        laneIds: rolloverPlan.exactLaneIds,
+        leaseId: openPageLeaseId,
+        ttlMs: OPEN_PAGE_LOCK_TTL_MS,
+      })
+      if (!lock.allowed) {
+        await releaseAll(false)
+        emitRejectedOutcome(503, 'LANE_ROLLOVER_BUSY')
+        return errorResponse(
+          request,
+          cfg,
+          503,
+          'LANE_ROLLOVER_BUSY',
+          'Another transaction is currently opening the rollover page on this lane; retry shortly.',
+          { retryAfterSec: lock.retryAfterSec ?? 2 },
+        )
+      }
+      heldOpenPageLanes = [...rolloverPlan.exactLaneIds]
+    }
+
+    // Opportunistically lock proactive rollover lanes; drop busy lanes cleanly
+    let activeProactiveIxs: SolanaInstruction[] = []
+    for (const [laneId, ixs] of rolloverPlan.proactiveLaneMap.entries()) {
+      if (heldOpenPageLanes.includes(laneId)) {
+        activeProactiveIxs.push(...ixs)
+        continue
+      }
+      const lock = await guard.acquireOpenPageLock({
+        poolId: verdict.poolId,
+        laneIds: [laneId],
+        leaseId: openPageLeaseId,
+        ttlMs: OPEN_PAGE_LOCK_TTL_MS,
+      })
+      if (lock.allowed) {
+        heldOpenPageLanes.push(laneId)
+        activeProactiveIxs.push(...ixs)
+      }
+    }
+
+    // Pre-sim SPL account screening probe (up to 64 SPL/Token-2022 + writable new accounts)
+    const excludedForScreening = collectExcludedProtocolAddresses(cfg, verdict, signers)
+    const candidates = collectExternalCandidateAddresses(verdict)
+    const splFilter = await filterSplAccountsForScreening({
+      rpcUrl: cfg.rpcUrl,
+      candidates: candidates.splCandidates,
+      writableCandidates: candidates.writableCandidates,
+      excluded: excludedForScreening,
+      alwaysWatch: candidates.alwaysWatchSpl,
+    })
+    const hasCustomBeforeBroadcast = hooks.some((h) => typeof h.onBeforeBroadcast === 'function')
+    if (splFilter.overflowed && (cfg.screeningEnabled || hasCustomBeforeBroadcast)) {
+      await releaseAll(true)
+      emitRejectedOutcome(400, 'FIREWALL_REJECTED')
+      return errorResponse(
+        request,
+        cfg,
+        400,
+        'FIREWALL_REJECTED',
+        'Submission contains too many unscreenable external accounts.',
+      )
+    }
+    const watchedSplAccounts = splFilter.watched
+
+    // Priority fee clamping (strict 5,000 lamport ceiling on untrusted CPI, recent reverts, or concurrent self-pay)
+    const maxPriorityCap =
+      verdict.hasUntrustedCpiTarget || hasRecentRevert || hasActiveSelfPay
+        ? MAX_UNTRUSTED_CPI_PRIORITY_FEE_LAMPORTS
+        : MAX_PRIORITY_FEE_LAMPORTS
+    const priorityFeeLamports = parsePriorityFeeLamports(body.priorityFeeLamports, maxPriorityCap)
+
+    // Slot-pinned simulation + H-2 setupAtas convergence + H-1 exact OpenPage deficit tightening (max 4 passes)
+    let activeSetupAtas: ValidatedSetupAta[] = [...verdict.setupAtas]
+    let activeExactOpenIxs: SolanaInstruction[] = [...rolloverPlan.exactOpenPageIxs]
+    let finalSim: SimulationResult | null = null
+    let finalPreMap = new Map<string, RpcAccountInfo | null>()
+    let finalBlockhash = ''
+    let finalLastValidBlockHeight = 0
+    let finalTxConfig = { computeUnitLimit: baseCu, priorityFeeLamports }
+    let finalAllIxs: SolanaInstruction[] = []
+    let finalWatchAddresses: string[] = []
+    let slotSkewed = false
+
+    for (let pass = 0; pass < 4; pass++) {
+      const setupIxs = activeSetupAtas.map((s) =>
+        buildCreateAtaIdempotentIx({
+          payer: signer.pubkey,
+          ata: s.ata,
+          owner: s.owner,
+          mint: s.mint,
+          tokenProgram: s.tokenProgram,
+        }),
+      )
+      const currentSetupCu = activeSetupAtas.reduce(
+        (sum, s) =>
+          sum +
+          (base58Encode(s.tokenProgram) === TOKEN_2022_PROGRAM_ID_STR
+            ? CU_LIMIT_SETUP_ATA_TOKEN_2022
+            : CU_LIMIT_SETUP_ATA_CLASSIC),
+        0,
+      )
+      let currentProactiveCu = activeProactiveIxs.reduce(
+        (sum, ix) => sum + computeOpenPageIxCuLimit(ix, cfg.programId),
+        0,
+      )
+      let candidateIxs = [
+        ...activeExactOpenIxs,
+        ...activeProactiveIxs,
+        ...setupIxs,
+        ...verdict.preInstructions,
+        ...audrenIxs,
+      ]
+      let est = estimateV1TxWireLen(signer.pubkey, candidateIxs)
+      if (
+        activeProactiveIxs.length > 0 &&
+        (est.wireLen > SOLANA_TX_V1_MAX_SIZE || est.uniqueAccountCount > SOLANA_TX_V1_MAX_ACCOUNTS)
+      ) {
+        activeProactiveIxs = []
+        currentProactiveCu = 0
+        candidateIxs = [
+          ...activeExactOpenIxs,
+          ...setupIxs,
+          ...verdict.preInstructions,
+          ...audrenIxs,
+        ]
+        est = estimateV1TxWireLen(signer.pubkey, candidateIxs)
+      }
+      if (est.wireLen > SOLANA_TX_V1_MAX_SIZE || est.uniqueAccountCount > SOLANA_TX_V1_MAX_ACCOUNTS) {
+        await releaseAll(true)
+        emitRejectedOutcome(400, 'TX_TOO_LARGE')
+        return errorResponse(
+          request,
+          cfg,
+          400,
+          'TX_TOO_LARGE',
+          `Compiled Solana Transaction v1 exceeds protocol limits (${est.wireLen} B, ${est.uniqueAccountCount} accounts).`,
+        )
+      }
+
+      const computeUnitLimit = Math.min(
+        MAX_CU_TX_CEILING,
+        baseCu + currentSetupCu + exactOpenCu + currentProactiveCu,
+      )
+      finalTxConfig = { computeUnitLimit, priorityFeeLamports }
+
+      const { value: bh } = await rpcCall<{
+        value: { blockhash: string; lastValidBlockHeight: number }
+      }>(cfg.rpcUrl, 'getLatestBlockhash', [{ commitment: 'confirmed' }])
+      finalBlockhash = bh.blockhash
+      finalLastValidBlockHeight = bh.lastValidBlockHeight
+
+      const signed = buildAndSignV1Transaction(
+        signer.secret32,
+        finalBlockhash,
+        candidateIxs,
+        finalTxConfig,
+      )
+
+      const watchSet = new Set<string>([signer.pubkeyB58])
+      if (verdict.watchedRelayerFeeAta) watchSet.add(verdict.watchedRelayerFeeAta)
+      if (verdict.nativeSolFeeRecipient) watchSet.add(verdict.nativeSolFeeRecipient)
+      if (verdict.execMeta?.feeOnOutput) watchSet.add(verdict.execMeta.vaultOut)
+      for (const s of activeSetupAtas) watchSet.add(base58Encode(s.ata))
+      for (const ix of [...activeExactOpenIxs, ...activeProactiveIxs]) {
+        watchSet.add(base58Encode(ix.accounts[3]!.pubkey))
+        watchSet.add(base58Encode(ix.accounts[4]!.pubkey))
+      }
+      for (const spl of watchedSplAccounts) watchSet.add(spl)
+      const watchAddresses = Array.from(watchSet)
+
+      const [preCtx, sim] = await Promise.all([
+        fetchMultipleAccountsWithContext(cfg.rpcUrl, watchAddresses, {
+          dataSlice: { offset: 0, length: 165 },
+        }),
+        simulateV1Transaction(cfg.rpcUrl, signed.wireBytes, watchAddresses),
+      ])
+
+      if (sim.err) {
+        await releaseAll(true)
+        emitRejectedOutcome(422, 'SIMULATION_FAILED')
+        return errorResponse(
+          request,
+          cfg,
+          422,
+          'SIMULATION_FAILED',
+          'Pre-flight transaction simulation failed.',
+        )
+      }
+
+      // Fail closed if either pre-sim or sim omitted a slot OR slots diverged
+      if (preCtx.slot === null || sim.slot === null || preCtx.slot !== sim.slot) {
+        slotSkewed = true
+        continue
+      }
+      slotSkewed = false
+
+      const passPreMap = new Map<string, RpcAccountInfo | null>()
+      watchAddresses.forEach((addr, idx) => {
+        passPreMap.set(addr, preCtx.accounts[idx] ?? null)
+      })
+
+      // H-2: strip any setupAtas proven already initialized on-chain
+      const remainingSetupAtas = activeSetupAtas.filter((s) => {
+        const acc = passPreMap.get(base58Encode(s.ata))
+        return !(acc && acc.bytes.length > 0)
+      })
+      if (remainingSetupAtas.length < activeSetupAtas.length) {
+        activeSetupAtas = remainingSetupAtas
+        continue
+      }
+
+      // H-1: compute exact simulated deficits and verify proactive pages stay 0-deficit
+      const deficits = computeOpenPageDeficits({
+        exactIxs: activeExactOpenIxs,
+        proactiveIxs: activeProactiveIxs,
+        preAccountInfoMap: passPreMap,
+        floors: rentFloors,
+        programId: cfg.programId,
+      })
+      if (activeProactiveIxs.length > 0 && deficits.proactiveDeficitFloor > 0n) {
+        activeProactiveIxs = []
+        continue
+      }
+      if (activeExactOpenIxs.length > 0) {
+        let tightened = false
+        activeExactOpenIxs = activeExactOpenIxs.map((ix, i) => {
+          const targetDeficit = deficits.perExactDeficits[i] ?? 0n
+          const prevDeficit = new DataView(ix.data.buffer, ix.data.byteOffset, ix.data.byteLength).getBigUint64(15, true)
+          if (prevDeficit !== targetDeficit) tightened = true
+          return withOpenPageMaxPayerDeficit(ix, targetDeficit)
+        })
+        if (tightened && pass < 3) {
+          continue
+        }
+      }
+
+      finalSim = sim
+      finalPreMap = passPreMap
+      finalAllIxs = [
+        ...activeExactOpenIxs,
+        ...activeProactiveIxs,
+        ...setupIxs,
+        ...verdict.preInstructions,
+        ...audrenIxs,
+      ]
+      finalWatchAddresses = watchAddresses
+      break
+    }
+
+    if (slotSkewed || !finalSim) {
+      await releaseAll(false)
+      emitRejectedOutcome(503, 'SLOT_SKEW')
+      return errorResponse(
+        request,
+        cfg,
+        503,
+        'SLOT_SKEW',
+        'Pre-simulation account state slot did not converge with simulation slot; retry.',
+      )
+    }
+
+    // Measure exact simulated lamport outflow and fee receipts
+    const postSimMap = new Map<string, { lamports: number; owner: string; bytes: Uint8Array } | null>()
+    finalWatchAddresses.forEach((addr, idx) => {
+      postSimMap.set(addr, finalSim!.accounts[idx] ?? null)
+    })
+
+    const prePayerLamports = BigInt(finalPreMap.get(signer.pubkeyB58)?.lamports ?? 0)
+    const postPayerLamports = BigInt(postSimMap.get(signer.pubkeyB58)?.lamports ?? 0)
+    const netOutflowLamports =
+      prePayerLamports > postPayerLamports ? prePayerLamports - postPayerLamports : 0n
+
+    // Determine exact verified fee received
+    let verifiedFeeMint: string | null = null
+    let verifiedNetFeeUnits = 0n
+    let nativeSolCreditedToSigner = 0n
+
+    if (verdict.opKind === 'transfer') {
+      if (verdict.shieldedCm2Fees.length > 0) {
+        const firstMint = verdict.shieldedCm2Fees[0]!.mint
+        const sameMint = verdict.shieldedCm2Fees.every((f) => f.mint === firstMint)
+        if (sameMint && cfg.acceptedFeeMints.has(firstMint)) {
+          const mintEntry = mintMetas[firstMint]
+          const isSafe =
+            firstMint === WSOL_MINT_STR ||
+            Boolean(mintEntry?.meta.isValidMint && !mintEntry.meta.hasUnsafeSelfPayExt)
+          if (isSafe) {
+            const totalGross = verdict.shieldedCm2Fees.reduce((s, f) => s + f.amount, 0n)
+            const haircut = applyToken2022FeeHaircut({
+              tokenProgram:
+                firstMint === WSOL_MINT_STR
+                  ? CLASSIC_TOKEN_PROGRAM_ID_STR
+                  : (mintEntry?.meta.tokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID_STR),
+              mintData: mintEntry?.rawBytes,
+              currentEpoch,
+              grossAmount: totalGross,
+              hops: 2,
+            })
+            verifiedFeeMint = firstMint
+            verifiedNetFeeUnits = haircut.netAmount
+          }
+        }
+      }
+    } else if (verdict.nativeSolFeeToRelayer > 0n && verdict.nativeSolFeeRecipient) {
+      if (verdict.nativeSolFeeRecipient === signer.pubkeyB58) {
+        verifiedFeeMint = WSOL_MINT_STR
+        verifiedNetFeeUnits = verdict.nativeSolFeeToRelayer
+        nativeSolCreditedToSigner = verdict.nativeSolFeeToRelayer
+      } else {
+        const preFeeOwner = BigInt(finalPreMap.get(verdict.nativeSolFeeRecipient)?.lamports ?? 0)
+        const postFeeOwner = BigInt(postSimMap.get(verdict.nativeSolFeeRecipient)?.lamports ?? 0)
+        const delta = postFeeOwner > preFeeOwner ? postFeeOwner - preFeeOwner : 0n
+        verifiedFeeMint = WSOL_MINT_STR
+        verifiedNetFeeUnits = delta
+      }
+    } else if (verdict.watchedRelayerFeeAta && verdict.watchedRelayerFeeMint) {
+      const m = verdict.watchedRelayerFeeMint
+      const mintEntry = mintMetas[m]
+      const isSafe =
+        m === WSOL_MINT_STR ||
+        Boolean(mintEntry?.meta.isValidMint && !mintEntry.meta.hasUnsafeSelfPayExt)
+      if (cfg.acceptedFeeMints.has(m) && isSafe) {
+        const preAmt = readSplTokenAccountAmount(finalPreMap.get(verdict.watchedRelayerFeeAta)?.bytes)
+        const postAmt = readSplTokenAccountAmount(postSimMap.get(verdict.watchedRelayerFeeAta)?.bytes)
+        const delta = postAmt > preAmt ? postAmt - preAmt : 0n
+        const haircut = applyToken2022FeeHaircut({
+          tokenProgram:
+            m === WSOL_MINT_STR
+              ? CLASSIC_TOKEN_PROGRAM_ID_STR
+              : (mintEntry?.meta.tokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID_STR),
+          mintData: mintEntry?.rawBytes,
+          currentEpoch,
+          grossAmount: delta,
+          hops: 1,
+        })
+        verifiedFeeMint = m
+        verifiedNetFeeUnits = haircut.netAmount
+      }
+    }
+
+    const grossCostLamports =
+      prePayerLamports + nativeSolCreditedToSigner > postPayerLamports
+        ? prePayerLamports + nativeSolCreditedToSigner - postPayerLamports
+        : 0n
+
+    // Evaluate commercial fee policy FIRST so outflow ceiling escalation strictly requires verified self-pay
+    const pricingMint =
+      verifiedFeeMint ??
+      (feeMintCandidate && (verdict.opKind !== 'transfer' || cfg.acceptedFeeMints.has(feeMintCandidate))
+        ? feeMintCandidate
+        : WSOL_MINT_STR)
+    const pricingMintEntry = mintMetas[pricingMint]
+    const pricingMintSafe =
+      pricingMint === WSOL_MINT_STR ||
+      Boolean(pricingMintEntry?.meta.isValidMint && !pricingMintEntry.meta.hasUnsafeSelfPayExt)
+    const pricingDecimals =
+      pricingMint === WSOL_MINT_STR ? 9 : (pricingMintEntry?.meta.decimals ?? 6)
+
+    // For ExecViaEscrow with feeOnOutput=true, use max(minAmountOut, simulatedGrossOut) to block
+    // minAmountOut=0/1 bps toll evasion and allowMicroSubsidy whale abuse.
+    let basisAmount: bigint | null = null
+    if (verdict.opKind === 'withdraw') {
+      basisAmount = verdict.transactMeta?.publicAmountOut ?? null
+    } else if (verdict.opKind === 'exec_escrow' && verdict.execMeta) {
+      if (verdict.execMeta.feeOnOutput) {
+        const preVaultOut = readSplTokenAccountAmount(finalPreMap.get(verdict.execMeta.vaultOut)?.bytes)
+        const postVaultOut = readSplTokenAccountAmount(postSimMap.get(verdict.execMeta.vaultOut)?.bytes)
+        const vaultOutDelta = postVaultOut > preVaultOut ? postVaultOut - preVaultOut : 0n
+        const simFeeDelta = verdict.watchedRelayerFeeAta
+          ? (() => {
+              const preF = readSplTokenAccountAmount(finalPreMap.get(verdict.watchedRelayerFeeAta)?.bytes)
+              const postF = readSplTokenAccountAmount(postSimMap.get(verdict.watchedRelayerFeeAta)?.bytes)
+              return postF > preF ? postF - preF : 0n
+            })()
+          : 0n
+        const simGrossOut = vaultOutDelta + simFeeDelta
+        basisAmount =
+          simGrossOut > verdict.execMeta.minAmountOut ? simGrossOut : verdict.execMeta.minAmountOut
+      } else {
+        basisAmount = verdict.execMeta.amountIn
+      }
+    }
+
+    const draftRes = computeFeeQuoteDraft({
+      cfg,
+      op: verdict.opKind,
+      feeMint: pricingMint,
+      feeDecimals: pricingDecimals,
+      basisAmount,
+      estimatedCostLamports: grossCostLamports,
+      missingAtaCount: activeSetupAtas.length,
+      feeExempt: reqCtx.feeExempt,
+      mintSafeForSelfPay: pricingMintSafe,
+      hasShieldedFvk: Boolean(fvkBundle),
+      callerOverride: reqCtx.feeOverride,
+      solPriceUsd: pricesUsd[WSOL_MINT_STR] ?? null,
+      feeTokenPriceUsd: pricesUsd[pricingMint] ?? null,
+      applySubmitJitterTolerance: true,
+    })
+
+    let effectiveDraft: FeeQuoteDraft
+    if (!draftRes.ok) {
+      await releaseAll(true)
+      emitRejectedOutcome(draftRes.status, draftRes.code)
+      return errorResponse(request, cfg, draftRes.status, draftRes.code, draftRes.error)
+    } else {
+      const submitQuoteCtx: GatewayFeeQuoteContext = {
+        ...reqCtx,
+        op: verdict.opKind,
+        feeMint: pricingMint,
+        amount: basisAmount,
+        feeOnOutput: verdict.execMeta?.feeOnOutput ?? false,
+        unwrapWsol: verdict.transactMeta?.unwrapWsol ?? false,
+        targetProgramId: verdict.execMeta?.targetProgramId ?? null,
+        outputCount: verdict.audrenInstructions[0]?.outputCount ?? 0,
+        missingAtaCount: activeSetupAtas.length,
+      }
+      const hooked = await runOnQuoteFeeHooks(hooks, submitQuoteCtx, draftRes.draft)
+      if (!hooked.ok) {
+        await releaseAll(false)
+        emitRejectedOutcome(hooked.decision.status, hooked.decision.code)
+        return errorResponse(
+          request,
+          cfg,
+          hooked.decision.status,
+          hooked.decision.code,
+          hooked.decision.error ?? 'Submission denied by fee hook.',
+          { retryAfterSec: hooked.decision.retryAfterSec, headers: hooked.decision.headers },
+        )
+      }
+      effectiveDraft = hooked.draft
+    }
+
+    let isSelfPaying = false
+    let feeMode: SubmitOutcome['feeMode'] = 'sponsored'
+    const isSinglePrivateOnboardingEligible =
+      cfg.feeModel === 'hybrid' &&
+      cfg.allowPublicOnboardingSubsidy &&
+      verdict.opKind === 'transfer' &&
+      !verdict.isBatch &&
+      verdict.audrenInstructions.length === 1 &&
+      !verdict.hasWithdrawRecipientAta
+
+    if (reqCtx.feeExempt) {
+      feeMode = 'exempt'
+      isSelfPaying = false
+    } else if (cfg.feeModel === 'free' || cfg.feeModel === 'offchain') {
+      feeMode = cfg.feeModel === 'offchain' ? 'exempt' : 'sponsored'
+      isSelfPaying = false
+    } else if (effectiveDraft.billingMode === 'self_paying' && effectiveDraft.requiredNetUnits > 0n) {
+      if (verifiedNetFeeUnits >= effectiveDraft.requiredNetUnits) {
+        isSelfPaying = true
+        feeMode = 'self_paying'
+      } else if (verifiedNetFeeUnits === 0n && isSinglePrivateOnboardingEligible) {
+        isSelfPaying = false
+        feeMode = 'sponsored'
+      } else {
+        const code = verifiedNetFeeUnits === 0n ? 'FEE_REQUIRED' : 'INSUFFICIENT_FEE'
+        await releaseAll(true)
+        emitRejectedOutcome(402, code)
+        return errorResponse(
+          request,
+          cfg,
+          402,
+          code,
+          code === 'FEE_REQUIRED'
+            ? `On-chain fee of at least ${effectiveDraft.requiredNetUnits.toString()} base units (${pricingMint}) is required.`
+            : `Attached net fee (${verifiedNetFeeUnits.toString()}) is below required floor (${effectiveDraft.requiredNetUnits.toString()}).`,
+        )
+      }
+    } else if (
+      cfg.feeModel === 'hybrid' &&
+      ((effectiveDraft.subsidyKind === 'micro' && cfg.allowMicroSubsidy) ||
+        (effectiveDraft.subsidyKind === 'onboarding' && isSinglePrivateOnboardingEligible))
+    ) {
+      isSelfPaying = false
+      feeMode = 'sponsored'
+    } else {
+      // Fail closed in onchain/hybrid: never fall through to free sponsorship without an explicit authorized subsidy
+      await releaseAll(true)
+      emitRejectedOutcome(402, 'FEE_REQUIRED')
+      return errorResponse(
+        request,
+        cfg,
+        402,
+        'FEE_REQUIRED',
+        'Gateway requires an accepted self-pay on-chain fee.',
+      )
+    }
+
+    // Unconditional anti-siphon rule across ALL fee models (free, offchain, feeExempt, hybrid, onchain):
+    // NEVER fund creation of a withdraw recipient ATA (closeable by recipient for liquid SOL) without verified self-pay.
+    if (verdict.hasWithdrawRecipientAta && !isSelfPaying) {
+      await releaseAll(true)
+      emitRejectedOutcome(402, 'FEE_REQUIRED')
+      return errorResponse(
+        request,
+        cfg,
+        402,
+        'FEE_REQUIRED',
+        'Creating a withdraw recipient ATA requires verified on-chain self-pay fee coverage.',
+      )
+    }
+
+    // Hard per-tx SOL outflow ceiling (strictly non-overridable; 0.30 SOL cap ONLY when verified self-pay covers rollover)
+    const maxOutflowCap =
+      isSelfPaying && activeExactOpenIxs.length > 0
+        ? MAX_SELF_PAY_OPEN_PAGE_OUTFLOW_LAMPORTS
+        : MAX_TX_OUTFLOW_LAMPORTS
+    if (netOutflowLamports > maxOutflowCap || grossCostLamports > maxOutflowCap) {
+      await releaseAll(true)
+      emitRejectedOutcome(400, 'COST_CEILING_EXCEEDED')
+      return errorResponse(
+        request,
+        cfg,
+        400,
+        'COST_CEILING_EXCEEDED',
+        'Simulated SOL outflow exceeds gateway per-transaction safety cap.',
+      )
+    }
+
+    // Build frozen `tx.involvedAddresses` with BOTH pre-sim and post-sim decoded SPL/Token-2022
+    // owner/delegate/closeAuthority so CloseAccount or SetAuthority during CPI/preIx cannot hide a sanctioned account.
+    const watchedAccountStates: Array<{
+      address: string
+      owner: string | null | undefined
+      bytes: Uint8Array | null | undefined
+    }> = []
+    for (const addr of watchedSplAccounts) {
+      const preSt = finalPreMap?.get(addr)
+      if (preSt) {
+        watchedAccountStates.push({ address: addr, owner: preSt.owner, bytes: preSt.bytes })
+      }
+      const postSt = postSimMap.get(addr)
+      if (postSt) {
+        watchedAccountStates.push({ address: addr, owner: postSt.owner, bytes: postSt.bytes })
+      }
+      if (!preSt && !postSt) {
+        watchedAccountStates.push({ address: addr, owner: null, bytes: null })
+      }
+    }
+    const involvedAddresses = buildInvolvedAddresses({
+      directAddresses: candidates.direct,
+      watchedAccounts: watchedAccountStates,
+      excluded: excludedForScreening,
+    })
+
+    const txSummary: PreBroadcastTxSummary = Object.freeze({
+      op: verdict.opKind,
+      tag: verdict.tag === TAG_EXEC_VIA_ESCROW
+        ? 'exec_via_escrow'
+        : verdict.transactMeta?.assetMode === ASSET_MODE_PUBLIC
+          ? 'transact_public'
+          : 'transact_private',
+      poolId: verdict.poolId,
+      instructionCount: verdict.audrenInstructions.length,
+      isSelfPaying,
+      simulatedCostLamports: grossCostLamports,
+      feeMint: verifiedFeeMint,
+      feePaidUnits: verifiedNetFeeUnits,
+      recipientAccount: verdict.transactMeta?.recipientAccount ?? null,
+      targetProgramId: verdict.execMeta?.targetProgramId ?? null,
+      mintIn: verdict.execMeta?.mintIn ?? verdict.transactMeta?.mint ?? null,
+      mintOut: verdict.execMeta?.mintOut ?? null,
+      publicAmountOut:
+        verdict.transactMeta?.assetMode === ASSET_MODE_PUBLIC
+          ? verdict.transactMeta.publicAmountOut
+          : null,
+      involvedAddresses,
+      innocenceProof: parseOptionalInnocenceProof(body.innocenceProof),
+    })
+
+    // Run `onBeforeBroadcast` hooks (with mandatory core anti-oracle 403 POLICY_DENIED normalization)
+    const beforeBroadcastRes = await runOnBeforeBroadcastHooks(hooks, reqCtx, txSummary)
+    if (!beforeBroadcastRes.ok) {
+      await releaseAll(false)
+      emitRejectedOutcome(beforeBroadcastRes.status, beforeBroadcastRes.code, feeMode)
+      return errorResponse(
+        request,
+        cfg,
+        beforeBroadcastRes.status,
+        beforeBroadcastRes.code,
+        beforeBroadcastRes.error,
+      )
+    }
+
+    // Authorize spend & reserve budget + revert-burn circuit breaker
+    const maxRevertBurnLamports = Number(5_000n + priorityFeeLamports)
+    const sponsoredLamports = isSelfPaying || feeMode === 'exempt' ? 0 : Number(netOutflowLamports)
+    const authRes = await guard.authorizeSpend({
+      ipHash,
+      opKind: verdict.opKind,
+      nullifiers: verdict.nullifiers,
+      lockOwner,
+      sponsoredLamports,
+      selfPaying: isSelfPaying,
+      feeExempt: feeMode === 'exempt',
+      hasUntrustedCpiTarget: verdict.hasUntrustedCpiTarget,
+      maxRevertBurnLamports,
+      limits: {
+        maxDailySponsoredLamports: Number(cfg.maxDailySponsoredLamports),
+        maxDailyRevertBurnLamports: Number(cfg.maxDailyRevertBurnLamports),
+        ipMaxSponsoredPerHour: cfg.sponsoredPerIpPerHour,
+        ipMaxSponsoredPerDay: cfg.sponsoredPerIpPerDay,
+        ipCooldownSec: cfg.sponsoredCooldownSec,
+        selfPayPerIpPer10m: cfg.selfPayPerIpPer10m,
+      },
+    })
+    if (!authRes.allowed) {
+      await releaseAll(false)
+      emitRejectedOutcome(authRes.status ?? 429, authRes.code ?? 'RATE_LIMITED', feeMode)
+      return errorResponse(
+        request,
+        cfg,
+        authRes.status ?? 429,
+        authRes.code ?? 'RATE_LIMITED',
+        authRes.reason ?? 'Transaction budget authorization denied.',
+        { retryAfterSec: authRes.retryAfterSec },
+      )
+    }
+    reservationId = authRes.reservationId
+
+    // Renew open_page_locks immediately before broadcast so a slow RPC never lets a lease expire mid-send
+    if (heldOpenPageLanes.length > 0) {
+      const renewed = await guard.renewOpenPageLock({
+        poolId: verdict.poolId,
+        laneIds: heldOpenPageLanes,
+        leaseId: openPageLeaseId,
+        ttlMs: OPEN_PAGE_LOCK_TTL_MS,
+      })
+      if (!renewed.allowed) {
+        await releaseAll(false)
+        emitRejectedOutcome(503, 'LANE_ROLLOVER_BUSY', feeMode)
+        return errorResponse(
+          request,
+          cfg,
+          503,
+          'LANE_ROLLOVER_BUSY',
+          'Lane rollover lock expired before broadcast; retry shortly.',
+          { retryAfterSec: renewed.retryAfterSec ?? 2 },
+        )
+      }
+    }
+
+    // Final sign (with H-1 tightened max_payer_deficit & H-2 converged setupAtas) and broadcast
+    const finalTx = buildAndSignV1Transaction(
+      signer.secret32,
+      finalBlockhash,
+      finalAllIxs,
+      finalTxConfig,
+    )
+    const openedPagesCount = activeExactOpenIxs.length + activeProactiveIxs.length
+
+    let signature: string
+    try {
+      signature = await sendSignedTransaction(cfg.sendRpcUrl, finalTx.wireBytes)
+    } catch (err) {
+      if (err instanceof SolanaRpcJsonError) {
+        await releaseAll(true)
+        emitRejectedOutcome(422, 'SIMULATION_FAILED', feeMode)
+        return errorResponse(
+          request,
+          cfg,
+          422,
+          'SIMULATION_FAILED',
+          'Solana RPC rejected transaction before broadcast.',
+        )
+      }
+      // Ambiguous network error after dispatch: treat as sent_unconfirmed so cron reconciles safely
+      signature = finalTx.signature
+      guardSettled = true
+      await guard.recordPendingBroadcast({
+        signature,
+        payerPubkey: signer.pubkeyB58,
+        ipHash,
+        opKind: verdict.opKind,
+        selfPaying: isSelfPaying,
+        feeExempt: feeMode === 'exempt',
+        sponsoredLamports,
+        burnedFeeLamports: maxRevertBurnLamports,
+        lastValidBlockHeight: finalLastValidBlockHeight,
+        reservationId,
+        nullifiers: verdict.nullifiers,
+        lockOwner,
+      })
+      if (heldOpenPageLanes.length > 0) {
+        await guard
+          .releaseOpenPageLock({
+            poolId: verdict.poolId,
+            laneIds: heldOpenPageLanes,
+            leaseId: openPageLeaseId,
+            graceTtlMs: OPEN_PAGE_GRACE_TTL_MS,
+          })
+          .catch(() => {})
+        heldOpenPageLanes = []
+      }
+      scheduleAfterSubmitHooks(
+        hooks,
+        reqCtx,
+        {
+          op: verdict.opKind,
+          status: 'sent_unconfirmed',
+          httpStatus: 202,
+          signature,
+          relayerPubkey: signer.pubkeyB58,
+          feeMode,
+          feeMint: verifiedFeeMint,
+          feePaidUnits: verifiedNetFeeUnits.toString(),
+          simulatedCostLamports: grossCostLamports.toString(),
+          openedPagesCount,
+          errorCode: null,
+        },
+        execCtx,
+      )
+      return jsonResponse(
+        request,
+        cfg,
+        {
+          ok: true,
+          status: 'sent_unconfirmed',
+          signature,
+          cluster: cfg.cluster,
+          relayerPubkey: signer.pubkeyB58,
+          openedPagesCount,
+          feeMode,
+          warning: 'Broadcast transport was ambiguous; transaction is being reconciled asynchronously.',
+        },
+        202,
+      )
+    }
+
+    // Confirm on-chain within CONFIRM_TIMEOUT_MS
+    const confirm = await confirmSignature(cfg.rpcUrl, signature)
+    if (confirm.status === 'confirmed') {
+      guardSettled = true
+      await guard.commit({
+        reservationId,
+        lockOwner,
+        ipHash,
+        opKind: verdict.opKind,
+        nullifiers: verdict.nullifiers,
+        sponsoredLamports,
+        selfPaying: isSelfPaying,
+        feeExempt: feeMode === 'exempt',
+      })
+      if (heldOpenPageLanes.length > 0) {
+        await guard
+          .releaseOpenPageLock({
+            poolId: verdict.poolId,
+            laneIds: heldOpenPageLanes,
+            leaseId: openPageLeaseId,
+          })
+          .catch(() => {})
+        heldOpenPageLanes = []
+      }
+      scheduleAfterSubmitHooks(
+        hooks,
+        reqCtx,
+        {
+          op: verdict.opKind,
+          status: 'confirmed',
+          httpStatus: 200,
+          signature,
+          relayerPubkey: signer.pubkeyB58,
+          feeMode,
+          feeMint: verifiedFeeMint,
+          feePaidUnits: verifiedNetFeeUnits.toString(),
+          simulatedCostLamports: grossCostLamports.toString(),
+          openedPagesCount,
+          errorCode: null,
+        },
+        execCtx,
+      )
+      return jsonResponse(
+        request,
+        cfg,
+        {
+          ok: true,
+          status: 'confirmed',
+          signature,
+          cluster: cfg.cluster,
+          relayerPubkey: signer.pubkeyB58,
+          slot: confirm.slot,
+          openedPagesCount,
+          feeMode,
+        },
+        200,
+      )
+    }
+
+    if (confirm.status === 'reverted') {
+      guardSettled = true
+      await guard.commit({
+        reservationId,
+        lockOwner,
+        ipHash,
+        opKind: verdict.opKind,
+        nullifiers: verdict.nullifiers,
+        sponsoredLamports: maxRevertBurnLamports,
+        selfPaying: false,
+        recordFailure: true,
+      })
+      if (heldOpenPageLanes.length > 0) {
+        await guard
+          .releaseOpenPageLock({
+            poolId: verdict.poolId,
+            laneIds: heldOpenPageLanes,
+            leaseId: openPageLeaseId,
+          })
+          .catch(() => {})
+        heldOpenPageLanes = []
+      }
+      scheduleAfterSubmitHooks(
+        hooks,
+        reqCtx,
+        {
+          op: verdict.opKind,
+          status: 'reverted',
+          httpStatus: 422,
+          signature,
+          relayerPubkey: signer.pubkeyB58,
+          feeMode,
+          feeMint: verifiedFeeMint,
+          feePaidUnits: verifiedNetFeeUnits.toString(),
+          simulatedCostLamports: grossCostLamports.toString(),
+          openedPagesCount,
+          errorCode: 'TRANSACTION_REVERTED',
+        },
+        execCtx,
+      )
+      return errorResponse(
+        request,
+        cfg,
+        422,
+        'TRANSACTION_REVERTED',
+        'Transaction landed on Solana but reverted during execution.',
+        { signature },
+      )
+    }
+
+    // Timeout (ambiguous confirmation): persist pending_broadcasts + 12s open_page_locks grace -> HTTP 202
+    guardSettled = true
+    await guard.recordPendingBroadcast({
+      signature,
+      payerPubkey: signer.pubkeyB58,
+      ipHash,
+      opKind: verdict.opKind,
+      selfPaying: isSelfPaying,
+      feeExempt: feeMode === 'exempt',
+      sponsoredLamports,
+      burnedFeeLamports: maxRevertBurnLamports,
+      lastValidBlockHeight: finalLastValidBlockHeight,
+      reservationId,
+      nullifiers: verdict.nullifiers,
+      lockOwner,
+    })
+    if (heldOpenPageLanes.length > 0) {
+      await guard
+        .releaseOpenPageLock({
+          poolId: verdict.poolId,
+          laneIds: heldOpenPageLanes,
+          leaseId: openPageLeaseId,
+          graceTtlMs: OPEN_PAGE_GRACE_TTL_MS,
+        })
+        .catch(() => {})
+      heldOpenPageLanes = []
+    }
+    scheduleAfterSubmitHooks(
+      hooks,
+      reqCtx,
+      {
+        op: verdict.opKind,
+        status: 'sent_unconfirmed',
+        httpStatus: 202,
+        signature,
+        relayerPubkey: signer.pubkeyB58,
+        feeMode,
+        feeMint: verifiedFeeMint,
+        feePaidUnits: verifiedNetFeeUnits.toString(),
+        simulatedCostLamports: grossCostLamports.toString(),
+        openedPagesCount,
+        errorCode: null,
+      },
+      execCtx,
+    )
+    return jsonResponse(
+      request,
+      cfg,
+      {
+        ok: true,
+        status: 'sent_unconfirmed',
+        signature,
+        cluster: cfg.cluster,
+        relayerPubkey: signer.pubkeyB58,
+        openedPagesCount,
+        feeMode,
+        warning: 'Transaction was broadcast to Solana; confirmation is still pending.',
+      },
+      202,
+    )
+  } finally {
+    await releaseAll(false)
+  }
+}
+
+export async function handleGatewayRequest(
+  request: Request,
+  env: GatewayEnv,
+  execCtx: ExecutionCtxLike,
+  opts?: HandleGatewayOptions,
+): Promise<Response> {
+  const cfg = loadGatewayConfig(env)
+  try {
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: getCorsHeaders(request, cfg) })
+    }
+
+    const url = new URL(request.url)
+    const pathname = url.pathname.replace(/\/+$/, '') || '/'
+
+    if (request.method === 'GET' && pathname === '/health') {
+      return handleHealth(request, cfg)
+    }
+
+    // Fail closed if any security-critical operator config failed validation
+    if (
+      cfg.configErrors.length > 0 &&
+      (pathname === '/v1/info' || pathname === '/v1/fee-quote' || pathname === '/v1/relay/submit')
+    ) {
+      return errorResponse(
+        request,
+        cfg,
+        503,
+        'POLICY_ERROR',
+        'Gateway configuration is invalid; refusing to serve requests fail-closed.',
+      )
+    }
+
+    const signers = loadRelayerSigners(env)
+    const fvkBundle = loadRelayerFvk(env)
+    const hooks = resolveGatewayHooks(cfg, opts?.extraHooks)
+
+    if (request.method === 'GET' && pathname === '/v1/info') {
+      return await handleInfo(request, env, cfg, signers, fvkBundle, hooks)
+    }
+
+    if (request.method === 'GET' && pathname === '/v1/fee-quote') {
+      return await handleFeeQuote(request, env, cfg, signers, fvkBundle, hooks)
+    }
+
+    if (request.method === 'POST' && pathname === '/v1/relay/submit') {
+      const guard = getGuardStub(env, opts)
+      return await handleSubmit(request, env, cfg, signers, fvkBundle, hooks, guard, execCtx)
+    }
+
+    // Operator-private endpoints (404 by default unless ADMIN_TOKEN is configured)
+    if (request.method === 'GET' && pathname === '/v1/stats') {
+      if (!cfg.adminToken) {
+        return errorResponse(request, cfg, 404, 'NOT_FOUND', 'Not found.')
+      }
+      if (!verifyAdminBearer(request, cfg)) {
+        return errorResponse(request, cfg, 401, 'AUTH_REQUIRED', 'Valid admin Bearer token required.', {
+          headers: { 'www-authenticate': 'Bearer realm="audren-gateway-admin"' },
+        })
+      }
+      const guard = getGuardStub(env, opts)
+      const stats = await guard.stats(cfg.maxDailySponsoredLamports.toString())
+      return jsonResponse(request, cfg, { ok: true, cluster: cfg.cluster, stats })
+    }
+
+    if (request.method === 'POST' && pathname === '/v1/admin/refill') {
+      if (!cfg.adminToken) {
+        return errorResponse(request, cfg, 404, 'NOT_FOUND', 'Not found.')
+      }
+      if (!verifyAdminBearer(request, cfg)) {
+        return errorResponse(request, cfg, 401, 'AUTH_REQUIRED', 'Valid admin Bearer token required.', {
+          headers: { 'www-authenticate': 'Bearer realm="audren-gateway-admin"' },
+        })
+      }
+      const guard = getGuardStub(env, opts)
+      const results = await runWsolRefill({ cfg, signers, guard, force: true })
+      return jsonResponse(request, cfg, { ok: true, cluster: cfg.cluster, results })
+    }
+
+    // Retired legacy endpoints (opt-in 410 transition toggle; 404 by default)
+    if (isRetiredLegacyPath(pathname)) {
+      if (cfg.legacyRetiredRoutes410) {
+        return errorResponse(
+          request,
+          cfg,
+          410,
+          'ENDPOINT_RETIRED',
+          'Legacy swap and checkpoint endpoints were retired in Audren Gateway v1.',
+        )
+      }
+      return errorResponse(request, cfg, 404, 'NOT_FOUND', 'Not found.')
+    }
+
+    return errorResponse(request, cfg, 404, 'NOT_FOUND', 'Not found.')
+  } catch {
+    return errorResponse(request, cfg, 500, 'INTERNAL_ERROR', 'Unexpected gateway error.')
+  }
+}
+
+export async function handleGatewayScheduled(
+  env: GatewayEnv,
+  opts?: HandleGatewayOptions,
+): Promise<void> {
+  const cfg = loadGatewayConfig(env)
+  const guard = getGuardStub(env, opts)
+  const signers = loadRelayerSigners(env)
+
+  // Always reconcile pending broadcasts first (0 RPC calls if empty)
+  await reconcilePendingBroadcasts(cfg, guard).catch(() => {})
+
+  if (cfg.enableRefillCron && signers.length > 0) {
+    await runWsolRefill({ cfg, signers, guard, force: false }).catch(() => {})
+  }
+
+  if (cfg.enableOpenPageLookaheadCron && signers.length > 0) {
+    await runOpenPageLookahead({ cfg, signer: signers[0]!, guard }).catch(() => {})
+  }
+}
+

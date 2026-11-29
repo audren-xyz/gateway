@@ -1,0 +1,656 @@
+import {
+  AUDREN_AUDITED_SWAP_ROUTERS,
+  AUDREN_PROGRAM_ID,
+  ELGAMAL_REGISTRY_PROGRAM_ID,
+  WSOL_MINT,
+  base58Decode,
+  base58Encode,
+  formatAudrenAddress,
+  type FullViewingKey,
+} from '@audren-xyz/sdk'
+import { ed25519 } from '@noble/curves/ed25519.js'
+import type {
+  AudrenOpKind,
+  AuthMode,
+  CallerFeeOverride,
+  Cluster,
+  FeeModel,
+  GatewayEnv,
+} from './types'
+
+export const GATEWAY_SPEC_VERSION = 'audren-gateway/v1' as const
+export const MAX_POST_BODY_BYTES = 32_768
+export const MAX_TX_OUTFLOW_LAMPORTS = 50_000_000n
+export const MAX_SELF_PAY_OPEN_PAGE_OUTFLOW_LAMPORTS = 300_000_000n
+export const LOW_BALANCE_LAMPORTS = 20_000_000n
+export const MAX_PRIORITY_FEE_LAMPORTS = 50_000n
+export const MAX_UNTRUSTED_CPI_PRIORITY_FEE_LAMPORTS = 5_000n
+export const CONFIRM_TIMEOUT_MS = 25_000
+export const CONFIRM_POLL_INTERVAL_MS = 500
+export const INFO_BALANCE_CACHE_TTL_MS = 30_000
+export const RENT_CACHE_TTL_MS = 300_000
+export const OPEN_PAGE_GRACE_TTL_MS = 12_000
+
+/** Trusted regulated stablecoins whose issuer FreezeAuthority is accepted for self-pay credit. */
+export const TRUSTED_FREEZE_AUTHORITY_MINTS: ReadonlySet<string> = new Set([
+  'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', // USDC
+  'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', // USDT
+  'HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr', // EURC
+])
+
+/** Unconditionally blocked canonical SPL ElGamal Registry Program ID (imported from @audren-xyz/sdk). */
+export { ELGAMAL_REGISTRY_PROGRAM_ID }
+
+export interface PreIxRule {
+  programId: string
+  discriminatorPrefixHex: string
+  discriminatorBytes: Uint8Array
+  maxDataLen: number
+}
+
+export interface OpFeeScheduleOverride {
+  minFeeBaseUnits?: bigint
+  flatTollBaseUnits?: bigint
+  bps?: number
+  maxFeeBps?: number | null
+  costMultiplierBps?: number
+}
+
+export interface MintFeeScheduleEntry {
+  minFeeBaseUnits: bigint
+  flatTollBaseUnits: bigint
+  bps: number
+  maxFeeBps: number | null
+  costMultiplierBps?: number
+  perMissingAtaBaseUnits: bigint
+  ops: Partial<Record<AudrenOpKind, OpFeeScheduleOverride>>
+}
+
+export interface ApiKeyEntry {
+  keySha256Hex: string
+  callerId: string
+  feeExempt: boolean
+  rateLimitPerMin?: number
+  feeOverride?: CallerFeeOverride
+}
+
+export interface RelayerSigner {
+  secret32: Uint8Array
+  pubkey: Uint8Array
+  pubkeyB58: string
+}
+
+export interface RelayerFvkBundle {
+  fvk: FullViewingKey
+  shieldedAddress: string
+}
+
+export interface GatewayConfig {
+  cluster: Cluster
+  environment: 'production' | 'local'
+  programId: string
+  programIdBytes: Uint8Array
+  allowedPoolIds: ReadonlySet<number>
+  allowedPoolIdList: number[]
+  rpcUrl: string | null
+  sendRpcUrl: string | null
+  feeModel: FeeModel
+  feeOwnerPubkey: string | null
+  feeSchedule: ReadonlyMap<string, MintFeeScheduleEntry>
+  acceptedFeeMints: ReadonlySet<string>
+  priceFeedUrl: string | null
+  priceFeedApiKey: string | null
+  selfPayMarginBps: number
+  allowPublicOnboardingSubsidy: boolean
+  allowMicroSubsidy: boolean
+  maxDailySponsoredLamports: bigint
+  maxDailyRevertBurnLamports: bigint
+  sponsoredPerIpPerHour: number
+  sponsoredPerIpPerDay: number
+  sponsoredCooldownSec: number
+  selfPayPerIpPer10m: number
+  auditedSwapRouters: ReadonlySet<string>
+  allowedPreIxRules: readonly PreIxRule[]
+  allowedTargetPrograms: ReadonlySet<string> | null
+  corsOrigins: string[] | '*'
+  corsExtraAllowHeaders: string[]
+  blockedCountries: ReadonlySet<string>
+  blockedUsStates: ReadonlySet<string>
+  geoFailClosed: boolean
+  geoBlockInfo: boolean
+  blockTorExit: boolean
+  authMode: AuthMode
+  authRequired: boolean
+  requireAuthOnInfo: boolean
+  jwtJwksUrl: string | null
+  jwtIssuer: string | null
+  jwtAudience: string | null
+  jwtRequiredClaims: Readonly<Record<string, unknown>>
+  screeningEnabled: boolean
+  screeningListUrl: string | null
+  screeningSigningPubkeyHex: string | null
+  screeningMaxAgeSec: number
+  enableOpenPageLookaheadCron: boolean
+  enableRefillCron: boolean
+  refillMinLamports: bigint
+  legacyRetiredRoutes410: boolean
+  adminToken: string | null
+  termsUrl: string | null
+  policyUrl: string | null
+  /** Non-empty when any security-critical env var failed validation (triggers fail-closed 503). */
+  configErrors: readonly string[]
+}
+
+function parseBool(raw: string | undefined, fallback: boolean): boolean {
+  if (raw === undefined || raw.trim() === '') return fallback
+  const v = raw.trim().toLowerCase()
+  if (v === 'true' || v === '1' || v === 'yes') return true
+  if (v === 'false' || v === '0' || v === 'no') return false
+  return fallback
+}
+
+function parseIntClamped(raw: string | undefined, fallback: number, min: number, max: number): number {
+  if (raw === undefined || raw.trim() === '') return fallback
+  const n = Number(raw.trim())
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(max, Math.max(min, Math.trunc(n)))
+}
+
+function parseSolToLamports(raw: string | undefined, fallbackSol: number): bigint {
+  const n = raw !== undefined && raw.trim() !== '' ? Number(raw.trim()) : fallbackSol
+  if (!Number.isFinite(n) || n < 0) return BigInt(Math.round(fallbackSol * 1e9))
+  const lamports = Math.round(n * 1e9)
+  if (!Number.isSafeInteger(lamports) || lamports < 0) return BigInt(Math.round(fallbackSol * 1e9))
+  return BigInt(lamports)
+}
+
+function parseCsvList(raw: string | undefined): string[] {
+  if (!raw || !raw.trim()) return []
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+function isValidPubkey32(raw: string): boolean {
+  if (raw.length < 32 || raw.length > 44) return false
+  try {
+    return base58Decode(raw).byteLength === 32
+  } catch {
+    return false
+  }
+}
+
+function parseHexBytes(hex: string): Uint8Array | null {
+  const clean = hex.trim().replace(/^0x/i, '')
+  if (clean.length === 0 || clean.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(clean)) return null
+  const out = new Uint8Array(clean.length / 2)
+  for (let i = 0; i < out.byteLength; i++) {
+    out[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16)
+  }
+  return out
+}
+
+function parseBigIntNonNeg(raw: unknown, fallback = 0n): bigint {
+  if (typeof raw === 'bigint' && raw >= 0n) return raw
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0) return BigInt(raw)
+  if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) return BigInt(raw.trim())
+  return fallback
+}
+
+function parseOptionalBigIntNonNeg(raw: unknown): bigint | undefined {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) return BigInt(raw.trim())
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0) return BigInt(raw)
+  return undefined
+}
+
+function parseFeeSchedule(
+  raw: string | undefined,
+  configErrors: string[],
+): Map<string, MintFeeScheduleEntry> {
+  const map = new Map<string, MintFeeScheduleEntry>()
+  if (!raw || !raw.trim()) return map
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    configErrors.push('Malformed FEE_SCHEDULE_JSON')
+    return map
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    configErrors.push('FEE_SCHEDULE_JSON must be a JSON object')
+    return map
+  }
+  for (const [mint, val] of Object.entries(parsed as Record<string, unknown>)) {
+    if (!isValidPubkey32(mint) || !val || typeof val !== 'object' || Array.isArray(val)) continue
+    const obj = val as Record<string, unknown>
+    const ops: Partial<Record<AudrenOpKind, OpFeeScheduleOverride>> = {}
+    if (obj.ops && typeof obj.ops === 'object' && !Array.isArray(obj.ops)) {
+      for (const opKey of ['transfer', 'withdraw', 'exec_escrow'] as const) {
+        const rawOp = (obj.ops as Record<string, unknown>)[opKey]
+        if (!rawOp || typeof rawOp !== 'object' || Array.isArray(rawOp)) continue
+        const opObj = rawOp as Record<string, unknown>
+        ops[opKey] = {
+          ...(parseOptionalBigIntNonNeg(opObj.minFeeBaseUnits) !== undefined
+            ? { minFeeBaseUnits: parseOptionalBigIntNonNeg(opObj.minFeeBaseUnits) }
+            : {}),
+          ...(parseOptionalBigIntNonNeg(opObj.flatTollBaseUnits) !== undefined
+            ? { flatTollBaseUnits: parseOptionalBigIntNonNeg(opObj.flatTollBaseUnits) }
+            : {}),
+          ...(typeof opObj.bps === 'number' && Number.isFinite(opObj.bps)
+            ? { bps: Math.min(2_000, Math.max(0, Math.trunc(opObj.bps))) }
+            : {}),
+          ...(opObj.maxFeeBps === null
+            ? { maxFeeBps: null }
+            : typeof opObj.maxFeeBps === 'number' && Number.isFinite(opObj.maxFeeBps)
+              ? { maxFeeBps: Math.min(5_000, Math.max(1, Math.trunc(opObj.maxFeeBps))) }
+              : {}),
+          ...(typeof opObj.costMultiplierBps === 'number' && Number.isFinite(opObj.costMultiplierBps)
+            ? { costMultiplierBps: Math.max(10_000, Math.trunc(opObj.costMultiplierBps)) }
+            : {}),
+        }
+      }
+    }
+    const maxFeeBps =
+      obj.maxFeeBps === null
+        ? null
+        : typeof obj.maxFeeBps === 'number' && Number.isFinite(obj.maxFeeBps)
+          ? Math.min(5_000, Math.max(1, Math.trunc(obj.maxFeeBps)))
+          : null
+    const costMultiplierBps =
+      typeof obj.costMultiplierBps === 'number' && Number.isFinite(obj.costMultiplierBps)
+        ? Math.max(10_000, Math.trunc(obj.costMultiplierBps))
+        : undefined
+    map.set(mint, {
+      minFeeBaseUnits: parseBigIntNonNeg(obj.minFeeBaseUnits, 0n),
+      flatTollBaseUnits: parseBigIntNonNeg(obj.flatTollBaseUnits, 0n),
+      bps:
+        typeof obj.bps === 'number' && Number.isFinite(obj.bps)
+          ? Math.min(2_000, Math.max(0, Math.trunc(obj.bps)))
+          : 0,
+      maxFeeBps,
+      ...(costMultiplierBps !== undefined ? { costMultiplierBps } : {}),
+      perMissingAtaBaseUnits: parseBigIntNonNeg(obj.perMissingAtaBaseUnits, 0n),
+      ops,
+    })
+  }
+  return map
+}
+
+function parsePreIxRules(raw: string | undefined): PreIxRule[] {
+  if (!raw || !raw.trim()) return []
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return []
+  }
+  if (!Array.isArray(parsed)) return []
+  const rules: PreIxRule[] = []
+  for (const item of parsed) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const obj = item as Record<string, unknown>
+    const programId = typeof obj.programId === 'string' ? obj.programId.trim() : ''
+    const discHex =
+      typeof obj.discriminatorPrefixHex === 'string' ? obj.discriminatorPrefixHex.trim() : ''
+    const maxDataLen =
+      typeof obj.maxDataLen === 'number' && Number.isInteger(obj.maxDataLen)
+        ? Math.min(512, Math.max(1, obj.maxDataLen))
+        : 0
+    if (!isValidPubkey32(programId) || !discHex || maxDataLen <= 0) continue
+    const discBytes = parseHexBytes(discHex)
+    if (!discBytes || discBytes.byteLength === 0 || discBytes.byteLength > maxDataLen) continue
+    rules.push({
+      programId,
+      discriminatorPrefixHex: discHex.toLowerCase().replace(/^0x/, ''),
+      discriminatorBytes: discBytes,
+      maxDataLen,
+    })
+  }
+  return rules
+}
+
+export function isSafePublicHttpsUrl(raw: string): boolean {
+  let parsed: URL
+  try {
+    parsed = new URL(raw)
+  } catch {
+    return false
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return false
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
+  if (
+    !host ||
+    host === 'localhost' ||
+    host === '0.0.0.0' ||
+    host === '::' ||
+    host === '::1' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    /^(0\.|10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(host) ||
+    host.startsWith('::ffff:') ||
+    /^::[0-9a-f]{1,4}:[0-9a-f]{1,4}$/.test(host) ||
+    /^0{1,4}(:0{1,4}){0,7}$/.test(host) ||
+    /^0{1,4}(:0{1,4}){6}:0{0,3}1$/.test(host) ||
+    /^f[cd][0-9a-f]{0,2}:/.test(host) ||
+    /^fe[89ab][0-9a-f]?:/.test(host)
+  ) {
+    return false
+  }
+  return true
+}
+
+export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
+  const configErrors: string[] = []
+
+  const rawCluster = env.CLUSTER?.trim().toLowerCase() ?? ''
+  let cluster: Cluster = 'devnet'
+  if (rawCluster === 'mainnet' || rawCluster === 'devnet') {
+    cluster = rawCluster
+  } else if (rawCluster !== '') {
+    configErrors.push(`Invalid CLUSTER "${rawCluster}" (expected "mainnet" or "devnet")`)
+  }
+  const environment: 'production' | 'local' =
+    env.ENVIRONMENT?.trim().toLowerCase() === 'local' ? 'local' : 'production'
+
+  const rawProgramId = env.PROGRAM_ID?.trim() || AUDREN_PROGRAM_ID
+  const programId = isValidPubkey32(rawProgramId) ? rawProgramId : AUDREN_PROGRAM_ID
+  const programIdBytes = base58Decode(programId)
+
+  const poolIds = parseCsvList(env.ALLOWED_POOL_IDS)
+    .map((s) => Number(s))
+    .filter((n) => Number.isInteger(n) && n >= 0 && n <= 0xffff_ffff)
+  const allowedPoolIdList = poolIds.length > 0 ? Array.from(new Set(poolIds)).sort((a, b) => a - b) : [0]
+  const allowedPoolIds = new Set<number>(allowedPoolIdList)
+
+  const rawFeeModel = env.FEE_MODEL?.trim().toLowerCase() ?? ''
+  let feeModel: FeeModel = 'free'
+  if (
+    rawFeeModel === 'onchain' ||
+    rawFeeModel === 'offchain' ||
+    rawFeeModel === 'hybrid' ||
+    rawFeeModel === 'free'
+  ) {
+    feeModel = rawFeeModel
+  } else if (rawFeeModel !== '') {
+    configErrors.push(`Invalid FEE_MODEL "${rawFeeModel}"`)
+  }
+
+  const rawFeeOwner = env.FEE_OWNER_PUBKEY?.trim() || ''
+  let feeOwnerPubkey: string | null = null
+  if (rawFeeOwner) {
+    if (isValidPubkey32(rawFeeOwner)) {
+      feeOwnerPubkey = rawFeeOwner
+    } else {
+      configErrors.push('Invalid FEE_OWNER_PUBKEY')
+    }
+  }
+
+  const rawPriceUrl = env.PRICE_FEED_URL?.trim() || ''
+  const priceFeedUrl = rawPriceUrl && isSafePublicHttpsUrl(rawPriceUrl) ? rawPriceUrl.replace(/\/+$/, '') : null
+
+  const feeSchedule = parseFeeSchedule(env.FEE_SCHEDULE_JSON, configErrors)
+  const acceptedFeeMints = new Set<string>(feeSchedule.keys())
+  for (const m of parseCsvList(env.SELF_PAY_FEE_MINTS)) {
+    if (!isValidPubkey32(m)) continue
+    // Non-WSOL mints require either a live PRICE_FEED_URL or an explicit non-zero static floor
+    if (m === WSOL_MINT || priceFeedUrl !== null || (feeSchedule.get(m)?.minFeeBaseUnits ?? 0n) > 0n) {
+      acceptedFeeMints.add(m)
+    }
+  }
+  if (feeModel === 'onchain' || feeModel === 'hybrid') {
+    if (acceptedFeeMints.size === 0) {
+      acceptedFeeMints.add(WSOL_MINT)
+    }
+  }
+
+  const defaultDailySponsored = cluster === 'devnet' ? 1.0 : 0.05
+  const maxDailySponsoredLamports = parseSolToLamports(env.MAX_DAILY_SPONSORED_SOL, defaultDailySponsored)
+  const defaultRevertFloor = cluster === 'devnet' ? 250_000_000n : 50_000_000n
+  const parsedRevertCap =
+    env.MAX_DAILY_REVERT_BURN_SOL !== undefined && env.MAX_DAILY_REVERT_BURN_SOL.trim() !== ''
+      ? parseSolToLamports(env.MAX_DAILY_REVERT_BURN_SOL, defaultDailySponsored)
+      : maxDailySponsoredLamports > defaultRevertFloor
+        ? maxDailySponsoredLamports
+        : defaultRevertFloor
+
+  const rawAuditedRouters = parseCsvList(env.AUDITED_SWAP_ROUTER_PROGRAMS).filter(isValidPubkey32)
+  const auditedSwapRouters = new Set<string>(
+    rawAuditedRouters.length > 0 ? rawAuditedRouters : AUDREN_AUDITED_SWAP_ROUTERS,
+  )
+
+  const rawTargetsCsv = env.ALLOWED_TARGET_PROGRAMS?.trim() ?? ''
+  const rawTargets = parseCsvList(rawTargetsCsv).filter(isValidPubkey32)
+  // Fail closed: if operator set ALLOWED_TARGET_PROGRAMS with typos resulting in 0 valid pubkeys,
+  // enforce an empty deny-all allowlist instead of silently opening all programs!
+  const allowedTargetPrograms =
+    rawTargetsCsv.length > 0 ? new Set<string>(rawTargets) : null
+
+  const rawCors = env.CORS_ORIGINS?.trim() || '*'
+  const corsOrigins: string[] | '*' =
+    rawCors === '*'
+      ? '*'
+      : rawCors
+          .split(',')
+          .map((o) => o.trim().replace(/\/+$/, ''))
+          .filter(Boolean)
+
+  const rawAuthMode = env.AUTH_MODE?.trim().toLowerCase() ?? ''
+  let authMode: AuthMode = 'none'
+  if (
+    rawAuthMode === 'none' ||
+    rawAuthMode === 'apikey' ||
+    rawAuthMode === 'jwt' ||
+    rawAuthMode === 'either'
+  ) {
+    authMode = rawAuthMode
+  } else if (rawAuthMode !== '') {
+    configErrors.push(`Invalid AUTH_MODE "${rawAuthMode}"`)
+  }
+  const authRequired = feeModel === 'offchain' ? true : parseBool(env.AUTH_REQUIRED, false)
+
+  let jwtRequiredClaims: Record<string, unknown> = {}
+  if (env.JWT_REQUIRED_CLAIMS_JSON?.trim()) {
+    try {
+      const parsed = JSON.parse(env.JWT_REQUIRED_CLAIMS_JSON) as unknown
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        jwtRequiredClaims = parsed as Record<string, unknown>
+      } else {
+        configErrors.push('JWT_REQUIRED_CLAIMS_JSON must be a JSON object')
+      }
+    } catch {
+      configErrors.push('Malformed JWT_REQUIRED_CLAIMS_JSON')
+    }
+  }
+
+  const rpcUrl = env.RPC_URL?.trim() || null
+  const sendRpcUrl = env.SEND_RPC_URL?.trim() || rpcUrl
+
+  return {
+    cluster,
+    environment,
+    programId,
+    programIdBytes,
+    allowedPoolIds,
+    allowedPoolIdList,
+    rpcUrl,
+    sendRpcUrl,
+    feeModel,
+    feeOwnerPubkey,
+    feeSchedule,
+    acceptedFeeMints,
+    priceFeedUrl,
+    priceFeedApiKey: env.PRICE_FEED_API_KEY?.trim() || null,
+    selfPayMarginBps: parseIntClamped(env.SELF_PAY_MARGIN_BPS, 11_000, 10_000, 50_000),
+    allowPublicOnboardingSubsidy: parseBool(env.ALLOW_PUBLIC_ONBOARDING_SUBSIDY, false),
+    allowMicroSubsidy: parseBool(env.ALLOW_MICRO_SUBSIDY, false),
+    maxDailySponsoredLamports,
+    maxDailyRevertBurnLamports: parsedRevertCap,
+    sponsoredPerIpPerHour: parseIntClamped(
+      env.SPONSORED_PER_IP_PER_HOUR,
+      cluster === 'devnet' ? 40 : 6,
+      0,
+      10_000,
+    ),
+    sponsoredPerIpPerDay: parseIntClamped(
+      env.SPONSORED_PER_IP_PER_DAY,
+      cluster === 'devnet' ? 150 : 12,
+      0,
+      100_000,
+    ),
+    sponsoredCooldownSec: parseIntClamped(
+      env.SPONSORED_COOLDOWN_SEC,
+      cluster === 'devnet' ? 2 : 15,
+      0,
+      3_600,
+    ),
+    selfPayPerIpPer10m: parseIntClamped(env.SELF_PAY_PER_IP_PER_10M, 40, 1, 10_000),
+    auditedSwapRouters,
+    allowedPreIxRules: parsePreIxRules(env.ALLOWED_PRE_IX_RULES_JSON),
+    allowedTargetPrograms,
+    corsOrigins,
+    corsExtraAllowHeaders: parseCsvList(env.CORS_EXTRA_ALLOW_HEADERS).map((h) => h.toLowerCase()),
+    blockedCountries: new Set(parseCsvList(env.BLOCKED_COUNTRIES).map((c) => c.toUpperCase())),
+    blockedUsStates: new Set(parseCsvList(env.BLOCKED_US_STATES).map((s) => s.toUpperCase())),
+    geoFailClosed: parseBool(env.GEO_FAIL_CLOSED, true),
+    geoBlockInfo: parseBool(env.GEO_BLOCK_INFO, false),
+    blockTorExit: parseBool(env.BLOCK_TOR_EXIT, false),
+    authMode,
+    authRequired,
+    requireAuthOnInfo: parseBool(env.REQUIRE_AUTH_ON_INFO, false),
+    jwtJwksUrl:
+      env.JWT_JWKS_URL?.trim() && isSafePublicHttpsUrl(env.JWT_JWKS_URL.trim())
+        ? env.JWT_JWKS_URL.trim()
+        : null,
+    jwtIssuer: env.JWT_ISSUER?.trim() || null,
+    jwtAudience: env.JWT_AUDIENCE?.trim() || null,
+    jwtRequiredClaims,
+    screeningEnabled: parseBool(env.SCREENING_ENABLED, false),
+    screeningListUrl: env.SCREENING_LIST_URL?.trim() || null,
+    screeningSigningPubkeyHex: env.SCREENING_SIGNING_PUBKEY_HEX?.trim() || null,
+    screeningMaxAgeSec: parseIntClamped(env.SCREENING_MAX_AGE_SEC, 86_400, 60, 7 * 86_400),
+    enableOpenPageLookaheadCron: parseBool(env.ENABLE_OPEN_PAGE_LOOKAHEAD_CRON, false),
+    enableRefillCron: parseBool(env.ENABLE_REFILL_CRON, false),
+    refillMinLamports: parseSolToLamports(env.REFILL_MIN_SOL, 0.08),
+    legacyRetiredRoutes410: parseBool(env.LEGACY_RETIRED_ROUTES_410, false),
+    adminToken: env.ADMIN_TOKEN?.trim() || null,
+    termsUrl: env.TERMS_URL?.trim() || null,
+    policyUrl: env.POLICY_URL?.trim() || null,
+    configErrors,
+  }
+}
+
+function fromBase64Strict(b64: string): Uint8Array {
+  const bin = atob(b64.trim())
+  const out = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+  return out
+}
+
+/**
+ * Load all configured hot fee-payer signers from `RELAYER_SECRETS_JSON`.
+ * Accepts both 32-byte Ed25519 seeds AND 64-byte Solana CLI keypairs (verifying embedded pubkey).
+ */
+export function loadRelayerSigners(env: GatewayEnv): RelayerSigner[] {
+  const raw = env.RELAYER_SECRETS_JSON?.trim()
+  if (!raw) return []
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return []
+  }
+  if (!Array.isArray(parsed)) return []
+  const signers: RelayerSigner[] = []
+  const seen = new Set<string>()
+  for (const entry of parsed) {
+    if (typeof entry !== 'string' || !entry.trim()) continue
+    try {
+      const bytes = fromBase64Strict(entry)
+      if (bytes.byteLength !== 32 && bytes.byteLength !== 64) continue
+      const secret32 = bytes.slice(0, 32)
+      const pubkey = ed25519.getPublicKey(secret32)
+      if (bytes.byteLength === 64) {
+        let match = true
+        for (let i = 0; i < 32; i++) {
+          if (pubkey[i] !== bytes[32 + i]) {
+            match = false
+            break
+          }
+        }
+        if (!match) continue
+      }
+      const pubkeyB58 = base58Encode(pubkey)
+      if (!seen.has(pubkeyB58)) {
+        seen.add(pubkeyB58)
+        signers.push({ secret32, pubkey, pubkeyB58 })
+      }
+    } catch {
+      continue
+    }
+  }
+  return signers
+}
+
+/** Load optional read-only `FullViewingKey` (zero spend authority) for Mode 1 shielded `cm2` fee verification. */
+export function loadRelayerFvk(env: GatewayEnv): RelayerFvkBundle | null {
+  const raw = env.RELAYER_FVK_JSON?.trim()
+  if (!raw) return null
+  try {
+    const obj = JSON.parse(raw) as Record<string, unknown>
+    const spendPk = parseHexBytes(String(obj.spendPkHex ?? ''))
+    const nk = parseHexBytes(String(obj.nkHex ?? ''))
+    const viewSk = parseHexBytes(String(obj.viewSkHex ?? ''))
+    const viewPk = parseHexBytes(String(obj.viewPkHex ?? ''))
+    if (
+      !spendPk ||
+      spendPk.byteLength !== 32 ||
+      !nk ||
+      nk.byteLength !== 32 ||
+      !viewSk ||
+      viewSk.byteLength !== 32 ||
+      !viewPk ||
+      viewPk.byteLength !== 32
+    ) {
+      return null
+    }
+    const fvk: FullViewingKey = { spendPk, nk, viewSk, viewPk }
+    const shieldedAddress = formatAudrenAddress(spendPk, viewPk)
+    return { fvk, shieldedAddress }
+  } catch {
+    return null
+  }
+}
+
+export function loadApiKeys(env: GatewayEnv): ApiKeyEntry[] {
+  const raw = env.API_KEYS_JSON?.trim()
+  if (!raw) return []
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!Array.isArray(parsed)) return []
+    const out: ApiKeyEntry[] = []
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+      const obj = item as Record<string, unknown>
+      const hash = typeof obj.keySha256Hex === 'string' ? obj.keySha256Hex.trim().toLowerCase() : ''
+      const callerId = typeof obj.callerId === 'string' ? obj.callerId.trim() : ''
+      if (!/^[0-9a-f]{64}$/.test(hash) || !callerId) continue
+      out.push({
+        keySha256Hex: hash,
+        callerId,
+        feeExempt: obj.feeExempt === true,
+        ...(typeof obj.rateLimitPerMin === 'number' && Number.isFinite(obj.rateLimitPerMin) && obj.rateLimitPerMin > 0
+          ? { rateLimitPerMin: Math.trunc(obj.rateLimitPerMin) }
+          : {}),
+        ...(obj.feeOverride && typeof obj.feeOverride === 'object' && !Array.isArray(obj.feeOverride)
+          ? { feeOverride: obj.feeOverride as CallerFeeOverride }
+          : {}),
+      })
+    }
+    return out
+  } catch {
+    return []
+  }
+}
