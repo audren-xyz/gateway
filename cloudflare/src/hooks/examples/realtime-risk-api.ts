@@ -57,7 +57,7 @@ export function createRealtimeRiskApiHook(options: RealtimeRiskApiOptions): Gate
             chain: 'solana',
             addresses: tx.involvedAddresses,
           }),
-          redirect: 'error',
+          redirect: 'manual',
           signal: AbortSignal.timeout(timeoutMs),
         })
         if (!res.ok) {

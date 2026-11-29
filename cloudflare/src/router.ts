@@ -1536,9 +1536,23 @@ async function handleSubmit(
       )
       finalTxConfig = { computeUnitLimit, priorityFeeLamports }
 
-      const { value: bh } = await rpcCall<{
-        value: { blockhash: string; lastValidBlockHeight: number }
-      }>(cfg.rpcUrl, 'getLatestBlockhash', [{ commitment: 'confirmed' }])
+      let bh: { blockhash: string; lastValidBlockHeight: number }
+      try {
+        const bhRes = await rpcCall<{
+          value: { blockhash: string; lastValidBlockHeight: number }
+        }>(cfg.rpcUrl, 'getLatestBlockhash', [{ commitment: 'confirmed' }])
+        bh = bhRes.value
+      } catch {
+        await releaseAll(false)
+        emitRejectedOutcome(503, 'RPC_UNAVAILABLE')
+        return errorResponse(
+          request,
+          cfg,
+          503,
+          'RPC_UNAVAILABLE',
+          'Upstream Solana RPC is temporarily unavailable.',
+        )
+      }
       finalBlockhash = bh.blockhash
       finalLastValidBlockHeight = bh.lastValidBlockHeight
 
@@ -1887,8 +1901,20 @@ async function handleSubmit(
       ((effectiveDraft.subsidyKind === 'micro' && cfg.allowMicroSubsidy) ||
         (effectiveDraft.subsidyKind === 'onboarding' && isSinglePrivateOnboardingEligible))
     ) {
-      isSelfPaying = false
-      feeMode = 'sponsored'
+      // If a cliff-band withdrawal already paid the full flat floor on-chain (`verifiedNetFeeUnits >= minFlatFeeUnits`),
+      // honor it as `self_paying` so recipient ATA creation succeeds and sponsored limits aren't charged.
+      if (
+        effectiveDraft.subsidyKind === 'micro' &&
+        verifiedNetFeeUnits > 0n &&
+        effectiveDraft.minFlatFeeUnits > 0n &&
+        verifiedNetFeeUnits >= effectiveDraft.minFlatFeeUnits
+      ) {
+        isSelfPaying = true
+        feeMode = 'self_paying'
+      } else {
+        isSelfPaying = false
+        feeMode = 'sponsored'
+      }
     } else {
       // Fail closed in onchain/hybrid: never fall through to free sponsorship without an explicit authorized subsidy
       await releaseAll(true)
@@ -2095,6 +2121,7 @@ async function handleSubmit(
           selfPaying: isSelfPaying,
           feeExempt: feeMode === 'exempt',
           sponsoredLamports,
+          exemptLamports,
           burnedFeeLamports: maxRevertBurnLamports,
           lastValidBlockHeight: finalLastValidBlockHeight,
           reservationId,
@@ -2212,16 +2239,18 @@ async function handleSubmit(
 
     if (confirm.status === 'reverted') {
       guardSettled = true
-      await guard.commit({
-        reservationId,
-        lockOwner,
-        ipHash,
-        opKind: verdict.opKind,
-        nullifiers: verdict.nullifiers,
-        sponsoredLamports: maxRevertBurnLamports,
-        selfPaying: false,
-        recordFailure: true,
-      })
+      await guard
+        .commit({
+          reservationId,
+          lockOwner,
+          ipHash,
+          opKind: verdict.opKind,
+          nullifiers: verdict.nullifiers,
+          sponsoredLamports: maxRevertBurnLamports,
+          selfPaying: false,
+          recordFailure: true,
+        })
+        .catch(() => {})
       if (heldOpenPageLanes.length > 0) {
         await guard
           .releaseOpenPageLock({
@@ -2271,6 +2300,7 @@ async function handleSubmit(
         selfPaying: isSelfPaying,
         feeExempt: feeMode === 'exempt',
         sponsoredLamports,
+        exemptLamports,
         burnedFeeLamports: maxRevertBurnLamports,
         lastValidBlockHeight: finalLastValidBlockHeight,
         reservationId,
@@ -2431,6 +2461,7 @@ export async function handleGatewayScheduled(
   opts?: HandleGatewayOptions,
 ): Promise<void> {
   const cfg = loadGatewayConfig(env)
+  if (cfg.configErrors.length > 0) return
   const guard = getGuardStub(env, opts)
   const signers = loadRelayerSigners(env)
 

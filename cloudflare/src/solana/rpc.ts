@@ -56,6 +56,7 @@ export async function rpcCall<T>(
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    redirect: 'manual',
     signal: AbortSignal.timeout(Math.max(1_000, Math.min(15_000, Math.trunc(timeoutMs)))),
   })
   if (!res.ok) throw new Error(`Solana RPC HTTP ${res.status}`)

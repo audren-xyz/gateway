@@ -105,6 +105,7 @@ export interface PendingBroadcastRecord {
   selfPaying: boolean
   feeExempt?: boolean
   sponsoredLamports: number
+  exemptLamports?: number
   burnedFeeLamports: number
   lastValidBlockHeight: number
   reservationId?: string
@@ -343,6 +344,7 @@ export class RelayGuardCore {
         self_paying             INTEGER NOT NULL,
         fee_exempt              INTEGER NOT NULL DEFAULT 0,
         sponsored_lamports      INTEGER NOT NULL,
+        exempt_lamports         INTEGER NOT NULL DEFAULT 0,
         burned_fee_lamports     INTEGER NOT NULL,
         last_valid_block_height INTEGER NOT NULL,
         reservation_id          TEXT,
@@ -363,6 +365,11 @@ export class RelayGuardCore {
     }
     try {
       this.sql.exec('ALTER TABLE pending_reservations ADD COLUMN exempt_lamports INTEGER NOT NULL DEFAULT 0')
+    } catch {
+      // already exists
+    }
+    try {
+      this.sql.exec('ALTER TABLE pending_broadcasts ADD COLUMN exempt_lamports INTEGER NOT NULL DEFAULT 0')
     } catch {
       // already exists
     }
@@ -911,8 +918,14 @@ export class RelayGuardCore {
         req.exemptLamports > 0
           ? Math.trunc(req.exemptLamports)
           : 0
-      const maxDailyExemptLamports = req.limits.maxDailyExemptLamports ?? 0
-      if (req.feeExempt && maxDailyExemptLamports > 0 && exemptLamports > 0) {
+      const hasMaxDailyExemptCap =
+        req.limits.maxDailyExemptLamports !== undefined &&
+        Number.isFinite(req.limits.maxDailyExemptLamports) &&
+        req.limits.maxDailyExemptLamports >= 0
+      const maxDailyExemptLamports = hasMaxDailyExemptCap
+        ? Math.trunc(req.limits.maxDailyExemptLamports!)
+        : 0
+      if (req.feeExempt && hasMaxDailyExemptCap && exemptLamports > 0) {
         const spentExempt = Number(this.getDailyExemptLamports(day))
         const pendingExempt = Number(
           this.sql
@@ -1190,8 +1203,8 @@ export class RelayGuardCore {
   ): void {
     this.sql.exec(
       `INSERT OR IGNORE INTO pending_broadcasts
-         (signature, payer_pubkey, ip_hash, op_kind, self_paying, fee_exempt, sponsored_lamports, burned_fee_lamports, last_valid_block_height, reservation_id, created_at_ms)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (signature, payer_pubkey, ip_hash, op_kind, self_paying, fee_exempt, sponsored_lamports, exempt_lamports, burned_fee_lamports, last_valid_block_height, reservation_id, created_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       req.signature,
       req.payerPubkey,
       req.ipHash,
@@ -1199,6 +1212,7 @@ export class RelayGuardCore {
       req.selfPaying ? 1 : 0,
       req.feeExempt ? 1 : 0,
       Math.max(0, Math.trunc(req.sponsoredLamports)),
+      Math.max(0, Math.trunc(req.exemptLamports ?? 0)),
       Math.max(0, Math.trunc(req.burnedFeeLamports)),
       Math.max(0, Math.trunc(req.lastValidBlockHeight)),
       req.reservationId ?? null,
@@ -1263,6 +1277,7 @@ export class RelayGuardCore {
       selfPaying: Number(r.self_paying ?? 0) === 1,
       feeExempt: Number(r.fee_exempt ?? 0) === 1,
       sponsoredLamports: Number(r.sponsored_lamports ?? 0),
+      exemptLamports: Number(r.exempt_lamports ?? 0),
       burnedFeeLamports: Number(r.burned_fee_lamports ?? 0),
       lastValidBlockHeight: Number(r.last_valid_block_height ?? 0),
       reservationId: r.reservation_id ? String(r.reservation_id) : undefined,
@@ -1297,6 +1312,8 @@ export class RelayGuardCore {
           req.outcome === 'failed'
             ? Number(r.burned_fee_lamports ?? 0)
             : Number(r.sponsored_lamports ?? 0),
+        exemptLamports:
+          req.outcome === 'failed' ? 0 : Number(r.exempt_lamports ?? 0),
         selfPaying: req.outcome === 'failed' ? false : Number(r.self_paying ?? 0) === 1,
         feeExempt: req.outcome === 'failed' ? false : Number(r.fee_exempt ?? 0) === 1,
         recordFailure: req.outcome === 'failed',

@@ -83,7 +83,7 @@ export async function onAuditAfterSubmit(
         method: 'POST',
         headers,
         body: serialized,
-        redirect: 'error',
+        redirect: 'manual',
         signal: AbortSignal.timeout(5_000),
       }),
     )

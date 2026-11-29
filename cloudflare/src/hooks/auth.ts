@@ -90,7 +90,7 @@ async function fetchJwksKeys(jwksUrl: string, forceRefresh = false): Promise<Jwk
   try {
     const res = await fetch(jwksUrl, {
       headers: { accept: 'application/json' },
-      redirect: 'error',
+      redirect: 'manual',
       signal: AbortSignal.timeout(5_000),
     })
     if (!res.ok) return null

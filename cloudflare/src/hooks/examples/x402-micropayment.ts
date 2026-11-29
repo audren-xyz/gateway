@@ -36,9 +36,10 @@ export interface X402MicropaymentOptions {
 export function createX402MicropaymentHook(options: X402MicropaymentOptions): GatewayHooks {
   const routes = new Set<GatewayRequestContext['route']>(options.protectedRoutes ?? ['submit'])
   const maxCostLamports = options.maxSimulatedCostLamports ?? 15_000_000n
-  // Isolate-level replay guard; production operators should additionally pass `facilitatorSettleUrl`
-  // so the x402 facilitator atomically settles and invalidates the payment nonce across isolates.
+  // Isolate-level replay + in-flight TOCTOU guard; production operators should additionally pass
+  // `facilitatorSettleUrl` so the x402 facilitator atomically settles and invalidates the payment nonce across isolates.
   const seenPaymentSigs = new Set<string>()
+  const inFlightPaymentSigs = new Set<string>()
 
   const challengePayload = btoa(
     JSON.stringify({
@@ -69,12 +70,12 @@ export function createX402MicropaymentHook(options: X402MicropaymentOptions): Ga
           },
         }
       }
-      if (seenPaymentSigs.has(paymentSig)) {
+      if (seenPaymentSigs.has(paymentSig) || inFlightPaymentSigs.has(paymentSig)) {
         return {
           allow: false,
           status: 402,
           code: 'PAYMENT_REQUIRED',
-          error: 'Payment signature has already been redeemed.',
+          error: 'Payment signature has already been redeemed or is currently in flight.',
           headers: { 'payment-required': challengePayload },
         }
       }
@@ -104,7 +105,7 @@ export function createX402MicropaymentHook(options: X402MicropaymentOptions): Ga
             payTo: options.payToAddress,
             amount: options.amountBaseUnits,
           }),
-          redirect: 'error',
+          redirect: 'manual',
           signal: AbortSignal.timeout(4_000),
         })
         if (!res.ok) {
@@ -155,42 +156,64 @@ export function createX402MicropaymentHook(options: X402MicropaymentOptions): Ga
         }
       }
       const paymentSig = ctx.metadata.paymentSig ?? ''
-      if (!paymentSig || seenPaymentSigs.has(paymentSig)) {
+      if (!paymentSig || seenPaymentSigs.has(paymentSig) || inFlightPaymentSigs.has(paymentSig)) {
         return { allow: false, status: 403, code: 'POLICY_DENIED' }
       }
-      if (options.facilitatorSettleUrl) {
-        if (!isSafePublicHttpsUrl(options.facilitatorSettleUrl)) {
-          return { allow: false, status: 503, code: 'POLICY_ERROR' }
-        }
-        try {
-          const settleRes = await fetch(options.facilitatorSettleUrl, {
-            method: 'POST',
-            headers: {
-              'content-type': 'application/json',
-              ...(options.facilitatorAuthHeader
-                ? { authorization: options.facilitatorAuthHeader }
-                : {}),
-            },
-            body: JSON.stringify({
-              paymentSignature: paymentSig,
-              network: options.network,
-              asset: options.assetMint,
-              payTo: options.payToAddress,
-              amount: options.amountBaseUnits,
-            }),
-            redirect: 'error',
-            signal: AbortSignal.timeout(4_000),
-          })
-          if (!settleRes.ok) {
-            return { allow: false, status: 403, code: 'POLICY_DENIED' }
+      // Reserve synchronously BEFORE awaiting `/settle` so concurrent duplicate submissions
+      // in the same isolate cannot race past the replay check.
+      inFlightPaymentSigs.add(paymentSig)
+      try {
+        if (options.facilitatorSettleUrl) {
+          if (!isSafePublicHttpsUrl(options.facilitatorSettleUrl)) {
+            return { allow: false, status: 503, code: 'POLICY_ERROR' }
           }
-        } catch {
-          return { allow: false, status: 503, code: 'POLICY_ERROR' }
+          try {
+            const settleRes = await fetch(options.facilitatorSettleUrl, {
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json',
+                ...(options.facilitatorAuthHeader
+                  ? { authorization: options.facilitatorAuthHeader }
+                  : {}),
+              },
+              body: JSON.stringify({
+                paymentSignature: paymentSig,
+                network: options.network,
+                asset: options.assetMint,
+                payTo: options.payToAddress,
+                amount: options.amountBaseUnits,
+              }),
+              redirect: 'manual',
+              signal: AbortSignal.timeout(4_000),
+            })
+            if (!settleRes.ok) {
+              return { allow: false, status: 403, code: 'POLICY_DENIED' }
+            }
+            const settleBody = (await settleRes.json().catch(() => null)) as {
+              success?: unknown
+              settled?: unknown
+            } | null
+            if (
+              !settleBody ||
+              typeof settleBody !== 'object' ||
+              (settleBody.success !== true && settleBody.settled !== true)
+            ) {
+              return { allow: false, status: 403, code: 'POLICY_DENIED' }
+            }
+          } catch {
+            return { allow: false, status: 503, code: 'POLICY_ERROR' }
+          }
         }
+        // Single-entry FIFO eviction instead of wiping all redeemed signatures at once
+        if (seenPaymentSigs.size >= 4_096) {
+          const oldest = seenPaymentSigs.values().next().value
+          if (oldest !== undefined) seenPaymentSigs.delete(oldest)
+        }
+        seenPaymentSigs.add(paymentSig)
+        return { allow: true }
+      } finally {
+        inFlightPaymentSigs.delete(paymentSig)
       }
-      if (seenPaymentSigs.size >= 4_096) seenPaymentSigs.clear()
-      seenPaymentSigs.add(paymentSig)
-      return { allow: true }
     },
   }
 }

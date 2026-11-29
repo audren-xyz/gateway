@@ -902,4 +902,92 @@ test('Pass 1 security & parity regressions: zero-seed rejection, Devnet USDC fre
   })
   assert.equal(exDenied.allowed, false)
   assert.equal(exDenied.status, 429)
+
+  // 6b. MAX_DAILY_EXEMPT_SOL=0 (maxDailyExemptLamports=0) acts as a 0-SOL kill switch, not unlimited
+  const bZero = await guardRpc.begin({ clientIp: '198.51.100.78', nullifiers: ['cc'.repeat(32)] })
+  assert.equal(bZero.allowed, true)
+  const exZeroDenied = await guardRpc.authorizeSpend({
+    ipHash: bZero.ipHash,
+    opKind: 'transfer',
+    nullifiers: ['cc'.repeat(32)],
+    lockOwner: bZero.lockOwner,
+    sponsoredLamports: 0,
+    exemptLamports: 5_000,
+    selfPaying: false,
+    feeExempt: true,
+    limits: {
+      maxDailySponsoredLamports: 50_000_000,
+      maxDailyExemptLamports: 0,
+      ipMaxSponsoredPerHour: 10,
+      ipMaxSponsoredPerDay: 20,
+      ipCooldownSec: 0,
+      selfPayPerIpPer10m: 40,
+    },
+  })
+  assert.equal(exZeroDenied.allowed, false)
+  assert.equal(exZeroDenied.status, 429)
+
+  // 6c. 202 sent_unconfirmed exempt broadcasts persist and commit exemptLamports on settlePendingBroadcast
+  await guardRpc.recordPendingBroadcast({
+    signature: 'ExemptPendingSig111111111111111111111111111111',
+    payerPubkey: signer.pubkeyB58,
+    ipHash: b1.ipHash,
+    opKind: 'transfer',
+    selfPaying: false,
+    feeExempt: true,
+    sponsoredLamports: 0,
+    exemptLamports: 6_000_000,
+    burnedFeeLamports: 5_000,
+    lastValidBlockHeight: 50_000,
+    reservationId: exAuth.reservationId,
+    nullifiers: ['aa'.repeat(32)],
+    lockOwner: b1.lockOwner,
+  })
+  const settled = await guardRpc.settlePendingBroadcast({
+    signature: 'ExemptPendingSig111111111111111111111111111111',
+    outcome: 'confirmed',
+  })
+  assert.equal(settled, true)
+  // Now 6M is committed in daily_spend.exempt_lamports, so another 5M against a 10M cap MUST be denied
+  const b3 = await guardRpc.begin({ clientIp: '198.51.100.79', nullifiers: ['dd'.repeat(32)] })
+  const exAfterSettle = await guardRpc.authorizeSpend({
+    ipHash: b3.ipHash,
+    opKind: 'transfer',
+    nullifiers: ['dd'.repeat(32)],
+    lockOwner: b3.lockOwner,
+    sponsoredLamports: 0,
+    exemptLamports: 5_000_000,
+    selfPaying: false,
+    feeExempt: true,
+    limits: {
+      maxDailySponsoredLamports: 50_000_000,
+      maxDailyExemptLamports: 10_000_000,
+      ipMaxSponsoredPerHour: 10,
+      ipMaxSponsoredPerDay: 20,
+      ipCooldownSec: 0,
+      selfPayPerIpPer10m: 40,
+    },
+  })
+  assert.equal(exAfterSettle.allowed, false)
+  assert.equal(exAfterSettle.status, 429)
+
+  // 7. Cloudflare Workers (`workerd`) throws synchronously on `redirect: 'error'` — enforce zero occurrences in cloudflare/src
+  const { readdirSync, readFileSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  const scanDir = (dir) => {
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, ent.name)
+      if (ent.isDirectory()) {
+        scanDir(full)
+      } else if (ent.name.endsWith('.ts')) {
+        const src = readFileSync(full, 'utf8')
+        assert.equal(
+          /redirect\s*:\s*['"]error['"]/.test(src),
+          false,
+          `${full} must use redirect: 'manual' (Cloudflare workerd throws on redirect: 'error')`,
+        )
+      }
+    }
+  }
+  scanDir(new URL('../src', import.meta.url).pathname)
 })

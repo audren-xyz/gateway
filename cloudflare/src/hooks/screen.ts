@@ -183,7 +183,7 @@ async function loadBlockedAddressSet(
     } else if (isSafePublicHttpsUrl(listUrl)) {
       const res = await fetch(listUrl, {
         headers: { accept: 'application/json' },
-        redirect: 'error',
+        redirect: 'manual',
         signal: AbortSignal.timeout(5_000),
       })
       if (!res.ok) return { ok: false }
