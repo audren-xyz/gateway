@@ -12,9 +12,25 @@
     "test": "tsx --test test/*.test.mjs"
   },
   "dependencies": {
-    "@audren-xyz/sdk": "^1.3.1",
+    "@audren-xyz/sdk": "^1.3.6",
     "@noble/curves": "^2.4.0",
     "@noble/hashes": "^2.4.0"
+  },
+  "cloudflare": {
+    "bindings": {
+      "RPC_URL": {
+        "description": "Primary Solana RPC HTTPS endpoint for the configured CLUSTER (e.g. QuickNode, Helius, or Triton)."
+      },
+      "RELAYER_SECRETS_JSON": {
+        "description": "JSON array of base64-encoded 32-byte Ed25519 seeds or 64-byte Solana keypairs funded with SOL to pay transaction fees, priority fees, and rent (e.g. [\"<base64-seed>\"])."
+      },
+      "SEND_RPC_URL": {
+        "description": "Optional dedicated Solana transaction-landing HTTPS endpoint (e.g. SWQoS / Jito / Helius Sender)."
+      },
+      "API_KEYS_JSON": {
+        "description": "Optional JSON array of { keySha256Hex, callerId, feeExempt } entries when AUTH_MODE is apikey or either."
+      }
+    }
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261128.1",

@@ -1,4 +1,5 @@
 {
+  "$schema": "./node_modules/wrangler/config-schema.json",
   // Open-source, non-opinionated Cloudflare Workers template for Audren Gateway v1.
   //
   // Quickstart (Devnet):

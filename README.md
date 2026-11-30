@@ -101,7 +101,7 @@ npx @audren-xyz/gateway-conformance --url https://your-gateway.workers.dev --clu
 | Instance | Cluster | Policy Profile |
 | :--- | :--- | :--- |
 | `https://relay.audren.xyz` (`gateway.audren.xyz`) | Mainnet | Hybrid fees, OFAC SDN signed screening (`screen.ts`), GeoIP country restrictions (`geo.ts`), zero-PII audit (`audit.ts`), WSOL refill cron. |
-| `https://devnet-relay.audren.xyz` | Devnet | Open developer sandbox (`FEE_MODEL="free"`). |
+| `https://devnet-relay.audren.xyz` | Devnet | Free developer sandbox (`FEE_MODEL="free"`), OFAC SDN signed screening (`screen.ts`), GeoIP country restrictions (`geo.ts`). |
 
 ---
 
