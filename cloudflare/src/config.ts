@@ -168,6 +168,20 @@ function parseBool(raw: string | undefined, fallback: boolean): boolean {
   return fallback
 }
 
+function parseBoolStrict(
+  raw: string | undefined,
+  fallback: boolean,
+  name: string,
+  configErrors: string[],
+): boolean {
+  if (raw === undefined || raw.trim() === '') return fallback
+  const v = raw.trim().toLowerCase()
+  if (v === 'true' || v === '1' || v === 'yes') return true
+  if (v === 'false' || v === '0' || v === 'no') return false
+  configErrors.push(`Invalid boolean ${name} "${raw.trim()}" (expected "true" or "false")`)
+  return fallback
+}
+
 function parseIntClamped(raw: string | undefined, fallback: number, min: number, max: number): number {
   if (raw === undefined || raw.trim() === '') return fallback
   const n = Number(raw.trim())
@@ -509,7 +523,10 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
   } else if (rawAuthMode !== '') {
     configErrors.push(`Invalid AUTH_MODE "${rawAuthMode}"`)
   }
-  const authRequired = feeModel === 'offchain' ? true : parseBool(env.AUTH_REQUIRED, false)
+  const authRequired =
+    feeModel === 'offchain'
+      ? true
+      : parseBoolStrict(env.AUTH_REQUIRED, false, 'AUTH_REQUIRED', configErrors)
 
   let jwtRequiredClaims: Record<string, unknown> = {}
   if (env.JWT_REQUIRED_CLAIMS_JSON?.trim()) {
@@ -560,6 +577,38 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
     configErrors.push(`AUTH_MODE="${authMode}" requires a valid public https:// JWT_JWKS_URL`)
   }
 
+  const rawBlockedCountries = parseCsvList(env.BLOCKED_COUNTRIES).map((c) => c.toUpperCase())
+  const blockedCountries = new Set<string>()
+  for (const code of rawBlockedCountries) {
+    if (/^[A-Z]{2}$/.test(code)) {
+      blockedCountries.add(code)
+    } else {
+      configErrors.push(`Invalid BLOCKED_COUNTRIES entry "${code}" (expected 2-letter ISO 3166-1 alpha-2 code)`)
+    }
+  }
+
+  const screeningEnabled = parseBoolStrict(
+    env.SCREENING_ENABLED,
+    false,
+    'SCREENING_ENABLED',
+    configErrors,
+  )
+  const rawScreeningListUrl = env.SCREENING_LIST_URL?.trim() || null
+  const rawScreeningPubkeyHex = env.SCREENING_SIGNING_PUBKEY_HEX?.trim() || null
+  if (screeningEnabled) {
+    const urlValid =
+      rawScreeningListUrl !== null &&
+      ((rawScreeningListUrl.startsWith('r2://') && rawScreeningListUrl.length > 'r2://'.length) ||
+        isSafePublicHttpsUrl(rawScreeningListUrl))
+    if (!urlValid) {
+      configErrors.push('SCREENING_ENABLED="true" requires a valid r2://<key> or safe public https:// SCREENING_LIST_URL')
+    }
+    const pubBytes = rawScreeningPubkeyHex ? parseHexBytes(rawScreeningPubkeyHex) : null
+    if (!pubBytes || pubBytes.byteLength !== 32) {
+      configErrors.push('SCREENING_ENABLED="true" requires a valid 64-hex (32-byte) Ed25519 SCREENING_SIGNING_PUBKEY_HEX')
+    }
+  }
+
   return {
     cluster,
     environment,
@@ -605,23 +654,28 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
     allowedTargetPrograms,
     corsOrigins,
     corsExtraAllowHeaders: parseCsvList(env.CORS_EXTRA_ALLOW_HEADERS).map((h) => h.toLowerCase()),
-    blockedCountries: new Set(parseCsvList(env.BLOCKED_COUNTRIES).map((c) => c.toUpperCase())),
+    blockedCountries,
     blockedUsStates: new Set(parseCsvList(env.BLOCKED_US_STATES).map((s) => s.toUpperCase())),
-    geoFailClosed: parseBool(env.GEO_FAIL_CLOSED, true),
-    geoBlockInfo: parseBool(env.GEO_BLOCK_INFO, false),
-    blockTorExit: parseBool(env.BLOCK_TOR_EXIT, false),
+    geoFailClosed: parseBoolStrict(env.GEO_FAIL_CLOSED, true, 'GEO_FAIL_CLOSED', configErrors),
+    geoBlockInfo: parseBoolStrict(env.GEO_BLOCK_INFO, false, 'GEO_BLOCK_INFO', configErrors),
+    blockTorExit: parseBoolStrict(env.BLOCK_TOR_EXIT, false, 'BLOCK_TOR_EXIT', configErrors),
     authMode,
     authRequired,
-    requireAuthOnInfo: parseBool(env.REQUIRE_AUTH_ON_INFO, false),
+    requireAuthOnInfo: parseBoolStrict(
+      env.REQUIRE_AUTH_ON_INFO,
+      false,
+      'REQUIRE_AUTH_ON_INFO',
+      configErrors,
+    ),
     jwtJwksUrl,
     jwtIssuer: env.JWT_ISSUER?.trim() || null,
     jwtAudience: env.JWT_AUDIENCE?.trim() || null,
     jwtRequiredClaims,
     jwtAllowedAlgs,
     jwtRateLimitPerMin: parseIntClamped(env.JWT_RATE_LIMIT_PER_MIN, 60, 1, 10_000),
-    screeningEnabled: parseBool(env.SCREENING_ENABLED, false),
-    screeningListUrl: env.SCREENING_LIST_URL?.trim() || null,
-    screeningSigningPubkeyHex: env.SCREENING_SIGNING_PUBKEY_HEX?.trim() || null,
+    screeningEnabled,
+    screeningListUrl: rawScreeningListUrl,
+    screeningSigningPubkeyHex: rawScreeningPubkeyHex,
     screeningMaxAgeSec: parseIntClamped(env.SCREENING_MAX_AGE_SEC, 86_400, 60, 7 * 86_400),
     enableOpenPageLookaheadCron: parseBool(env.ENABLE_OPEN_PAGE_LOOKAHEAD_CRON, false),
     enableRefillCron: parseBool(env.ENABLE_REFILL_CRON, false),

@@ -13,7 +13,7 @@ An **Audren Gateway** acts strictly as that optional third-party fee payer and s
 **Gateways are 100% optional.** Because Audren `v1.3.0` updates `GlobalRootHistory` (`AUD1RT01`) inline on every note-appending write and lets any caller prepend idempotent `Tag 2 OpenPage` instructions directly, users always have three permissionless submission modes:
 
 1. **Mode A (Direct Self-Pay):** User signs and pays Solana transaction fees, priority fees, and rent directly from their connected public wallet.
-2. **Mode B (One-Time Burner Wallet):** User funds a fresh disposable wallet or `DefiSessionKeypair` from inside Audren (`Tag 5 WITHDRAW_FLAG_UNWRAP_WSOL`) to pay their own fees and rent with zero gateway involvement.
+2. **Mode B (One-Time Burner Wallet):** User funds a fresh disposable wallet or `DefiSessionKeypair` via `Tag 5 WITHDRAW_FLAG_UNWRAP_WSOL` (or an external SOL source; note the initial funding withdrawal itself requires a funded payer such as a one-time Direct Self-Pay or Gateway), then signs and pays all subsequent Solana fees and rent directly via RPC with zero gateway involvement.
 3. **Mode C (Any Audren Gateway):** User selects any operator's Gateway (hosted reference, RPC provider, wallet, institution, or self-hosted) implementing this specification.
 
 Any HTTP service (Cloudflare Workers, Rust, Go, Node.js, Bun) that implements this specification and passes all **24 checks** in `@audren-xyz/gateway-conformance` interoperates seamlessly with all four Audren SDKs (TypeScript, Rust, Swift, Kotlin) and the Audren Web Vault.
@@ -95,7 +95,7 @@ When `SCREENING_ENABLED="true"`, Gateways MUST fail closed (`503 SCREENING_UNAVA
 
 Cloudflare Workers (`cloudflare/`) is the zero-ops reference implementation, not a platform requirement:
 
-- **Rust:** Import `audren-core` (wire layouts, PDAs, `CU_LIMIT_*`, error codes) and `audren-client` (`FullViewingKey`, `try_decrypt_memo`, `plan_auto_open_pages`) directly from `audren-xyz/audren`. Back `RelayGuard` with Redis Lua atomic scripts or PostgreSQL enforcing the same 8 unjoined tables and RAM-only UTC-day IP salt.
+- **Rust:** Import `audren-core` (wire layouts, PDAs, `CU_LIMIT_*`, error codes) and `audren-client` (`FullViewingKey`, `try_decrypt_memo`, `plan_auto_open_pages`) directly from `audren-xyz/audren`. Back `RelayGuard` with Redis Lua atomic scripts or PostgreSQL enforcing the same 8 tables (keeping `inflight_nullifiers` and `open_page_locks` free of `ip_hash`) and RAM-only UTC-day IP salt.
 - **Node.js / Bun:** Import `@audren-xyz/sdk` directly and run the exact same firewall, pricing, and hook pipeline over Fastify, Hono, or `Bun.serve`, backed by Redis/PostgreSQL.
 - **Go:** Verify wire and PDA derivation against `audren-xyz/audren/spec/test-vectors.json` and `spec/openapi.yaml`, implement the 3 required endpoints + 15 invariants, and run `npx @audren-xyz/gateway-conformance` until 24/24 pass.
 

@@ -530,3 +530,40 @@ test('Audit record strictly excludes clientIp, ipHash, and nullifiers; example r
     globalThis.fetch = origFetch
   }
 })
+
+test('Config validation rejects incomplete screening config, non-alpha2 countries, typoed security booleans, and applies cluster-aware defaults', () => {
+  const missingScreen = loadGatewayConfig({ SCREENING_ENABLED: 'true' })
+  assert.ok(missingScreen.configErrors.some((e) => e.includes('SCREENING_LIST_URL')))
+  assert.ok(missingScreen.configErrors.some((e) => e.includes('SCREENING_SIGNING_PUBKEY_HEX')))
+
+  const badCountry = loadGatewayConfig({ BLOCKED_COUNTRIES: 'USA,KP' })
+  assert.ok(badCountry.configErrors.some((e) => e.includes('BLOCKED_COUNTRIES')))
+
+  for (const key of [
+    'SCREENING_ENABLED',
+    'AUTH_REQUIRED',
+    'REQUIRE_AUTH_ON_INFO',
+    'GEO_FAIL_CLOSED',
+    'GEO_BLOCK_INFO',
+    'BLOCK_TOR_EXIT',
+  ]) {
+    const badBool = loadGatewayConfig({ [key]: 'tru' })
+    assert.ok(
+      badBool.configErrors.some((e) => e.includes(key)),
+      `Expected configErrors for typoed boolean ${key}="tru"`,
+    )
+  }
+
+  const mainnetBlank = loadGatewayConfig({
+    CLUSTER: 'mainnet',
+    MAX_DAILY_SPONSORED_SOL: '',
+    SPONSORED_PER_IP_PER_HOUR: '',
+    SPONSORED_PER_IP_PER_DAY: '',
+    SPONSORED_COOLDOWN_SEC: '',
+  })
+  assert.equal(mainnetBlank.configErrors.length, 0)
+  assert.equal(mainnetBlank.maxDailySponsoredLamports, 50_000_000n)
+  assert.equal(mainnetBlank.sponsoredPerIpPerHour, 6)
+  assert.equal(mainnetBlank.sponsoredPerIpPerDay, 12)
+  assert.equal(mainnetBlank.sponsoredCooldownSec, 15)
+})
