@@ -22,7 +22,10 @@ const MAX_JWKS_BODY_BYTES = 256 * 1024
 
 async function readBoundedText(res: Response, maxBytes: number): Promise<string | null> {
   const cl = Number(res.headers.get('content-length') ?? '')
-  if (Number.isFinite(cl) && cl > maxBytes) return null
+  if (Number.isFinite(cl) && cl > maxBytes) {
+    await res.body?.cancel?.().catch(() => {})
+    return null
+  }
   if (!res.body) {
     const text = await res.text()
     return new TextEncoder().encode(text).byteLength <= maxBytes ? text : null
@@ -58,7 +61,12 @@ async function readBoundedText(res: Response, maxBytes: number): Promise<string 
   return new TextDecoder().decode(merged)
 }
 
+const STRICT_BASE64URL_RE = /^[A-Za-z0-9_-]+$/
+
 function base64UrlDecodeToBytes(input: string): Uint8Array {
+  if (!input || !STRICT_BASE64URL_RE.test(input) || input.length % 4 === 1) {
+    throw new Error('Invalid base64url encoding')
+  }
   const padded = input.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (input.length % 4)) % 4)
   const bin = atob(padded)
   const out = new Uint8Array(bin.length)
@@ -93,7 +101,10 @@ async function fetchJwksKeys(jwksUrl: string, forceRefresh = false): Promise<Jwk
       redirect: 'manual',
       signal: AbortSignal.timeout(5_000),
     })
-    if (!res.ok) return null
+    if (!res.ok) {
+      await res.body?.cancel?.().catch(() => {})
+      return null
+    }
     const rawText = await readBoundedText(res, MAX_JWKS_BODY_BYTES)
     if (rawText === null) return null
     const body = JSON.parse(rawText) as { keys?: unknown }
@@ -102,7 +113,9 @@ async function fetchJwksKeys(jwksUrl: string, forceRefresh = false): Promise<Jwk
     JWKS_CACHE.set(jwksUrl, {
       keys,
       expiresAtMs: now + JWKS_CACHE_TTL_MS,
-      lastForceRefreshAtMs: forceRefresh ? now : (cached?.lastForceRefreshAtMs ?? 0),
+      // Stamp lastForceRefreshAtMs on any fresh fetch so an unknown-kid request on cold start
+      // or TTL expiry never triggers a redundant second upstream fetch milliseconds later.
+      lastForceRefreshAtMs: now,
     })
     return keys
   } catch {
@@ -175,7 +188,7 @@ function claimsMatch(
   required: Readonly<Record<string, unknown>>,
 ): boolean {
   for (const [k, expected] of Object.entries(required)) {
-    if (payload[k] !== expected) return false
+    if (!Object.hasOwn(payload, k) || payload[k] !== expected) return false
   }
   return true
 }
@@ -190,12 +203,31 @@ async function verifyBearerJwt(
   const parts = token.split('.')
   if (parts.length !== 3) return { ok: false }
   const [headB64, payloadB64, sigB64] = parts as [string, string, string]
-  const header = base64UrlDecodeJson<{ alg?: string; kid?: string }>(headB64)
+  const header = base64UrlDecodeJson<{ alg?: unknown; kid?: unknown; crit?: unknown }>(headB64)
   const payload = base64UrlDecodeJson<Record<string, unknown>>(payloadB64)
-  if (!header?.alg || !payload || typeof payload !== 'object' || Array.isArray(payload)) {
+  if (
+    !header ||
+    typeof header !== 'object' ||
+    Array.isArray(header) ||
+    typeof header.alg !== 'string' ||
+    !payload ||
+    typeof payload !== 'object' ||
+    Array.isArray(payload)
+  ) {
     return { ok: false }
   }
-  if (header.alg !== 'RS256' && header.alg !== 'ES256' && header.alg !== 'EdDSA') {
+  // RFC 7515 §4.1.11: reject any JWS with unsupported `crit` critical header extensions
+  if (header.crit !== undefined) {
+    return { ok: false }
+  }
+  if (header.kid !== undefined && (typeof header.kid !== 'string' || header.kid.length === 0)) {
+    return { ok: false }
+  }
+  const kid = typeof header.kid === 'string' ? header.kid : undefined
+  if (
+    (header.alg !== 'RS256' && header.alg !== 'ES256' && header.alg !== 'EdDSA') ||
+    !cfg.jwtAllowedAlgs.has(header.alg)
+  ) {
     return { ok: false }
   }
 
@@ -226,12 +258,12 @@ async function verifyBearerJwt(
 
   let keys = await fetchJwksKeys(cfg.jwtJwksUrl, false)
   if (!keys || keys.length === 0) return { ok: false }
-  let candidates = header.kid ? keys.filter((k) => k.kid === header.kid) : keys
+  let candidates = kid ? keys.filter((k) => k.kid === kid) : keys
   // One-shot refresh on unknown `kid` to support zero-downtime IdP key rotation
-  if (header.kid && candidates.length === 0) {
+  if (kid && candidates.length === 0) {
     keys = await fetchJwksKeys(cfg.jwtJwksUrl, true)
     if (!keys || keys.length === 0) return { ok: false }
-    candidates = keys.filter((k) => k.kid === header.kid)
+    candidates = keys.filter((k) => k.kid === kid)
   }
   const signingInput = utf8(`${headB64}.${payloadB64}`)
 
@@ -250,8 +282,9 @@ async function verifyBearerJwt(
  * Opt-in Authentication middleware (`onRequest`):
  *   - `AUTH_MODE="none"` (default): pass-through unless `AUTH_REQUIRED="true"`.
  *   - `AUTH_MODE="apikey"`: constant-time SHA-256 match of `x-api-key` against `API_KEYS_JSON`.
- *   - `AUTH_MODE="jwt"`: WebCrypto RS256/ES256/EdDSA JWT verification against `JWT_JWKS_URL`
- *     with `exp`, `nbf`, `iss`, `aud`, and exact-match `JWT_REQUIRED_CLAIMS_JSON`.
+ *   - `AUTH_MODE="jwt"`: WebCrypto EdDSA/ES256/RS256 JWT verification against `JWT_JWKS_URL`
+ *     (restrictable via `JWT_ALLOWED_ALGS`, e.g. `"EdDSA,ES256"` to disable RSA) with `exp`, `nbf`,
+ *     `iss`, `aud`, and exact-match `JWT_REQUIRED_CLAIMS_JSON`.
  *   - `AUTH_MODE="either"`: accepts either valid API key or valid Bearer JWT.
  */
 export function createAuthHook(cfg: GatewayConfig) {

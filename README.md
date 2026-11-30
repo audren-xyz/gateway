@@ -84,7 +84,7 @@ npx @audren-xyz/gateway-conformance --url https://your-gateway.workers.dev --clu
   - `hybrid` — Self-paying on-chain fees with optional bounded onboarding (`ALLOW_PUBLIC_ONBOARDING_SUBSIDY`) and micro-transaction (`ALLOW_MICRO_SUBSIDY`) sponsorship.
 - **4 Built-In Opt-In Middlewares (`cloudflare/src/hooks/`):**
   - [`geo.ts`](cloudflare/src/hooks/geo.ts) — `BLOCKED_COUNTRIES`, `BLOCKED_US_STATES`, `BLOCK_TOR_EXIT`, `GEO_FAIL_CLOSED`.
-  - [`auth.ts`](cloudflare/src/hooks/auth.ts) — `API_KEYS_JSON` (constant-time SHA-256 + per-caller `feeOverride` & `rateLimitPerMin`) and WebCrypto JWKS JWT verification (`RS256` / `ES256` / `EdDSA` + `JWT_REQUIRED_CLAIMS_JSON`).
+  - [`auth.ts`](cloudflare/src/hooks/auth.ts) — `API_KEYS_JSON` (constant-time SHA-256 + per-caller `feeOverride` & `rateLimitPerMin`) and WebCrypto JWKS JWT verification (`EdDSA` / `ES256` / `RS256`, strictly rejecting all other RFC 7518 RSA/HMAC/`none` algorithms; set `JWT_ALLOWED_ALGS="EdDSA,ES256"` to disable `RS256` at the gateway + `JWT_REQUIRED_CLAIMS_JSON`).
   - [`screen.ts`](cloudflare/src/hooks/screen.ts) — Ed25519-verified Layer 1 address screening over post-simulation decoded SPL/Token-2022 `owner`, `delegate`, and `closeAuthority` pubkeys, returning opaque `403 POLICY_DENIED` on match and failing closed (`503 SCREENING_UNAVAILABLE`) on stale/invalid snapshots.
   - [`audit.ts`](cloudflare/src/hooks/audit.ts) — Zero-PII async R2 / webhook archival (`onAfterSubmit` inside `ctx.waitUntil()`, zero IP or nullifier fields).
 - **5 Drop-In Operator Recipes (`cloudflare/src/hooks/examples/`):**

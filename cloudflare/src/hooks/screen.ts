@@ -174,6 +174,9 @@ async function loadBlockedAddressSet(
       const obj = await env.SCREENING_BUCKET.get(key)
       if (!obj) return { ok: false }
       if ('size' in obj && typeof obj.size === 'number' && obj.size > SCREENING_MAX_SNAPSHOT_BYTES) {
+        if ('body' in obj && obj.body instanceof ReadableStream) {
+          await obj.body.cancel().catch(() => {})
+        }
         return { ok: false }
       }
       rawText =
@@ -186,9 +189,13 @@ async function loadBlockedAddressSet(
         redirect: 'manual',
         signal: AbortSignal.timeout(5_000),
       })
-      if (!res.ok) return { ok: false }
+      if (!res.ok) {
+        await res.body?.cancel?.().catch(() => {})
+        return { ok: false }
+      }
       const declared = Number(res.headers.get('content-length') ?? '')
       if (Number.isFinite(declared) && declared > SCREENING_MAX_SNAPSHOT_BYTES) {
+        await res.body?.cancel?.().catch(() => {})
         return { ok: false }
       }
       rawText = res.body

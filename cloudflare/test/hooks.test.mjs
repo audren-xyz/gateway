@@ -116,10 +116,22 @@ test('Auth hook verifies SHA-256 API keys and real WebCrypto Ed25519 JWTs via JW
   assert.equal(okKey.feeExempt, true)
   assert.equal(okKey.rateLimitPerMin, 120)
 
-  // Real WebCrypto Ed25519 JWT verification
+  // Real WebCrypto Ed25519 + RS256 JWT verification & JWT_ALLOWED_ALGS pinning
   const kp = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])
   const pubJwk = await crypto.subtle.exportKey('jwk', kp.publicKey)
   pubJwk.kid = 'k1'
+  const rsaKp = await crypto.subtle.generateKey(
+    {
+      name: 'RSASSA-PKCS1-v1_5',
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: 'SHA-256',
+    },
+    true,
+    ['sign', 'verify'],
+  )
+  const rsaPubJwk = await crypto.subtle.exportKey('jwk', rsaKp.publicKey)
+  rsaPubJwk.kid = 'r1'
   const b64u = (s) => Buffer.from(s).toString('base64url')
   const head = b64u(JSON.stringify({ alg: 'EdDSA', typ: 'JWT', kid: 'k1' }))
   const payload = b64u(
@@ -137,10 +149,16 @@ test('Auth hook verifies SHA-256 API keys and real WebCrypto Ed25519 JWTs via JW
   )
   const jwt = `${head}.${payload}.${Buffer.from(sig).toString('base64url')}`
 
+  const rsaHead = b64u(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid: 'r1' }))
+  const rsaSig = new Uint8Array(
+    await crypto.subtle.sign('RSASSA-PKCS1-v1_5', rsaKp.privateKey, utf8(`${rsaHead}.${payload}`)),
+  )
+  const rsaJwt = `${rsaHead}.${payload}.${Buffer.from(rsaSig).toString('base64url')}`
+
   const origFetch = globalThis.fetch
   globalThis.fetch = async (url) => {
     if (String(url).includes('jwks.json')) {
-      return new Response(JSON.stringify({ keys: [pubJwk] }), { status: 200 })
+      return new Response(JSON.stringify({ keys: [pubJwk, rsaPubJwk] }), { status: 200 })
     }
     throw new Error(`unexpected fetch ${url}`)
   }
@@ -157,6 +175,174 @@ test('Auth hook verifies SHA-256 API keys and real WebCrypto Ed25519 JWTs via JW
     assert.equal(okJwt.allow, true)
     assert.equal(okJwt.callerId, 'user-kyc-42')
     assert.equal(okJwt.metadata?.tier, 'kyc_l2')
+
+    // Default config still accepts RS256 for backward compatibility
+    const okRsaDefault = await hook(
+      makeCtx({
+        env,
+        request: new Request('https://gateway.example/v1/relay/submit', {
+          method: 'POST',
+          headers: { authorization: `Bearer ${rsaJwt}` },
+        }),
+      }),
+    )
+    assert.equal(okRsaDefault.allow, true)
+
+    // Pinning JWT_ALLOWED_ALGS="EdDSA,ES256" accepts EdDSA and rejects valid RS256 tokens (401)
+    const noRsaEnv = { ...env, JWT_ALLOWED_ALGS: 'EdDSA,ES256' }
+    const noRsaCfg = loadGatewayConfig(noRsaEnv)
+    assert.equal(noRsaCfg.configErrors.length, 0)
+    const noRsaHook = createAuthHook(noRsaCfg)
+    const okEdNoRsa = await noRsaHook(
+      makeCtx({
+        env: noRsaEnv,
+        request: new Request('https://gateway.example/v1/relay/submit', {
+          method: 'POST',
+          headers: { authorization: `Bearer ${jwt}` },
+        }),
+      }),
+    )
+    assert.equal(okEdNoRsa.allow, true)
+    const rejRsa = await noRsaHook(
+      makeCtx({
+        env: noRsaEnv,
+        request: new Request('https://gateway.example/v1/relay/submit', {
+          method: 'POST',
+          headers: { authorization: `Bearer ${rsaJwt}` },
+        }),
+      }),
+    )
+    assert.equal(rejRsa.allow, false)
+    assert.equal(rejRsa.status, 401)
+
+    // Unsupported algorithms (e.g. PS256 / RS384 / RS512 / HS256 / none / wrong case / empty comma) fail closed via configErrors
+    for (const badAlgs of ['PS256', 'RS384', 'RS512', 'EdDSA,HS256', 'none', 'eddsa', ',']) {
+      const badAlgCfg = loadGatewayConfig({ ...env, JWT_ALLOWED_ALGS: badAlgs })
+      assert.ok(
+        badAlgCfg.configErrors.some((e) => e.includes('JWT_ALLOWED_ALGS')),
+        `Expected configErrors for JWT_ALLOWED_ALGS="${badAlgs}"`,
+      )
+    }
+
+    // Real WebCrypto ES256 verification + RFC 7515 `crit` header rejection + non-strict base64url + JWK alg confusion
+    const ecKp = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify'])
+    const ecPubJwk = await crypto.subtle.exportKey('jwk', ecKp.publicKey)
+    ecPubJwk.kid = 'ec1'
+    const encJwk = { ...ecPubJwk, kid: 'enc1', use: 'enc' }
+    const noVerifyJwk = { ...ecPubJwk, kid: 'nv1', key_ops: ['encrypt'] }
+    const esHead = b64u(JSON.stringify({ alg: 'ES256', typ: 'JWT', kid: 'ec1' }))
+    const esSig = new Uint8Array(
+      await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, ecKp.privateKey, utf8(`${esHead}.${payload}`)),
+    )
+    const esJwt = `${esHead}.${payload}.${Buffer.from(esSig).toString('base64url')}`
+
+    const critHead = b64u(JSON.stringify({ alg: 'EdDSA', typ: 'JWT', kid: 'k1', crit: ['b64'], b64: false }))
+    const critSig = new Uint8Array(
+      await crypto.subtle.sign('Ed25519', kp.privateKey, utf8(`${critHead}.${payload}`)),
+    )
+    const critJwt = `${critHead}.${payload}.${Buffer.from(critSig).toString('base64url')}`
+
+    const ecEnv = {
+      ...noRsaEnv,
+      JWT_JWKS_URL: 'https://jwks-hardened.example.com/.well-known/jwks.json',
+    }
+    let jwksFetches = 0
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('jwks-hardened.example.com')) {
+        jwksFetches += 1
+        return new Response(
+          JSON.stringify({ keys: [{ ...pubJwk, alg: 'EdDSA' }, ecPubJwk, encJwk, noVerifyJwk] }),
+          { status: 200 },
+        )
+      }
+      if (String(url).includes('jwks-oversize.example.com')) {
+        return new Response('x'.repeat(300 * 1024), { status: 200 })
+      }
+      throw new Error(`unexpected fetch ${url}`)
+    }
+    const ecHook = createAuthHook(loadGatewayConfig(ecEnv))
+    const okEs = await ecHook(
+      makeCtx({
+        env: ecEnv,
+        request: new Request('https://gateway.example/v1/relay/submit', {
+          method: 'POST',
+          headers: { authorization: `Bearer ${esJwt}` },
+        }),
+      }),
+    )
+    assert.equal(okEs.allow, true)
+
+    // crit header rejected fail-closed
+    const rejCrit = await ecHook(
+      makeCtx({
+        env: ecEnv,
+        request: new Request('https://gateway.example/v1/relay/submit', {
+          method: 'POST',
+          headers: { authorization: `Bearer ${critJwt}` },
+        }),
+      }),
+    )
+    assert.equal(rejCrit.allow, false)
+
+    // Non-strict base64url (contains '+' / whitespace) rejected
+    const rejNonStrict = await ecHook(
+      makeCtx({
+        env: ecEnv,
+        request: new Request('https://gateway.example/v1/relay/submit', {
+          method: 'POST',
+          headers: { authorization: `Bearer ${head}.${payload}.${Buffer.from(sig).toString('base64')}=` },
+        }),
+      }),
+    )
+    assert.equal(rejNonStrict.allow, false)
+
+    // JWK use="enc", key_ops=["encrypt"], and alg/kty mismatch rejected
+    for (const badKid of ['enc1', 'nv1']) {
+      const h = b64u(JSON.stringify({ alg: 'ES256', typ: 'JWT', kid: badKid }))
+      const s = new Uint8Array(
+        await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, ecKp.privateKey, utf8(`${h}.${payload}`)),
+      )
+      const r = await ecHook(
+        makeCtx({
+          env: ecEnv,
+          request: new Request('https://gateway.example/v1/relay/submit', {
+            method: 'POST',
+            headers: { authorization: `Bearer ${h}.${payload}.${Buffer.from(s).toString('base64url')}` },
+          }),
+        }),
+      )
+      assert.equal(r.allow, false)
+    }
+
+    // Unknown kid on cold/warm cache obeys 30s cooldown (zero duplicate upstream fetch!)
+    const unknownKidHead = b64u(JSON.stringify({ alg: 'EdDSA', typ: 'JWT', kid: 'unknown-kid-999' }))
+    const unknownJwt = `${unknownKidHead}.${payload}.${Buffer.from(sig).toString('base64url')}`
+    const beforeUnknown = jwksFetches
+    const rejUnknown = await ecHook(
+      makeCtx({
+        env: ecEnv,
+        request: new Request('https://gateway.example/v1/relay/submit', {
+          method: 'POST',
+          headers: { authorization: `Bearer ${unknownJwt}` },
+        }),
+      }),
+    )
+    assert.equal(rejUnknown.allow, false)
+    assert.equal(jwksFetches, beforeUnknown, 'Unknown kid within 30s of fetch MUST NOT trigger redundant JWKS fetch')
+
+    // >256 KiB JWKS body fails closed
+    const bigJwksEnv = { ...noRsaEnv, JWT_JWKS_URL: 'https://jwks-oversize.example.com/.well-known/jwks.json' }
+    const bigHook = createAuthHook(loadGatewayConfig(bigJwksEnv))
+    const rejBig = await bigHook(
+      makeCtx({
+        env: bigJwksEnv,
+        request: new Request('https://gateway.example/v1/relay/submit', {
+          method: 'POST',
+          headers: { authorization: `Bearer ${esJwt}` },
+        }),
+      }),
+    )
+    assert.equal(rejBig.allow, false)
   } finally {
     globalThis.fetch = origFetch
   }

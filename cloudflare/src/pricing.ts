@@ -113,7 +113,10 @@ export async function fetchOptInMintPricesUsd(
       `${cfg.priceFeedUrl}${sep}ids=${encodeURIComponent(missing.join(','))}`,
       { headers, redirect: 'manual', signal: AbortSignal.timeout(4_000) },
     )
-    if (!res.ok) return out
+    if (!res.ok) {
+      await res.body?.cancel?.().catch(() => {})
+      return out
+    }
     const body = (await res.json()) as Record<string, { usdPrice?: number; price?: string | number }>
     const map =
       (body as { data?: Record<string, { usdPrice?: number; price?: string | number }> }).data ?? body

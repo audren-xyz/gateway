@@ -97,6 +97,10 @@ export interface RelayerFvkBundle {
   shieldedAddress: string
 }
 
+export type SupportedJwtAlg = 'EdDSA' | 'ES256' | 'RS256'
+export const DEFAULT_JWT_ALLOWED_ALGS: readonly SupportedJwtAlg[] = ['EdDSA', 'ES256', 'RS256']
+const SUPPORTED_JWT_ALG_SET: ReadonlySet<string> = new Set(DEFAULT_JWT_ALLOWED_ALGS)
+
 export interface GatewayConfig {
   cluster: Cluster
   environment: 'production' | 'local'
@@ -139,6 +143,7 @@ export interface GatewayConfig {
   jwtIssuer: string | null
   jwtAudience: string | null
   jwtRequiredClaims: Readonly<Record<string, unknown>>
+  jwtAllowedAlgs: ReadonlySet<SupportedJwtAlg>
   jwtRateLimitPerMin: number
   screeningEnabled: boolean
   screeningListUrl: string | null
@@ -523,6 +528,26 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
   const rpcUrl = env.RPC_URL?.trim() || null
   const sendRpcUrl = env.SEND_RPC_URL?.trim() || rpcUrl
 
+  const rawJwtAllowedAlgs = env.JWT_ALLOWED_ALGS?.trim() ?? ''
+  const jwtAllowedAlgs = new Set<SupportedJwtAlg>()
+  if (!rawJwtAllowedAlgs) {
+    for (const alg of DEFAULT_JWT_ALLOWED_ALGS) jwtAllowedAlgs.add(alg)
+  } else {
+    const parsedAlgs = parseCsvList(rawJwtAllowedAlgs)
+    for (const tok of parsedAlgs) {
+      if (SUPPORTED_JWT_ALG_SET.has(tok)) {
+        jwtAllowedAlgs.add(tok as SupportedJwtAlg)
+      } else {
+        configErrors.push(
+          `Unsupported JWT_ALLOWED_ALGS entry "${tok}" (allowed: EdDSA, ES256, RS256)`,
+        )
+      }
+    }
+    if (jwtAllowedAlgs.size === 0) {
+      configErrors.push('JWT_ALLOWED_ALGS must specify at least one supported algorithm (EdDSA, ES256, RS256)')
+    }
+  }
+
   const rawJwtJwksUrl = env.JWT_JWKS_URL?.trim() ?? ''
   let jwtJwksUrl: string | null = null
   if (rawJwtJwksUrl) {
@@ -592,6 +617,7 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
     jwtIssuer: env.JWT_ISSUER?.trim() || null,
     jwtAudience: env.JWT_AUDIENCE?.trim() || null,
     jwtRequiredClaims,
+    jwtAllowedAlgs,
     jwtRateLimitPerMin: parseIntClamped(env.JWT_RATE_LIMIT_PER_MIN, 60, 1, 10_000),
     screeningEnabled: parseBool(env.SCREENING_ENABLED, false),
     screeningListUrl: env.SCREENING_LIST_URL?.trim() || null,

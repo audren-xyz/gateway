@@ -230,6 +230,7 @@ export interface GatewayEnv {
   JWT_ISSUER?: string
   JWT_AUDIENCE?: string
   JWT_REQUIRED_CLAIMS_JSON?: string
+  JWT_ALLOWED_ALGS?: string
   JWT_RATE_LIMIT_PER_MIN?: string
   SCREENING_ENABLED?: string
   SCREENING_LIST_URL?: string

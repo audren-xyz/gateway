@@ -76,6 +76,7 @@
     "JWT_ISSUER": "",
     "JWT_AUDIENCE": "",
     "JWT_REQUIRED_CLAIMS_JSON": "{}",
+    "JWT_ALLOWED_ALGS": "EdDSA,ES256,RS256",
     "JWT_RATE_LIMIT_PER_MIN": "60",
     "SCREENING_ENABLED": "false",
     "SCREENING_LIST_URL": "",
