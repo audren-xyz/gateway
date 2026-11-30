@@ -117,6 +117,7 @@ export interface FirewallVerdict {
 export const MAX_BATCH_INSTRUCTIONS = 4
 export const MAX_BATCH_OUTPUTS_PER_IX = 2
 export const MAX_SETUP_ATAS = 5
+export const MAX_INTERMEDIATE_ESCROW_SETUP_ATAS = 2
 export const MAX_PRE_INSTRUCTIONS = 2
 const MAX_PRE_IX_DATA_BYTES = 512
 const MAX_PRE_IX_DATA_B64_CHARS = 700
@@ -748,6 +749,16 @@ export function validateGatewaySubmission(
         'setupAtas are only permitted for ExecViaEscrow (Tag 6) or SPL/Token-2022 Withdraw (Tag 5)',
       )
     }
+    const writableExecRouterPubkeys = new Set<string>()
+    if (execMeta) {
+      for (let i = execMeta.routerAccountsStartIdx; i < single.decodedAccounts.length; i++) {
+        const acc = single.decodedAccounts[i]!
+        if (acc.isWritable) {
+          writableExecRouterPubkeys.add(base58Encode(acc.pubkey))
+        }
+      }
+    }
+    let intermediateEscrowAtaCount = 0
 
     for (const req of body.setupAtas) {
       if (
@@ -792,6 +803,19 @@ export function validateGatewaySubmission(
         execMeta !== null &&
         (req.owner === vaultAuthB58 || req.owner === execMeta.escrowPda) &&
         matchesExecMintAndProg
+      const isIntermediateEscrowAta =
+        execMeta !== null &&
+        req.owner === execMeta.escrowPda &&
+        !matchesExecMintAndProg &&
+        writableExecRouterPubkeys.has(ataB58)
+      if (isIntermediateEscrowAta) {
+        intermediateEscrowAtaCount += 1
+        if (intermediateEscrowAtaCount > MAX_INTERMEDIATE_ESCROW_SETUP_ATAS) {
+          throw new FirewallError(
+            `At most ${MAX_INTERMEDIATE_ESCROW_SETUP_ATAS} intermediate-hop escrow setupAtas are permitted`,
+          )
+        }
+      }
       const isWithdrawRecipientAta =
         isTokenWithdraw &&
         ataB58 === transactMeta!.recipientAccount &&
@@ -814,9 +838,15 @@ export function validateGatewaySubmission(
         req.tokenProgram === execMeta.feeTokenProg &&
         ataB58 === execMeta.feeRecipient
 
-      if (!isAllowedPda && !isWithdrawRecipientAta && !isFeeWithdrawAta && !isFeeExecAta) {
+      if (
+        !isAllowedPda &&
+        !isIntermediateEscrowAta &&
+        !isWithdrawRecipientAta &&
+        !isFeeWithdrawAta &&
+        !isFeeExecAta
+      ) {
         throw new FirewallError(
-          'setupAtas only allowed for active ExecViaEscrow vault/escrow ATAs, allowlisted fee owner ATA, or SPL/Token-2022 Withdraw recipient ATA',
+          'setupAtas only allowed for active ExecViaEscrow vault/escrow ATAs (including writable intermediate-hop escrow ATAs), allowlisted fee owner ATA, or SPL/Token-2022 Withdraw recipient ATA',
         )
       }
       if (isWithdrawRecipientAta) hasWithdrawRecipientAta = true

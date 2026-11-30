@@ -254,3 +254,125 @@ test('parseMintSafetyInfo rejects InterestBearingConfig (TLV 10), Pausable, and 
   assert.equal(v.watchedRelayerFeeAta, coldWsolAta)
   assert.equal(cfg.programId, DEFAULT_AUDREN_PROGRAM_ID_STR)
 })
+
+test('Firewall permits writable intermediate-hop escrow setupAtas (<=2) and blocks unreferenced, readonly, vaultAuth, or >2 intermediate setupAtas', () => {
+  const cfg = baseCfg()
+  const usdcMint = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+  const jlpMint = '27G8MtK7VtTcCHkpASjSDdkWWYfoqT6ggEuKidVJidD4'
+  const extraMint2 = makePubkey(61).b58
+  const extraMint3 = makePubkey(62).b58
+  const unrefMint = makePubkey(63).b58
+  const shardId = 11
+
+  // Build payload first to learn exact escrowPda + vaultAuthPda
+  const probe = makeValidExecEscrowPayload({
+    payerB58: signer.pubkeyB58,
+    shardId,
+    mintInB58: usdcMint,
+    mintOutB58: jlpMint,
+  })
+  const escrowPda = probe.accounts[11].pubkey
+  const vaultAuthPda = probe.accounts[14].pubkey
+  const escrowBytes = base58Decode(escrowPda)
+  const classicTp = base58Decode(CLASSIC_TOKEN_PROGRAM_ID_STR)
+  const escrowWsolAta = base58Encode(deriveAta(escrowBytes, classicTp, base58Decode(WSOL_MINT_STR)))
+  const escrowMint2Ata = base58Encode(deriveAta(escrowBytes, classicTp, base58Decode(extraMint2)))
+  const escrowMint3Ata = base58Encode(deriveAta(escrowBytes, classicTp, base58Decode(extraMint3)))
+
+  // 1. Multi-hop USDC -> WSOL -> JLP with writable escrowWsolAta in router_accounts MUST pass
+  const twoHop = makeValidExecEscrowPayload({
+    payerB58: signer.pubkeyB58,
+    shardId,
+    mintInB58: usdcMint,
+    mintOutB58: jlpMint,
+    routerAccounts: [
+      { pubkey: escrowWsolAta, isSigner: false, isWritable: true },
+      { pubkey: escrowMint2Ata, isSigner: false, isWritable: true },
+      { pubkey: escrowMint3Ata, isSigner: false, isWritable: true },
+    ],
+  })
+  const okVerdict = validateGatewaySubmission(
+    {
+      ...twoHop,
+      setupAtas: [
+        { owner: escrowPda, mint: WSOL_MINT_STR, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID_STR },
+      ],
+    },
+    signer.pubkey,
+    cfg,
+  )
+  assert.equal(okVerdict.setupAtas.length, 1)
+
+  // 2. Unreferenced mint owned by escrowPda MUST still be rejected
+  assert.throws(
+    () =>
+      validateGatewaySubmission(
+        {
+          ...twoHop,
+          setupAtas: [
+            { owner: escrowPda, mint: unrefMint, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID_STR },
+          ],
+        },
+        signer.pubkey,
+        cfg,
+      ),
+    FirewallError,
+  )
+
+  // 3. Read-only intermediate escrow ATA MUST be rejected
+  const readOnlyHop = makeValidExecEscrowPayload({
+    payerB58: signer.pubkeyB58,
+    shardId,
+    mintInB58: usdcMint,
+    mintOutB58: jlpMint,
+    routerAccounts: [{ pubkey: escrowWsolAta, isSigner: false, isWritable: false }],
+  })
+  assert.throws(
+    () =>
+      validateGatewaySubmission(
+        {
+          ...readOnlyHop,
+          setupAtas: [
+            { owner: escrowPda, mint: WSOL_MINT_STR, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID_STR },
+          ],
+        },
+        signer.pubkey,
+        cfg,
+      ),
+    FirewallError,
+  )
+
+  // 4. Intermediate mint owned by vaultAuth (not escrowPda) MUST be rejected
+  assert.throws(
+    () =>
+      validateGatewaySubmission(
+        {
+          ...twoHop,
+          setupAtas: [
+            { owner: vaultAuthPda, mint: WSOL_MINT_STR, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID_STR },
+          ],
+        },
+        signer.pubkey,
+        cfg,
+      ),
+    FirewallError,
+  )
+
+  // 5. > 2 intermediate escrow setupAtas MUST be rejected
+  assert.throws(
+    () =>
+      validateGatewaySubmission(
+        {
+          ...twoHop,
+          setupAtas: [
+            { owner: escrowPda, mint: WSOL_MINT_STR, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID_STR },
+            { owner: escrowPda, mint: extraMint2, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID_STR },
+            { owner: escrowPda, mint: extraMint3, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID_STR },
+          ],
+        },
+        signer.pubkey,
+        cfg,
+      ),
+    /At most 2 intermediate-hop escrow setupAtas/,
+  )
+})
