@@ -6,7 +6,7 @@
 
 ## 1. Purpose & Optionality Invariant
 
-On Solana, every transaction requires a fee payer (`accounts[0]`) to pay the base transaction fee, priority fee, and any account rent. When a user submits an Audren shielded spend (`Tag 5 Transact`) or private DeFi call (`Tag 6 ExecViaEscrow`), paying those fees from their own main public wallet links that wallet to the transaction on-chain even though the Groth16 proof conceals sender, recipient, asset, and amount.
+On Solana, every transaction requires a fee payer (`accounts[0]`) to pay the base transaction fee, priority fee, and any account rent. When a user submits an Audren shielded spend (`Tag 5 Transact`) or shielded DeFi CPI (`Tag 6 ExecViaEscrow`), paying those fees from their own main public wallet links that wallet to the transaction on-chain — even though the Groth16 proof conceals the spent note, stealth recipient, asset, and amount on private `Tag 5` transfers, and conceals the funding note link and shielded change on `Tag 6 ExecViaEscrow` (where the external router program, route accounts, input/output mints, and routed amounts are public by design).
 
 An **Audren Gateway** acts strictly as that optional third-party fee payer and sole on-chain transaction signer (`accounts[0]`). No user wallet signature is needed on-chain because spending authority is proven inside the BN254 Groth16 proof.
 
@@ -87,7 +87,7 @@ Operators opting into address screening verify Ed25519-signed snapshots with can
 }
 ```
 
-When `SCREENING_ENABLED="true"`, Gateways MUST fail closed (`503 SCREENING_UNAVAILABLE`) if the snapshot is unreachable, invalid, signature-corrupted, or older than `SCREENING_MAX_AGE_SEC`.
+When `SCREENING_ENABLED="true"`, Gateways MUST fail closed (`503 SCREENING_UNAVAILABLE`) on public-boundary transactions (`Tag 5` public withdrawals, `Tag 6 ExecViaEscrow`, and `TransferHook` CPIs) if the snapshot is unreachable, invalid, signature-corrupted, or older than `SCREENING_MAX_AGE_SEC` (purely shielded `Tag 5` private transfers carry zero public counterparty addresses to screen).
 
 ---
 

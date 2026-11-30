@@ -9,12 +9,10 @@ info:
     name: Apache-2.0
     url: https://www.apache.org/licenses/LICENSE-2.0.html
 servers:
-  - url: https://relay.audren.xyz
-    description: Audren Hosted Mainnet Reference Gateway
   - url: https://gateway.audren.xyz
-    description: Audren Hosted Mainnet Reference Gateway (alias)
+    description: Audren Hosted Mainnet Reference Gateway (standalone audren-gateway/v1)
   - url: https://devnet-relay.audren.xyz
-    description: Audren Isolated Devnet Gateway
+    description: Audren Isolated Devnet Reference Gateway (standalone audren-gateway/v1)
 paths:
   /health:
     get:

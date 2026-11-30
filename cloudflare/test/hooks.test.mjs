@@ -539,6 +539,9 @@ test('Config validation rejects incomplete screening config, non-alpha2 countrie
   const badCountry = loadGatewayConfig({ BLOCKED_COUNTRIES: 'USA,KP' })
   assert.ok(badCountry.configErrors.some((e) => e.includes('BLOCKED_COUNTRIES')))
 
+  const badUsState = loadGatewayConfig({ BLOCKED_US_STATES: 'New York,NY' })
+  assert.ok(badUsState.configErrors.some((e) => e.includes('BLOCKED_US_STATES')))
+
   for (const key of [
     'SCREENING_ENABLED',
     'AUTH_REQUIRED',

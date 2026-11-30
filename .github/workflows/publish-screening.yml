@@ -56,8 +56,13 @@ jobs:
           SCREENING_R2_BUCKET: ${{ secrets.SCREENING_R2_BUCKET }}
           SCREENING_R2_KEY: ${{ vars.SCREENING_R2_KEY || 'screening/ofac-solana.json' }}
         run: |
-          npx --yes wrangler@4 r2 object put \
-            "${SCREENING_R2_BUCKET}/${SCREENING_R2_KEY}" \
-            --file /tmp/ofac-solana.json \
-            --content-type application/json \
-            --remote
+          IFS=',' read -ra BUCKETS <<< "$SCREENING_R2_BUCKET"
+          for raw_bucket in "${BUCKETS[@]}"; do
+            bucket="$(echo "$raw_bucket" | xargs)"
+            [ -z "$bucket" ] && continue
+            npx --yes wrangler@4 r2 object put \
+              "${bucket}/${SCREENING_R2_KEY}" \
+              --file /tmp/ofac-solana.json \
+              --content-type application/json \
+              --remote
+          done

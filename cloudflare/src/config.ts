@@ -587,6 +587,16 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
     }
   }
 
+  const rawBlockedUsStates = parseCsvList(env.BLOCKED_US_STATES).map((s) => s.toUpperCase())
+  const blockedUsStates = new Set<string>()
+  for (const state of rawBlockedUsStates) {
+    if (/^[A-Z]{2}$/.test(state)) {
+      blockedUsStates.add(state)
+    } else {
+      configErrors.push(`Invalid BLOCKED_US_STATES entry "${state}" (expected 2-letter US postal state code)`)
+    }
+  }
+
   const screeningEnabled = parseBoolStrict(
     env.SCREENING_ENABLED,
     false,
@@ -655,7 +665,7 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
     corsOrigins,
     corsExtraAllowHeaders: parseCsvList(env.CORS_EXTRA_ALLOW_HEADERS).map((h) => h.toLowerCase()),
     blockedCountries,
-    blockedUsStates: new Set(parseCsvList(env.BLOCKED_US_STATES).map((s) => s.toUpperCase())),
+    blockedUsStates,
     geoFailClosed: parseBoolStrict(env.GEO_FAIL_CLOSED, true, 'GEO_FAIL_CLOSED', configErrors),
     geoBlockInfo: parseBoolStrict(env.GEO_BLOCK_INFO, false, 'GEO_BLOCK_INFO', configErrors),
     blockTorExit: parseBoolStrict(env.BLOCK_TOR_EXIT, false, 'BLOCK_TOR_EXIT', configErrors),
