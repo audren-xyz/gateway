@@ -3,9 +3,10 @@
   // Open-source, non-opinionated Cloudflare Workers template for Audren Gateway v1.
   //
   // Quickstart (Devnet):
-  //   1. wrangler secret put RPC_URL
-  //   2. wrangler secret put RELAYER_SECRETS_JSON   # JSON array of base64 32B seed or 64B keypair(s)
-  //   3. wrangler deploy
+  //   1. pnpm run deploy                                # registers the Worker service first
+  //   2. Fund a dedicated hot payer (>= 0.02 SOL) and run:
+  //      pnpm exec wrangler secret put RPC_URL
+  //   3. pnpm exec wrangler secret put RELAYER_SECRETS_JSON   # JSON array of base64 32B seed or 64B keypair(s)
   //
   // All compliance, auth, and audit middlewares ship DISABLED by default.
   // Configure your production rules in a gitignored `wrangler.prod.jsonc` and run `pnpm deploy:prod`.

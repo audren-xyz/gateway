@@ -17,10 +17,12 @@ pnpm dev
 
 ## Production Deployment
 
-Copy `wrangler.jsonc` to a gitignored `wrangler.prod.jsonc`, configure your policy variables (`CLUSTER`, `FEE_MODEL`, `FEE_SCHEDULE_JSON`, optional `FEE_OWNER_PUBKEY`, `BLOCKED_COUNTRIES`, `SCREENING_ENABLED`, `AUTH_MODE`), set secrets via `wrangler secret put`, and deploy:
+Copy `wrangler.jsonc` to a gitignored `wrangler.prod.jsonc`, configure your policy variables (`CLUSTER`, `FEE_MODEL`, `FEE_SCHEDULE_JSON`, optional `FEE_OWNER_PUBKEY`, `BLOCKED_COUNTRIES`, `SCREENING_ENABLED`, `AUTH_MODE`), provision any enabled R2 buckets, deploy first so Cloudflare registers the Worker, fund your dedicated hot fee payer (`>= 0.02 SOL`; `~0.25 SOL` recommended), and attach secrets with `--config wrangler.prod.jsonc`:
 
 ```bash
 pnpm deploy:prod
+pnpm exec wrangler secret put RPC_URL --config wrangler.prod.jsonc
+pnpm exec wrangler secret put RELAYER_SECRETS_JSON --config wrangler.prod.jsonc
 ```
 
 Never commit `wrangler.prod.jsonc`, `.dev.vars`, private RPC URLs, or keypairs to git.

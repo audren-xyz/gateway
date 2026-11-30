@@ -743,7 +743,7 @@ test('Security regressions: recipient ATA siphon blocked in free mode, hybrid ju
   }
 })
 
-test('Pass 1 security & parity regressions: zero-seed rejection, Devnet USDC freeze trust, batch toll scaling, CORS expose-headers, unwrapWsol mint guard, exempt budget & maxFeeBps', async () => {
+test('Security & parity invariants: zero-seed rejection, Devnet USDC freeze trust, batch toll scaling, CORS expose-headers, unwrapWsol mint guard, exempt budget & maxFeeBps', async () => {
   // 1. All-zero 32-byte placeholder seed MUST be rejected by loadRelayerSigners
   const zeroSeedB64 = toBase64(new Uint8Array(32))
   assert.equal(loadRelayerSigners({ RELAYER_SECRETS_JSON: JSON.stringify([zeroSeedB64]) }).length, 0)

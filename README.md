@@ -58,17 +58,21 @@ git clone https://github.com/audren-xyz/gateway.git
 cd gateway/cloudflare
 pnpm install
 
-# 1. Generate a dedicated hot fee-payer keypair (never reuse a personal wallet)
+# 1. Deploy first so Cloudflare registers the Worker service
+pnpm typecheck && pnpm test
+pnpm run deploy
+
+# 2. Generate and fund a dedicated hot fee-payer keypair (>= 0.02 SOL; never reuse a personal wallet)
 solana-keygen new --no-bip39-passphrase -o hot-payer.json
+solana airdrop 1 "$(solana-keygen pubkey hot-payer.json)" --url devnet
 HOT_SECRET_B64=$(node -e 'console.log(Buffer.from(JSON.parse(require("fs").readFileSync("hot-payer.json","utf8"))).toString("base64"))')
 
-# 2. Configure Cloudflare secrets (never commit these to git)
+# 3. Configure Cloudflare secrets (never commit these to git)
 echo "https://your-solana-rpc.example.com" | pnpm exec wrangler secret put RPC_URL
 echo "[\"${HOT_SECRET_B64}\"]" | pnpm exec wrangler secret put RELAYER_SECRETS_JSON
 
-# 3. Deploy & verify against the 24-check conformance suite
-pnpm run deploy
-npx @audren-xyz/gateway-conformance --url https://your-gateway.workers.dev --cluster devnet
+# 4. Verify against the 24-check conformance suite
+npx --yes @audren-xyz/gateway-conformance --url https://audren-gateway.<your-subdomain>.workers.dev --cluster devnet
 ```
 
 ---
@@ -100,8 +104,8 @@ npx @audren-xyz/gateway-conformance --url https://your-gateway.workers.dev --clu
 
 | Instance | Cluster | Policy Profile |
 | :--- | :--- | :--- |
-| `https://relay.audren.xyz` (`gateway.audren.xyz`) | Mainnet | Hybrid fees, OFAC SDN signed screening (`screen.ts`), GeoIP country restrictions (`geo.ts`), zero-PII audit (`audit.ts`), WSOL refill cron. |
-| `https://devnet-relay.audren.xyz` | Devnet | Free developer sandbox (`FEE_MODEL="free"`), OFAC SDN signed screening (`screen.ts`), GeoIP country restrictions (`geo.ts`). |
+| `https://gateway.audren.xyz` | Mainnet | Standalone `audren-gateway/v1` reference: `FEE_MODEL="hybrid"`, signed OFAC SDN screening (`screen.ts` via R2 `SCREENING_BUCKET`), GeoIP country blocking (`CU,IR,KP,SY` via `geo.ts`). Optional R2 audit archival (`audit.ts`) and WSOL refill cron are supported by the codebase and configurable per operator. |
+| `https://devnet-relay.audren.xyz` | Devnet | Free developer sandbox (`FEE_MODEL="free"`), signed OFAC SDN screening (`screen.ts`), GeoIP country blocking (`CU,IR,KP,SY`). |
 
 ---
 
@@ -110,7 +114,7 @@ npx @audren-xyz/gateway-conformance --url https://your-gateway.workers.dev --clu
 Gateways are NOT tied to Cloudflare Workers or TypeScript. Implement the 3 required HTTP endpoints (`GET /health`, `GET /v1/info`, `POST /v1/relay/submit`) and 15 firewall invariants from [`spec/gateway-v1.md`](spec/gateway-v1.md) and [`spec/openapi.yaml`](spec/openapi.yaml) in Rust (`audren-core` + `audren-client`), Go, Node.js, or Bun, then verify with:
 
 ```bash
-npx @audren-xyz/gateway-conformance --url https://my-gateway.example.com --cluster devnet
+npx --yes @audren-xyz/gateway-conformance --url https://my-gateway.example.com --cluster devnet
 ```
 
 ## License

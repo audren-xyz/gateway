@@ -8,3 +8,5 @@ wrangler.mainnet.jsonc
 *.log
 .DS_Store
 coverage/
+hot-payer.json
+gateway-payer.json

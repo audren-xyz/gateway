@@ -225,7 +225,7 @@ test('FEE_MODEL=onchain rejects unaccepted mints and non-WSOL price-feed outage 
   assert.equal(zeroFloor.code, 'PRICE_FEED_UNAVAILABLE')
 })
 
-test('Pass 2 regressions: applySubmitJitterTolerance never drops below 1.00x break-even & tiered-toll ignores prototype keys', () => {
+test('Pricing safety: applySubmitJitterTolerance never drops below 1.00x break-even & tiered-toll ignores prototype keys', () => {
   const cfg = loadGatewayConfig({
     CLUSTER: 'mainnet',
     FEE_MODEL: 'onchain',

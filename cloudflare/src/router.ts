@@ -1316,7 +1316,7 @@ async function handleSubmit(
     }))
 
     // Pass MAX_SELF_PAY_OPEN_PAGE_OUTFLOW_LAMPORTS initially so exact rollover simulation succeeds
-    // when LaneRentVault has a deficit; H-1 tightens each ix to its exact simulated deficit before signing.
+    // when LaneRentVault has a deficit; pre-sign convergence tightens each ix to its exact simulated deficit.
     const exactPlan = planBatchMissingOpenPageIxs({
       payerB58: signer.pubkeyB58,
       programId: cfg.programId,
@@ -1462,7 +1462,7 @@ async function handleSubmit(
         : MAX_PRIORITY_FEE_LAMPORTS
     const priorityFeeLamports = parsePriorityFeeLamports(body.priorityFeeLamports, maxPriorityCap)
 
-    // Slot-pinned simulation + H-2 setupAtas convergence + H-1 exact OpenPage deficit tightening (max 4 passes)
+    // Slot-pinned simulation + setupAtas convergence + exact OpenPage deficit tightening (max 4 passes)
     let activeSetupAtas: ValidatedSetupAta[] = [...verdict.setupAtas]
     let activeExactOpenIxs: SolanaInstruction[] = [...rolloverPlan.exactOpenPageIxs]
     let finalSim: SimulationResult | null = null
@@ -1625,7 +1625,7 @@ async function handleSubmit(
         passPreMap.set(addr, preCtx.accounts[idx] ?? null)
       })
 
-      // H-2: strip any setupAtas proven already initialized on-chain
+      // Strip any setupAtas proven already initialized on-chain
       const remainingSetupAtas = activeSetupAtas.filter((s) => {
         const acc = passPreMap.get(base58Encode(s.ata))
         return !(acc && acc.bytes.length > 0)
@@ -1635,7 +1635,7 @@ async function handleSubmit(
         continue
       }
 
-      // H-1: compute exact simulated deficits and verify proactive pages stay 0-deficit
+      // Compute exact simulated deficits and verify proactive pages stay 0-deficit
       const deficits = computeOpenPageDeficits({
         exactIxs: activeExactOpenIxs,
         proactiveIxs: activeProactiveIxs,
@@ -2085,7 +2085,7 @@ async function handleSubmit(
       }
     }
 
-    // Final sign (with H-1 tightened max_payer_deficit & H-2 converged setupAtas) and broadcast
+    // Final sign (with tightened max_payer_deficit and converged setupAtas) and broadcast
     const finalTx = buildAndSignV1Transaction(
       signer.secret32,
       finalBlockhash,
