@@ -189,7 +189,7 @@ export function planMissingOpenPageIxs(params: {
       }
     }
 
-    const clampedOut = Math.max(0, Math.min(3, Math.trunc(outputCount)))
+    const clampedOut = Math.max(0, Math.min(4, Math.trunc(outputCount)))
     const clampedNf = Math.max(0, Math.min(2, Math.trunc(nullifierCount)))
     if (
       clampedOut === 0 &&

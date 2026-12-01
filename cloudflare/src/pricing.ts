@@ -209,7 +209,9 @@ export function estimateTxCostLamports(params: {
   needsFeeAtaSetup: boolean
 }): bigint {
   const nfCount = BigInt(params.omitNf1 ? 1 : 2)
-  const outCount = BigInt(Math.max(0, Math.min(3, Math.trunc(params.outputCount))))
+  const outCount = BigInt(
+    Math.max(0, Math.min(params.op === 'exec_escrow' ? 4 : 3, Math.trunc(params.outputCount))),
+  )
   const baseRent =
     nfCount *
       (params.rentSchedule.nullifierRentLamports + params.rentSchedule.nfPageRentPerNfLamports) +

@@ -329,6 +329,7 @@ export class RelayGuardCore {
         sponsored_lamports INTEGER NOT NULL,
         exempt_lamports    INTEGER NOT NULL DEFAULT 0,
         burn_risk_lamports INTEGER NOT NULL DEFAULT 0,
+        untrusted_risk     INTEGER NOT NULL DEFAULT 0,
         self_paying        INTEGER NOT NULL,
         created_at_ms      INTEGER NOT NULL,
         expires_at_ms      INTEGER NOT NULL
@@ -365,6 +366,11 @@ export class RelayGuardCore {
     }
     try {
       this.sql.exec('ALTER TABLE pending_reservations ADD COLUMN exempt_lamports INTEGER NOT NULL DEFAULT 0')
+    } catch {
+      // already exists
+    }
+    try {
+      this.sql.exec('ALTER TABLE pending_reservations ADD COLUMN untrusted_risk INTEGER NOT NULL DEFAULT 0')
     } catch {
       // already exists
     }
@@ -575,8 +581,8 @@ export class RelayGuardCore {
             this.sql
               .exec(
                 isBurnRiskCaller
-                  ? 'SELECT MAX(created_at_ms) AS ts FROM pending_reservations WHERE ip_hash = ? AND sponsored_lamports > 0'
-                  : 'SELECT MAX(created_at_ms) AS ts FROM pending_reservations WHERE ip_hash = ? AND self_paying = 1 AND sponsored_lamports > 0',
+                  ? 'SELECT MAX(created_at_ms) AS ts FROM pending_reservations WHERE ip_hash = ? AND (sponsored_lamports > 0 OR untrusted_risk = 1)'
+                  : 'SELECT MAX(created_at_ms) AS ts FROM pending_reservations WHERE ip_hash = ? AND self_paying = 1 AND untrusted_risk = 1',
                 ipHash,
               )
               .toArray()[0]?.ts ?? 0,
@@ -604,8 +610,8 @@ export class RelayGuardCore {
           this.sql
             .exec(
               isBurnRiskCaller
-                ? 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND sponsored_lamports > 0 AND created_at_ms >= ?'
-                : 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND self_paying = 1 AND sponsored_lamports > 0 AND created_at_ms >= ?',
+                ? 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND (sponsored_lamports > 0 OR untrusted_risk = 1) AND created_at_ms >= ?'
+                : 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND self_paying = 1 AND untrusted_risk = 1 AND created_at_ms >= ?',
               ipHash,
               nowMs - HOUR_MS,
             )
@@ -631,8 +637,8 @@ export class RelayGuardCore {
           this.sql
             .exec(
               isBurnRiskCaller
-                ? 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND sponsored_lamports > 0 AND created_at_ms >= ?'
-                : 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND self_paying = 1 AND sponsored_lamports > 0 AND created_at_ms >= ?',
+                ? 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND (sponsored_lamports > 0 OR untrusted_risk = 1) AND created_at_ms >= ?'
+                : 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND self_paying = 1 AND untrusted_risk = 1 AND created_at_ms >= ?',
               ipHash,
               nowMs - DAY_MS,
             )
@@ -875,37 +881,16 @@ export class RelayGuardCore {
       })
       if (revCheck.denied) return deny(revCheck.denied)
 
-      const checkRevertBudget = revCheck.revertBurnsDay > 0 || req.hasUntrustedCpiTarget === true
-      const burnRiskLamports = checkRevertBudget
-        ? txBurnRiskLamports > 0
-          ? txBurnRiskLamports
-          : 10_000
-        : 0
+      const isUntrustedRisk = revCheck.revertBurnsDay > 0 || req.hasUntrustedCpiTarget === true
+      const effectiveBurnRiskLamports =
+        txBurnRiskLamports > 0 ? txBurnRiskLamports : isUntrustedRisk ? 10_000 : 0
 
-      if (checkRevertBudget && req.limits.maxDailySponsoredLamports > 0) {
-        const spentToday = Number(this.getDailySponsoredLamports(day))
-        const pendingToday = Number(
-          this.sql
-            .exec(
-              'SELECT COALESCE(SUM(sponsored_lamports), 0) AS lamports FROM pending_reservations WHERE utc_day = ?',
-              day,
-            )
-            .one().lamports ?? 0,
-        )
-        if (spentToday + pendingToday + burnRiskLamports > req.limits.maxDailySponsoredLamports) {
-          return deny({
-            allowed: false,
-            status: 429,
-            code: 'RATE_LIMITED',
-            reason: 'Daily sponsored budget cap reached for burn-risk traffic.',
-            retryAfterSec: 3600,
-          })
-        }
-      }
-
+      // Self-paying & exempt traffic NEVER consumes or collides with `daily_spend`
+      // (`maxDailySponsoredLamports`); burn risk is bounded strictly by `daily_revert_burns`
+      // (`maxDailyRevertBurnLamports`) and per-IP `untrusted_risk` throttling.
       const globalBreaker = this.checkGlobalRevertBurnCircuitBreaker({
         day,
-        txBurnRiskLamports,
+        txBurnRiskLamports: effectiveBurnRiskLamports,
         maxDailyRevertBurnLamports: req.limits.maxDailyRevertBurnLamports,
         maxDailySponsoredLamports: req.limits.maxDailySponsoredLamports,
       })
@@ -952,13 +937,13 @@ export class RelayGuardCore {
       const reservationKind = req.feeExempt ? 2 : 1
       const reservationId = crypto.randomUUID()
       this.sql.exec(
-        'INSERT INTO pending_reservations (id, utc_day, ip_hash, sponsored_lamports, exempt_lamports, burn_risk_lamports, self_paying, created_at_ms, expires_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO pending_reservations (id, utc_day, ip_hash, sponsored_lamports, exempt_lamports, burn_risk_lamports, untrusted_risk, self_paying, created_at_ms, expires_at_ms) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?)',
         reservationId,
         day,
         req.ipHash,
-        burnRiskLamports,
         exemptLamports,
-        txBurnRiskLamports,
+        effectiveBurnRiskLamports,
+        isUntrustedRisk ? 1 : 0,
         reservationKind,
         nowMs,
         nowMs + AUTHORIZED_RESERVATION_TTL_MS,
@@ -994,7 +979,7 @@ export class RelayGuardCore {
       const pendingLastTs = Number(
         this.sql
           .exec(
-            'SELECT MAX(created_at_ms) AS ts FROM pending_reservations WHERE ip_hash = ? AND sponsored_lamports > 0',
+            'SELECT MAX(created_at_ms) AS ts FROM pending_reservations WHERE ip_hash = ? AND (sponsored_lamports > 0 OR untrusted_risk = 1)',
             req.ipHash,
           )
           .toArray()[0]?.ts ?? 0,
@@ -1016,7 +1001,7 @@ export class RelayGuardCore {
     const pendingHour = Number(
       this.sql
         .exec(
-          'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND sponsored_lamports > 0 AND created_at_ms >= ?',
+          'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND (sponsored_lamports > 0 OR untrusted_risk = 1) AND created_at_ms >= ?',
           req.ipHash,
           nowMs - HOUR_MS,
         )
@@ -1035,7 +1020,7 @@ export class RelayGuardCore {
     const pendingDay = Number(
       this.sql
         .exec(
-          'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND sponsored_lamports > 0 AND created_at_ms >= ?',
+          'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND (sponsored_lamports > 0 OR untrusted_risk = 1) AND created_at_ms >= ?',
           req.ipHash,
           nowMs - DAY_MS,
         )

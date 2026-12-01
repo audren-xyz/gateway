@@ -376,3 +376,215 @@ test('Firewall permits writable intermediate-hop escrow setupAtas (<=2) and bloc
     /At most 2 intermediate-hop escrow setupAtas/,
   )
 })
+
+test('v1.5.0 Gateway Hardening: protocol-neutral ExecViaEscrow flags, S-5 custody/target rejection, and E-1 decoupling', async () => {
+  const {
+    EXEC_EXT_FLAG_NATIVE_SOL_OUT,
+    EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS,
+    EXEC_FLAG_EXTENDED,
+    EXEC_FLAG_NATIVE_SOL_IN,
+    EXEC_FLAG_REFUND_LEFTOVER,
+    EXEC_FLAG_ZERO_OUTPUT,
+    deriveUnwrapPda,
+  } = await import('../src/solana/audren.ts')
+  const { RelayGuardCore } = await import('../src/guard-core.ts')
+  const { DatabaseSync } = await import('node:sqlite')
+
+  const signer = makeSigner(55)
+  const cfg = loadGatewayConfig({})
+  const base = makeValidExecEscrowPayload({
+    payerB58: signer.pubkeyB58,
+    shardId: 0,
+    mintInB58: WSOL_MINT_STR,
+    mintOutB58: WSOL_MINT_STR,
+  })
+  const raw = new Uint8Array(Buffer.from(base.instructionDataB64, 'base64'))
+  const nf0 = raw.subarray(204, 236)
+  const escrowPda = base.accounts[11].pubkey
+  const unwrapPda = base58Encode(deriveUnwrapPda(0, nf0, cfg.programId).address)
+
+  // 1. ZERO_OUTPUT with changeMask=0, zero outBlinding & read-only GlobalRootHistory passes
+  const routerIxLen = new DataView(raw.buffer).getUint16(558, true)
+  const zeroData = new Uint8Array(560 + routerIxLen)
+  zeroData.set(raw.subarray(0, 560 + routerIxLen), 0)
+  zeroData[8] = 0 // changeMask = 0
+  zeroData[9] = EXEC_FLAG_ZERO_OUTPUT
+  zeroData.fill(0, 420, 452)
+  new DataView(zeroData.buffer).setBigUint64(372, 0n, true)
+  const zeroAccs = base.accounts.map((a, i) => (i === 2 ? { ...a, isWritable: false } : a))
+  const vZero = validateGatewaySubmission(
+    { instructionDataB64: toBase64(zeroData), accounts: zeroAccs },
+    signer.pubkey,
+    cfg,
+  )
+  assert.equal(vZero.execMeta?.zeroOutput, true)
+  assert.equal(vZero.execMeta?.needsRootWrite, false)
+  assert.equal(vZero.execMeta?.outputCount, 0)
+
+  // 1b. ZERO_OUTPUT + NATIVE_SOL_IN same-mint WSOL accepts escrowPda or unwrapPda in out_leg[3]
+  const zeroNativeData = new Uint8Array(560 + routerIxLen)
+  zeroNativeData.set(zeroData, 0)
+  zeroNativeData[9] = EXEC_FLAG_ZERO_OUTPUT | EXEC_FLAG_NATIVE_SOL_IN
+  for (const outSlot of [escrowPda, unwrapPda]) {
+    const znAccs = zeroAccs.map((a, i) =>
+      i === 17 ? { ...a, pubkey: unwrapPda } : i === 22 ? { ...a, pubkey: outSlot } : a,
+    )
+    const vZn = validateGatewaySubmission(
+      { instructionDataB64: toBase64(zeroNativeData), accounts: znAccs },
+      signer.pubkey,
+      cfg,
+    )
+    assert.equal(vZn.execMeta?.zeroOutput, true)
+    assert.equal(vZn.execMeta?.nativeSolIn, true)
+  }
+
+  // 2a. Distinct-mint WSOL -> USDC with NATIVE_SOL_IN + REFUND_LEFTOVER + SEPARATE_HOOK_ACCOUNTS
+  const usdcMint = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+  const swapBase = makeValidExecEscrowPayload({
+    payerB58: signer.pubkeyB58,
+    shardId: 0,
+    mintInB58: WSOL_MINT_STR,
+    mintOutB58: usdcMint,
+  })
+  const swapRaw = new Uint8Array(Buffer.from(swapBase.instructionDataB64, 'base64'))
+  const swapRouterIxLen = new DataView(swapRaw.buffer).getUint16(558, true)
+  const swapUnwrapPda = base58Encode(deriveUnwrapPda(0, swapRaw.subarray(204, 236), cfg.programId).address)
+  const extData = new Uint8Array(562 + swapRouterIxLen)
+  extData.set(swapRaw.subarray(0, 560), 0)
+  extData[8] = 0 // changeMask = 0
+  extData[9] = EXEC_FLAG_REFUND_LEFTOVER | EXEC_FLAG_NATIVE_SOL_IN | EXEC_FLAG_EXTENDED
+  extData[560] = EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS
+  extData[561] = 1
+  extData.set(swapRaw.subarray(560, 560 + swapRouterIxLen), 562)
+  const extAccs = swapBase.accounts.map((a, i) =>
+    i === 17 ? { ...a, pubkey: swapUnwrapPda } : a,
+  )
+  extAccs.push({ pubkey: makePubkey(88).b58, isSigner: false, isWritable: false })
+  const vExt = validateGatewaySubmission(
+    { instructionDataB64: toBase64(extData), accounts: extAccs },
+    signer.pubkey,
+    cfg,
+  )
+  assert.equal(vExt.execMeta?.nativeSolIn, true)
+  assert.equal(vExt.execMeta?.refundLeftover, true)
+  assert.equal(vExt.execMeta?.separateHookAccounts, true)
+  assert.equal(vExt.execMeta?.hasTrailingHookAccounts, true)
+  assert.equal(vExt.hasUntrustedCpiTarget, true)
+  assert.equal(vExt.execMeta?.outputCount, 2)
+
+  // 2b. Distinct-mint USDC -> WSOL with NATIVE_SOL_OUT
+  const revBase = makeValidExecEscrowPayload({
+    payerB58: signer.pubkeyB58,
+    shardId: 0,
+    mintInB58: usdcMint,
+    mintOutB58: WSOL_MINT_STR,
+  })
+  const revRaw = new Uint8Array(Buffer.from(revBase.instructionDataB64, 'base64'))
+  const revRouterIxLen = new DataView(revRaw.buffer).getUint16(558, true)
+  const revData = new Uint8Array(561 + revRouterIxLen)
+  revData.set(revRaw.subarray(0, 560), 0)
+  revData[8] = 0
+  revData[9] = EXEC_FLAG_EXTENDED
+  revData[560] = EXEC_EXT_FLAG_NATIVE_SOL_OUT
+  revData.set(revRaw.subarray(560, 560 + revRouterIxLen), 561)
+  const revAccs = revBase.accounts.map((a, i) => (i === 22 ? { ...a, pubkey: escrowPda } : a))
+  const vRev = validateGatewaySubmission(
+    { instructionDataB64: toBase64(revData), accounts: revAccs },
+    signer.pubkey,
+    cfg,
+  )
+  assert.equal(vRev.execMeta?.nativeSolOut, true)
+
+  // 2c. Reject escrowAliases && !zeroOutput && refundLeftover AND unwrapPda inside router_accounts
+  const aliasedData = new Uint8Array(561 + routerIxLen)
+  aliasedData.set(raw.subarray(0, 560), 0)
+  aliasedData[8] = 0
+  aliasedData[9] = EXEC_FLAG_REFUND_LEFTOVER | EXEC_FLAG_NATIVE_SOL_IN | EXEC_FLAG_EXTENDED
+  aliasedData[560] = EXEC_EXT_FLAG_NATIVE_SOL_OUT
+  aliasedData.set(raw.subarray(560, 560 + routerIxLen), 561)
+  const aliasedAccs = base.accounts.map((a, i) =>
+    i === 17 ? { ...a, pubkey: unwrapPda } : i === 22 ? { ...a, pubkey: escrowPda } : a,
+  )
+  assert.throws(
+    () =>
+      validateGatewaySubmission(
+        { instructionDataB64: toBase64(aliasedData), accounts: aliasedAccs },
+        signer.pubkey,
+        cfg,
+      ),
+    FirewallError,
+  )
+  const unwrapInRouterData = new Uint8Array(560 + swapRouterIxLen)
+  unwrapInRouterData.set(swapRaw.subarray(0, 560 + swapRouterIxLen), 0)
+  unwrapInRouterData[8] = 0
+  unwrapInRouterData[9] = EXEC_FLAG_NATIVE_SOL_IN
+  const unwrapInRouterAccs = swapBase.accounts.map((a, i) =>
+    i === 17 ? { ...a, pubkey: swapUnwrapPda } : a,
+  )
+  unwrapInRouterAccs.push({ pubkey: swapUnwrapPda, isSigner: false, isWritable: true })
+  assert.throws(
+    () =>
+      validateGatewaySubmission(
+        { instructionDataB64: toBase64(unwrapInRouterData), accounts: unwrapInRouterAccs },
+        signer.pubkey,
+        cfg,
+      ),
+    /cannot reference Audren custody/,
+  )
+
+  // 3. S-5: Audren vaultIn inside router_accounts rejected
+  const badCustody = makeValidExecEscrowPayload({
+    payerB58: signer.pubkeyB58,
+    shardId: 0,
+    mintInB58: WSOL_MINT_STR,
+    mintOutB58: WSOL_MINT_STR,
+    routerAccounts: [{ pubkey: base.accounts[16].pubkey, isSigner: false, isWritable: true }],
+  })
+  assert.throws(
+    () => validateGatewaySubmission(badCustody, signer.pubkey, cfg),
+    /cannot reference Audren custody/,
+  )
+
+  // 4. E-1: Self-paying untrusted CPI stays decoupled from daily_spend when sponsored budget is exhausted
+  const db = new DatabaseSync(':memory:')
+  const sql = {
+    exec(q, ...binds) {
+      const s = q.trim()
+      if (s.includes(';') && binds.length === 0) {
+        db.exec(s)
+        return { toArray: () => [], one: () => ({}) }
+      }
+      const stmt = db.prepare(s)
+      if (/^(SELECT|PRAGMA)/i.test(s)) {
+        const rows = stmt.all(...binds)
+        return { toArray: () => rows, one: () => rows[0] ?? {} }
+      }
+      stmt.run(...binds)
+      return { toArray: () => [], one: () => ({}) }
+    },
+  }
+  const core = new RelayGuardCore(sql)
+  const day = new Date().toISOString().slice(0, 10)
+  db.prepare("INSERT INTO daily_spend (utc_day, sponsored_lamports) VALUES (?, '100000')").run(day)
+  const b = core.begin({ clientIp: '198.51.100.99', nullifiers: ['nf-gw-e1'] })
+  assert.equal(b.allowed, true)
+  const auth = core.authorizeSpend({
+    ipHash: b.ipHash,
+    lockOwner: b.lockOwner,
+    opKind: 'exec_escrow',
+    nullifiers: ['nf-gw-e1'],
+    sponsoredLamports: 0,
+    selfPaying: true,
+    hasUntrustedCpiTarget: true,
+    maxRevertBurnLamports: 10_000,
+    limits: {
+      maxDailySponsoredLamports: 100_000,
+      maxDailyRevertBurnLamports: 50_000,
+      ipMaxSponsoredPerHour: 5,
+      ipMaxSponsoredPerDay: 10,
+      ipCooldownSec: 0,
+      selfPayPerIpPer10m: 30,
+    },
+  })
+  assert.equal(auth.allowed, true)
+})

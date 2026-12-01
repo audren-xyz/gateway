@@ -755,9 +755,10 @@ async function handleFeeQuote(
   }
   const feeOnOutput = url.searchParams.get('feeOnOutput') === 'true'
   const omitNf1 = url.searchParams.get('omitNf1') === 'true'
+  const maxOutputs = op === 'exec_escrow' ? 4 : 3
   const outputCount = Math.max(
     0,
-    Math.min(3, Math.trunc(Number(url.searchParams.get('outputCount') ?? (op === 'withdraw' ? 1 : 2)) || 0)),
+    Math.min(maxOutputs, Math.trunc(Number(url.searchParams.get('outputCount') ?? (op === 'withdraw' ? 1 : 2)) || 0)),
   )
   const missingAtaCount = Math.max(
     0,
@@ -1939,6 +1940,28 @@ async function handleSubmit(
         402,
         'FEE_REQUIRED',
         'Creating a withdraw recipient ATA requires verified on-chain self-pay fee coverage.',
+      )
+    }
+
+    // Never allow unauthenticated/sponsored (non-self-paying, non-fee-exempt) callers to create
+    // intermediate-hop escrow ATAs or relayer fee ATAs (closes S-1 ATA rent-griefing vector).
+    const blockedSponsoredSetupAta =
+      !isSelfPaying && !reqCtx.feeExempt
+        ? activeSetupAtas.find(
+            (s) => s.role === 'intermediate_escrow' || s.role === 'relayer_fee',
+          ) ?? null
+        : null
+    if (blockedSponsoredSetupAta) {
+      await releaseAll(true)
+      emitRejectedOutcome(402, 'FEE_REQUIRED')
+      return errorResponse(
+        request,
+        cfg,
+        402,
+        'FEE_REQUIRED',
+        blockedSponsoredSetupAta.role === 'intermediate_escrow'
+          ? 'Creating an intermediate-hop escrow ATA requires verified on-chain self-pay fee coverage.'
+          : 'Creating a gateway fee ATA requires verified on-chain self-pay fee coverage.',
       )
     }
 
