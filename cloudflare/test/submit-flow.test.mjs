@@ -15,6 +15,7 @@ import {
   ASSET_MODE_PUBLIC,
   DEFAULT_AUDREN_PROGRAM_ID_STR,
   WITHDRAW_FLAG_UNWRAP_WSOL,
+  deriveVaultAuthPda,
 } from '../src/solana/audren.ts'
 import {
   CLASSIC_TOKEN_PROGRAM_ID_STR,
@@ -32,6 +33,7 @@ import {
   makePubkey,
   makeSigner,
   makeSplTokenAccountBytes,
+  makeValidExecEscrowPayload,
   makeValidTransactPayload,
 } from './helpers.mjs'
 
@@ -990,4 +992,140 @@ test('Security & parity invariants: zero-seed rejection, Devnet USDC freeze trus
     }
   }
   scanDir(new URL('../src', import.meta.url).pathname)
+})
+
+test('Hybrid micro-subsidy evaluates accepted output mint on zero-fee ExecViaEscrow (e.g. JitoSOL->WSOL) without whale bypass', async () => {
+  clearGatewayRuntimeCaches()
+  const { rpc } = createSqliteGuard()
+  const nonFeeInputMint = makePubkey(177).b58 // e.g. JitoSOL / cUSDC / kPrimeUSDC
+  const vaultAuth = deriveVaultAuthPda(0, DEFAULT_AUDREN_PROGRAM_ID_STR).address
+  const vaultOutWsolAta = base58Encode(
+    deriveAta(vaultAuth, base58Decode(CLASSIC_TOKEN_PROGRAM_ID_STR), base58Decode(WSOL_MINT_STR)),
+  )
+  const hybridEnv = {
+    CLUSTER: 'mainnet',
+    RPC_URL: RPC_URL,
+    RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+    FEE_MODEL: 'hybrid',
+    ALLOW_MICRO_SUBSIDY: 'true',
+    FEE_SCHEDULE_JSON: JSON.stringify({
+      [WSOL_MINT_STR]: {
+        minFeeBaseUnits: '2000000',
+        flatTollBaseUnits: '0',
+        bps: 25,
+        maxFeeBps: 450,
+        costMultiplierBps: 11500,
+      },
+    }),
+  }
+
+  // 1. Micro swap (0.0197 WSOL output, below 4.5% floor threshold) -> sponsored 200
+  const preVaultBytes = makeSplTokenAccountBytes({
+    mintB58: WSOL_MINT_STR,
+    ownerB58: base58Encode(vaultAuth),
+    amount: 100_000_000n,
+  })
+  const postMicroVaultBytes = makeSplTokenAccountBytes({
+    mintB58: WSOL_MINT_STR,
+    ownerB58: base58Encode(vaultAuth),
+    amount: 119_700_000n, // +0.0197 WSOL
+  })
+  let mock = installMockRpc(
+    buildStandardRpcHandler({
+      accounts: {
+        [vaultOutWsolAta]: {
+          lamports: 2_039_280,
+          owner: CLASSIC_TOKEN_PROGRAM_ID_STR,
+          data: [toBase64(preVaultBytes), 'base64'],
+        },
+      },
+      postAccounts: {
+        [vaultOutWsolAta]: {
+          lamports: 2_039_280,
+          owner: CLASSIC_TOKEN_PROGRAM_ID_STR,
+          data: [toBase64(postMicroVaultBytes), 'base64'],
+        },
+      },
+    }),
+  )
+  try {
+    const payload = makeValidExecEscrowPayload({
+      payerB58: signer.pubkeyB58,
+      nf0Byte: 71,
+      mintInB58: nonFeeInputMint,
+      mintOutB58: WSOL_MINT_STR,
+      amountIn: 15_000_000n,
+      minAmountOut: 19_500_000n,
+      relayerFee: 0n,
+      feeOnOutput: false,
+    })
+    const res = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.81' },
+        body: JSON.stringify({ cluster: 'mainnet', ...payload }),
+      }),
+      hybridEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(res.status, 200)
+    const body = await res.json()
+    assert.equal(body.feeMode, 'sponsored')
+    assert.equal(body.status, 'confirmed')
+  } finally {
+    mock.restore()
+  }
+
+  // 2. Whale swap (10 WSOL simulated output, even with spoofed minAmountOut=1) -> rejected 402 FEE_REQUIRED
+  const postWhaleVaultBytes = makeSplTokenAccountBytes({
+    mintB58: WSOL_MINT_STR,
+    ownerB58: base58Encode(vaultAuth),
+    amount: 10_100_000_000n, // +10 WSOL
+  })
+  mock = installMockRpc(
+    buildStandardRpcHandler({
+      accounts: {
+        [vaultOutWsolAta]: {
+          lamports: 2_039_280,
+          owner: CLASSIC_TOKEN_PROGRAM_ID_STR,
+          data: [toBase64(preVaultBytes), 'base64'],
+        },
+      },
+      postAccounts: {
+        [vaultOutWsolAta]: {
+          lamports: 2_039_280,
+          owner: CLASSIC_TOKEN_PROGRAM_ID_STR,
+          data: [toBase64(postWhaleVaultBytes), 'base64'],
+        },
+      },
+    }),
+  )
+  try {
+    const payload = makeValidExecEscrowPayload({
+      payerB58: signer.pubkeyB58,
+      nf0Byte: 72,
+      mintInB58: nonFeeInputMint,
+      mintOutB58: WSOL_MINT_STR,
+      amountIn: 8_000_000_000n,
+      minAmountOut: 1n,
+      relayerFee: 0n,
+      feeOnOutput: false,
+    })
+    const res = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.82' },
+        body: JSON.stringify({ cluster: 'mainnet', ...payload }),
+      }),
+      hybridEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(res.status, 402)
+    const body = await res.json()
+    assert.equal(body.code, 'FEE_REQUIRED')
+  } finally {
+    mock.restore()
+  }
 })

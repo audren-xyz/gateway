@@ -1255,13 +1255,30 @@ async function handleSubmit(
     // Deferred X25519 + Poseidon cm2 fee decryption (only after guard.begin succeeds)
     resolveShieldedCm2Fees(verdict, fvkBundle?.fvk ?? null)
 
+    // On-chain ExecViaEscrow forbids setting EXEC_FLAG_FEE_ON_OUTPUT when `relayerFee === 0n`
+    // (`(!fee_on_output || relayer_fee_amount > 0)`), so `execMeta.feeMint` defaults to `mintIn`.
+    // When `mintIn` is not an accepted fee mint (e.g. JitoSOL, cUSDC, kPrimeUSDC, JLP) but
+    // `mintOut` IS accepted (e.g. WSOL or USDC) and the instruction is not `zeroOutput`, evaluate
+    // pricing against `mintOut` using `max(simulatedVaultOutDelta, minAmountOut)` so micro-subsidy
+    // matches `GET /v1/fee-quote?mint=<mintOut>&feeOnOutput=true` while rejecting large zero-fee
+    // swaps with `402 FEE_REQUIRED` (zero whale-abuse bypass).
+    const fallbackToOutputFeeMint = Boolean(
+      verdict.opKind === 'exec_escrow' &&
+        verdict.execMeta &&
+        verdict.execMeta.relayerFee === 0n &&
+        !verdict.execMeta.feeOnOutput &&
+        !verdict.execMeta.zeroOutput &&
+        !cfg.acceptedFeeMints.has(verdict.execMeta.mintIn) &&
+        cfg.acceptedFeeMints.has(verdict.execMeta.mintOut),
+    )
+
     const feeMintCandidate =
       verdict.opKind === 'transfer'
         ? (verdict.shieldedCm2Fee?.mint ?? null)
         : verdict.transactMeta?.unwrapWsol
           ? WSOL_MINT_STR
           : verdict.watchedRelayerFeeMint ??
-            verdict.execMeta?.feeMint ??
+            (fallbackToOutputFeeMint ? verdict.execMeta!.mintOut : verdict.execMeta?.feeMint) ??
             verdict.transactMeta?.mint ??
             null
 
@@ -1567,7 +1584,9 @@ async function handleSubmit(
       const watchSet = new Set<string>([signer.pubkeyB58])
       if (verdict.watchedRelayerFeeAta) watchSet.add(verdict.watchedRelayerFeeAta)
       if (verdict.nativeSolFeeRecipient) watchSet.add(verdict.nativeSolFeeRecipient)
-      if (verdict.execMeta?.feeOnOutput) watchSet.add(verdict.execMeta.vaultOut)
+      if (verdict.execMeta && (verdict.execMeta.feeOnOutput || fallbackToOutputFeeMint)) {
+        watchSet.add(verdict.execMeta.vaultOut)
+      }
       for (const s of activeSetupAtas) watchSet.add(base58Encode(s.ata))
       for (const ix of [...activeExactOpenIxs, ...activeProactiveIxs]) {
         watchSet.add(base58Encode(ix.accounts[3]!.pubkey))
@@ -1789,7 +1808,7 @@ async function handleSubmit(
     if (verdict.opKind === 'withdraw') {
       basisAmount = verdict.transactMeta?.publicAmountOut ?? null
     } else if (verdict.opKind === 'exec_escrow' && verdict.execMeta) {
-      if (verdict.execMeta.feeOnOutput) {
+      if (verdict.execMeta.feeOnOutput || fallbackToOutputFeeMint) {
         const preVaultOut = readSplTokenAccountAmount(finalPreMap.get(verdict.execMeta.vaultOut)?.bytes)
         const postVaultOut = readSplTokenAccountAmount(postSimMap.get(verdict.execMeta.vaultOut)?.bytes)
         const vaultOutDelta = postVaultOut > preVaultOut ? postVaultOut - preVaultOut : 0n
@@ -1837,7 +1856,7 @@ async function handleSubmit(
         op: verdict.opKind,
         feeMint: pricingMint,
         amount: basisAmount,
-        feeOnOutput: verdict.execMeta?.feeOnOutput ?? false,
+        feeOnOutput: Boolean(verdict.execMeta?.feeOnOutput || fallbackToOutputFeeMint),
         unwrapWsol: verdict.transactMeta?.unwrapWsol ?? false,
         targetProgramId: verdict.execMeta?.targetProgramId ?? null,
         outputCount: verdict.audrenInstructions[0]?.outputCount ?? 0,
