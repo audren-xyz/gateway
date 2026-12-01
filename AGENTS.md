@@ -33,7 +33,7 @@ Standalone open-source repository for the **Audren Gateway v1** specification (`
 | Package | Purpose | Verification Commands |
 | :--- | :--- | :--- |
 | `cloudflare/` | Standalone Cloudflare Workers reference Gateway | `pnpm --dir cloudflare typecheck && pnpm --dir cloudflare test && pnpm --dir cloudflare exec wrangler deploy --dry-run` |
-| `tools/screening-publisher/` | Official US Treasury OFAC SDN XML + multi-feed Ed25519 publisher | `pnpm --dir tools/screening-publisher typecheck && pnpm --dir tools/screening-publisher test` |
+| `tools/screening-publisher/` | Official US Treasury OFAC SDN XML + multi-feed Ed25519 publisher | `pnpm --dir tools/screening-publisher typecheck && pnpm --dir tools/screening-publisher build && pnpm --dir tools/screening-publisher test` |
 | `spec/conformance/` | 24-check `@audren-xyz/gateway-conformance` CLI (integration test requires `pnpm --dir cloudflare install` first) | `pnpm --dir spec/conformance typecheck && pnpm --dir spec/conformance build && pnpm --dir spec/conformance test` |
 
 ---

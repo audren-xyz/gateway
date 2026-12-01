@@ -1480,7 +1480,7 @@ async function handleSubmit(
         : MAX_PRIORITY_FEE_LAMPORTS
     const priorityFeeLamports = parsePriorityFeeLamports(body.priorityFeeLamports, maxPriorityCap)
 
-    // Slot-pinned simulation + setupAtas convergence + exact OpenPage deficit tightening (max 4 passes)
+    // Slot-pinned simulation + setupAtas convergence + exact OpenPage deficit tightening (max 5 passes)
     let activeSetupAtas: ValidatedSetupAta[] = [...verdict.setupAtas]
     let activeExactOpenIxs: SolanaInstruction[] = [...rolloverPlan.exactOpenPageIxs]
     let finalSim: SimulationResult | null = null

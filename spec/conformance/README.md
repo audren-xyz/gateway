@@ -9,12 +9,17 @@ Language-agnostic 24-check conformance verification CLI for any **Audren Gateway
 ```bash
 npx --yes @audren-xyz/gateway-conformance \
   --url https://your-gateway.example.com \
-  --cluster devnet \
+  [--cluster devnet|mainnet] \
   [--api-key <key>] \
   [--bearer <jwt>] \
   [--test-blocked-address <solana-pubkey>] \
-  [--json]
+  [--json] \
+  [--help]
 ```
+
+- `--cluster` defaults to `devnet`.
+- **Exit codes:** `0` when all `24/24` checks pass (or on `--help`); `1` on missing `--url`, any failed check, or runtime error.
+- **Programmatic TypeScript API:** `import { runConformanceSuite } from '@audren-xyz/gateway-conformance'`.
 
 ### Run from a local checkout
 
@@ -24,4 +29,4 @@ pnpm --dir spec/conformance build
 node spec/conformance/dist/cli.js --url https://your-gateway.example.com --cluster devnet
 ```
 
-See [`../gateway-v1.md`](../gateway-v1.md) for the normative specification and all 24 required checks.
+See [`spec/gateway-v1.md`](https://github.com/audren-xyz/gateway/blob/main/spec/gateway-v1.md) for the normative HTTP & 15-invariant Core Firewall specification, and [`src/cli.ts`](https://github.com/audren-xyz/gateway/blob/main/spec/conformance/src/cli.ts) for the exact implementation of all 24 conformance checks.

@@ -287,7 +287,7 @@ async function fetchOfacSdnXml(urls: string[]): Promise<string> {
   for (const url of urls) {
     try {
       const res = await fetch(url, {
-        headers: { 'user-agent': 'audren-gateway-screening-publisher/1.0.3' },
+        headers: { 'user-agent': 'audren-gateway-screening-publisher/1.0.4' },
         signal: AbortSignal.timeout(60_000),
       })
       if (!res.ok) {
@@ -355,7 +355,7 @@ export async function runCli(argv: string[]): Promise<void> {
     const arg = argv[i]!
     if (arg === '--help' || arg === '-h') {
       console.log(
-        'Usage: audren-gateway-screening-publisher [--generate-key] [--out <path>] [--min-addresses <n>] [--extra-feed <url>] [--ofac-file <path>] [--skip-ofac] [--signing-key-hex <64-hex>]',
+        'Usage: audren-gateway-screening-publisher [--generate-key] [--out <path>] [--min-addresses <n>] [--extra-feed <url-or-file>] [--ofac-file <path>] [--skip-ofac] [--signing-key-hex <64-or-128-hex>]',
       )
       console.log('\nFetches official US Treasury OFAC SDN XML (plus optional supplementary feeds) and emits an Ed25519-signed audren-gateway-screen-v1 JSON snapshot.')
       return
