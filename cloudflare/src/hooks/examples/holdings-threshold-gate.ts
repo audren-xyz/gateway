@@ -1,8 +1,12 @@
 import {
   AUDREN_PROGRAM_ID,
+  AudrenBalanceProofError,
+  BALANCE_PROOF_CHALLENGE_HTTP_HEADER,
   BALANCE_PROOF_HTTP_HEADER,
   decodeBalanceProofHeader,
+  deriveGatewayHoldingsChallenge,
   verifyThresholdBalanceProofOnChain,
+  type OwnedRpcAccountEntry,
   type ThresholdBalanceProof,
 } from '@audren-xyz/sdk'
 import { sha256 } from '@noble/hashes/sha2.js'
@@ -15,56 +19,42 @@ import type {
   HookDecision,
 } from '../../types'
 
-const GATEWAY_HOLDINGS_CHALLENGE_DOMAIN = utf8('audren/v1/gateway_holdings_challenge')
-// Ephemeral isolate-local salt for per-IP rate-limit callerId isolation (never stored on disk,
-// prevents cross-holder rate-limit exhaustion AND avoids unsalted IP hashes in audit logs).
-const ISOLATE_CALLER_SALT = crypto.getRandomValues(new Uint8Array(32))
+export { deriveGatewayHoldingsChallenge }
+
+// Lazily initialized isolate-local salt for per-IP rate-limit callerId isolation.
+// Initialized inside request execution (Cloudflare Workers forbids crypto.getRandomValues at module scope).
+let isolateCallerSalt: Uint8Array | null = null
+
+function getIsolateCallerSalt(): Uint8Array {
+  if (!isolateCallerSalt) {
+    isolateCallerSalt = crypto.getRandomValues(new Uint8Array(32))
+  }
+  return isolateCallerSalt
+}
 
 function isolatedHolderCallerId(tierLabel: string, clientIp: string): string {
+  const salt = getIsolateCallerSalt()
   const ipBytes = utf8(clientIp)
-  const preimage = new Uint8Array(ISOLATE_CALLER_SALT.byteLength + ipBytes.byteLength)
-  preimage.set(ISOLATE_CALLER_SALT, 0)
-  preimage.set(ipBytes, ISOLATE_CALLER_SALT.byteLength)
+  const preimage = new Uint8Array(salt.byteLength + ipBytes.byteLength)
+  preimage.set(salt, 0)
+  preimage.set(ipBytes, salt.byteLength)
   return `holdings:${tierLabel}:${toHex(sha256(preimage)).slice(0, 16)}`
 }
 
-/**
- * Derive a deterministic stateless 32-byte Mode 3 challenge for a Gateway `(verifierDomain, mint, bucketIndex)`.
- *
- * Clients and wallets can compute the exact same 32-byte challenge locally (or read the hex value
- * from the `X-Audren-Holdings-Challenge` response header on a `403 HOLDINGS_PROOF_REQUIRED` reply)
- * with zero server-side nonce database required.
- */
-export function deriveGatewayHoldingsChallenge(
-  verifierDomain: string,
-  mint: string,
-  bucketIndex: bigint,
-): Uint8Array {
-  if (bucketIndex < 0n) {
-    throw new RangeError('bucketIndex must be non-negative')
+function isAllowedRpcUrl(url: string, environment: string | undefined): boolean {
+  if (isSafePublicHttpsUrl(url)) return true
+  if (environment?.trim().toLowerCase() === 'local') {
+    try {
+      const u = new URL(url)
+      return (
+        u.protocol === 'http:' &&
+        (u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]')
+      )
+    } catch {
+      return false
+    }
   }
-  const domainBytes = utf8(verifierDomain)
-  const mintBytes = utf8(mint)
-  const preimage = new Uint8Array(
-    GATEWAY_HOLDINGS_CHALLENGE_DOMAIN.byteLength +
-      1 +
-      domainBytes.byteLength +
-      1 +
-      mintBytes.byteLength +
-      8,
-  )
-  let off = 0
-  preimage.set(GATEWAY_HOLDINGS_CHALLENGE_DOMAIN, off)
-  off += GATEWAY_HOLDINGS_CHALLENGE_DOMAIN.byteLength
-  preimage[off++] = 0
-  preimage.set(domainBytes, off)
-  off += domainBytes.byteLength
-  preimage[off++] = 0
-  preimage.set(mintBytes, off)
-  off += mintBytes.byteLength
-  const dv = new DataView(preimage.buffer, preimage.byteOffset + off, 8)
-  dv.setBigUint64(0, bucketIndex, true)
-  return sha256(preimage)
+  return false
 }
 
 export interface HoldingsThresholdGateOptions {
@@ -121,11 +111,16 @@ export interface HoldingsThresholdGateOptions {
   commitment?: 'confirmed' | 'finalized'
   /** Optional maximum `GlobalRootHistory` snapshot age in slots. */
   maxRootAgeSlots?: bigint | number
-  /** Routes protected/evaluated by this hook (`['submit']` by default; may also include `'fee-quote'`). */
+  /** Routes evaluated by this hook (defaults to `['fee-quote', 'submit']` when pricing benefits apply, or `['submit']` otherwise). */
   protectedRoutes?: readonly GatewayRequestContext['route'][]
   /** Optional Solana RPC URL override (defaults to `ctx.env.RPC_URL`). */
   rpcUrl?: string
-  /** Optional custom `getMultipleAccounts` batch fetcher (for tests or custom RPC adapters). */
+  /** Recommended custom `getMultipleAccounts` fetcher returning `{ owner, data } | null` per address. */
+  fetchMultipleAccountsWithOwner?: (
+    addresses: readonly string[],
+    commitment: 'confirmed' | 'finalized',
+  ) => Promise<Array<OwnedRpcAccountEntry | null>>
+  /** Optional low-level pre-filtered `getMultipleAccounts` batch fetcher (must filter by `owner === programId`). */
   fetchMultipleAccounts?: (
     addresses: readonly string[],
     commitment: 'confirmed' | 'finalized',
@@ -169,13 +164,24 @@ export function createHoldingsThresholdGateHook(
   if (!options.mint || !options.verifierDomain.trim()) {
     throw new RangeError('HoldingsThresholdGateOptions requires non-empty mint and verifierDomain')
   }
-  if (typeof options.minThreshold !== 'bigint' || options.minThreshold < 1n) {
-    throw new RangeError('HoldingsThresholdGateOptions.minThreshold must be a bigint >= 1n')
+  if (
+    typeof options.minThreshold !== 'bigint' ||
+    options.minThreshold < 1n ||
+    options.minThreshold > 0xffff_ffff_ffff_ffffn
+  ) {
+    throw new RangeError(
+      'HoldingsThresholdGateOptions.minThreshold must be a bigint in 1n..=u64::MAX',
+    )
   }
 
   const mode = options.mode ?? 'sponsor_if_proven'
   const grantFeeExempt = options.grantFeeExempt ?? mode === 'sponsor_if_proven'
-  const routes = new Set<GatewayRequestContext['route']>(options.protectedRoutes ?? ['submit'])
+  const explicitProtectedRoutes = options.protectedRoutes !== undefined
+  const defaultRoutes: GatewayRequestContext['route'][] =
+    mode === 'sponsor_if_proven' || grantFeeExempt || options.feeOverride !== undefined
+      ? ['fee-quote', 'submit']
+      : ['submit']
+  const routes = new Set<GatewayRequestContext['route']>(options.protectedRoutes ?? defaultRoutes)
   const rawBucket = options.challengeBucketSec ?? 3600
   const bucketSec = Number.isFinite(rawBucket) ? Math.max(60, Math.trunc(rawBucket)) : 3600
   const requireExpiry = options.requireExpiry ?? true
@@ -184,6 +190,7 @@ export function createHoldingsThresholdGateHook(
   const tierLabel = options.tierLabel ?? 'verified_holder'
   const maxCostLamports = options.maxSimulatedCostLamports ?? 15_000_000n
   const nowFn = options.nowUnix ?? (() => Math.floor(Date.now() / 1000))
+  const challengeHeaderLower = BALANCE_PROOF_CHALLENGE_HTTP_HEADER.toLowerCase()
 
   const resolveCandidates = async (
     ctx: GatewayRequestContext,
@@ -197,7 +204,7 @@ export function createHoldingsThresholdGateHook(
         first instanceof Uint8Array
           ? toHex(first)
           : typeof first === 'string'
-            ? first.replace(/^0x/i, '').toLowerCase()
+            ? first.trim().replace(/^0x/i, '').toLowerCase()
             : null
       return { primaryHex, candidates: list }
     }
@@ -220,7 +227,12 @@ export function createHoldingsThresholdGateHook(
       const nowSec = nowFn()
 
       if (!headerVal) {
-        if (mode === 'sponsor_if_proven') {
+        // In sponsor_if_proven (or unauthenticated /v1/fee-quote discovery unless explicitly gated),
+        // fall through cleanly to standard gateway pricing.
+        if (
+          mode === 'sponsor_if_proven' ||
+          (ctx.route === 'fee-quote' && !explicitProtectedRoutes)
+        ) {
           return { allow: true }
         }
         const { primaryHex } = await resolveCandidates(ctx, nowSec)
@@ -229,9 +241,11 @@ export function createHoldingsThresholdGateHook(
           status: 403,
           code: 'HOLDINGS_PROOF_REQUIRED',
           error: `Valid ${BALANCE_PROOF_HTTP_HEADER} Mode 3 holdings proof header is required.`,
-          headers: primaryHex ? { 'x-audren-holdings-challenge': primaryHex } : undefined,
+          headers: primaryHex ? { [challengeHeaderLower]: primaryHex } : undefined,
         }
       }
+
+      const { primaryHex, candidates } = await resolveCandidates(ctx, nowSec)
 
       let proof: ThresholdBalanceProof
       try {
@@ -242,11 +256,12 @@ export function createHoldingsThresholdGateHook(
           status: 403,
           code: 'INVALID_HOLDINGS_PROOF',
           error: 'Malformed Mode 3 holdings proof header.',
+          headers: primaryHex ? { [challengeHeaderLower]: primaryHex } : undefined,
         }
       }
 
-      const expectedProgramId = options.programId ?? ctx.env.PROGRAM_ID ?? AUDREN_PROGRAM_ID
-      const { primaryHex, candidates } = await resolveCandidates(ctx, nowSec)
+      const expectedProgramId =
+        options.programId?.trim() || ctx.env.PROGRAM_ID?.trim() || AUDREN_PROGRAM_ID
 
       // Step 1: O(1) challenge window match before running Groth16 pairing or touching Solana RPC.
       const proofChallengeHex =
@@ -271,31 +286,25 @@ export function createHoldingsThresholdGateHook(
           status: 403,
           code: 'INVALID_HOLDINGS_PROOF',
           error: 'Holdings proof challenge does not match the active gateway window.',
-          headers: primaryHex ? { 'x-audren-holdings-challenge': primaryHex } : undefined,
+          headers: primaryHex ? { [challengeHeaderLower]: primaryHex } : undefined,
         }
       }
 
       // Step 2: Single-pass Groth16 pairing verification (fail-fast BEFORE any RPC call)
       // followed by 1 batched `getMultipleAccounts` call for GlobalRootHistory + NullifierPDAs.
-      const rpcUrl = options.rpcUrl ?? ctx.env.RPC_URL?.trim() ?? ''
-      let rpcAttempted = false
+      const rpcUrl = options.rpcUrl?.trim() || ctx.env.RPC_URL?.trim() || ''
+      const hasCustomFetcher = Boolean(
+        options.fetchMultipleAccountsWithOwner || options.fetchMultipleAccounts,
+      )
       let rpcConfigError = false
-      const wrappedFetcher = options.fetchMultipleAccounts
-        ? async (
-            addresses: readonly string[],
-            comm: 'confirmed' | 'finalized',
-          ): Promise<Array<Uint8Array | null>> => {
-            rpcAttempted = true
-            return options.fetchMultipleAccounts!(addresses, comm)
-          }
-        : undefined
-      const wrappedFetchImpl: typeof fetch | undefined = !wrappedFetcher
+      const wrappedFetchImpl: typeof fetch | undefined = !hasCustomFetcher
         ? (input, init) => {
-            if (!rpcUrl || !isSafePublicHttpsUrl(rpcUrl)) {
+            if (!rpcUrl || !isAllowedRpcUrl(rpcUrl, ctx.env.ENVIRONMENT)) {
               rpcConfigError = true
-              return Promise.reject(new Error('Gateway RPC_URL is missing or not a safe public HTTPS URL'))
+              return Promise.reject(
+                new Error('Gateway RPC_URL is missing or not an allowed Solana RPC URL'),
+              )
             }
-            rpcAttempted = true
             return fetch(input, {
               ...init,
               redirect: 'manual',
@@ -318,9 +327,11 @@ export function createHoldingsThresholdGateHook(
             requireExpiry,
           },
           {
-            rpcUrl: wrappedFetcher ? undefined : rpcUrl || 'https://unconfigured.invalid',
-            fetchMultipleAccounts: wrappedFetcher,
+            rpcUrl: hasCustomFetcher ? undefined : rpcUrl || 'https://unconfigured.invalid',
+            fetchMultipleAccountsWithOwner: options.fetchMultipleAccountsWithOwner,
+            fetchMultipleAccounts: options.fetchMultipleAccounts,
             fetchImpl: wrappedFetchImpl,
+            timeoutMs: 4_000,
             commitment,
             maxRootAgeSlots: options.maxRootAgeSlots,
           },
@@ -334,21 +345,24 @@ export function createHoldingsThresholdGateHook(
             error: 'Holdings proof verification RPC is not configured.',
           }
         }
-        const msg = err instanceof Error ? err.message : String(err)
-        const isOnChainRejection =
-          msg.includes('already spent') ||
-          msg.includes('superRoot not found') ||
-          msg.includes('maxRootAgeSlots') ||
-          msg.includes('GlobalRootHistory poolId mismatch')
-        if (!rpcAttempted || isOnChainRejection) {
+        if (err instanceof AudrenBalanceProofError) {
+          if (err.code === 'RPC_ERROR') {
+            return {
+              allow: false,
+              status: 503,
+              code: 'HOLDINGS_VERIFICATION_UNAVAILABLE',
+              error: 'Unable to verify holdings proof against Solana RPC.',
+            }
+          }
+          const isOnChain = err.code === 'NOTE_SPENT' || err.code === 'ROOT_MISMATCH'
           return {
             allow: false,
             status: 403,
             code: 'INVALID_HOLDINGS_PROOF',
-            error: !rpcAttempted
-              ? 'Holdings proof failed cryptographic, domain, threshold, or expiry verification.'
-              : 'Holdings proof failed live on-chain solvency or unspentness verification.',
-            headers: primaryHex ? { 'x-audren-holdings-challenge': primaryHex } : undefined,
+            error: isOnChain
+              ? 'Holdings proof failed live on-chain solvency or unspentness verification.'
+              : 'Holdings proof failed cryptographic, domain, threshold, or expiry verification.',
+            headers: primaryHex ? { [challengeHeaderLower]: primaryHex } : undefined,
           }
         }
         return {

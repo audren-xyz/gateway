@@ -9,7 +9,7 @@ RPC_URL=
 # SEND_RPC_URL=https://your-staked-sender.example
 # JSON array of base64 32-byte Ed25519 seeds or 64-byte Solana keypairs (NEVER use an all-zero seed)
 RELAYER_SECRETS_JSON=
-# Optional read-only FullViewingKey JSON for Mode 1 shielded cm2 transfer fees
+# Optional read-only Mode 2 FullViewingKey JSON for shielded cm2 transfer fees
 # RELAYER_FVK_JSON={"spendPkHex":"...","nkHex":"...","viewSkHex":"...","viewPkHex":"..."}
 # Optional API keys JSON array: [{"keySha256Hex":"...","callerId":"partner-1","feeExempt":true}]
 # API_KEYS_JSON=[]

@@ -161,6 +161,11 @@ paths:
           required: false
           description: Optional Tag 6 target program ID for per-protocol pricing hooks
           schema: { type: string }
+        - name: X-Audren-Holdings-Proof
+          in: header
+          required: false
+          description: Optional compact base64url Mode 3 holdings proof (`audren-balance-proof/v1`, <= 16 KiB) for holdings-gated fee exemptions or discounts
+          schema: { type: string, maxLength: 16384 }
       responses:
         '200':
           description: Fee quote
@@ -187,7 +192,11 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '403':
-          description: GeoIP blocked
+          description: GeoIP blocked, missing required Mode 3 holdings proof (`HOLDINGS_PROOF_REQUIRED`), or invalid Mode 3 holdings proof (`INVALID_HOLDINGS_PROOF`)
+          headers:
+            X-Audren-Holdings-Challenge:
+              description: Active 64-char hex stateless Mode 3 challenge when rejected by a holdings threshold gate
+              schema: { type: string }
           content:
             application/json:
               schema:
@@ -205,7 +214,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '503':
-          description: Fee payer not configured, upstream Solana RPC unavailable, price feed unavailable, or policy error
+          description: Fee payer not configured, upstream Solana RPC unavailable, holdings verification RPC unavailable (`HOLDINGS_VERIFICATION_UNAVAILABLE`), price feed unavailable, or policy error
           content:
             application/json:
               schema:
@@ -218,6 +227,12 @@ paths:
         - {}
         - apiKeyAuth: []
         - bearerAuth: []
+      parameters:
+        - name: X-Audren-Holdings-Proof
+          in: header
+          required: false
+          description: Optional compact base64url Mode 3 holdings proof (`audren-balance-proof/v1`, <= 16 KiB) for holdings-gated access or fee exemption
+          schema: { type: string, maxLength: 16384 }
       requestBody:
         required: true
         content:
@@ -256,7 +271,11 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '403':
-          description: GeoIP blocked or opaque POLICY_DENIED
+          description: GeoIP blocked, missing/invalid Mode 3 holdings proof (`HOLDINGS_PROOF_REQUIRED` / `INVALID_HOLDINGS_PROOF`), or opaque `POLICY_DENIED`
+          headers:
+            X-Audren-Holdings-Challenge:
+              description: Active 64-char hex stateless Mode 3 challenge when rejected by a holdings threshold gate
+              schema: { type: string }
           content:
             application/json:
               schema:
@@ -292,7 +311,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '503':
-          description: Lane rollover busy, upstream Solana RPC unavailable, slot skew, low payer balance, price feed unavailable, screening unavailable, or policy/configuration error
+          description: Lane rollover busy, upstream Solana RPC unavailable, holdings verification RPC unavailable (`HOLDINGS_VERIFICATION_UNAVAILABLE`), slot skew, low payer balance, price feed unavailable, screening unavailable, or policy/configuration error
           content:
             application/json:
               schema:

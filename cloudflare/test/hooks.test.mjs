@@ -863,4 +863,135 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
   assert.equal(outageRes.allow, false)
   assert.equal(outageRes.status, 503)
   assert.equal(outageRes.code, 'HOLDINGS_VERIFICATION_UNAVAILABLE')
+
+  // 9. GET /v1/fee-quote receives VIP feeExempt when header attached (and stays discoverable without header)
+  const quoteNoHeader = await hook.onRequest(
+    makeCtx({
+      route: 'fee-quote',
+      request: new Request('https://gateway.example/v1/fee-quote?op=transfer'),
+    }),
+  )
+  assert.equal(quoteNoHeader.allow, true)
+  assert.equal(quoteNoHeader.feeExempt, undefined)
+
+  const quoteWithProof = await hook.onRequest(
+    makeCtx({
+      route: 'fee-quote',
+      request: new Request('https://gateway.example/v1/fee-quote?op=transfer', {
+        headers: { 'x-audren-holdings-proof': HEADER_B64URL },
+      }),
+    }),
+  )
+  assert.equal(quoteWithProof.allow, true)
+  assert.equal(quoteWithProof.feeExempt, true)
+  assert.equal(quoteWithProof.metadata?.holdingsVerified, 'true')
+
+  // 10. Malformed header returns 403 INVALID_HOLDINGS_PROOF AND includes x-audren-holdings-challenge
+  const malformedRes = await strictHook.onRequest(
+    makeCtx({
+      request: new Request('https://gateway.example/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'x-audren-holdings-proof': '!!!not-valid-base64url!!!' },
+      }),
+    }),
+  )
+  assert.equal(malformedRes.allow, false)
+  assert.equal(malformedRes.status, 403)
+  assert.equal(malformedRes.code, 'INVALID_HOLDINGS_PROOF')
+  assert.match(malformedRes.headers?.['x-audren-holdings-challenge'] ?? '', /^[0-9a-f]{64}$/)
+
+  // 11. fetchMultipleAccountsWithOwner enforces owner filtering inside SDK (defeats SystemProgram dust)
+  const ownerHook = createHoldingsThresholdGateHook({
+    mint: WSOL_MINT,
+    minThreshold: 1_000_000n,
+    verifierDomain: 'audren.xyz',
+    expectedChallenge: () => CHALLENGE_HEX,
+    nowUnix: () => 1_750_000_000,
+    fetchMultipleAccountsWithOwner: async () => [
+      { owner: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', data: rootHistoryBytes },
+      { owner: '11111111111111111111111111111111', data: new Uint8Array(0) },
+      null,
+    ],
+  })
+  const ownerDustOk = await ownerHook.onRequest(
+    makeCtx({
+      request: new Request('https://gateway.example/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'x-audren-holdings-proof': HEADER_B64URL },
+      }),
+    }),
+  )
+  assert.equal(ownerDustOk.allow, true)
+
+  // 12. ENVIRONMENT=local permits loopback http://127.0.0.1 RPC_URL (blocked in production)
+  const localRpcHook = createHoldingsThresholdGateHook({
+    mint: WSOL_MINT,
+    minThreshold: 1_000_000n,
+    verifierDomain: 'audren.xyz',
+    expectedChallenge: () => CHALLENGE_HEX,
+    nowUnix: () => 1_750_000_000,
+    rpcUrl: 'http://127.0.0.1:8899',
+  })
+  const origFetchLocal = globalThis.fetch
+  try {
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            value: [
+              { owner: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', data: rhB64 ? [rhB64, 'base64'] : ['', 'base64'] },
+              null,
+              null,
+            ],
+          },
+        }),
+        { status: 200 },
+      )
+    const prodBlocked = await localRpcHook.onRequest(
+      makeCtx({
+        env: { ENVIRONMENT: 'production' },
+        request: new Request('https://gateway.example/v1/relay/submit', {
+          method: 'POST',
+          headers: { 'x-audren-holdings-proof': HEADER_B64URL },
+        }),
+      }),
+    )
+    assert.equal(prodBlocked.allow, false)
+    assert.equal(prodBlocked.status, 503)
+
+    const localAllowed = await localRpcHook.onRequest(
+      makeCtx({
+        env: { ENVIRONMENT: 'local', PROGRAM_ID: '   ' },
+        request: new Request('https://gateway.example/v1/relay/submit', {
+          method: 'POST',
+          headers: { 'x-audren-holdings-proof': HEADER_B64URL },
+        }),
+      }),
+    )
+    assert.equal(localAllowed.allow, true)
+  } finally {
+    globalThis.fetch = origFetchLocal
+  }
+
+  // minThreshold > u64::MAX rejected at construction
+  assert.throws(() =>
+    createHoldingsThresholdGateHook({
+      mint: WSOL_MINT,
+      minThreshold: 0x1_0000_0000_0000_0000n,
+      verifierDomain: 'audren.xyz',
+    }),
+  )
+  // Whitespace-padded custom expectedChallenge is trimmed on X-Audren-Holdings-Challenge
+  const wsChallengeHook = createHoldingsThresholdGateHook({
+    mint: WSOL_MINT,
+    minThreshold: 1_000_000n,
+    verifierDomain: 'audren.xyz',
+    mode: 'require_proof',
+    expectedChallenge: () => `  0x${CHALLENGE_HEX}  `,
+  })
+  const wsMissing = await wsChallengeHook.onRequest(makeCtx())
+  assert.equal(wsMissing.allow, false)
+  assert.equal(wsMissing.headers?.['x-audren-holdings-challenge'], CHALLENGE_HEX)
 })

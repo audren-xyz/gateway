@@ -65,6 +65,7 @@
     "ALLOWED_PRE_IX_RULES_JSON": "[]",
     "ALLOWED_TARGET_PROGRAMS": "",
     "CORS_ORIGINS": "*",
+    // Comma-separated extra browser request headers (e.g. "x-audren-holdings-proof" for Mode 3 holdings gate, "payment-signature" for x402)
     "CORS_EXTRA_ALLOW_HEADERS": "",
     "BLOCKED_COUNTRIES": "",
     "BLOCKED_US_STATES": "",

@@ -752,7 +752,7 @@ export function loadRelayerSigners(env: GatewayEnv): RelayerSigner[] {
   return signers
 }
 
-/** Load optional read-only `FullViewingKey` (zero spend authority) for Mode 1 shielded `cm2` fee verification. */
+/** Load optional read-only `FullViewingKey` (zero spend authority) for shielded `cm2` transfer fee verification. */
 export function loadRelayerFvk(env: GatewayEnv): RelayerFvkBundle | null {
   const raw = env.RELAYER_FVK_JSON?.trim()
   if (!raw) return null

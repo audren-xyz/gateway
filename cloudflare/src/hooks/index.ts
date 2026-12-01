@@ -8,7 +8,9 @@ import { createScreeningHook } from './screen'
 /**
  * Custom operator hooks appended AFTER built-in opt-in middlewares (`geo`, `auth`, `screen`, `audit`).
  *
- * Operators can drop in any recipe from `./examples/` (or write custom rules) right here
+ * Operators can drop in any recipe from `./examples/` — such as `createHoldingsThresholdGateHook`
+ * (Mode 3 live ZK proof of holdings / VIP fee exemption), `createX402MicropaymentHook`,
+ * `createKycAttestationHook`, `createPoiVerifierHook`, or `createRealtimeRiskApiHook` —
  * without touching the 15-invariant Core Firewall (`src/firewall.ts`) or router (`src/router.ts`).
  */
 export const CUSTOM_HOOKS: readonly GatewayHooks[] = []

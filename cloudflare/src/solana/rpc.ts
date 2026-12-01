@@ -283,8 +283,8 @@ export function parseWorstCaseToken2022TransferFee(
 
 /**
  * Apply active Token-2022 `TransferFeeConfig` haircut at submit time:
- *   - `hops = 2` (Mode 1 pre-receipt `cm2` notes): deducts receipt + liquidation hops.
- *   - `hops = 1` (Mode 2/3 post-sim ATA balance delta): already net of receipt hop, deducts liquidation hop.
+ *   - `hops = 2` (shielded `cm2` transfer fee notes): deducts receipt + liquidation hops.
+ *   - `hops = 1` (public withdraw & `ExecViaEscrow` post-sim ATA balance deltas): already net of receipt hop, deducts liquidation hop.
  */
 export function applyToken2022FeeHaircut(params: {
   tokenProgram: string
