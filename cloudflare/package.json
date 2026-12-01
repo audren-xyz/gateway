@@ -12,7 +12,7 @@
     "test": "tsx --test test/*.test.mjs"
   },
   "dependencies": {
-    "@audren-xyz/sdk": "^1.5.5",
+    "@audren-xyz/sdk": "^1.5.7",
     "@noble/curves": "^2.4.0",
     "@noble/hashes": "^2.4.0"
   },

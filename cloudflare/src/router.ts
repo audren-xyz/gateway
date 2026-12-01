@@ -1,3 +1,4 @@
+import { decodeAudrenProgramError } from '@audren-xyz/sdk'
 import {
   GATEWAY_SPEC_VERSION,
   INFO_BALANCE_CACHE_TTL_MS,
@@ -1625,13 +1626,16 @@ async function handleSubmit(
       if (sim.err) {
         await releaseAll(true)
         emitRejectedOutcome(422, 'SIMULATION_FAILED')
-        return errorResponse(
-          request,
-          cfg,
-          422,
-          'SIMULATION_FAILED',
-          'Pre-flight transaction simulation failed.',
-        )
+        const decoded = decodeAudrenProgramError(sim.err, {
+          logs: sim.logs,
+          programId: cfg.programId,
+          requireProgramAttribution: true,
+          includeGenericSolanaErrors: false,
+        })
+        const simMsg = decoded
+          ? `Pre-flight simulation failed: ${decoded.message} ${decoded.hint}`
+          : 'Pre-flight transaction simulation failed.'
+        return errorResponse(request, cfg, 422, 'SIMULATION_FAILED', simMsg)
       }
 
       // Fail closed if either pre-sim or sim omitted a slot OR slots diverged
@@ -2322,12 +2326,22 @@ async function handleSubmit(
         },
         execCtx,
       )
+      const decodedRevert =
+        verdict.opKind === 'exec_escrow'
+          ? null
+          : decodeAudrenProgramError(confirm.err, {
+              programId: cfg.programId,
+              includeGenericSolanaErrors: false,
+            })
+      const revertMsg = decodedRevert
+        ? `Transaction landed on Solana but reverted: ${decodedRevert.message} ${decodedRevert.hint}`
+        : 'Transaction landed on Solana but reverted during execution.'
       return errorResponse(
         request,
         cfg,
         422,
         'TRANSACTION_REVERTED',
-        'Transaction landed on Solana but reverted during execution.',
+        revertMsg,
         { signature },
       )
     }

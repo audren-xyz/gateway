@@ -5,6 +5,8 @@ import {
   BALANCE_PROOF_HTTP_HEADER,
   decodeBalanceProofHeader,
   deriveGatewayHoldingsChallenge,
+  toPubkeyBytes,
+  validateVerifierDomain,
   verifyThresholdBalanceProofOnChain,
   type OwnedRpcAccountEntry,
   type ThresholdBalanceProof,
@@ -161,8 +163,28 @@ export interface HoldingsThresholdGateOptions {
 export function createHoldingsThresholdGateHook(
   options: HoldingsThresholdGateOptions,
 ): GatewayHooks {
-  if (!options.mint || !options.verifierDomain.trim()) {
+  const mintTrimmed = typeof options.mint === 'string' ? options.mint.trim() : ''
+  const domainTrimmed =
+    typeof options.verifierDomain === 'string' ? options.verifierDomain.trim() : ''
+  if (!mintTrimmed || !domainTrimmed) {
     throw new RangeError('HoldingsThresholdGateOptions requires non-empty mint and verifierDomain')
+  }
+  try {
+    toPubkeyBytes(mintTrimmed)
+  } catch {
+    throw new RangeError(`HoldingsThresholdGateOptions.mint is not a valid Solana base58 pubkey: "${mintTrimmed}"`)
+  }
+  if (/:\/\/|\//.test(domainTrimmed)) {
+    throw new RangeError(
+      `HoldingsThresholdGateOptions.verifierDomain must be a bare hostname without protocol or path (e.g. "relay.myapp.com"), got "${domainTrimmed}"`,
+    )
+  }
+  try {
+    validateVerifierDomain(domainTrimmed)
+  } catch (err) {
+    throw new RangeError(
+      `HoldingsThresholdGateOptions.verifierDomain is invalid: ${err instanceof Error ? err.message : String(err)}`,
+    )
   }
   if (
     typeof options.minThreshold !== 'bigint' ||
@@ -191,6 +213,7 @@ export function createHoldingsThresholdGateHook(
   const maxCostLamports = options.maxSimulatedCostLamports ?? 15_000_000n
   const nowFn = options.nowUnix ?? (() => Math.floor(Date.now() / 1000))
   const challengeHeaderLower = BALANCE_PROOF_CHALLENGE_HTTP_HEADER.toLowerCase()
+  const requirementSummary = `mint=${mintTrimmed}, minThreshold=${options.minThreshold.toString()} base units, verifierDomain="${domainTrimmed}"${requireExpiry ? ', expiry required' : ''}`
 
   const resolveCandidates = async (
     ctx: GatewayRequestContext,
@@ -209,12 +232,10 @@ export function createHoldingsThresholdGateHook(
       return { primaryHex, candidates: list }
     }
     const bucket = BigInt(Math.floor(Math.max(0, nowSec) / bucketSec))
-    const current = deriveGatewayHoldingsChallenge(options.verifierDomain, options.mint, bucket)
+    const current = deriveGatewayHoldingsChallenge(domainTrimmed, mintTrimmed, bucket)
     const candidates: Uint8Array[] = [current]
     if (bucket > 0n) {
-      candidates.push(
-        deriveGatewayHoldingsChallenge(options.verifierDomain, options.mint, bucket - 1n),
-      )
+      candidates.push(deriveGatewayHoldingsChallenge(domainTrimmed, mintTrimmed, bucket - 1n))
     }
     return { primaryHex: toHex(current), candidates }
   }
@@ -240,7 +261,7 @@ export function createHoldingsThresholdGateHook(
           allow: false,
           status: 403,
           code: 'HOLDINGS_PROOF_REQUIRED',
-          error: `Valid ${BALANCE_PROOF_HTTP_HEADER} Mode 3 holdings proof header is required.`,
+          error: `Valid ${BALANCE_PROOF_HTTP_HEADER} Mode 3 holdings proof header is required (${requirementSummary}).`,
           headers: primaryHex ? { [challengeHeaderLower]: primaryHex } : undefined,
         }
       }
@@ -319,9 +340,9 @@ export function createHoldingsThresholdGateHook(
           {
             programId: expectedProgramId,
             poolId,
-            mint: options.mint,
+            mint: mintTrimmed,
             minThreshold: options.minThreshold,
-            verifierDomain: options.verifierDomain,
+            verifierDomain: domainTrimmed,
             challenge: matchedChallenge,
             nowUnix: nowSec,
             requireExpiry,
@@ -354,14 +375,19 @@ export function createHoldingsThresholdGateHook(
               error: 'Unable to verify holdings proof against Solana RPC.',
             }
           }
-          const isOnChain = err.code === 'NOTE_SPENT' || err.code === 'ROOT_MISMATCH'
+          const detailedError =
+            err.code === 'EXPIRED'
+              ? 'Holdings proof has expired or lacks a required expiry timestamp. Generate a fresh proof and retry.'
+              : err.code === 'NOTE_SPENT'
+                ? 'One or more notes backing this holdings proof are already spent on-chain. Re-sync your wallet and generate a fresh proof.'
+                : err.code === 'ROOT_MISMATCH'
+                  ? 'Holdings proof Merkle root was not found on this gateway cluster. Verify cluster parity or regenerate from a settled note.'
+                  : `Holdings proof failed verification (${requirementSummary}).`
           return {
             allow: false,
             status: 403,
             code: 'INVALID_HOLDINGS_PROOF',
-            error: isOnChain
-              ? 'Holdings proof failed live on-chain solvency or unspentness verification.'
-              : 'Holdings proof failed cryptographic, domain, threshold, or expiry verification.',
+            error: detailedError,
             headers: primaryHex ? { [challengeHeaderLower]: primaryHex } : undefined,
           }
         }
@@ -382,7 +408,7 @@ export function createHoldingsThresholdGateHook(
         metadata: {
           holdingsVerified: 'true',
           holdingsTier: tierLabel,
-          holdingsMint: options.mint,
+          holdingsMint: mintTrimmed,
         },
       }
     },
