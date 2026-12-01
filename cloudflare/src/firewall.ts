@@ -157,7 +157,7 @@ export function resolveShieldedCm2Fees(
 }
 
 /**
- * Calibrated tight per-op Compute Unit bounds (`v1.3.0`), protecting `GlobalRootHistory`'s
+ * Calibrated tight per-op Compute Unit bounds (`v1.5.0`), protecting `GlobalRootHistory`'s
  * per-account write-lock block ceiling while granting full headroom for multi-hop `ExecViaEscrow`
  * routes, `OpenPage` bumps, and `setupAtas`.
  */

@@ -1,6 +1,6 @@
 # Audren Gateway v1 Specification (`audren-gateway/v1`)
 
-**Status:** Normative (`v1.0.0`) · **Target Protocol:** Audren `v1.3.0` (`PROTOCOL_VERSION = 1`) · **License:** Apache-2.0
+**Status:** Normative (`v1.0.0`) · **Target Protocol:** Audren `v1.5.0` (`PROTOCOL_VERSION = 1`) · **License:** Apache-2.0
 
 ---
 
@@ -10,7 +10,7 @@ On Solana, every transaction requires a fee payer (`accounts[0]`) to pay the bas
 
 An **Audren Gateway** acts strictly as that optional third-party fee payer and sole on-chain transaction signer (`accounts[0]`). No user wallet signature is needed on-chain because spending authority is proven inside the BN254 Groth16 proof.
 
-**Gateways are 100% optional.** Because Audren `v1.3.0` updates `GlobalRootHistory` (`AUD1RT01`) inline on every note-appending write and lets any caller prepend idempotent `Tag 2 OpenPage` instructions directly, users always have three permissionless submission modes:
+**Gateways are 100% optional.** Because Audren `v1.5.0` updates `GlobalRootHistory` (`AUD1RT01`) inline on every note-appending write and lets any caller prepend idempotent `Tag 2 OpenPage` instructions directly, users always have three permissionless submission modes:
 
 1. **Mode A (Direct Self-Pay):** User signs and pays Solana transaction fees, priority fees, and rent directly from their connected public wallet.
 2. **Mode B (One-Time Burner Wallet):** User funds a fresh disposable wallet or `DefiSessionKeypair` via `Tag 5 WITHDRAW_FLAG_UNWRAP_WSOL` (or an external SOL source; note the initial funding withdrawal itself requires a funded payer such as a one-time Direct Self-Pay or Gateway), then signs and pays all subsequent Solana fees and rent directly via RPC with zero gateway involvement.
@@ -57,8 +57,8 @@ Every conforming Gateway MUST enforce these 15 invariants before signing any tra
 2. **Tag restriction:** Permit ONLY Audren `Tag 5` (`Transact`) and `Tag 6` (`ExecViaEscrow`) targeting configured `PROGRAM_ID` and `ALLOWED_POOL_IDS`. Reject Tags `0..4`, `7`, `8` with `400 FIREWALL_REJECTED`.
 3. **Single-signer isolation:** `accounts[0]` MUST equal an active configured hot fee-payer pubkey (`isSigner: true, isWritable: true`). Every other account across all Audren instructions and `preInstructions` MUST have `isSigner: false`.
 4. **Canonical Pool, `GlobalRootHistory` & `vk_id` binding:** `accounts[1]` MUST equal `derivePoolPda(poolId, PROGRAM_ID)`; `accounts[2]` MUST equal `deriveRootsPda(poolId, PROGRAM_ID)`; `vk_id` MUST equal `0`; `root_ring_kind` MUST be `0` (`< 128`) or `1` (`< 89`).
-5. **`GlobalRootHistory` writability & non-duplication:** On `Tag 5` full exits (`output_mask === 0`), `accounts[2]` MUST be `isWritable: false`; on note-appending writes (`Tag 5 output_mask !== 0` and `Tag 6`), `accounts[2]` MUST be `isWritable: true`. `rootsPda` MUST NEVER appear anywhere outside `accounts[2]` (including `router_accounts`, `preInstructions`, or `setupAtas`).
-6. **Nullifier, Lane, Rent Vault & Unwrap PDA binding:** `accounts[3]` (`nf0_pda`), `accounts[4]` (`nf1_pda` or `SystemProgram` when `nf1 == 0`), `accounts[5]` (`LaneTreeState`), `accounts[6]` (`LaneRentVault`), `accounts[11]`/`accounts[13]` (`SystemProgram`), `vault_auth`, canonical vault/escrow ATAs, and `audren_unwrap` PDA (`WITHDRAW_FLAG_UNWRAP_WSOL`) MUST match exact wire-derived PDAs.
+5. **`GlobalRootHistory` writability & non-duplication:** On `Tag 5` full exits (`output_mask === 0`) AND on `Tag 6` zero-output actions that emit no notes (`EXEC_FLAG_ZERO_OUTPUT && change_mask === 0 && !EXEC_FLAG_REFUND_LEFTOVER`), `accounts[2]` MUST be `isWritable: false`; on all note-appending writes (`Tag 5 output_mask !== 0` and all other `Tag 6`), `accounts[2]` MUST be `isWritable: true`. `rootsPda` MUST NEVER appear anywhere outside `accounts[2]` (including `router_accounts`, `preInstructions`, or `setupAtas`).
+6. **Nullifier, Lane, Rent Vault & Unwrap PDA binding:** `accounts[3]` (`nf0_pda`), `accounts[4]` (`nf1_pda` or `SystemProgram` when `nf1 == 0`), `accounts[5]` (`LaneTreeState`), `accounts[6]` (`LaneRentVault`), `accounts[11]`/`accounts[13]` (`SystemProgram`), `vault_auth`, canonical vault/escrow ATAs (including `v1.5.0` `EXEC_FLAG_NATIVE_SOL_IN`, `EXEC_FLAG_EXTENDED` + `EXEC_EXT_FLAG_NATIVE_SOL_OUT` / `EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS`), and `audren_unwrap` PDA (`WITHDRAW_FLAG_UNWRAP_WSOL` or `EXEC_FLAG_NATIVE_SOL_IN`) MUST match exact wire-derived PDAs.
 7. **Batch constraints:** Multi-instruction `body.instructions` permits `1..=4` `Tag 5 ASSET_MODE_PRIVATE` instructions, zero `setupAtas`, zero `preInstructions`, at most `2` outputs per instruction when `length > 1`, and zero intra-batch duplicate nullifiers (`400 DUPLICATE_NULLIFIER`).
 8. **Strict `setupAtas` ceiling & scope:** At most `5` entries; forbidden on `Tag 5 PRIVATE`, `Tag 5 unwrapWsol`, and batches; each entry MUST be an active `Tag 6` vault/escrow ATA (including up to `2` writable intermediate-hop `escrow` ATAs committed in `router_accounts` for multi-hop routes such as `USDC -> WSOL -> JLP`), an allowlisted `feeOwner` / relayer fee ATA, or a `Tag 5` SPL/Token-2022 withdraw recipient ATA (never funded without full self-pay coverage).
 9. **Discriminator-locked `preInstructions`:** At most `2` entries, permitted ONLY before `Tag 6`, default allowlist empty (`ALLOWED_PRE_IX_RULES_JSON="[]"`), enforcing `{ programId, discriminatorPrefixHex, maxDataLen }`, zero signers, and forbidding all hot fee payers, `feeOwner`, their ATAs, Audren PDAs, `rootsPda`, and `ELGAMAL_REGISTRY_PROGRAM_ID`.
@@ -95,7 +95,7 @@ When `SCREENING_ENABLED="true"`, Gateways MUST fail closed (`503 SCREENING_UNAVA
 
 Cloudflare Workers (`cloudflare/`) is the zero-ops reference implementation, not a platform requirement:
 
-- **Rust:** Import `audren-core` (wire layouts, PDAs, `CU_LIMIT_*`, error codes) and `audren-client` (`FullViewingKey`, `try_decrypt_memo`, `plan_auto_open_pages`) directly from `audren-xyz/audren`. Back `RelayGuard` with Redis Lua atomic scripts or PostgreSQL enforcing the same 8 tables (keeping `inflight_nullifiers` and `open_page_locks` free of `ip_hash`) and RAM-only UTC-day IP salt.
+- **Rust:** Import `audren-core` (wire layouts, PDAs, `CU_LIMIT_*`, error codes) and `audren-client` (`FullViewingKey`, `try_decrypt_and_verify_memo_entry`, `plan_auto_open_pages`) directly from `audren-xyz/audren`. Back `RelayGuard` with Redis Lua atomic scripts or PostgreSQL enforcing the same 8 tables (keeping `inflight_nullifiers` and `open_page_locks` free of `ip_hash`) and RAM-only UTC-day IP salt.
 - **Node.js / Bun:** Import `@audren-xyz/sdk` directly and run the exact same firewall, pricing, and hook pipeline over Fastify, Hono, or `Bun.serve`, backed by Redis/PostgreSQL.
 - **Go:** Verify wire and PDA derivation against `audren-xyz/audren/spec/test-vectors.json` and `spec/openapi.yaml`, implement the 3 required endpoints + 15 invariants, and run `npx @audren-xyz/gateway-conformance` until 24/24 pass.
 

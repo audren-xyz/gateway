@@ -4,7 +4,7 @@ info:
   version: 1.0.0
   description: >
     Language-agnostic HTTP specification for Audren Gateways (optional third-party
-    Solana fee payers and transaction signers for Audren Protocol v1.3.0).
+    Solana fee payers and transaction signers for Audren Protocol v1.5.0).
   license:
     name: Apache-2.0
     url: https://www.apache.org/licenses/LICENSE-2.0.html
