@@ -144,7 +144,8 @@ function getCorsHeaders(request: Request, cfg: GatewayConfig): Record<string, st
   const base: Record<string, string> = {
     'access-control-allow-methods': 'GET, POST, OPTIONS',
     'access-control-allow-headers': allowHeaders,
-    'access-control-expose-headers': 'retry-after, www-authenticate, payment-required',
+    'access-control-expose-headers':
+      'retry-after, www-authenticate, payment-required, x-audren-holdings-challenge',
     'access-control-max-age': '86400',
     'x-content-type-options': 'nosniff',
     'cache-control': 'no-store',

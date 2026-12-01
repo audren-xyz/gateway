@@ -1,10 +1,29 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import {
+  ROOT_ENTRY_LEN,
+  ROOT_HISTORY_LEN,
+  RT_OFF_BUMP,
+  RT_OFF_EPOCH_COUNT,
+  RT_OFF_EPOCH_CURSOR,
+  RT_OFF_EPOCH_INTERVAL,
+  RT_OFF_EPOCH_RING,
+  RT_OFF_LATEST_SLOT,
+  RT_OFF_POOL_ID,
+  RT_OFF_SLOT_COUNT,
+  RT_OFF_SLOT_CURSOR,
+  RT_OFF_SLOT_RING,
+  RT_OFF_VERSION,
+} from '@audren-xyz/sdk'
 import { ed25519 } from '@noble/curves/ed25519.js'
 import { sha256 } from '@noble/hashes/sha2.js'
 import { loadGatewayConfig } from '../src/config.ts'
 import { buildZeroPiiAuditRecord } from '../src/hooks/audit.ts'
 import { createAuthHook } from '../src/hooks/auth.ts'
+import {
+  createHoldingsThresholdGateHook,
+  deriveGatewayHoldingsChallenge,
+} from '../src/hooks/examples/holdings-threshold-gate.ts'
 import { createKycAttestationHook } from '../src/hooks/examples/kyc-attestation.ts'
 import { createPoiVerifierHook } from '../src/hooks/examples/poi-verifier.ts'
 import { createRealtimeRiskApiHook } from '../src/hooks/examples/realtime-risk-api.ts'
@@ -569,4 +588,279 @@ test('Config validation rejects incomplete screening config, non-alpha2 countrie
   assert.equal(mainnetBlank.sponsoredPerIpPerHour, 6)
   assert.equal(mainnetBlank.sponsoredPerIpPerDay, 12)
   assert.equal(mainnetBlank.sponsoredCooldownSec, 15)
+})
+
+function buildMockGlobalRootHistory(poolId, ringKind, ringIdx, superRootHex, latestSlot = 1_000n) {
+  const buf = new Uint8Array(ROOT_HISTORY_LEN)
+  const dv = new DataView(buf.buffer)
+  // Magic "AUD1RT01"
+  buf.set([65, 85, 68, 49, 82, 84, 48, 49], 0)
+  buf[RT_OFF_VERSION] = 1
+  buf[RT_OFF_BUMP] = 254
+  dv.setUint16(RT_OFF_SLOT_CURSOR, 0, true)
+  dv.setUint32(RT_OFF_POOL_ID, poolId, true)
+  dv.setUint16(RT_OFF_EPOCH_CURSOR, 0, true)
+  dv.setUint16(RT_OFF_SLOT_COUNT, 1, true)
+  dv.setUint16(RT_OFF_EPOCH_COUNT, 1, true)
+  dv.setBigUint64(RT_OFF_LATEST_SLOT, latestSlot, true)
+  dv.setBigUint64(RT_OFF_EPOCH_INTERVAL, 32n, true)
+  // Ring entry (40 B): [superRoot(32), slot(8)]
+  const ringBase = ringKind === 0 ? RT_OFF_SLOT_RING : RT_OFF_EPOCH_RING
+  const off = ringBase + ringIdx * ROOT_ENTRY_LEN
+  for (let i = 0; i < 32; i++) {
+    buf[off + i] = parseInt(superRootHex.slice(i * 2, i * 2 + 2), 16)
+  }
+  dv.setBigUint64(off + 32, latestSlot, true)
+  return buf
+}
+
+test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero WASM), resists dust griefing, rejects spent/expired/tampered fail-closed', async () => {
+  // Canonical Mode 3 Groth16 proof vector from audren spec/test-vectors.json (real vk_id=0 proof).
+  const HEADER_B64URL =
+    'eyJzY2hlbWEiOiJhdWRyZW4tYmFsYW5jZS1wcm9vZi92MSIsInByb2dyYW1JZCI6IkFVRFJCSzZrVmtRb0VHbTNFQjdzd2QzNFNVUHFySFplTkVrQjV2WldWU3YzIiwicG9vbElkIjowLCJ2a0lkIjowLCJtaW50IjoiU28xMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMiIsIm1pblRocmVzaG9sZCI6IjEwMDAwMDAiLCJ2ZXJpZmllckRvbWFpbiI6ImF1ZHJlbi54eXoiLCJjaGFsbGVuZ2VIZXgiOiJjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzIiwiZXhwaXJlc0F0VW5peCI6MjAwMDAwMDAwMCwicHJvb2ZzIjpbeyJzdWJUaHJlc2hvbGQiOiIxMDAwMDAwIiwic3VwZXJSb290SGV4IjoiMDVlMDkzNjZiMWI5NjYxOGRjNjEwNzMzNzdmYzQ0NDUzZmZlMWRhZjRhYTA3MTJkYWZlNjAwMzhhNGQ5NTNlZCIsInJvb3RSaW5nS2luZCI6MSwicm9vdFJpbmdJZHgiOjAsIm51bGxpZmllcnNIZXgiOlsiMmVmNWYzNmZhYmViYmU3YTY3ZGVhMGEwZDhiOWZkM2Y3ZGVmM2QzZDUxNmI3MDlmMzM1ZWExMDA5ODMyZmVkOSIsIjEzZGU4ZGUwOGE2MzJiMjk3YjJjYmNkNzk5MTE5OWZkNzJiM2UyNzliNGEwYTAwZDU5ZGZlZDA0Mjc2YzhhYzIiXSwib3V0Q29tbWl0bWVudHNIZXgiOlsiMGJmYzFhMWJjMDliYmZiZDkxMzIxMjczZmE4NjMyZTMzZDRhNjlmZDFhNmZiYjM5ZTc2OWRkN2RiZDMwODliOSIsIjFhODMyMTM1OGM5MGIwY2QwNGEwNzNjODA5MWRhNGEyY2ZmZGY3ODVlN2YzNThiZTg0NDk0ZDdmMmQxNGY5NDciLCIxOTU2YTkyZmNmZmRhYzNmZmY2MmFlNmZhZGY4Y2FiZGY2Y2MyNDMxZDNkMDA5MDY4NzJlNWQwOTA4MzE0ZDMyIl0sInByb29mSGV4IjoiOWE2M2NlZjZhMDViZGJiYzgzOTc4NDc1NWJiM2RkMDZjNDAxYWI5NmU1MTYwNjM1NWE0NTQxMDA5ZTdmZGY3NzBjMTliMzliYzRmOWU3YTlhODIzYjk2NzUzMjY5Njc3YzVhZWQ1NGVhNjAzZmI3M2RmYjE1YmU3ZDQxOWE1YmYwYzZlZmFjNDY3NzBhNDgxYTY5ZmM5MTg4OTBjOGY1YjllY2M0ZGFjZGIwZjBmYmIxNDY2OTM4YmYwOWNkMTYxMDAyYjFiYWY0N2FjZjE2OTE5NzE5ODAxOGM5N2YxMjJlMGZmYzEwMGQxMzMwYWFhODUwNGQ5NjhmNTM2MTY1YzI1MDFjOTkxZmU3Mzc4NzUwNzY3ZGJmMWY1OTIzNDA0NzJhZDEzMzkyZjU2ODZlOTczNzU4N2MxYjFlZTcwZTkwNDZlZGQ4YzA0M2Q0ZjAxN2ExYzFlNjI0MjM4NWRmZmQ5YWEyNTY3YmM3YWZhMTE0MDYwNzU2YWZhMmY1YjMyIn1dfQ'
+  const WSOL_MINT = 'So11111111111111111111111111111111111111112'
+  const CHALLENGE_HEX = 'c3'.repeat(32)
+  const SUPER_ROOT_HEX = '05e09366b1b96618dc61073377fc44453ffe1daf4aa0712dafe60038a4d953ed'
+  const rootHistoryBytes = buildMockGlobalRootHistory(0, 1, 0, SUPER_ROOT_HEX, 1_000n)
+
+  // Stateless challenge helper is domain-, mint-, and bucket-separated
+  const c1 = toHex(deriveGatewayHoldingsChallenge('relay.a.example', WSOL_MINT, 100n))
+  const c2 = toHex(deriveGatewayHoldingsChallenge('relay.b.example', WSOL_MINT, 100n))
+  const c3 = toHex(deriveGatewayHoldingsChallenge('relay.a.example', WSOL_MINT, 101n))
+  assert.equal(c1.length, 64)
+  assert.notEqual(c1, c2)
+  assert.notEqual(c1, c3)
+
+  let rpcCalls = 0
+  let nullifierState = [null, null]
+  const hook = createHoldingsThresholdGateHook({
+    mint: WSOL_MINT,
+    minThreshold: 1_000_000n,
+    verifierDomain: 'audren.xyz',
+    mode: 'sponsor_if_proven',
+    tierLabel: 'vip_sol',
+    maxSimulatedCostLamports: 10_000_000n,
+    expectedChallenge: () => CHALLENGE_HEX,
+    nowUnix: () => 1_750_000_000,
+    fetchMultipleAccounts: async (addrs) => {
+      rpcCalls += 1
+      assert.equal(addrs.length, 3) // [GlobalRootHistory, nf0 PDA, nf1 PDA]
+      return [rootHistoryBytes, ...nullifierState]
+    },
+  })
+
+  // 1. Missing header in sponsor_if_proven falls through without fee exemption
+  const noHeader = await hook.onRequest(makeCtx())
+  assert.equal(noHeader.allow, true)
+  assert.equal(noHeader.feeExempt, undefined)
+  assert.equal(rpcCalls, 0)
+
+  // 2. Valid live proof grants feeExempt + per-IP isolated callerId + metadata tier
+  const ok = await hook.onRequest(
+    makeCtx({
+      clientIp: '198.51.100.1',
+      request: new Request('https://gateway.example/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'x-audren-holdings-proof': HEADER_B64URL },
+      }),
+    }),
+  )
+  assert.equal(ok.allow, true)
+  assert.equal(ok.feeExempt, true)
+  assert.match(ok.callerId ?? '', /^holdings:vip_sol:[0-9a-f]{16}$/)
+  assert.equal(ok.metadata?.holdingsVerified, 'true')
+  assert.equal(ok.metadata?.holdingsTier, 'vip_sol')
+  assert.equal(rpcCalls, 1)
+
+  // Per-IP isolated callerId prevents one holder from exhausting rate-limit buckets for other holders
+  const okOtherIp = await hook.onRequest(
+    makeCtx({
+      clientIp: '198.51.100.2',
+      request: new Request('https://gateway.example/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'x-audren-holdings-proof': HEADER_B64URL },
+      }),
+    }),
+  )
+  assert.equal(okOtherIp.allow, true)
+  assert.match(okOtherIp.callerId ?? '', /^holdings:vip_sol:[0-9a-f]{16}$/)
+  assert.notEqual(ok.callerId, okOtherIp.callerId)
+
+  // 3. onBeforeBroadcast enforces maxSimulatedCostLamports on holdings-exempt calls
+  const txBase = {
+    op: 'transfer',
+    tag: 'transact_private',
+    poolId: 0,
+    instructionCount: 1,
+    isSelfPaying: false,
+    simulatedCostLamports: 5_000_000n,
+    feeMint: null,
+    feePaidUnits: 0n,
+    recipientAccount: null,
+    targetProgramId: null,
+    mintIn: null,
+    mintOut: null,
+    publicAmountOut: null,
+    involvedAddresses: [],
+    innocenceProof: null,
+  }
+  assert.equal(
+    hook.onBeforeBroadcast(makeCtx({ metadata: { holdingsVerified: 'true' } }), txBase).allow,
+    true,
+  )
+  assert.equal(
+    hook.onBeforeBroadcast(
+      makeCtx({ metadata: { holdingsVerified: 'true' } }),
+      { ...txBase, simulatedCostLamports: 25_000_000n },
+    ).allow,
+    false,
+  )
+
+  // 4. Real Solana JSON-RPC owner filtering: 1-lamport SystemProgram dust passes while
+  //    real 0-byte AUDREN_PROGRAM_ID-owned spent NullifierPDA rejects 403 INVALID_HOLDINGS_PROOF!
+  const rhB64 = Buffer.from(rootHistoryBytes).toString('base64')
+  const origFetch = globalThis.fetch
+  try {
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            value: [
+              { owner: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', data: [rhB64, 'base64'] },
+              { owner: '11111111111111111111111111111111', data: ['', 'base64'] },
+              null,
+            ],
+          },
+        }),
+        { status: 200 },
+      )
+    const rpcHook = createHoldingsThresholdGateHook({
+      mint: WSOL_MINT,
+      minThreshold: 1_000_000n,
+      verifierDomain: 'audren.xyz',
+      mode: 'sponsor_if_proven',
+      // Also verify 0x-prefixed custom challenge normalizes cleanly
+      expectedChallenge: () => `0x${CHALLENGE_HEX}`,
+      nowUnix: () => 1_750_000_000,
+      rpcUrl: 'https://rpc.example.com',
+    })
+    const dustRpcOk = await rpcHook.onRequest(
+      makeCtx({
+        request: new Request('https://gateway.example/v1/relay/submit', {
+          method: 'POST',
+          headers: { 'x-audren-holdings-proof': HEADER_B64URL },
+        }),
+      }),
+    )
+    assert.equal(dustRpcOk.allow, true)
+
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            value: [
+              { owner: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', data: [rhB64, 'base64'] },
+              { owner: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', data: ['', 'base64'] },
+              null,
+            ],
+          },
+        }),
+        { status: 200 },
+      )
+    const spentRpcRej = await rpcHook.onRequest(
+      makeCtx({
+        request: new Request('https://gateway.example/v1/relay/submit', {
+          method: 'POST',
+          headers: { 'x-audren-holdings-proof': HEADER_B64URL },
+        }),
+      }),
+    )
+    assert.equal(spentRpcRej.allow, false)
+    assert.equal(spentRpcRej.status, 403)
+    assert.equal(spentRpcRej.code, 'INVALID_HOLDINGS_PROOF')
+  } finally {
+    globalThis.fetch = origFetch
+  }
+
+  // 5. Custom fetcher returning 0-byte program-owned spent NullifierPDA rejects 403 INVALID_HOLDINGS_PROOF
+  nullifierState = [new Uint8Array(0), null]
+  const spent = await hook.onRequest(
+    makeCtx({
+      request: new Request('https://gateway.example/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'x-audren-holdings-proof': HEADER_B64URL },
+      }),
+    }),
+  )
+  assert.equal(spent.allow, false)
+  assert.equal(spent.status, 403)
+  assert.equal(spent.code, 'INVALID_HOLDINGS_PROOF')
+
+  // 6. Expired proof fails fast BEFORE RPC (0 extra RPC calls)
+  nullifierState = [null, null]
+  const prevCalls = rpcCalls
+  const expiredHook = createHoldingsThresholdGateHook({
+    mint: WSOL_MINT,
+    minThreshold: 1_000_000n,
+    verifierDomain: 'audren.xyz',
+    expectedChallenge: () => CHALLENGE_HEX,
+    nowUnix: () => 2_000_000_001,
+    fetchMultipleAccounts: async () => {
+      rpcCalls += 1
+      return [rootHistoryBytes, null, null]
+    },
+  })
+  const expRes = await expiredHook.onRequest(
+    makeCtx({
+      request: new Request('https://gateway.example/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'x-audren-holdings-proof': HEADER_B64URL },
+      }),
+    }),
+  )
+  assert.equal(expRes.allow, false)
+  assert.equal(expRes.status, 403)
+  assert.equal(rpcCalls, prevCalls)
+
+  // 7. require_proof mode rejects missing header with 403 HOLDINGS_PROOF_REQUIRED + challenge header
+  const strictHook = createHoldingsThresholdGateHook({
+    mint: WSOL_MINT,
+    minThreshold: 1_000_000n,
+    verifierDomain: 'audren.xyz',
+    mode: 'require_proof',
+    nowUnix: () => 1_750_000_000,
+    fetchMultipleAccounts: async () => [rootHistoryBytes, null, null],
+  })
+  const missingStrict = await strictHook.onRequest(makeCtx())
+  assert.equal(missingStrict.allow, false)
+  assert.equal(missingStrict.status, 403)
+  assert.equal(missingStrict.code, 'HOLDINGS_PROOF_REQUIRED')
+  assert.match(missingStrict.headers?.['x-audren-holdings-challenge'] ?? '', /^[0-9a-f]{64}$/)
+
+  // 8. RPC failure fails closed with 503 HOLDINGS_VERIFICATION_UNAVAILABLE
+  const outageHook = createHoldingsThresholdGateHook({
+    mint: WSOL_MINT,
+    minThreshold: 1_000_000n,
+    verifierDomain: 'audren.xyz',
+    expectedChallenge: () => CHALLENGE_HEX,
+    nowUnix: () => 1_750_000_000,
+    fetchMultipleAccounts: async () => {
+      throw new Error('RPC timeout')
+    },
+  })
+  const outageRes = await outageHook.onRequest(
+    makeCtx({
+      request: new Request('https://gateway.example/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'x-audren-holdings-proof': HEADER_B64URL },
+      }),
+    }),
+  )
+  assert.equal(outageRes.allow, false)
+  assert.equal(outageRes.status, 503)
+  assert.equal(outageRes.code, 'HOLDINGS_VERIFICATION_UNAVAILABLE')
 })

@@ -39,7 +39,7 @@ gateway/
         ├── pricing.ts             # 4 commercial fee models (free, offchain, onchain, hybrid)
         ├── router.ts              # Pure HTTP router (portable to Node.js / Bun / Workers)
         ├── hooks/                 # Built-in opt-in middlewares: geo, auth, screen, audit
-        │   └── examples/          # 5 recipes: tiered-toll, x402, kyc, realtime-risk, poi
+        │   └── examples/          # 6 recipes: tiered-toll, x402, kyc, realtime-risk, poi, holdings-threshold-gate
         └── cron/                  # reconcile (0 RPC when idle), WSOL refill, OpenPage lookahead
 ```
 
@@ -138,12 +138,13 @@ Schedule snapshot refreshes well within `SCREENING_MAX_AGE_SEC` (e.g. `.github/w
   - [`auth.ts`](cloudflare/src/hooks/auth.ts) — `AUTH_MODE` (`none | apikey | jwt | either`), `AUTH_REQUIRED`, `REQUIRE_AUTH_ON_INFO`, `API_KEYS_JSON` (constant-time SHA-256 + per-caller `feeOverride` & `rateLimitPerMin`), and WebCrypto JWKS JWT verification (`JWT_JWKS_URL`, `JWT_ISSUER`, `JWT_AUDIENCE`, `JWT_REQUIRED_CLAIMS_JSON`, `JWT_ALLOWED_ALGS` supporting `EdDSA` / `ES256` / `RS256` while unconditionally rejecting `none` and symmetric `HS*` algorithms; set `JWT_ALLOWED_ALGS="EdDSA,ES256"` to disable `RS256`). Always set `JWT_ISSUER` and `JWT_AUDIENCE` when sharing an IdP across apps.
   - [`screen.ts`](cloudflare/src/hooks/screen.ts) — `SCREENING_ENABLED`, `SCREENING_LIST_URL` (`r2://<key>` or public `https://`), `SCREENING_SIGNING_PUBKEY_HEX`, `SCREENING_MAX_AGE_SEC`. Performs Ed25519-verified Layer 1 address screening over direct public addresses plus pre- and post-simulation decoded SPL/Token-2022 `owner`, `delegate`, and `closeAuthority` pubkeys on public-boundary transactions (`Tag 5` public withdrawals, `Tag 6 ExecViaEscrow`, and `TransferHook` CPIs; purely shielded `Tag 5` private transfers carry zero public sender, recipient, or external-CPI addresses on-chain — only the fee payer, canonical pool/lane/page PDAs, and nullifier PDAs appear, so address screening has no public counterparty addresses to check). Returns opaque `403 POLICY_DENIED` on match and fails closed (`503 SCREENING_UNAVAILABLE`) on missing/stale/invalid snapshots.
   - [`audit.ts`](cloudflare/src/hooks/audit.ts) — Async R2 / webhook archival (`onAfterSubmit` inside `ctx.waitUntil()`, omitting raw IP addresses, IP hashes, and nullifiers while recording op, status, transaction signature, optional `callerId`, and `country` only on authenticated requests — `null` when unauthenticated to prevent correlating geo with on-chain signatures).
-- **5 Drop-In Operator Recipes (`cloudflare/src/hooks/examples/`):**
+- **6 Drop-In Operator Recipes (`cloudflare/src/hooks/examples/`):**
   - [`tiered-toll.ts`](cloudflare/src/hooks/examples/tiered-toll.ts) — Partner router `0 bps` discounts & caller-tier fees (`onQuoteFee`).
   - [`x402-micropayment.ts`](cloudflare/src/hooks/examples/x402-micropayment.ts) — HTTP `402 PAYMENT_REQUIRED` per-request micropayments (`onRequest`).
   - [`kyc-attestation.ts`](cloudflare/src/hooks/examples/kyc-attestation.ts) — KYC tier gating & withdrawal amount caps (`onBeforeBroadcast`).
   - [`realtime-risk-api.ts`](cloudflare/src/hooks/examples/realtime-risk-api.ts) — Fail-closed external risk API screening (`onBeforeBroadcast`).
   - [`poi-verifier.ts`](cloudflare/src/hooks/examples/poi-verifier.ts) — Layer 2 Privacy Pools Proof-of-Innocence gate consuming `tx.innocenceProof` (`onBeforeBroadcast`).
+  - [`holdings-threshold-gate.ts`](cloudflare/src/hooks/examples/holdings-threshold-gate.ts) — **Mode 3 Live ZK Proof of Holdings & Threshold Gate** (`onRequest` + `onBeforeBroadcast`). Verifies an `X-Audren-Holdings-Proof` (`audren-balance-proof/v1`) header in pure JS (`@noble/curves/bn254`, zero WASM, 1 batched `getMultipleAccounts` RPC call checking `GlobalRootHistory` + unspent 0-byte `NullifierPDA`s) to grant fee-exempt / VIP relay to holders of hidden asset `mint` (`>= 1`) or `>= X` shielded balance (e.g., `>= 20 SOL`, `>= 300 USDC`) without revealing exact balances or addresses. Privacy boundary: live unspentness shares backing note nullifier(s) with the Gateway (who can observe when that note is later spent on-chain); users can rotate the note via a private `Transact` self-transfer to isolate future spends. Add `"x-audren-holdings-proof"` to `CORS_EXTRA_ALLOW_HEADERS` when enabling for browser wallets.
 
 ---
 
