@@ -4,6 +4,8 @@ import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import {
+  OFAC_SDN_FALLBACK_URL,
+  OFAC_SDN_PRIMARY_URL,
   SCREENING_SCHEMA,
   parseExtraFeedText,
   parseOfacSdnSolanaXml,
@@ -48,6 +50,13 @@ const SAMPLE_OFAC_XML = `<?xml version="1.0" encoding="utf-8"?>
     </idList>
   </sdnEntry>
 </sdnList>`
+
+test('OFAC SDN primary and fallback URLs use active official Treasury endpoints', () => {
+  assert.notEqual(OFAC_SDN_PRIMARY_URL, OFAC_SDN_FALLBACK_URL)
+  assert.match(OFAC_SDN_PRIMARY_URL, /^https:\/\/sanctionslistservice\.ofac\.treas\.gov\/api\/PublicationPreview\/exports\/SDN\.XML$/)
+  assert.match(OFAC_SDN_FALLBACK_URL, /^https:\/\/www\.treasury\.gov\/ofac\/downloads\/sdn\.xml$/)
+  assert.equal(OFAC_SDN_FALLBACK_URL.includes('/entities/sdn.xml'), false)
+})
 
 test('parseOfacSdnSolanaXml extracts canonical 32-byte SOL addresses and Publish_Date', () => {
   const parsed = parseOfacSdnSolanaXml(SAMPLE_OFAC_XML)

@@ -7,8 +7,9 @@ import { ed25519 } from '@noble/curves/ed25519.js'
 
 export const SCREENING_SCHEMA = 'audren-gateway-screen-v1' as const
 export const SCREENING_SIGNING_DOMAIN = `${SCREENING_SCHEMA}\n`
-export const OFAC_SDN_PRIMARY_URL = 'https://www.treasury.gov/ofac/downloads/sdn.xml'
-export const OFAC_SDN_FALLBACK_URL = 'https://sanctionslistservice.ofac.treas.gov/entities/sdn.xml'
+export const OFAC_SDN_PRIMARY_URL =
+  'https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/SDN.XML'
+export const OFAC_SDN_FALLBACK_URL = 'https://www.treasury.gov/ofac/downloads/sdn.xml'
 
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
 const BASE58_MAP = new Uint8Array(128).fill(255)
@@ -286,8 +287,8 @@ async function fetchOfacSdnXml(urls: string[]): Promise<string> {
   for (const url of urls) {
     try {
       const res = await fetch(url, {
-        headers: { 'user-agent': 'audren-gateway-screening-publisher/1.0.2' },
-        signal: AbortSignal.timeout(30_000),
+        headers: { 'user-agent': 'audren-gateway-screening-publisher/1.0.3' },
+        signal: AbortSignal.timeout(60_000),
       })
       if (!res.ok) {
         lastErr = new Error(`OFAC fetch HTTP ${res.status} from ${url}`)
