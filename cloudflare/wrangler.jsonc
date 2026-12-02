@@ -47,7 +47,7 @@
   // When using CLI `wrangler secret put RPC_URL` with wrangler.prod.jsonc, remove "RPC_URL" from "vars".
   "vars": {
     "CLUSTER": "mainnet",
-    "RPC_URL": "https://api.mainnet-beta.solana.com",
+    "RPC_URL": "https://solana.api.pocket.network",
     "FEE_MODEL": "hybrid",
     "ALLOW_PUBLIC_ONBOARDING_SUBSIDY": "true",
     "CORS_ORIGINS": "*"

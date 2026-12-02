@@ -1342,7 +1342,7 @@ test('Zero-friction Mainnet starter defaults, multi-format RELAYER_SECRETS_JSON 
   for (const raw of validInputs) {
     const cfg = loadGatewayConfig({
       CLUSTER: 'mainnet',
-      RPC_URL: 'https://api.mainnet-beta.solana.com',
+      RPC_URL: 'https://solana.api.pocket.network',
       FEE_MODEL: 'hybrid',
       ALLOW_PUBLIC_ONBOARDING_SUBSIDY: 'true',
       CORS_ORIGINS: '*',
@@ -1385,7 +1385,7 @@ test('Zero-friction Mainnet starter defaults, multi-format RELAYER_SECRETS_JSON 
     new Request('https://gw.test/'),
     {
       CLUSTER: 'mainnet',
-      RPC_URL: 'https://api.mainnet-beta.solana.com',
+      RPC_URL: 'https://solana.api.pocket.network',
       FEE_MODEL: 'hybrid',
       ALLOW_PUBLIC_ONBOARDING_SUBSIDY: 'true',
       CORS_ORIGINS: '*',
@@ -1409,7 +1409,7 @@ test('Zero-friction Mainnet starter defaults, multi-format RELAYER_SECRETS_JSON 
     new Request('https://gw.test/'),
     {
       CLUSTER: 'mainnet',
-      RPC_URL: 'https://api.mainnet-beta.solana.com',
+      RPC_URL: 'https://solana.api.pocket.network',
       RELAYER_SECRETS_JSON: keypair64B58,
       REQUIRE_AUTH_ON_INFO: 'true',
     },

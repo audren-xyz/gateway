@@ -46,20 +46,33 @@ export class SolanaRpcJsonError extends Error {
   }
 }
 
+const SYSVAR_RENT_PUBKEY_STR = 'SysvarRent111111111111111111111111111111111'
+const SYSVAR_OWNER_STR = 'Sysvar1111111111111111111111111111111111111'
+
 export async function rpcCall<T>(
   rpcUrl: string,
   method: string,
   params: unknown[],
   timeoutMs = 15_000,
 ): Promise<T> {
-  const res = await fetch(rpcUrl, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
-    redirect: 'manual',
-    signal: AbortSignal.timeout(Math.max(1_000, Math.min(15_000, Math.trunc(timeoutMs)))),
-  })
-  if (!res.ok) throw new Error(`Solana RPC HTTP ${res.status}`)
+  const clampedTimeout = Math.max(1_000, Math.min(15_000, Math.trunc(timeoutMs)))
+  const payload = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })
+  let res: Response | null = null
+  for (let attempt = 0; attempt < 2; attempt++) {
+    res = await fetch(rpcUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: payload,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(clampedTimeout),
+    })
+    if (res.status === 429 && attempt === 0) {
+      await new Promise((r) => setTimeout(r, 350))
+      continue
+    }
+    break
+  }
+  if (!res || !res.ok) throw new Error(`Solana RPC HTTP ${res?.status ?? 0}`)
   const body = (await res.json()) as {
     result?: T
     error?: { message?: string; code?: number; data?: unknown }
@@ -341,6 +354,21 @@ export function getCachedLiveRentSchedule(rpcUrl: string, programId: string): Li
   return RENT_CACHE.get(`${rpcUrl}|${programId}`)?.schedule ?? null
 }
 
+function computeSysvarRentMinBalance(
+  rentAcc: RpcAccountInfo | null,
+  dataLen: number,
+): number | null {
+  if (!rentAcc || rentAcc.owner !== SYSVAR_OWNER_STR || rentAcc.bytes.byteLength !== 17) return null
+  const dv = new DataView(rentAcc.bytes.buffer, rentAcc.bytes.byteOffset, rentAcc.bytes.byteLength)
+  const lamportsPerByteYear = dv.getBigUint64(0, true)
+  const exemptionThreshold = dv.getFloat64(8, true)
+  if (!Number.isFinite(exemptionThreshold) || exemptionThreshold < 0) return null
+  const totalBytes = 128n + BigInt(Math.max(0, Math.trunc(dataLen)))
+  const baseLamports = Number(totalBytes * lamportsPerByteYear)
+  if (!Number.isFinite(baseLamports) || baseLamports < 0) return null
+  return Math.max(0, Math.trunc(baseLamports * exemptionThreshold))
+}
+
 export async function fetchLiveRentSchedule(
   rpcUrl: string,
   programId: string,
@@ -353,17 +381,56 @@ export async function fetchLiveRentSchedule(
 
   const divCeil = (a: bigint, b: bigint) => (a + b - 1n) / b
   const poolPdaB58 = base58Encode(derivePoolPda(poolId, programId).address)
-  const [nfRent, ataRent, sentinelRent, subRent, srRent, memoRent, nfPageRent, poolRes] =
-    await Promise.all([
+
+  // Fetch SysvarRent + PoolState in a single getMultipleAccounts RPC call (avoids 8 parallel HTTP
+  // requests that trip Cloudflare's 6-connection cap and public Solana RPC burst rate limits).
+  let rentAcc: RpcAccountInfo | null = null
+  let poolAcc: RpcAccountInfo | null = null
+  try {
+    const [rAcc, pAcc] = await fetchMultipleAccounts(rpcUrl, [SYSVAR_RENT_PUBKEY_STR, poolPdaB58])
+    rentAcc = rAcc ?? null
+    poolAcc = pAcc ?? null
+  } catch {
+    // Fall back to getMinimumBalanceForRentExemption below
+  }
+
+  let nfRent: number | null = computeSysvarRentMinBalance(rentAcc, 0)
+  let ataRent: number | null = computeSysvarRentMinBalance(rentAcc, CLASSIC_SPL_ATA_LEN)
+  let sentinelRent: number | null = computeSysvarRentMinBalance(rentAcc, 16)
+  let subRent: number | null = computeSysvarRentMinBalance(rentAcc, SUBTREE_PAGE_LEN)
+  let srRent: number | null = computeSysvarRentMinBalance(rentAcc, SUBROOT_PAGE_LEN)
+  let memoRent: number | null = computeSysvarRentMinBalance(rentAcc, MEMO_PAGE_LEN)
+  let nfPageRent: number | null = computeSysvarRentMinBalance(rentAcc, NF_PAGE_LEN)
+
+  if (
+    nfRent === null ||
+    ataRent === null ||
+    sentinelRent === null ||
+    subRent === null ||
+    srRent === null ||
+    memoRent === null ||
+    nfPageRent === null
+  ) {
+    // Fallback for mock RPCs or clusters where SysvarRent wasn't returned; chunked <= 4 concurrent calls.
+    const [r0, r1, r2, r3] = await Promise.all([
       rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [0]),
       rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [CLASSIC_SPL_ATA_LEN]),
       rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [16]),
       rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [SUBTREE_PAGE_LEN]),
+    ])
+    const [r4, r5, r6] = await Promise.all([
       rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [SUBROOT_PAGE_LEN]),
       rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [MEMO_PAGE_LEN]),
       rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [NF_PAGE_LEN]),
-      fetchMultipleAccounts(rpcUrl, [poolPdaB58]).catch(() => [null]),
     ])
+    nfRent = r0
+    ataRent = r1
+    sentinelRent = r2
+    subRent = r3
+    srRent = r4
+    memoRent = r5
+    nfPageRent = r6
+  }
 
   const clamp1 = (n: number) => {
     const v = BigInt(Math.max(0, Math.trunc(n)))
@@ -385,7 +452,6 @@ export async function fetchLiveRentSchedule(
 
   let pageRentPerNoteLamports = livePerNote
   let nfPageRentPerNfLamports = livePerNf
-  const poolAcc = poolRes[0]
   if (poolAcc && poolAcc.owner === programId && poolAcc.bytes.length > 0) {
     try {
       const pool = decodePoolState(poolAcc.bytes)

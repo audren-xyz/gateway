@@ -25,7 +25,7 @@
         "description": "Solana cluster: mainnet (production default) or devnet."
       },
       "RPC_URL": {
-        "description": "Solana HTTPS RPC endpoint. Pre-filled with Solana Mainnet public RPC so it works out of the gate; swap anytime for QuickNode, Helius, or Triton for higher throughput."
+        "description": "Solana Mainnet HTTPS RPC endpoint. Pre-filled with Pocket Network public Mainnet RPC (works from Cloudflare Workers out of the gate); swap anytime for QuickNode, Helius, or Triton."
       },
       "FEE_MODEL": {
         "description": "Commercial fee mode: hybrid (default self-paying WSOL + bounded onboarding), onchain, free, or offchain."

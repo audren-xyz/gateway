@@ -1,6 +1,6 @@
 # Local development secrets for `wrangler dev` (copy to `.dev.vars`, never commit).
 # NOTE: Cloudflare's one-click Deploy button prompts for every uncommented entry below.
-# `wrangler.jsonc` ships pre-configured for Mainnet (CLUSTER=mainnet, RPC_URL=https://api.mainnet-beta.solana.com,
+# `wrangler.jsonc` ships pre-configured for Mainnet (CLUSTER=mainnet, RPC_URL=https://solana.api.pocket.network,
 # FEE_MODEL=hybrid, ALLOW_PUBLIC_ONBOARDING_SUBSIDY=true). Only RELAYER_SECRETS_JSON is required to start relaying.
 #
 # Dedicated Solana hot fee-payer private key (NEVER use an all-zero seed). Accepts:

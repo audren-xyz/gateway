@@ -51,7 +51,7 @@ Requires **Node `>= 22.13`** (built-in `node:sqlite` for unit tests and Wrangler
 
 ### Option A: One-Click Cloudflare Workers Deploy (Mainnet Out of the Gate)
 
-Click **Deploy to Cloudflare Workers** above. `cloudflare/wrangler.jsonc` ships pre-configured for **Solana Mainnet** (`CLUSTER="mainnet"`, public Mainnet RPC pre-filled, `FEE_MODEL="hybrid"`, `ALLOW_PUBLIC_ONBOARDING_SUBSIDY="true"`, `CORS_ORIGINS="*"`, all compliance hooks OFF) so there are **zero blank optional fields**.
+Click **Deploy to Cloudflare Workers** above. `cloudflare/wrangler.jsonc` ships pre-configured for **Solana Mainnet** (`CLUSTER="mainnet"`, Pocket Network public Mainnet RPC `https://solana.api.pocket.network` which works directly from Cloudflare Workers out of the gate, `FEE_MODEL="hybrid"`, `ALLOW_PUBLIC_ONBOARDING_SUBSIDY="true"`, `CORS_ORIGINS="*"`, all compliance hooks OFF) so there are **zero blank optional fields**.
 
 All you paste on the Cloudflare setup screen is **`RELAYER_SECRETS_JSON`** — any dedicated Solana hot fee-payer private key works verbatim:
 - **Browser 1-click keypair (local):** Generate a fresh fee-payer keypair locally on **[audren.xyz/gateways](https://audren.xyz/gateways/)**, save the backup, and paste its `RELAYER_SECRETS_JSON`.
