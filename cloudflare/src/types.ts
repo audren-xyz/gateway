@@ -53,6 +53,7 @@ export interface RelaySubmitRequest {
   setupAtas?: RelaySetupAta[]
   preInstructions?: RelayPreInstruction[]
   computeUnitLimit?: number
+  heapSize?: number
   priorityFeeLamports?: string
   innocenceProof?: InnocenceProofPayload
 }

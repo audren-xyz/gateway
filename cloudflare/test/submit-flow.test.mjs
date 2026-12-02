@@ -1447,3 +1447,88 @@ test('Zero-friction Mainnet starter defaults, multi-format RELAYER_SECRETS_JSON 
   assert.equal(typoJson.configured, false)
   assert.equal(typoJson.relayerPubkey, undefined)
 })
+
+test('submit validates optional heapSize, encodes v1 heapSize config, and recognizes bloXroute as audited router', async () => {
+  clearGatewayRuntimeCaches()
+  const { rpc } = createSqliteGuard()
+  const env = {
+    CLUSTER: 'mainnet',
+    RPC_URL,
+    SEND_RPC_URL: RPC_URL,
+    FEE_MODEL: 'free',
+    CORS_ORIGINS: '*',
+    RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+  }
+
+  // 1. Default config includes bloXroute router in auditedSwapRouters
+  const cfg = loadGatewayConfig(env)
+  assert.equal(cfg.auditedSwapRouters.has('BLXJD1miMgFTjCNR9B9KRPnhXMQZQaANvC7EGRVeTphD'), true)
+
+  // 2. Invalid heapSize values fail fast with 400 INVALID_REQUEST before hitting RPC
+  const basePayload = makeValidExecEscrowPayload({
+    payerB58: signer.pubkeyB58,
+    targetProgramId: 'BLXJD1miMgFTjCNR9B9KRPnhXMQZQaANvC7EGRVeTphD',
+  })
+  for (const badHeap of [1000, 32767, 40000, 263168, '262144', 65536.5]) {
+    const res = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ...basePayload, heapSize: badHeap }),
+      }),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(res.status, 400, `Expected 400 for bad heapSize=${String(badHeap)}`)
+    const json = await res.json()
+    assert.equal(json.code, 'INVALID_REQUEST')
+  }
+
+  // 3. Valid heapSize=262144 + bloXroute audited router succeeds and encodes CONFIG_MASK_HEAP_SIZE (0x10)
+  //    AND preserves priorityFeeLamports > 5_000 (proving bloXroute is NOT treated as an untrusted CPI target)
+  let capturedWireB64 = null
+  const mock = installMockRpc((method, params) => {
+    if (method === 'sendTransaction') {
+      capturedWireB64 = params[0]
+      return '5BloXrouteAuditTestSig1111111111111111111111111111111111111111111111111111111111111'
+    }
+    if (method === 'getSignatureStatuses') {
+      return { value: [{ confirmationStatus: 'confirmed', err: null, slot: 501 }] }
+    }
+    return buildStandardRpcHandler({ slot: 500 })(method, params)
+  })
+  try {
+    const res = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          ...basePayload,
+          computeUnitLimit: 720_000,
+          heapSize: 262_144,
+          priorityFeeLamports: '15000',
+        }),
+      }),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    const json = await res.json()
+    assert.equal(res.status, 200, `Expected 200, got ${res.status}: ${JSON.stringify(json)}`)
+    assert.equal(json.ok, true)
+    assert.ok(capturedWireB64, 'sendTransaction must have been invoked')
+    const wire = Buffer.from(capturedWireB64, 'base64')
+    assert.equal(wire[0], 0x81, 'must be Solana Transaction v1')
+    const configMask = wire.readUInt32LE(4)
+    assert.equal((configMask & 0b10000) !== 0, true, 'CONFIG_MASK_HEAP_SIZE bit must be set')
+    const numAddrs = wire[41]
+    const cfgStart = 42 + numAddrs * 32
+    const priorityFee = wire.readBigUInt64LE(cfgStart)
+    assert.equal(priorityFee, 15_000n, 'audited bloXroute router must NOT be clamped to 5,000 lamports')
+    const encodedHeap = wire.readUInt32LE(cfgStart + 8 + 4 + 4)
+    assert.equal(encodedHeap, 262_144, 'encoded TransactionConfig.heapSize must equal 262144')
+  } finally {
+    mock.restore()
+  }
+})

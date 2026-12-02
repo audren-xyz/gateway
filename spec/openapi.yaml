@@ -611,6 +611,7 @@ components:
           maxItems: 2
           items: { $ref: '#/components/schemas/PreInstruction' }
         computeUnitLimit: { type: integer, minimum: 1, maximum: 1400000 }
+        heapSize: { type: integer, minimum: 32768, maximum: 262144, multipleOf: 1024 }
         priorityFeeLamports: { type: string, pattern: '^\d+$' }
         innocenceProof: { $ref: '#/components/schemas/InnocenceProof' }
     SubmitResponse:

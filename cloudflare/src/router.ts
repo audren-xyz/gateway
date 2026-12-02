@@ -553,6 +553,25 @@ function parsePriorityFeeLamports(
   return v > maxCap ? maxCap : v
 }
 
+function parseOptionalHeapSize(
+  raw: unknown,
+): { ok: true; heapSize?: number } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) return { ok: true }
+  if (
+    typeof raw !== 'number' ||
+    !Number.isInteger(raw) ||
+    raw < 32_768 ||
+    raw > 262_144 ||
+    raw % 1_024 !== 0
+  ) {
+    return {
+      ok: false,
+      error: 'heapSize must be an integer multiple of 1024 between 32768 and 262144.',
+    }
+  }
+  return raw > 32_768 ? { ok: true, heapSize: raw } : { ok: true }
+}
+
 function isRetiredLegacyPath(pathname: string): boolean {
   return (
     pathname === '/v1/aggregators' ||
@@ -1177,6 +1196,12 @@ async function handleSubmit(
     )
   }
 
+  const parsedHeap = parseOptionalHeapSize(body.heapSize)
+  if (!parsedHeap.ok) {
+    return errorResponse(request, cfg, 400, 'INVALID_REQUEST', parsedHeap.error)
+  }
+  const requestedHeapSize = parsedHeap.heapSize
+
   const hookReqRes = await runOnRequestHooks(
     hooks,
     buildInitialRequestContext(request, env, cfg, 'submit'),
@@ -1462,12 +1487,15 @@ async function handleSubmit(
         tokenProgram: s.tokenProgram,
       }),
     )
-    const baseTxEstimate = estimateV1TxWireLen(signer.pubkey, [
-      ...exactPlan.openPageIxs,
-      ...initialSetupIxs,
-      ...verdict.preInstructions,
-      ...audrenIxs,
-    ])
+    const baseTxEstimate = estimateV1TxWireLen(
+      signer.pubkey,
+      [...exactPlan.openPageIxs, ...initialSetupIxs, ...verdict.preInstructions, ...audrenIxs],
+      {
+        computeUnitLimit: baseCu,
+        priorityFeeLamports: 1_000n,
+        ...(requestedHeapSize !== undefined ? { heapSize: requestedHeapSize } : {}),
+      },
+    )
     const maxExtraAccounts = Math.max(0, SOLANA_TX_V1_MAX_ACCOUNTS - baseTxEstimate.uniqueAccountCount)
     const maxExtraByBytes = Math.max(
       0,
@@ -1571,7 +1599,15 @@ async function handleSubmit(
     let finalPreMap = new Map<string, RpcAccountInfo | null>()
     let finalBlockhash = ''
     let finalLastValidBlockHeight = 0
-    let finalTxConfig = { computeUnitLimit: baseCu, priorityFeeLamports }
+    let finalTxConfig: {
+      computeUnitLimit: number
+      priorityFeeLamports: bigint
+      heapSize?: number
+    } = {
+      computeUnitLimit: baseCu,
+      priorityFeeLamports,
+      ...(requestedHeapSize !== undefined ? { heapSize: requestedHeapSize } : {}),
+    }
     let finalAllIxs: SolanaInstruction[] = []
     let finalWatchAddresses: string[] = []
     let finalOpenPageDeficitFloor = 0n
@@ -1606,7 +1642,12 @@ async function handleSubmit(
         ...verdict.preInstructions,
         ...audrenIxs,
       ]
-      let est = estimateV1TxWireLen(signer.pubkey, candidateIxs)
+      const estCfg = {
+        computeUnitLimit: baseCu,
+        priorityFeeLamports,
+        ...(requestedHeapSize !== undefined ? { heapSize: requestedHeapSize } : {}),
+      }
+      let est = estimateV1TxWireLen(signer.pubkey, candidateIxs, estCfg)
       if (
         activeProactiveIxs.length > 0 &&
         (est.wireLen > SOLANA_TX_V1_MAX_SIZE || est.uniqueAccountCount > SOLANA_TX_V1_MAX_ACCOUNTS)
@@ -1620,7 +1661,7 @@ async function handleSubmit(
           ...verdict.preInstructions,
           ...audrenIxs,
         ]
-        est = estimateV1TxWireLen(signer.pubkey, candidateIxs)
+        est = estimateV1TxWireLen(signer.pubkey, candidateIxs, estCfg)
       }
       if (est.wireLen > SOLANA_TX_V1_MAX_SIZE || est.uniqueAccountCount > SOLANA_TX_V1_MAX_ACCOUNTS) {
         await releaseAll(true)
@@ -1638,7 +1679,11 @@ async function handleSubmit(
         MAX_CU_TX_CEILING,
         baseCu + currentSetupCu + exactOpenCu + currentProactiveCu + preIxCu,
       )
-      finalTxConfig = { computeUnitLimit, priorityFeeLamports }
+      finalTxConfig = {
+        computeUnitLimit,
+        priorityFeeLamports,
+        ...(requestedHeapSize !== undefined ? { heapSize: requestedHeapSize } : {}),
+      }
 
       let bh: { blockhash: string; lastValidBlockHeight: number }
       try {
