@@ -46,6 +46,7 @@ import {
   PROTOCOL_VERSION,
   TAG_EXEC_VIA_ESCROW,
   computeOpenPageIxCuLimit,
+  computeToken2022AtaByteLen,
   deriveLanePda,
   deriveLaneRentVaultPda,
   derivePoolPda,
@@ -233,6 +234,7 @@ function buildInitialRequestContext(
     clientIp: request.headers.get('cf-connecting-ip')?.trim() || 'unknown',
     callerId: null,
     rateLimitKey: null,
+    anonymousIdentity: false,
     feeExempt: false,
     rateLimitPerMin: null,
     feeOverride: null,
@@ -270,12 +272,26 @@ async function runOnRequestHooks(
     const mergedOverride: CallerFeeOverride | null = decision.feeOverride
       ? { ...(ctx.feeOverride ?? {}), ...decision.feeOverride }
       : ctx.feeOverride
+    const nextCallerId = decision.callerId ?? ctx.callerId
+    const nextAnonymousIdentity =
+      decision.callerId && !decision.anonymousIdentity
+        ? false
+        : decision.anonymousIdentity
+          ? true
+          : ctx.anonymousIdentity
+    const nextRateLimitPerMin =
+      decision.rateLimitPerMin !== undefined
+        ? ctx.rateLimitPerMin !== null
+          ? Math.max(ctx.rateLimitPerMin, decision.rateLimitPerMin)
+          : decision.rateLimitPerMin
+        : ctx.rateLimitPerMin
     ctx = {
       ...ctx,
-      callerId: decision.callerId ?? ctx.callerId,
+      callerId: nextCallerId,
       rateLimitKey: decision.rateLimitKey ?? ctx.rateLimitKey,
+      anonymousIdentity: nextAnonymousIdentity,
       feeExempt: decision.feeExempt !== undefined ? decision.feeExempt : ctx.feeExempt,
-      rateLimitPerMin: decision.rateLimitPerMin ?? ctx.rateLimitPerMin,
+      rateLimitPerMin: nextRateLimitPerMin,
       feeOverride: mergedOverride,
       metadata: mergedMetadata,
     }
@@ -877,12 +893,13 @@ async function handleFeeQuote(
     let ataInfos: Awaited<ReturnType<typeof fetchMultipleAccounts>>
     try {
       ataInfos = await fetchMultipleAccounts(cfg.rpcUrl, [feeRecipient], {
-        dataSlice: { offset: 0, length: 0 },
+        dataSlice: { offset: 0, length: 1 },
       })
     } catch {
       return errorResponse(request, cfg, 503, 'RPC_UNAVAILABLE', 'Upstream Solana RPC unavailable; retry.')
     }
-    feeRecipientExists = Boolean(ataInfos[0])
+    const feeAcc = ataInfos[0]
+    feeRecipientExists = Boolean(feeAcc && feeAcc.owner === feeTokenProg && feeAcc.bytes.length > 0)
     needsFeeAtaSetup = !feeRecipientExists
   }
 
@@ -1241,20 +1258,39 @@ async function handleSubmit(
   const hasRecentRevert = beginRes.hasRecentRevert === true
   const hasActiveSelfPay = beginRes.hasActiveSelfPay === true
   const openPageLeaseId = crypto.randomUUID()
-  let heldOpenPageLanes: number[] = []
+  let heldExactOpenPageLanes: number[] = []
+  let heldProactiveOpenPageLanes: number[] = []
+  const getAllHeldOpenPageLanes = () =>
+    Array.from(new Set([...heldExactOpenPageLanes, ...heldProactiveOpenPageLanes]))
+  const releaseProactiveOpenPageLanes = async () => {
+    if (heldProactiveOpenPageLanes.length === 0) return
+    const toRelease = heldProactiveOpenPageLanes.filter((l) => !heldExactOpenPageLanes.includes(l))
+    heldProactiveOpenPageLanes = []
+    if (toRelease.length > 0) {
+      await guard
+        .releaseOpenPageLock({
+          poolId: verdict.poolId,
+          laneIds: toRelease,
+          leaseId: openPageLeaseId,
+        })
+        .catch(() => {})
+    }
+  }
   let reservationId: string | undefined
   let guardSettled = false
 
   const releaseAll = async (recordFailure: boolean) => {
-    if (heldOpenPageLanes.length > 0) {
+    const allHeld = getAllHeldOpenPageLanes()
+    if (allHeld.length > 0) {
       await guard
         .releaseOpenPageLock({
           poolId: verdict.poolId,
-          laneIds: heldOpenPageLanes,
+          laneIds: allHeld,
           leaseId: openPageLeaseId,
         })
         .catch(() => {})
-      heldOpenPageLanes = []
+      heldExactOpenPageLanes = []
+      heldProactiveOpenPageLanes = []
     }
     if (!guardSettled) {
       guardSettled = true
@@ -1326,8 +1362,11 @@ async function handleSubmit(
             verdict.transactMeta?.mint ??
             null
 
+    const setupT22Mints = verdict.setupAtas
+      .filter((s) => base58Encode(s.tokenProgram) === TOKEN_2022_PROGRAM_ID_STR)
+      .map((s) => base58Encode(s.mint))
     const uniqueMintsToFetch = Array.from(
-      new Set([feeMintCandidate, WSOL_MINT_STR].filter((m): m is string => Boolean(m))),
+      new Set([feeMintCandidate, WSOL_MINT_STR, ...setupT22Mints].filter((m): m is string => Boolean(m))),
     )
 
     // Build initial pre-fetch set (lanes, lane rent vaults, referenced page PDAs, setupAtas, fee ATA, payer)
@@ -1434,7 +1473,8 @@ async function handleSubmit(
       0,
       Math.floor((SOLANA_TX_V1_MAX_SIZE - baseTxEstimate.wireLen) / PROACTIVE_OPEN_PAGE_WIRE_BYTES),
     )
-    const maxExtraCu = Math.max(0, MAX_CU_TX_CEILING - (baseCu + setupAtaCu + exactOpenCu))
+    const preIxCu = verdict.preInstructions.length * 40_000
+    const maxExtraCu = Math.max(0, MAX_CU_TX_CEILING - (baseCu + setupAtaCu + exactOpenCu + preIxCu))
 
     const rolloverPlan = await planRolloverOpenPages({
       rpcUrl: cfg.rpcUrl,
@@ -1471,13 +1511,13 @@ async function handleSubmit(
           { retryAfterSec: lock.retryAfterSec ?? 2 },
         )
       }
-      heldOpenPageLanes = [...rolloverPlan.exactLaneIds]
+      heldExactOpenPageLanes = [...rolloverPlan.exactLaneIds]
     }
 
     // Opportunistically lock proactive rollover lanes; drop busy lanes cleanly
     let activeProactiveIxs: SolanaInstruction[] = []
     for (const [laneId, ixs] of rolloverPlan.proactiveLaneMap.entries()) {
-      if (heldOpenPageLanes.includes(laneId)) {
+      if (heldExactOpenPageLanes.includes(laneId)) {
         activeProactiveIxs.push(...ixs)
         continue
       }
@@ -1488,7 +1528,7 @@ async function handleSubmit(
         ttlMs: OPEN_PAGE_LOCK_TTL_MS,
       })
       if (lock.allowed) {
-        heldOpenPageLanes.push(laneId)
+        heldProactiveOpenPageLanes.push(laneId)
         activeProactiveIxs.push(...ixs)
       }
     }
@@ -1534,6 +1574,7 @@ async function handleSubmit(
     let finalTxConfig = { computeUnitLimit: baseCu, priorityFeeLamports }
     let finalAllIxs: SolanaInstruction[] = []
     let finalWatchAddresses: string[] = []
+    let finalOpenPageDeficitFloor = 0n
     let slotSkewed = false
 
     for (let pass = 0; pass < 5; pass++) {
@@ -1571,6 +1612,7 @@ async function handleSubmit(
         (est.wireLen > SOLANA_TX_V1_MAX_SIZE || est.uniqueAccountCount > SOLANA_TX_V1_MAX_ACCOUNTS)
       ) {
         activeProactiveIxs = []
+        await releaseProactiveOpenPageLanes()
         currentProactiveCu = 0
         candidateIxs = [
           ...activeExactOpenIxs,
@@ -1594,7 +1636,7 @@ async function handleSubmit(
 
       const computeUnitLimit = Math.min(
         MAX_CU_TX_CEILING,
-        baseCu + currentSetupCu + exactOpenCu + currentProactiveCu,
+        baseCu + currentSetupCu + exactOpenCu + currentProactiveCu + preIxCu,
       )
       finalTxConfig = { computeUnitLimit, priorityFeeLamports }
 
@@ -1692,10 +1734,11 @@ async function handleSubmit(
         passPreMap.set(addr, preCtx.accounts[idx] ?? null)
       })
 
-      // Strip any setupAtas proven already initialized on-chain
+      // Strip any setupAtas proven already initialized on-chain under their exact SPL/Token-2022 program
       const remainingSetupAtas = activeSetupAtas.filter((s) => {
         const acc = passPreMap.get(base58Encode(s.ata))
-        return !(acc && acc.bytes.length > 0)
+        const expectedOwner = base58Encode(s.tokenProgram)
+        return !(acc && acc.owner === expectedOwner && acc.bytes.length > 0)
       })
       if (remainingSetupAtas.length < activeSetupAtas.length) {
         activeSetupAtas = remainingSetupAtas
@@ -1712,6 +1755,7 @@ async function handleSubmit(
       })
       if (activeProactiveIxs.length > 0 && deficits.proactiveDeficitFloor > 0n) {
         activeProactiveIxs = []
+        await releaseProactiveOpenPageLanes()
         continue
       }
       if (activeExactOpenIxs.length > 0) {
@@ -1729,6 +1773,7 @@ async function handleSubmit(
 
       finalSim = sim
       finalPreMap = passPreMap
+      finalOpenPageDeficitFloor = deficits.totalDeficitFloor
       finalAllIxs = [
         ...activeExactOpenIxs,
         ...activeProactiveIxs,
@@ -1752,18 +1797,75 @@ async function handleSubmit(
       )
     }
 
-    // Measure exact simulated lamport outflow and fee receipts
+    // Measure exact simulated lamport outflow and fee receipts (fail closed if RPC omitted watched state)
     const postSimMap = new Map<string, { lamports: number; owner: string; bytes: Uint8Array } | null>()
     finalWatchAddresses.forEach((addr, idx) => {
       postSimMap.set(addr, finalSim!.accounts[idx] ?? null)
     })
 
-    const prePayerLamports = BigInt(finalPreMap.get(signer.pubkeyB58)?.lamports ?? 0)
-    const postPayerLamports = BigInt(postSimMap.get(signer.pubkeyB58)?.lamports ?? 0)
-    const netOutflowLamports =
+    const prePayerAcc = finalPreMap.get(signer.pubkeyB58)
+    const postPayerAcc = postSimMap.get(signer.pubkeyB58)
+    if (!prePayerAcc || !postPayerAcc) {
+      await releaseAll(false)
+      emitRejectedOutcome(502, 'SIMULATION_INCOMPLETE')
+      return errorResponse(
+        request,
+        cfg,
+        502,
+        'SIMULATION_INCOMPLETE',
+        'Simulation RPC omitted fee payer account state; refusing to proceed fail-closed.',
+      )
+    }
+    if (
+      verdict.nativeSolFeeToRelayer > 0n &&
+      verdict.nativeSolFeeRecipient &&
+      verdict.nativeSolFeeRecipient !== signer.pubkeyB58 &&
+      !postSimMap.get(verdict.nativeSolFeeRecipient)
+    ) {
+      await releaseAll(false)
+      emitRejectedOutcome(502, 'SIMULATION_INCOMPLETE')
+      return errorResponse(
+        request,
+        cfg,
+        502,
+        'SIMULATION_INCOMPLETE',
+        'Simulation RPC omitted native SOL fee recipient account state; retry.',
+      )
+    }
+    if (verdict.watchedRelayerFeeAta && !postSimMap.get(verdict.watchedRelayerFeeAta)) {
+      await releaseAll(false)
+      emitRejectedOutcome(502, 'SIMULATION_INCOMPLETE')
+      return errorResponse(
+        request,
+        cfg,
+        502,
+        'SIMULATION_INCOMPLETE',
+        'Simulation RPC omitted gateway fee token account state; retry.',
+      )
+    }
+    if (
+      verdict.opKind === 'exec_escrow' &&
+      verdict.execMeta &&
+      (verdict.execMeta.feeOnOutput || fallbackToOutputFeeMint) &&
+      !postSimMap.get(verdict.execMeta.vaultOut)
+    ) {
+      await releaseAll(false)
+      emitRejectedOutcome(502, 'SIMULATION_INCOMPLETE')
+      return errorResponse(
+        request,
+        cfg,
+        502,
+        'SIMULATION_INCOMPLETE',
+        'Simulation RPC omitted output vault account state; retry.',
+      )
+    }
+
+    const prePayerLamports = BigInt(prePayerAcc.lamports)
+    const postPayerLamports = BigInt(postPayerAcc.lamports)
+    const rawNetOutflowLamports =
       prePayerLamports > postPayerLamports ? prePayerLamports - postPayerLamports : 0n
 
-    // Determine exact verified fee received
+    // Determine exact verified fee received (strictly capped at parsed protocol relayerFee)
     let verifiedFeeMint: string | null = null
     let verifiedNetFeeUnits = 0n
     let nativeSolCreditedToSigner = 0n
@@ -1801,10 +1903,11 @@ async function handleSubmit(
         nativeSolCreditedToSigner = verdict.nativeSolFeeToRelayer
       } else {
         const preFeeOwner = BigInt(finalPreMap.get(verdict.nativeSolFeeRecipient)?.lamports ?? 0)
-        const postFeeOwner = BigInt(postSimMap.get(verdict.nativeSolFeeRecipient)?.lamports ?? 0)
+        const postFeeOwner = BigInt(postSimMap.get(verdict.nativeSolFeeRecipient)!.lamports)
         const delta = postFeeOwner > preFeeOwner ? postFeeOwner - preFeeOwner : 0n
         verifiedFeeMint = WSOL_MINT_STR
-        verifiedNetFeeUnits = delta
+        verifiedNetFeeUnits =
+          delta > verdict.nativeSolFeeToRelayer ? verdict.nativeSolFeeToRelayer : delta
       }
     } else if (verdict.watchedRelayerFeeAta && verdict.watchedRelayerFeeMint) {
       const m = verdict.watchedRelayerFeeMint
@@ -1815,7 +1918,12 @@ async function handleSubmit(
       if (cfg.acceptedFeeMints.has(m) && isSafe) {
         const preAmt = readSplTokenAccountAmount(finalPreMap.get(verdict.watchedRelayerFeeAta)?.bytes)
         const postAmt = readSplTokenAccountAmount(postSimMap.get(verdict.watchedRelayerFeeAta)?.bytes)
-        const delta = postAmt > preAmt ? postAmt - preAmt : 0n
+        const rawDelta = postAmt > preAmt ? postAmt - preAmt : 0n
+        const expectedProtocolFee =
+          verdict.transactMeta && !verdict.transactMeta.unwrapWsol
+            ? verdict.transactMeta.relayerFee
+            : (verdict.execMeta?.relayerFee ?? 0n)
+        const cappedDelta = rawDelta > expectedProtocolFee ? expectedProtocolFee : rawDelta
         const haircut = applyToken2022FeeHaircut({
           tokenProgram:
             m === WSOL_MINT_STR
@@ -1823,7 +1931,7 @@ async function handleSubmit(
               : (mintEntry?.meta.tokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID_STR),
           mintData: mintEntry?.rawBytes,
           currentEpoch,
-          grossAmount: delta,
+          grossAmount: cappedDelta,
           hops: 1,
         })
         verifiedFeeMint = m
@@ -1831,10 +1939,45 @@ async function handleSubmit(
       }
     }
 
-    const grossCostLamports =
+    // Deterministic protocol cost floor (defeats dust-prefunded withdraw_recipient ATA rent-siphon
+    // and concurrent same-slot SOL inflows masking payer outflow during simulation).
+    let setupAtaDeficitFloor = 0n
+    for (const s of activeSetupAtas) {
+      const ataB58 = base58Encode(s.ata)
+      const tpB58 = base58Encode(s.tokenProgram)
+      const acc = finalPreMap.get(ataB58)
+      if (!acc || acc.owner !== tpB58 || acc.bytes.length === 0) {
+        // NEVER credit pre-funded lamports on ANY uninitialized setupAta (withdraw_recipient OR
+        // escrow-owned ATAs): an attacker can front-run broadcast via a direct Mode A transaction
+        // (CreateIdempotent + CloseAccount) to reclaim 100% of their pre-funded dust and force the
+        // gateway fee payer to fund the entire ATA rent on-chain.
+        const mintBytes = mintMetas[base58Encode(s.mint)]?.rawBytes
+        const ataByteLen = computeToken2022AtaByteLen(tpB58, mintBytes)
+        setupAtaDeficitFloor += estimateAtaRentLamports(rentSchedule.ataRentLamports, tpB58, ataByteLen)
+      }
+    }
+    const totalOutputs = verdict.audrenInstructions.reduce((sum, ix) => sum + ix.outputCount, 0)
+    const minExpectedCostLamports =
+      5_000n +
+      priorityFeeLamports +
+      BigInt(verdict.nullifiers.length) *
+        (rentSchedule.nullifierRentLamports + rentSchedule.nfPageRentPerNfLamports) +
+      BigInt(totalOutputs) * rentSchedule.pageRentPerNoteLamports +
+      setupAtaDeficitFloor +
+      finalOpenPageDeficitFloor
+
+    const rawGrossCostLamports =
       prePayerLamports + nativeSolCreditedToSigner > postPayerLamports
         ? prePayerLamports + nativeSolCreditedToSigner - postPayerLamports
         : 0n
+    const grossCostLamports =
+      rawGrossCostLamports > minExpectedCostLamports ? rawGrossCostLamports : minExpectedCostLamports
+    const minNetOutflowFloor =
+      minExpectedCostLamports > nativeSolCreditedToSigner
+        ? minExpectedCostLamports - nativeSolCreditedToSigner
+        : 0n
+    const netOutflowLamports =
+      rawNetOutflowLamports > minNetOutflowFloor ? rawNetOutflowLamports : minNetOutflowFloor
 
     // Evaluate commercial fee policy FIRST so outflow ceiling escalation strictly requires verified self-pay
     const pricingMint =
@@ -2009,10 +2152,11 @@ async function handleSubmit(
       )
     }
 
-    // Never allow unauthenticated/sponsored (non-self-paying, non-fee-exempt) callers to create
-    // intermediate-hop escrow ATAs or relayer fee ATAs (closes S-1 ATA rent-griefing vector).
+    // Never allow unauthenticated/sponsored or anonymous fee-exempt callers (such as Mode 3
+    // proof-only VIP tiers) to create intermediate-hop escrow ATAs or relayer fee ATAs.
+    const isAnonymousFeeExempt = reqCtx.feeExempt && (reqCtx.anonymousIdentity || !reqCtx.callerId)
     const blockedSponsoredSetupAta =
-      !isSelfPaying && !reqCtx.feeExempt
+      !isSelfPaying && (!reqCtx.feeExempt || isAnonymousFeeExempt)
         ? activeSetupAtas.find(
             (s) => s.role === 'intermediate_escrow' || s.role === 'relayer_fee',
           ) ?? null
@@ -2099,21 +2243,9 @@ async function handleSubmit(
       innocenceProof: parseOptionalInnocenceProof(body.innocenceProof),
     })
 
-    // Run `onBeforeBroadcast` hooks (with mandatory core anti-oracle 403 POLICY_DENIED normalization)
-    const beforeBroadcastRes = await runOnBeforeBroadcastHooks(hooks, reqCtx, txSummary)
-    if (!beforeBroadcastRes.ok) {
-      await releaseAll(false)
-      emitRejectedOutcome(beforeBroadcastRes.status, beforeBroadcastRes.code, feeMode)
-      return errorResponse(
-        request,
-        cfg,
-        beforeBroadcastRes.status,
-        beforeBroadcastRes.code,
-        beforeBroadcastRes.error,
-      )
-    }
-
-    // Authorize spend & reserve budget + revert-burn circuit breaker
+    // Authorize spend & reserve budget + revert-burn circuit breaker AND renew open_page_locks
+    // BEFORE running `onBeforeBroadcast` hooks so irreversible payment-settlement hooks (e.g., x402)
+    // never settle funds for requests that fail rate-limit/budget checks or lose a rollover lock.
     const maxRevertBurnLamports = Number(5_000n + priorityFeeLamports)
     const sponsoredLamports = isSelfPaying || feeMode === 'exempt' ? 0 : Number(netOutflowLamports)
     const exemptLamports = feeMode === 'exempt' ? Number(netOutflowLamports) : 0
@@ -2152,11 +2284,13 @@ async function handleSubmit(
     }
     reservationId = authRes.reservationId
 
-    // Renew open_page_locks immediately before broadcast so a slow RPC never lets a lease expire mid-send
-    if (heldOpenPageLanes.length > 0) {
+    // Renew exact and proactive open_page_locks independently before hooks/broadcast:
+    //   - Losing a mandatory exact rollover lease returns 503 LANE_ROLLOVER_BUSY.
+    //   - Losing an optional proactive-only lease drops proactive pages cleanly without 503ing.
+    if (heldExactOpenPageLanes.length > 0) {
       const renewed = await guard.renewOpenPageLock({
         poolId: verdict.poolId,
-        laneIds: heldOpenPageLanes,
+        laneIds: heldExactOpenPageLanes,
         leaseId: openPageLeaseId,
         ttlMs: OPEN_PAGE_LOCK_TTL_MS,
       })
@@ -2173,6 +2307,37 @@ async function handleSubmit(
         )
       }
     }
+    if (heldProactiveOpenPageLanes.length > 0 && activeProactiveIxs.length > 0) {
+      const proRenewed = await guard.renewOpenPageLock({
+        poolId: verdict.poolId,
+        laneIds: heldProactiveOpenPageLanes,
+        leaseId: openPageLeaseId,
+        ttlMs: OPEN_PAGE_LOCK_TTL_MS,
+      })
+      if (!proRenewed.allowed) {
+        const lostSet = new Set(heldProactiveOpenPageLanes)
+        const droppedProactive = new Set(
+          activeProactiveIxs.filter((ix) => lostSet.has(ix.data[6]!)),
+        )
+        activeProactiveIxs = activeProactiveIxs.filter((ix) => !droppedProactive.has(ix))
+        heldProactiveOpenPageLanes = []
+        finalAllIxs = finalAllIxs.filter((ix) => !droppedProactive.has(ix))
+      }
+    }
+
+    // Run `onBeforeBroadcast` hooks (with mandatory core anti-oracle 403 POLICY_DENIED normalization)
+    const beforeBroadcastRes = await runOnBeforeBroadcastHooks(hooks, reqCtx, txSummary)
+    if (!beforeBroadcastRes.ok) {
+      await releaseAll(false)
+      emitRejectedOutcome(beforeBroadcastRes.status, beforeBroadcastRes.code, feeMode)
+      return errorResponse(
+        request,
+        cfg,
+        beforeBroadcastRes.status,
+        beforeBroadcastRes.code,
+        beforeBroadcastRes.error,
+      )
+    }
 
     // Final sign (with tightened max_payer_deficit and converged setupAtas) and broadcast
     const finalTx = buildAndSignV1Transaction(
@@ -2183,11 +2348,21 @@ async function handleSubmit(
     )
     const openedPagesCount = activeExactOpenIxs.length + activeProactiveIxs.length
 
+    const isDefiniteSendPreflightRejection = (err: unknown): boolean => {
+      if (!(err instanceof SolanaRpcJsonError)) return false
+      if (err.code === -32002 || err.code === -32003 || err.code === -32600 || err.code === -32602) {
+        return true
+      }
+      return /blockhash not found|simulation failed|already been processed|invalid transaction|insufficient funds/i.test(
+        err.message,
+      )
+    }
+
     let signature: string
     try {
       signature = await sendSignedTransaction(cfg.sendRpcUrl, finalTx.wireBytes)
     } catch (err) {
-      if (err instanceof SolanaRpcJsonError) {
+      if (isDefiniteSendPreflightRejection(err)) {
         await releaseAll(true)
         emitRejectedOutcome(422, 'SIMULATION_FAILED', feeMode)
         return errorResponse(
@@ -2198,7 +2373,7 @@ async function handleSubmit(
           'Solana RPC rejected transaction before broadcast.',
         )
       }
-      // Ambiguous network error after dispatch: treat as sent_unconfirmed so cron reconciles safely
+      // Ambiguous RPC/transport error after dispatch: treat as sent_unconfirmed so cron reconciles safely
       signature = finalTx.signature
       guardSettled = true
       await guard
@@ -2218,16 +2393,18 @@ async function handleSubmit(
           lockOwner,
         })
         .catch(() => {})
-      if (heldOpenPageLanes.length > 0) {
+      const heldForGrace = getAllHeldOpenPageLanes()
+      if (heldForGrace.length > 0) {
         await guard
           .releaseOpenPageLock({
             poolId: verdict.poolId,
-            laneIds: heldOpenPageLanes,
+            laneIds: heldForGrace,
             leaseId: openPageLeaseId,
             graceTtlMs: OPEN_PAGE_GRACE_TTL_MS,
           })
           .catch(() => {})
-        heldOpenPageLanes = []
+        heldExactOpenPageLanes = []
+        heldProactiveOpenPageLanes = []
       }
       scheduleAfterSubmitHooks(
         hooks,
@@ -2281,15 +2458,17 @@ async function handleSubmit(
           feeExempt: feeMode === 'exempt',
         })
         .catch(() => {})
-      if (heldOpenPageLanes.length > 0) {
+      const heldAfterConfirm = getAllHeldOpenPageLanes()
+      if (heldAfterConfirm.length > 0) {
         await guard
           .releaseOpenPageLock({
             poolId: verdict.poolId,
-            laneIds: heldOpenPageLanes,
+            laneIds: heldAfterConfirm,
             leaseId: openPageLeaseId,
           })
           .catch(() => {})
-        heldOpenPageLanes = []
+        heldExactOpenPageLanes = []
+        heldProactiveOpenPageLanes = []
       }
       scheduleAfterSubmitHooks(
         hooks,
@@ -2340,15 +2519,17 @@ async function handleSubmit(
           recordFailure: true,
         })
         .catch(() => {})
-      if (heldOpenPageLanes.length > 0) {
+      const heldAfterConfirm = getAllHeldOpenPageLanes()
+      if (heldAfterConfirm.length > 0) {
         await guard
           .releaseOpenPageLock({
             poolId: verdict.poolId,
-            laneIds: heldOpenPageLanes,
+            laneIds: heldAfterConfirm,
             leaseId: openPageLeaseId,
           })
           .catch(() => {})
-        heldOpenPageLanes = []
+        heldExactOpenPageLanes = []
+        heldProactiveOpenPageLanes = []
       }
       scheduleAfterSubmitHooks(
         hooks,
@@ -2407,16 +2588,18 @@ async function handleSubmit(
         lockOwner,
       })
       .catch(() => {})
-    if (heldOpenPageLanes.length > 0) {
+    const heldAfterTimeout = getAllHeldOpenPageLanes()
+    if (heldAfterTimeout.length > 0) {
       await guard
         .releaseOpenPageLock({
           poolId: verdict.poolId,
-          laneIds: heldOpenPageLanes,
+          laneIds: heldAfterTimeout,
           leaseId: openPageLeaseId,
           graceTtlMs: OPEN_PAGE_GRACE_TTL_MS,
         })
         .catch(() => {})
-      heldOpenPageLanes = []
+      heldExactOpenPageLanes = []
+      heldProactiveOpenPageLanes = []
     }
     scheduleAfterSubmitHooks(
       hooks,
@@ -2462,7 +2645,16 @@ export async function handleGatewayRequest(
   execCtx: ExecutionCtxLike,
   opts?: HandleGatewayOptions,
 ): Promise<Response> {
-  const cfg = loadGatewayConfig(env)
+  const baseCfg = loadGatewayConfig(env)
+  const hooks = resolveGatewayHooks(baseCfg, opts?.extraHooks)
+  const hasHoldingsGate = hooks.some((h) => h.holdingsGateInfo !== undefined)
+  const cfg: GatewayConfig =
+    hasHoldingsGate && !baseCfg.corsExtraAllowHeaders.includes('x-audren-holdings-proof')
+      ? {
+          ...baseCfg,
+          corsExtraAllowHeaders: [...baseCfg.corsExtraAllowHeaders, 'x-audren-holdings-proof'],
+        }
+      : baseCfg
   try {
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: getCorsHeaders(request, cfg) })
@@ -2492,7 +2684,6 @@ export async function handleGatewayRequest(
 
     const signers = loadRelayerSigners(env)
     const fvkBundle = loadRelayerFvk(env)
-    const hooks = resolveGatewayHooks(cfg, opts?.extraHooks)
 
     if (request.method === 'GET' && pathname === '/v1/info') {
       return await handleInfo(request, env, cfg, signers, fvkBundle, hooks)

@@ -99,6 +99,16 @@ test('signScreeningSnapshot and verifyScreeningSnapshot round-trip and reject ta
   // Stale verifiedAt is rejected
   const stale = verifyScreeningSnapshot(raw, publicKeyHex, 10, nowSec)
   assert.equal(stale.ok, false)
+
+  // Oversized > 4 MiB snapshot is rejected (matches gateway screen.ts fail-closed ceiling)
+  const oversized = raw + ' '.repeat(4 * 1024 * 1024)
+  const overRes = verifyScreeningSnapshot(oversized, publicKeyHex, 3600, nowSec)
+  assert.equal(overRes.ok, false)
+
+  // Whitespace-padded address in JSON snapshot is rejected (matches strict screen.ts pubkey check)
+  const paddedJson = JSON.stringify({ ...snapshot, addresses: [` ${ADDR_A} `] })
+  const padRes = verifyScreeningSnapshot(paddedJson, publicKeyHex, 3600, nowSec)
+  assert.equal(padRes.ok, false)
 })
 
 test('CLI merges OFAC XML + extra feed, enforces --min-addresses guard, and writes verified snapshot', async () => {

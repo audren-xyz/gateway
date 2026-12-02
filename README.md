@@ -59,20 +59,21 @@ Click **Deploy to Cloudflare Workers** above, or use the interactive visual poli
 git clone https://github.com/audren-xyz/gateway.git
 cd gateway/cloudflare
 npx --yes pnpm@10 install --frozen-lockfile
-pnpm typecheck && pnpm test
-pnpm exec wrangler login
+npx --yes pnpm@10 run typecheck && npx --yes pnpm@10 test
+npx --yes pnpm@10 exec wrangler login
 
 # 1. Deploy first so Cloudflare registers the Worker service
-pnpm run deploy
+npx --yes pnpm@10 run deploy
 
-# 2. Generate and fund a dedicated hot fee-payer keypair (>= 0.02 SOL cutoff; fund >= 0.25 SOL working float)
-solana-keygen new --no-bip39-passphrase -o hot-payer.json
-# Fund $(solana-keygen pubkey hot-payer.json) on Devnet via https://faucet.solana.com or your Devnet RPC
-HOT_SECRET_B64=$(node -e 'console.log(Buffer.from(JSON.parse(require("fs").readFileSync("hot-payer.json","utf8"))).toString("base64"))')
+# 2. Generate and fund a dedicated hot fee-payer keypair outside the repo (>= 0.02 SOL cutoff; fund >= 0.25 SOL working float)
+umask 077 && mkdir -p ~/.config/audren-gateway-devnet
+solana-keygen new --no-bip39-passphrase -o ~/.config/audren-gateway-devnet/hot-payer.json
+# Fund $(solana-keygen pubkey ~/.config/audren-gateway-devnet/hot-payer.json) on Devnet via https://faucet.solana.com or your Devnet RPC
+HOT_SECRET_B64=$(node -e 'console.log(Buffer.from(JSON.parse(require("fs").readFileSync(process.env.HOME+"/.config/audren-gateway-devnet/hot-payer.json","utf8"))).toString("base64"))')
 
 # 3. Configure Cloudflare secrets (never commit keypairs or secrets to git)
-printf '%s' "https://your-devnet-rpc.example.com" | pnpm exec wrangler secret put RPC_URL
-printf '["%s"]' "$HOT_SECRET_B64" | pnpm exec wrangler secret put RELAYER_SECRETS_JSON
+printf '%s' "https://your-devnet-rpc.example.com" | npx --yes pnpm@10 exec wrangler secret put RPC_URL
+printf '["%s"]' "$HOT_SECRET_B64" | npx --yes pnpm@10 exec wrangler secret put RELAYER_SECRETS_JSON
 
 # 4. Verify against the 24-check conformance suite
 npx --yes @audren-xyz/gateway-conformance --url https://audren-gateway.<your-subdomain>.workers.dev --cluster devnet
@@ -88,10 +89,10 @@ cp wrangler.jsonc wrangler.prod.jsonc           # gitignored — rename "name" s
 umask 077 && mkdir -p ~/.config/audren-gateway-mainnet
 npx --yes @audren-xyz/gateway-screening-publisher --generate-key > ~/.config/audren-gateway-mainnet/screening-key.json
 # Copy signingPubkeyHex into wrangler.prod.jsonc SCREENING_SIGNING_PUBKEY_HEX (never upload signingKeySeedHex to the Worker!)
-pnpm exec wrangler r2 bucket create audren-mainnet-screening --config wrangler.prod.jsonc
+npx --yes pnpm@10 exec wrangler r2 bucket create audren-mainnet-screening --config wrangler.prod.jsonc
 SCREENING_SIGNING_KEY_HEX=$(node -p 'JSON.parse(require("fs").readFileSync(process.env.HOME+"/.config/audren-gateway-mainnet/screening-key.json","utf8")).signingKeySeedHex') \
   npx --yes @audren-xyz/gateway-screening-publisher --out ~/.config/audren-gateway-mainnet/ofac-solana.json --min-addresses 1
-pnpm exec wrangler r2 object put audren-mainnet-screening/screening/ofac-solana.json \
+npx --yes pnpm@10 exec wrangler r2 object put audren-mainnet-screening/screening/ofac-solana.json \
   --file ~/.config/audren-gateway-mainnet/ofac-solana.json --content-type application/json --remote --config wrangler.prod.jsonc
 
 # 2. Edit wrangler.prod.jsonc:
@@ -105,14 +106,14 @@ pnpm exec wrangler r2 object put audren-mainnet-screening/screening/ofac-solana.
 #                  "JWT_ISSUER": "https://idp.example.com/", "JWT_AUDIENCE": "audren-gateway", "JWT_ALLOWED_ALGS": "EdDSA,ES256"
 
 # 3. Verify bundle < 150 KiB gzip & deploy FIRST with --config wrangler.prod.jsonc
-pnpm exec wrangler deploy --dry-run --config wrangler.prod.jsonc
-pnpm run deploy:prod
+npx --yes pnpm@10 exec wrangler deploy --dry-run --config wrangler.prod.jsonc
+npx --yes pnpm@10 run deploy:prod
 
 # 4. Generate & fund dedicated Mainnet hot payer (~0.25 SOL recommended; 0.02 SOL is the LOW_BALANCE cutoff) & attach secrets
 solana-keygen new --no-bip39-passphrase -o ~/.config/audren-gateway-mainnet/hot-payer.json
 HOT_SECRET_B64=$(node -e 'console.log(Buffer.from(JSON.parse(require("fs").readFileSync(process.env.HOME+"/.config/audren-gateway-mainnet/hot-payer.json","utf8"))).toString("base64"))')
-printf '%s' "https://your-mainnet-rpc.example.com" | pnpm exec wrangler secret put RPC_URL --config wrangler.prod.jsonc
-printf '["%s"]' "$HOT_SECRET_B64" | pnpm exec wrangler secret put RELAYER_SECRETS_JSON --config wrangler.prod.jsonc
+printf '%s' "https://your-mainnet-rpc.example.com" | npx --yes pnpm@10 exec wrangler secret put RPC_URL --config wrangler.prod.jsonc
+printf '["%s"]' "$HOT_SECRET_B64" | npx --yes pnpm@10 exec wrangler secret put RELAYER_SECRETS_JSON --config wrangler.prod.jsonc
 
 # 5. Verify all 24 conformance checks (pass --bearer / --api-key when AUTH_REQUIRED="true")
 npx --yes @audren-xyz/gateway-conformance \
@@ -144,7 +145,7 @@ Schedule snapshot refreshes well within `SCREENING_MAX_AGE_SEC` (e.g. `.github/w
   - [`kyc-attestation.ts`](cloudflare/src/hooks/examples/kyc-attestation.ts) — KYC tier gating & withdrawal amount caps (`onBeforeBroadcast`).
   - [`realtime-risk-api.ts`](cloudflare/src/hooks/examples/realtime-risk-api.ts) — Fail-closed external risk API screening (`onBeforeBroadcast`).
   - [`poi-verifier.ts`](cloudflare/src/hooks/examples/poi-verifier.ts) — Layer 2 Privacy Pools Proof-of-Innocence gate consuming `tx.innocenceProof` (`onBeforeBroadcast`).
-  - [`holdings-threshold-gate.ts`](cloudflare/src/hooks/examples/holdings-threshold-gate.ts) — **Mode 3 Live ZK Proof of Holdings & Threshold Gate** (`onRequest` + `onBeforeBroadcast`). Verifies an `X-Audren-Holdings-Proof` (`audren-balance-proof/v1`) header in pure JS (`@noble/curves/bn254`, zero WASM, 1 batched `getMultipleAccounts` RPC call checking `GlobalRootHistory` + unspent 0-byte `NullifierPDA`s) to grant fee-exempt / VIP relay to holders of hidden asset `mint` (`>= 1`) or `>= X` shielded balance (e.g., `>= 20 SOL`, `>= 300 USDC`) without revealing exact balances or addresses. Privacy boundary: live unspentness shares backing note nullifier(s) with the Gateway (who can observe when that note is later spent on-chain); users can rotate the note via a private `Transact` self-transfer to isolate future spends. Add `"x-audren-holdings-proof"` to `CORS_EXTRA_ALLOW_HEADERS` when enabling for browser wallets.
+  - [`holdings-threshold-gate.ts`](cloudflare/src/hooks/examples/holdings-threshold-gate.ts) — **Mode 3 Live ZK Proof of Holdings & Threshold Gate** (`onRequest` + `onBeforeBroadcast`). Verifies a single-asset `X-Audren-Holdings-Proof` (`audren-balance-proof/v1`) header in pure JS (`@noble/curves/bn254`, zero WASM, pre-pairing IP throttle, 1 batched `getMultipleAccounts` RPC call checking `GlobalRootHistory` + unspent 0-byte `NullifierPDA`s) to grant fee-exempt / VIP relay to holders of hidden asset `mint` (`>= 1`) or `>= X` shielded balance (e.g., `>= 20 SOL`, `>= 300 USDC`) without revealing exact balances or addresses. Exposes `policy.holdingsGate` on `/v1/info` for 1-call SDK `proveHoldingsForGateway` auto-discovery (with `isGatewayVerifierDomainAllowed` cross-domain harvesting protection), enforces cross-isolate proof-bound rate limiting (zero IP PII), and automatically adds `"x-audren-holdings-proof"` to CORS `Access-Control-Allow-Headers`. Privacy boundary: live unspentness shares backing note nullifier(s) with the Gateway (who can observe when that note is later spent on-chain); users can rotate the note via a private `Transact` self-transfer to isolate future spends.
 
 ---
 

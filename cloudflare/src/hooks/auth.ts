@@ -269,7 +269,9 @@ async function verifyBearerJwt(
 
   for (const jwk of candidates.slice(0, MAX_JWKS_CANDIDATES)) {
     if (await verifyJwtSignature(header.alg, jwk, signingInput, sigBytes)) {
-      const sub = typeof payload.sub === 'string' && payload.sub.trim() ? payload.sub.trim() : 'jwt-caller'
+      // Require a non-empty `sub` claim so distinct JWT callers never collide in one shared rate-limit bucket
+      const sub = typeof payload.sub === 'string' ? payload.sub.trim() : ''
+      if (!sub) return { ok: false }
       const metadata: Record<string, string> = { authType: 'jwt' }
       if (typeof payload.tier === 'string') metadata.tier = payload.tier
       return { ok: true, callerId: sub, metadata }
@@ -300,20 +302,24 @@ export function createAuthHook(cfg: GatewayConfig) {
     const bearerMatch = rawAuthz.match(/^Bearer\s+(.+)$/i)
     const rawBearer = bearerMatch?.[1]?.trim() ?? ''
 
-    // 1. API Key check
+    // 1. API Key check (iterate all entries without early-break to avoid list-position timing leaks)
     if (rawApiKey && (cfg.authMode === 'apikey' || cfg.authMode === 'either')) {
       const apiKeys = loadApiKeys(ctx.env)
       const digestHex = toHex(sha256(utf8(rawApiKey)))
+      let matchedEntry: (typeof apiKeys)[number] | null = null
       for (const entry of apiKeys) {
-        if (timingSafeEqualStr(digestHex, entry.keySha256Hex)) {
-          return {
-            allow: true,
-            callerId: entry.callerId,
-            feeExempt: entry.feeExempt,
-            rateLimitPerMin: entry.rateLimitPerMin,
-            feeOverride: entry.feeOverride,
-            metadata: { authType: 'apikey' },
-          }
+        if (timingSafeEqualStr(digestHex, entry.keySha256Hex) && matchedEntry === null) {
+          matchedEntry = entry
+        }
+      }
+      if (matchedEntry) {
+        return {
+          allow: true,
+          callerId: matchedEntry.callerId,
+          feeExempt: matchedEntry.feeExempt,
+          rateLimitPerMin: matchedEntry.rateLimitPerMin,
+          feeOverride: matchedEntry.feeOverride,
+          metadata: { authType: 'apikey' },
         }
       }
       return {

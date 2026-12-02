@@ -134,8 +134,12 @@ export async function runWsolRefill(params: {
           simFailedReason = 'Refill pre-sim/sim slot skew'
           continue
         }
-        const livePreLamports = BigInt(preCtx.accounts[0]?.lamports ?? 0)
-        const postPayerLamports = BigInt(sim.accounts[0]?.lamports ?? 0)
+        if (!preCtx.accounts[0] || !sim.accounts[0]) {
+          simFailedReason = 'Refill simulation missing payer account state'
+          break
+        }
+        const livePreLamports = BigInt(preCtx.accounts[0].lamports)
+        const postPayerLamports = BigInt(sim.accounts[0].lamports)
         if (postPayerLamports <= livePreLamports) {
           simFailedReason = 'Refill simulation did not produce a net native SOL gain'
           break

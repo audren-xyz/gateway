@@ -43,7 +43,10 @@ export function createKycAttestationHook(options: KycAttestationOptions): Gatewa
         }
       }
 
-      const cap = options.maxPublicAmountByTier?.[tier]
+      const cap =
+        options.maxPublicAmountByTier && Object.hasOwn(options.maxPublicAmountByTier, tier)
+          ? options.maxPublicAmountByTier[tier]
+          : undefined
       if (cap !== undefined && cap !== null && tx.publicAmountOut !== null && tx.publicAmountOut > cap) {
         return {
           allow: false,

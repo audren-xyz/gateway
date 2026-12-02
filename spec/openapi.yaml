@@ -4,7 +4,7 @@ info:
   version: 1.0.0
   description: >
     Language-agnostic HTTP specification for Audren Gateways (optional third-party
-    Solana fee payers and transaction signers for Audren Protocol v1.5.1).
+    Solana fee payers and Transaction v1 0x81 signers for Audren Protocol v1.5.1).
   license:
     name: Apache-2.0
     url: https://www.apache.org/licenses/LICENSE-2.0.html
@@ -62,24 +62,40 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '401':
           description: Missing authentication when REQUIRE_AUTH_ON_INFO=true, or invalid API key/JWT credentials under AUTH_MODE=apikey|jwt|either
+          headers:
+            WWW-Authenticate:
+              description: Authentication challenge scheme
+              schema: { type: string }
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '402':
           description: Custom payment proof required on info route
+          headers:
+            Payment-Required:
+              description: Machine-readable payment terms (e.g. x402)
+              schema: { type: string }
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '403':
-          description: GeoIP blocked when GEO_BLOCK_INFO=true
+          description: GeoIP blocked when GEO_BLOCK_INFO=true, or denied by an info-route policy/holdings hook
+          headers:
+            X-Audren-Holdings-Challenge:
+              description: Active 64-char hex stateless Mode 3 challenge when rejected by a holdings threshold gate on /v1/info
+              schema: { type: string, pattern: '^[0-9a-f]{64}$' }
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '429':
           description: Rate limit exceeded
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              schema: { type: integer, minimum: 1 }
           content:
             application/json:
               schema:
@@ -108,7 +124,7 @@ paths:
         - name: op
           in: query
           required: false
-          schema: { type: string, enum: [transfer, withdraw, exec_escrow] }
+          schema: { type: string, enum: [transfer, withdraw, exec_escrow], default: transfer }
         - name: action
           in: query
           required: false
@@ -126,7 +142,7 @@ paths:
           in: query
           required: false
           description: Non-negative u64 integer string (ignored for private transfer)
-          schema: { type: string }
+          schema: { type: string, pattern: '^\d+$' }
         - name: unwrapWsol
           in: query
           required: false
@@ -151,6 +167,7 @@ paths:
         - name: extraAtaMints
           in: query
           required: false
+          description: Comma-separated list of up to 5 additional Base58 mint pubkeys whose missing ATA rent should be included
           schema: { type: string }
         - name: relayerPubkey
           in: query
@@ -174,19 +191,27 @@ paths:
               schema:
                 $ref: '#/components/schemas/FeeQuoteResponse'
         '400':
-          description: Invalid quote parameters or amount too small
+          description: Invalid quote parameters, cluster mismatch, or amount too small
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '401':
           description: Authentication required
+          headers:
+            WWW-Authenticate:
+              description: Authentication challenge scheme
+              schema: { type: string }
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '402':
           description: On-chain fee or payment proof required for quote
+          headers:
+            Payment-Required:
+              description: Machine-readable payment terms (e.g. x402)
+              schema: { type: string }
           content:
             application/json:
               schema:
@@ -196,13 +221,23 @@ paths:
           headers:
             X-Audren-Holdings-Challenge:
               description: Active 64-char hex stateless Mode 3 challenge when rejected by a holdings threshold gate
-              schema: { type: string }
+              schema: { type: string, pattern: '^[0-9a-f]{64}$' }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Optional fee-quote endpoint is not enabled on this gateway
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '429':
           description: Rate limit exceeded
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              schema: { type: integer, minimum: 1 }
           content:
             application/json:
               schema:
@@ -260,12 +295,20 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '401':
           description: Missing or invalid authentication credentials
+          headers:
+            WWW-Authenticate:
+              description: Authentication challenge scheme
+              schema: { type: string }
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '402':
           description: On-chain fee or custom payment proof required
+          headers:
+            Payment-Required:
+              description: Machine-readable payment terms (e.g. x402)
+              schema: { type: string }
           content:
             application/json:
               schema:
@@ -275,13 +318,17 @@ paths:
           headers:
             X-Audren-Holdings-Challenge:
               description: Active 64-char hex stateless Mode 3 challenge when rejected by a holdings threshold gate
-              schema: { type: string }
+              schema: { type: string, pattern: '^[0-9a-f]{64}$' }
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '409':
           description: Nullifier already in flight
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              schema: { type: integer, minimum: 1 }
           content:
             application/json:
               schema:
@@ -300,6 +347,10 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '429':
           description: Rate limit or revert-burn circuit breaker triggered
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              schema: { type: integer, minimum: 1 }
           content:
             application/json:
               schema:
@@ -310,8 +361,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '502':
+          description: Pre-flight simulation RPC omitted payer or watched fee-recipient account state (`SIMULATION_INCOMPLETE`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '503':
           description: Lane rollover busy, upstream Solana RPC unavailable, holdings verification RPC unavailable (`HOLDINGS_VERIFICATION_UNAVAILABLE`), slot skew, low payer balance, price feed unavailable, screening unavailable, or policy/configuration error
+          headers:
+            Retry-After:
+              description: Dynamic retry delay (1..15s) returned on LANE_ROLLOVER_BUSY
+              schema: { type: integer, minimum: 1 }
           content:
             application/json:
               schema:
@@ -350,6 +411,10 @@ paths:
                       pendingBroadcasts: { type: integer }
         '401':
           description: Missing or invalid ADMIN_TOKEN
+          headers:
+            WWW-Authenticate:
+              description: Bearer authentication challenge
+              schema: { type: string }
           content:
             application/json:
               schema:
@@ -396,6 +461,10 @@ paths:
                         reason: { type: string }
         '401':
           description: Missing or invalid ADMIN_TOKEN
+          headers:
+            WWW-Authenticate:
+              description: Bearer authentication challenge
+              schema: { type: string }
           content:
             application/json:
               schema:
@@ -426,47 +495,79 @@ components:
       type: object
       required: [pubkey, isSigner, isWritable]
       properties:
-        pubkey: { type: string }
+        pubkey: { type: string, minLength: 32, maxLength: 44 }
         isSigner: { type: boolean }
         isWritable: { type: boolean }
     InstructionPayload:
       type: object
       required: [instructionDataB64, accounts]
       properties:
-        instructionDataB64: { type: string }
+        instructionDataB64:
+          type: string
+          format: byte
+          minLength: 1
+          maxLength: 5400
         accounts:
           type: array
+          minItems: 12
+          maxItems: 96
           items: { $ref: '#/components/schemas/AccountMeta' }
     SetupAta:
       type: object
       required: [owner, mint, tokenProgram]
       properties:
-        owner: { type: string }
-        mint: { type: string }
-        tokenProgram: { type: string }
+        owner: { type: string, minLength: 32, maxLength: 44 }
+        mint: { type: string, minLength: 32, maxLength: 44 }
+        tokenProgram:
+          type: string
+          enum:
+            - TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA
+            - TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb
     PreInstruction:
       type: object
       required: [programId, accounts, data]
       properties:
-        programId: { type: string }
+        programId: { type: string, minLength: 32, maxLength: 44 }
         accounts:
           type: array
+          maxItems: 24
           items: { $ref: '#/components/schemas/AccountMeta' }
-        data: { type: string }
+        data:
+          type: string
+          format: byte
+          description: Standard base64-encoded instruction payload (1..=512 decoded bytes)
+          minLength: 1
+          maxLength: 700
     InnocenceProof:
       type: object
       required: [aspId, aspRootHex, proofB64]
       properties:
-        aspId: { type: string }
-        aspRootHex: { type: string }
-        proofB64: { type: string }
+        aspId: { type: string, minLength: 1, maxLength: 128 }
+        aspRootHex: { type: string, pattern: '^[0-9a-fA-F]{64}$' }
+        proofB64: { type: string, format: byte, minLength: 1 }
     SubmitRequest:
       type: object
+      description: Mutually exclusive single instruction `(instructionDataB64, accounts)` OR multi-instruction private merge batch `(instructions)`.
+      oneOf:
+        - required: [instructionDataB64, accounts]
+          not:
+            required: [instructions]
+        - required: [instructions]
+          not:
+            anyOf:
+              - required: [instructionDataB64]
+              - required: [accounts]
       properties:
         cluster: { type: string, enum: [mainnet, devnet] }
-        instructionDataB64: { type: string }
+        instructionDataB64:
+          type: string
+          format: byte
+          minLength: 1
+          maxLength: 5400
         accounts:
           type: array
+          minItems: 12
+          maxItems: 96
           items: { $ref: '#/components/schemas/AccountMeta' }
         instructions:
           type: array
@@ -481,8 +582,8 @@ components:
           type: array
           maxItems: 2
           items: { $ref: '#/components/schemas/PreInstruction' }
-        computeUnitLimit: { type: integer }
-        priorityFeeLamports: { type: string }
+        computeUnitLimit: { type: integer, minimum: 1, maximum: 1400000 }
+        priorityFeeLamports: { type: string, pattern: '^\d+$' }
         innocenceProof: { $ref: '#/components/schemas/InnocenceProof' }
     SubmitResponse:
       type: object
@@ -509,7 +610,7 @@ components:
         programId: { type: string }
         allowedPoolIds:
           type: array
-          items: { type: integer }
+          items: { type: integer, minimum: 0 }
         rootsPda: { type: string }
         relayerPubkey: { type: [string, 'null'] }
         relayerPubkeys:
@@ -524,12 +625,14 @@ components:
         balanceSol: { type: 'null' }
         auth:
           type: object
+          required: [mode, required, infoRequiresAuth]
           properties:
             mode: { type: string, enum: [none, apikey, jwt, either] }
             required: { type: boolean }
             infoRequiresAuth: { type: boolean }
         limits:
           type: object
+          required: [maxBodyBytes, maxTxOutflowLamports, maxPriorityFeeLamports, sponsoredPerIpPerHour, sponsoredPerIpPerDay, sponsoredCooldownSec, selfPayPerIpPer10m]
           properties:
             maxBodyBytes: { type: integer }
             maxTxOutflowLamports: { type: string }
@@ -540,6 +643,7 @@ components:
             selfPayPerIpPer10m: { type: integer }
         policy:
           type: object
+          required: [geoRestricted, addressScreening, screeningEnabled, allowPublicOnboardingSubsidy, allowMicroSubsidy, allowedTargetPrograms]
           properties:
             geoRestricted: { type: boolean }
             addressScreening: { type: boolean }
@@ -552,21 +656,25 @@ components:
             holdingsGate:
               type: object
               description: Optional public Mode 3 holdings-gate discovery summary when a holdings threshold gate hook is active
+              required: [mode, mint, minThreshold, verifierDomain, poolId, requireExpiry, challengeBucketSec, grantFeeExempt]
               properties:
                 mode: { type: string, enum: [sponsor_if_proven, require_proof] }
-                mint: { type: string }
-                minThreshold: { type: string }
-                verifierDomain: { type: string }
-                poolId: { type: integer }
+                mint: { type: string, minLength: 32, maxLength: 44 }
+                minThreshold: { type: string, pattern: '^[1-9]\d*$' }
+                verifierDomain: { type: string, minLength: 1, maxLength: 128 }
+                poolId: { type: integer, minimum: 0 }
                 requireExpiry: { type: boolean }
-                challengeBucketSec: { type: [integer, 'null'] }
+                challengeBucketSec: { type: [integer, 'null'], minimum: 60 }
                 grantFeeExempt: { type: boolean }
                 tierLabel: { type: string }
         capabilities:
           type: array
-          items: { type: string }
+          items:
+            type: string
+            enum: [auto-open-page, v1-tx, fee-quote, batch-private, shielded-cm2-fee, holdings-gate]
         rentSchedule:
           type: [object, 'null']
+          required: [nullifierRentLamports, nfPageRentPerNfLamports, noteRentPerLeafLamports, pageRentPerNoteLamports, ataRentLamports, swapBaselineLamports]
           properties:
             nullifierRentLamports: { type: string }
             nfPageRentPerNfLamports: { type: string }
@@ -578,7 +686,8 @@ components:
         policyUrl: { type: [string, 'null'] }
     FeeQuoteResponse:
       type: object
-      required: [ok, cluster, op, billingMode, feeSide, feeMint, relayerFee, feeBps, estimatedRelayCostLamports, validUntilUnix, reason]
+      required:
+        [ok, cluster, op, relayerPubkey, feeOwner, billingMode, feeSide, feeMint, feeTokenProgram, feeDecimals, feeRecipient, feeShieldedAddress, feeRecipientExists, needsFeeAtaSetup, relayerFee, minFlatFeeUnits, feeBps, maxFeeBps, estimatedRelayCostLamports, estimatedRelayCostUsd, validUntilUnix, reason]
       properties:
         ok: { type: boolean }
         cluster: { type: string, enum: [mainnet, devnet] }
@@ -607,6 +716,42 @@ components:
       required: [error, code]
       properties:
         error: { type: string }
-        code: { type: string }
+        code:
+          type: string
+          enum:
+            - INVALID_REQUEST
+            - CLUSTER_MISMATCH
+            - FIREWALL_REJECTED
+            - DUPLICATE_NULLIFIER
+            - INVALID_PAGE_PDA
+            - AMOUNT_TOO_SMALL
+            - COST_CEILING_EXCEEDED
+            - TX_TOO_LARGE
+            - AUTH_REQUIRED
+            - FEE_REQUIRED
+            - INSUFFICIENT_FEE
+            - PAYMENT_REQUIRED
+            - GEO_BLOCKED
+            - HOLDINGS_PROOF_REQUIRED
+            - INVALID_HOLDINGS_PROOF
+            - POLICY_DENIED
+            - NOT_FOUND
+            - NULLIFIER_IN_FLIGHT
+            - ENDPOINT_RETIRED
+            - PAYLOAD_TOO_LARGE
+            - SIMULATION_FAILED
+            - SIMULATION_INCOMPLETE
+            - TRANSACTION_REVERTED
+            - RATE_LIMITED
+            - REVERT_BURN_CIRCUIT_BREAKER
+            - INTERNAL_ERROR
+            - LANE_ROLLOVER_BUSY
+            - RPC_UNAVAILABLE
+            - SLOT_SKEW
+            - SCREENING_UNAVAILABLE
+            - PRICE_FEED_UNAVAILABLE
+            - HOLDINGS_VERIFICATION_UNAVAILABLE
+            - POLICY_ERROR
+            - LOW_BALANCE
         retryAfterSec: { type: integer }
         signature: { type: string }

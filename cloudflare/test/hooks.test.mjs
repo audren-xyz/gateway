@@ -655,7 +655,7 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
   assert.equal(noHeader.feeExempt, undefined)
   assert.equal(rpcCalls, 0)
 
-  // 2. Valid live proof grants feeExempt + per-IP isolated rateLimitKey (NO IP-derived callerId!) + metadata tier
+  // 2. Valid live proof grants feeExempt + cross-isolate proof-bound rateLimitKey (NO IP-derived callerId!) + metadata tier
   const ok = await hook.onRequest(
     makeCtx({
       clientIp: '198.51.100.1',
@@ -667,21 +667,24 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
   )
   assert.equal(ok.allow, true)
   assert.equal(ok.feeExempt, true)
+  assert.equal(ok.anonymousIdentity, true)
   assert.equal(ok.callerId, undefined, 'anonymous ZK holder MUST NOT populate audit callerId')
-  assert.match(ok.rateLimitKey ?? '', /^holdings:vip_sol:[0-9a-f]{16}$/)
+  assert.match(ok.rateLimitKey ?? '', /^holdings:vip_sol:[0-9a-f]{24}$/)
+  assert.equal(ok.rateLimitPerMin, 30)
   assert.equal(ok.metadata?.holdingsVerified, 'true')
   assert.equal(ok.metadata?.holdingsTier, 'vip_sol')
   assert.equal(hook.holdingsGateInfo?.mint, WSOL_MINT)
   assert.equal(hook.holdingsGateInfo?.minThreshold, '1000000')
   assert.equal(rpcCalls, 1)
 
-  // P0-1 regression: zero-PII audit record MUST emit callerId=null & country=null for anonymous Mode 3 holder
+  // Zero-PII audit record MUST emit callerId=null & country=null for anonymous Mode 3 holder
   const auditRec = buildZeroPiiAuditRecord(
     makeCtx({
       clientIp: '198.51.100.1',
       country: 'DE',
       callerId: ok.callerId ?? null,
       rateLimitKey: ok.rateLimitKey ?? null,
+      anonymousIdentity: ok.anonymousIdentity === true,
       feeExempt: true,
     }),
     {
@@ -701,7 +704,8 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
   assert.equal(auditRec.callerId, null)
   assert.equal(auditRec.country, null)
 
-  // Per-IP isolated rateLimitKey prevents one holder from exhausting rate-limit buckets for other holders
+  // Cross-isolate proof-bound rateLimitKey maps the SAME proof across different IPs into ONE bucket
+  // (defeating multi-IP botnet sharing of a single proof to bypass per-minute limits), with zero IP PII.
   const okOtherIp = await hook.onRequest(
     makeCtx({
       clientIp: '198.51.100.2',
@@ -713,8 +717,68 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
   )
   assert.equal(okOtherIp.allow, true)
   assert.equal(okOtherIp.callerId, undefined)
-  assert.match(okOtherIp.rateLimitKey ?? '', /^holdings:vip_sol:[0-9a-f]{16}$/)
-  assert.notEqual(ok.rateLimitKey, okOtherIp.rateLimitKey)
+  assert.match(okOtherIp.rateLimitKey ?? '', /^holdings:vip_sol:[0-9a-f]{24}$/)
+  assert.equal(ok.rateLimitKey, okOtherIp.rateLimitKey)
+
+  // Pre-pairing IP throttle blocks pure-JS BN254 pairing CPU DoS with 429 RATE_LIMITED
+  const tightThrottleHook = createHoldingsThresholdGateHook({
+    mint: WSOL_MINT,
+    minThreshold: 1_000_000n,
+    verifierDomain: 'audren.xyz',
+    mode: 'require_proof',
+    maxVerifyAttemptsPerIpPerMin: 1,
+    expectedChallenge: () => CHALLENGE_HEX,
+    nowUnix: () => 1_750_000_000,
+    fetchMultipleAccounts: async () => [rootHistoryBytes, null, null],
+  })
+  const firstAttempt = await tightThrottleHook.onRequest(
+    makeCtx({
+      clientIp: '203.0.113.99',
+      request: new Request('https://gateway.example/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'x-audren-holdings-proof': HEADER_B64URL },
+      }),
+    }),
+  )
+  assert.equal(firstAttempt.allow, true)
+  const secondAttempt = await tightThrottleHook.onRequest(
+    makeCtx({
+      clientIp: '203.0.113.99',
+      request: new Request('https://gateway.example/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'x-audren-holdings-proof': HEADER_B64URL },
+      }),
+    }),
+  )
+  assert.equal(secondAttempt.allow, false)
+  assert.equal(secondAttempt.status, 429)
+  assert.equal(secondAttempt.code, 'RATE_LIMITED')
+
+  // Optional maxProofAgeSec rejects far-future proof expiry before pairings/RPC
+  const boundedAgeHook = createHoldingsThresholdGateHook({
+    mint: WSOL_MINT,
+    minThreshold: 1_000_000n,
+    verifierDomain: 'audren.xyz',
+    mode: 'require_proof',
+    maxProofAgeSec: 3600,
+    expectedChallenge: () => CHALLENGE_HEX,
+    nowUnix: () => 1_750_000_000,
+    fetchMultipleAccounts: async () => {
+      throw new Error('RPC must not be called when maxProofAgeSec fails')
+    },
+  })
+  const tooFarFuture = await boundedAgeHook.onRequest(
+    makeCtx({
+      clientIp: '203.0.113.100',
+      request: new Request('https://gateway.example/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'x-audren-holdings-proof': HEADER_B64URL },
+      }),
+    }),
+  )
+  assert.equal(tooFarFuture.allow, false)
+  assert.equal(tooFarFuture.status, 403)
+  assert.equal(tooFarFuture.code, 'INVALID_HOLDINGS_PROOF')
 
   // 3. onBeforeBroadcast enforces maxSimulatedCostLamports on holdings-exempt calls
   const txBase = {

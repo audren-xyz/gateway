@@ -180,6 +180,7 @@ export interface SignedV1Transaction {
 export function estimateV1TxWireLen(
   feePayer: Uint8Array,
   instructions: SolanaInstruction[],
+  config?: V1TransactionConfig,
 ): { wireLen: number; uniqueAccountCount: number } {
   // Compute exact SIMD-0385 Transaction v1 wire length directly without calling compileV1Message
   // so >64 accounts or >4,096 B return gracefully for proactive OpenPage drop fallback / 400 TX_TOO_LARGE.
@@ -192,8 +193,15 @@ export function estimateV1TxWireLen(
     }
     ixBytes += 4 + ix.accounts.length + ix.data.byteLength
   }
-  // 42 B fixed header + unique*32 B keys + 16 B config (priorityFee u64 + cuLimit u32 + loadedData u32) + ixBytes + 64 B sole signature
-  const wireLen = 42 + unique.size * 32 + 16 + ixBytes + 64
+  // Exact SIMD-0385 TransactionConfig byte length: priorityFee(8) + cuLimit(4) + loadedDataSize(4, always encoded) + heapSize(4)
+  const configBytes = config
+    ? (config.priorityFeeLamports !== undefined ? 8 : 0) +
+      (config.computeUnitLimit !== undefined ? 4 : 0) +
+      4 +
+      (config.heapSize !== undefined ? 4 : 0)
+    : 16
+  // 42 B fixed header + unique*32 B keys + configBytes + ixBytes + 64 B sole signature
+  const wireLen = 42 + unique.size * 32 + configBytes + ixBytes + 64
   return {
     wireLen,
     uniqueAccountCount: unique.size,
@@ -206,6 +214,9 @@ export function buildAndSignV1Transaction(
   instructions: SolanaInstruction[],
   config: V1TransactionConfig,
 ): SignedV1Transaction {
+  if (instructions.length === 0 || instructions.length > 64) {
+    throw new Error(`Solana Transaction v1 instruction count must be 1..=64 (got ${instructions.length})`)
+  }
   const feePayer = ed25519.getPublicKey(secret32)
   const blockhashBytes = sdkBase58Decode(recentBlockhashB58)
   if (blockhashBytes.byteLength !== 32) {

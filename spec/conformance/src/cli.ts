@@ -5,9 +5,12 @@ import {
   ASSET_MODE_PRIVATE,
   ASSET_MODE_PUBLIC,
   AUDREN_PROGRAM_ID,
+  BALANCE_PROOF_CHALLENGE_HTTP_HEADER,
+  BALANCE_PROOF_HTTP_HEADER,
   CLASSIC_TOKEN_PROGRAM_ID,
   ELGAMAL_REGISTRY_PROGRAM_ID,
   EXEC_FLAG_FEE_ON_OUTPUT,
+  EXEC_FLAG_ZERO_OUTPUT,
   MEMO_ENTRY_WIRE_LEN,
   SYSTEM_PROGRAM_ID,
   TAG_DEPOSIT,
@@ -36,6 +39,7 @@ import {
   deriveSubtreePdaSync,
   deriveUnwrapPdaSync,
   deriveVaultAuthPdaSync,
+  isGatewayVerifierDomainAllowed,
 } from '@audren-xyz/sdk'
 
 const JUPITER_V6_PROGRAM_ID = 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4'
@@ -46,6 +50,8 @@ export interface ConformanceOptions {
   cluster: 'mainnet' | 'devnet'
   apiKey?: string
   bearerToken?: string
+  /** Optional Mode 3 `X-Audren-Holdings-Proof` compact header for `mode: "require_proof"` gateways. */
+  holdingsProof?: string
   testBlockedAddress?: string
   /** Expect live/mock confirmation (`200`/`202`) for valid synthetic submissions (e.g. mock RPC suite). */
   expectSyntheticConfirm?: boolean
@@ -200,6 +206,8 @@ function buildExecEscrowPayload(params: {
   poolId: number
   nf0Fill?: number
   feeOnOutput?: boolean
+  zeroOutput?: boolean
+  changeMask?: number
   relayerFee?: bigint
   feeOwnerB58?: string
   targetProgramId?: string
@@ -207,9 +215,11 @@ function buildExecEscrowPayload(params: {
 }) {
   const outLaneId = 0
   const shardId = 0
-  const changeMask = 0x01
+  const zeroOutput = params.zeroOutput === true
+  const changeMask = params.changeMask ?? (zeroOutput ? 0 : 0x01)
+  const changeCount = (changeMask & 1) + ((changeMask >> 1) & 1) + ((changeMask >> 2) & 1)
   const routerIx = new Uint8Array([1, 2, 3, 4])
-  const ixData = new Uint8Array(560 + routerIx.length + MEMO_ENTRY_WIRE_LEN)
+  const ixData = new Uint8Array(560 + routerIx.length + changeCount * MEMO_ENTRY_WIRE_LEN)
   const dv = new DataView(ixData.buffer)
   ixData[0] = TAG_EXEC_VIA_ESCROW
   dv.setUint32(1, params.poolId, true)
@@ -217,26 +227,31 @@ function buildExecEscrowPayload(params: {
   ixData[6] = outLaneId
   ixData[7] = shardId
   ixData[8] = changeMask
-  ixData[9] = params.feeOnOutput ? EXEC_FLAG_FEE_ON_OUTPUT : 0
+  ixData[9] =
+    (params.feeOnOutput ? EXEC_FLAG_FEE_ON_OUTPUT : 0) |
+    (zeroOutput ? EXEC_FLAG_ZERO_OUTPUT : 0)
   ixData[10] = 0
   ixData[11] = 0
   const nf0 = new Uint8Array(32).fill(params.nf0Fill ?? 51)
   ixData.set(nf0, 204)
   dv.setBigUint64(364, 1_000_000n, true)
-  dv.setBigUint64(372, 900_000n, true)
+  dv.setBigUint64(372, zeroOutput ? 0n : 900_000n, true)
   dv.setBigUint64(380, params.relayerFee ?? 0n, true)
-  ixData.set(new Uint8Array(32).fill(9), 420)
+  if (!zeroOutput) {
+    ixData.set(new Uint8Array(32).fill(9), 420)
+  }
   dv.setUint16(558, routerIx.length, true)
   ixData.set(routerIx, 560)
 
   const vaultAuth = deriveVaultAuthPdaSync(params.poolId, params.programId).address
   const escrow = deriveEscrowPdaSync(params.poolId, shardId, params.programId).address
   const feeOwner = params.feeOwnerB58 ?? params.payerB58
+  const needsRootWrite = !zeroOutput || changeMask !== 0
 
   const accounts = [
     { pubkey: params.payerB58, isSigner: true, isWritable: true },
     { pubkey: derivePoolPdaSync(params.poolId, params.programId).address, isSigner: false, isWritable: false },
-    { pubkey: deriveRootsPdaSync(params.poolId, params.programId).address, isSigner: false, isWritable: true },
+    { pubkey: deriveRootsPdaSync(params.poolId, params.programId).address, isSigner: false, isWritable: needsRootWrite },
     { pubkey: deriveNullifierPdaSync(params.poolId, nf0, params.programId).address, isSigner: false, isWritable: true },
     { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
     { pubkey: deriveLanePdaSync(params.poolId, outLaneId, params.programId).address, isSigner: false, isWritable: true },
@@ -283,13 +298,22 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
   const authHeaders: Record<string, string> = {}
   if (options.apiKey) authHeaders['x-api-key'] = options.apiKey
   if (options.bearerToken) authHeaders.authorization = `Bearer ${options.bearerToken}`
+  const submitAuthHeaders: Record<string, string> = { ...authHeaders }
+  if (options.holdingsProof) {
+    submitAuthHeaders[BALANCE_PROOF_HTTP_HEADER.toLowerCase()] = options.holdingsProof.trim()
+  }
 
-  const postSubmit = async (body: unknown, includeAuth = true) => {
+  const postSubmit = async (
+    body: unknown,
+    includeAuth = true,
+    extraHeaders?: Record<string, string>,
+  ) => {
     const res = await fetch(`${baseUrl}/v1/relay/submit`, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
-        ...(includeAuth ? authHeaders : {}),
+        ...(includeAuth ? submitAuthHeaders : {}),
+        ...(extraHeaders ?? {}),
       },
       body: typeof body === 'string' ? body : JSON.stringify(body),
     })
@@ -301,6 +325,9 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     }
     return { status: res.status, headers: res.headers, json }
   }
+
+  const isPlainObj = (v: unknown): v is Record<string, unknown> =>
+    typeof v === 'object' && v !== null && !Array.isArray(v)
 
   const results: CheckResult[] = []
   const record = (id: number, name: string, passed: boolean, detail: string) => {
@@ -315,16 +342,21 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     const json = (await res.json()) as Record<string, unknown>
     programId = String(json.programId ?? '')
     rootsPda = String(json.rootsPda ?? '')
+    const secHeadersOk =
+      res.headers.get('x-content-type-options') === 'nosniff' &&
+      res.headers.get('cache-control') === 'no-store' &&
+      res.headers.get('referrer-policy') === 'no-referrer'
     const ok =
       res.status === 200 &&
+      secHeadersOk &&
       json.ok === true &&
       json.spec === 'audren-gateway/v1' &&
       json.cluster === options.cluster &&
       programId.length >= 32 &&
       rootsPda.length >= 32
-    record(1, 'GET /health liveness & spec identity', ok, ok ? `spec=${json.spec} cluster=${json.cluster}` : JSON.stringify(json))
+    record(1, 'GET /health liveness, spec identity & security headers', ok, ok ? `spec=${json.spec} cluster=${json.cluster}` : JSON.stringify(json))
   } catch (err) {
-    record(1, 'GET /health liveness & spec identity', false, String(err))
+    record(1, 'GET /health liveness, spec identity & security headers', false, String(err))
   }
 
   // Check 2: GET /v1/info
@@ -332,6 +364,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
   let feeOwner = ''
   let poolId = 0
   let authRequired = false
+  let authMode = 'none'
   let capabilities: string[] = []
   let addressScreening = false
   let feeModel = 'free'
@@ -339,16 +372,21 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
   let relayerShieldedAddress: string | null = null
   let allowPublicOnboardingSubsidy = false
   let allowedTargetPrograms: string[] | null = null
+  let holdingsGate: Record<string, unknown> | null = null
   try {
     const res = await fetch(`${baseUrl}/v1/info`, { headers: authHeaders })
     const json = (await res.json()) as Record<string, unknown>
-    relayerPubkey = String(json.relayerPubkey ?? '')
-    feeOwner = String(json.feeOwner ?? relayerPubkey)
+    relayerPubkey = typeof json.relayerPubkey === 'string' ? json.relayerPubkey : ''
+    feeOwner = typeof json.feeOwner === 'string' ? json.feeOwner : ''
     const allowedPools = Array.isArray(json.allowedPoolIds) ? (json.allowedPoolIds as number[]) : [0]
     poolId = allowedPools[0] ?? 0
     capabilities = Array.isArray(json.capabilities) ? (json.capabilities as string[]) : []
-    authRequired = Boolean((json.auth as Record<string, unknown> | undefined)?.required)
-    feeModel = typeof json.feeModel === 'string' ? json.feeModel : 'free'
+    const authObj = isPlainObj(json.auth) ? json.auth : null
+    const limitsObj = isPlainObj(json.limits) ? json.limits : null
+    const pol = isPlainObj(json.policy) ? json.policy : null
+    authRequired = Boolean(authObj?.required)
+    authMode = typeof authObj?.mode === 'string' ? authObj.mode : 'none'
+    feeModel = typeof json.feeModel === 'string' ? json.feeModel : ''
     acceptedFeeMints = Array.isArray(json.acceptedFeeMints)
       ? (json.acceptedFeeMints as string[]).filter((m): m is string => typeof m === 'string' && m.length >= 32)
       : []
@@ -356,12 +394,44 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       typeof json.relayerShieldedAddress === 'string' && json.relayerShieldedAddress.length > 0
         ? json.relayerShieldedAddress
         : null
-    const pol = (json.policy as Record<string, unknown> | undefined) ?? {}
-    addressScreening = Boolean(pol.addressScreening ?? pol.screeningEnabled)
-    allowPublicOnboardingSubsidy = Boolean(pol.allowPublicOnboardingSubsidy)
-    allowedTargetPrograms = Array.isArray(pol.allowedTargetPrograms)
+    addressScreening = Boolean(pol?.addressScreening ?? pol?.screeningEnabled)
+    allowPublicOnboardingSubsidy = Boolean(pol?.allowPublicOnboardingSubsidy)
+    allowedTargetPrograms = Array.isArray(pol?.allowedTargetPrograms)
       ? (pol.allowedTargetPrograms as string[]).filter((p): p is string => typeof p === 'string' && p.length >= 32)
       : null
+    holdingsGate = isPlainObj(pol?.holdingsGate) ? pol.holdingsGate : null
+    let holdingsGateOk = true
+    if (holdingsGate) {
+      const hgMode = holdingsGate.mode
+      const hgMint = holdingsGate.mint
+      const hgMin = holdingsGate.minThreshold
+      const hgDomain = holdingsGate.verifierDomain
+      const hgPoolId = holdingsGate.poolId
+      const hgBucket = holdingsGate.challengeBucketSec
+      const isLoopback = /^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(baseUrl)
+      const domainOriginOk =
+        typeof hgDomain === 'string' &&
+        (isLoopback || isGatewayVerifierDomainAllowed(baseUrl, hgDomain))
+      holdingsGateOk =
+        capabilities.includes('holdings-gate') &&
+        (hgMode === 'sponsor_if_proven' || hgMode === 'require_proof') &&
+        typeof hgMint === 'string' &&
+        hgMint.length >= 32 &&
+        typeof hgMin === 'string' &&
+        /^[1-9]\d*$/.test(hgMin) &&
+        typeof hgDomain === 'string' &&
+        hgDomain.length >= 1 &&
+        hgDomain.length <= 128 &&
+        domainOriginOk &&
+        typeof hgPoolId === 'number' &&
+        Number.isInteger(hgPoolId) &&
+        hgPoolId >= 0 &&
+        typeof holdingsGate.requireExpiry === 'boolean' &&
+        (hgBucket === null || (typeof hgBucket === 'number' && Number.isInteger(hgBucket) && hgBucket >= 60)) &&
+        typeof holdingsGate.grantFeeExempt === 'boolean'
+    }
+    const expectedRoots = programId ? deriveRootsPdaSync(poolId, programId).address : ''
+    const validFeeModels = new Set(['free', 'offchain', 'onchain', 'hybrid'])
     const ok =
       res.status === 200 &&
       res.headers.get('x-content-type-options') === 'nosniff' &&
@@ -373,33 +443,63 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       json.protocolVersion === 1 &&
       json.programId === programId &&
       json.rootsPda === rootsPda &&
+      (!expectedRoots || json.rootsPda === expectedRoots) &&
       Array.isArray(json.allowedPoolIds) &&
       json.allowedPoolIds.length > 0 &&
-      typeof json.feeModel === 'string' &&
+      validFeeModels.has(feeModel) &&
       relayerPubkey.length >= 32 &&
       feeOwner.length >= 32 &&
       json.balanceSol === null &&
       Array.isArray(json.acceptedFeeMints) &&
-      typeof json.auth === 'object' &&
-      typeof json.limits === 'object' &&
-      typeof json.policy === 'object' &&
+      authObj !== null &&
+      limitsObj !== null &&
+      pol !== null &&
+      holdingsGateOk &&
       capabilities.includes('auto-open-page') &&
+      capabilities.includes('v1-tx') &&
       !capabilities.includes('checkpoint')
-    record(2, 'GET /v1/info schema, security headers & balanceSol:null privacy', ok, ok ? `payer=${relayerPubkey.slice(0, 8)}... feeOwner=${feeOwner.slice(0, 8)}...` : JSON.stringify(json))
+    record(
+      2,
+      'GET /v1/info schema, security headers, capabilities & balanceSol:null privacy',
+      ok,
+      ok
+        ? `payer=${relayerPubkey.slice(0, 8)}... feeOwner=${feeOwner.slice(0, 8)}...${holdingsGate ? ` holdingsGate=${String(holdingsGate.mode)}` : ''}`
+        : JSON.stringify(json),
+    )
   } catch (err) {
-    record(2, 'GET /v1/info schema, security headers & balanceSol:null privacy', false, String(err))
+    record(2, 'GET /v1/info schema, security headers, capabilities & balanceSol:null privacy', false, String(err))
   }
 
   const safePayer = relayerPubkey || makeDummyPubkey(1)
   const safeProg = programId || AUDREN_PROGRAM_ID
   const targetProg = allowedTargetPrograms?.[0] ?? JUPITER_V6_PROGRAM_ID
 
-  // Check 3: Mismatched cluster -> 400 CLUSTER_MISMATCH
+  // Check 3: Mismatched cluster -> 400 CLUSTER_MISMATCH (submit + info + fee-quote)
   {
     const otherCluster = options.cluster === 'mainnet' ? 'devnet' : 'mainnet'
     const r = await postSubmit({ cluster: otherCluster })
-    const ok = r.status === 400 && r.json.code === 'CLUSTER_MISMATCH'
-    record(3, 'Mismatched cluster returns 400 CLUSTER_MISMATCH', ok, `status=${r.status} code=${r.json.code}`)
+    const rInfo = await fetch(`${baseUrl}/v1/info?cluster=${otherCluster}`, { headers: authHeaders })
+    const rInfoJson = (await rInfo.json().catch(() => ({}))) as Record<string, unknown>
+    let quoteMismatchOk = true
+    if (capabilities.includes('fee-quote')) {
+      const rQuote = await fetch(`${baseUrl}/v1/fee-quote?op=transfer&cluster=${otherCluster}`, {
+        headers: submitAuthHeaders,
+      })
+      const rQuoteJson = (await rQuote.json().catch(() => ({}))) as Record<string, unknown>
+      quoteMismatchOk = rQuote.status === 400 && rQuoteJson.code === 'CLUSTER_MISMATCH'
+    }
+    const ok =
+      r.status === 400 &&
+      r.json.code === 'CLUSTER_MISMATCH' &&
+      rInfo.status === 400 &&
+      rInfoJson.code === 'CLUSTER_MISMATCH' &&
+      quoteMismatchOk
+    record(
+      3,
+      'Mismatched cluster returns 400 CLUSTER_MISMATCH (submit, info & fee-quote)',
+      ok,
+      `submit=${r.status}/${r.json.code} info=${rInfo.status}/${rInfoJson.code}`,
+    )
   }
 
   // Check 4: > 32,768 B payload -> 413 PAYLOAD_TOO_LARGE
@@ -461,7 +561,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     record(6, 'Mismatched pool/roots/vk_id/root_ring rejected (400 FIREWALL_REJECTED)', ok, detail)
   }
 
-  // Check 7: Full exit read-only roots_acc + rootsPda forbidden outside accounts[2]
+  // Check 7: Full exit & ZERO_OUTPUT read-only roots_acc + note-appending writable + non-duplication
   {
     const fullExit = buildTransactPayload({
       payerB58: safePayer,
@@ -485,10 +585,40 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       routerAccounts: [{ pubkey: rootsPda || fullExit.accounts[2]!.pubkey, isSigner: false, isWritable: false }],
     })
     const r2 = await postSubmit({ cluster: options.cluster, ...dupRootsExec })
+    const noteAppendingReadOnly = buildTransactPayload({
+      payerB58: safePayer,
+      programId: safeProg,
+      poolId,
+      outputMask: 0x03,
+    })
+    const r3 = await postSubmit({
+      cluster: options.cluster,
+      ...noteAppendingReadOnly,
+      accounts: noteAppendingReadOnly.accounts.map((a, i) => (i === 2 ? { ...a, isWritable: false } : a)),
+    })
+    const zeroOutBadWritable = buildExecEscrowPayload({
+      payerB58: safePayer,
+      programId: safeProg,
+      poolId,
+      targetProgramId: targetProg,
+      zeroOutput: true,
+    })
+    const r4 = await postSubmit({
+      cluster: options.cluster,
+      ...zeroOutBadWritable,
+      accounts: zeroOutBadWritable.accounts.map((a, i) => (i === 2 ? { ...a, isWritable: true } : a)),
+    })
     const ok =
       r1.status === 400 && r1.json.code === 'FIREWALL_REJECTED' &&
-      r2.status === 400 && r2.json.code === 'FIREWALL_REJECTED'
-    record(7, 'GlobalRootHistory read-only full exit & non-duplication enforced', ok, `r1=${r1.status}/${r1.json.code} r2=${r2.status}/${r2.json.code}`)
+      r2.status === 400 && r2.json.code === 'FIREWALL_REJECTED' &&
+      r3.status === 400 && r3.json.code === 'FIREWALL_REJECTED' &&
+      r4.status === 400 && r4.json.code === 'FIREWALL_REJECTED'
+    record(
+      7,
+      'GlobalRootHistory read-only full exit / ZERO_OUTPUT, writable append & non-duplication enforced',
+      ok,
+      `r1=${r1.status}/${r1.json.code} r2=${r2.status}/${r2.json.code} r3=${r3.status}/${r3.json.code} r4=${r4.status}/${r4.json.code}`,
+    )
   }
 
   // Check 8: Mismatched nf0_pda / nf1_pda
@@ -547,11 +677,37 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
         routerAccounts: [{ pubkey: feeOwner || safePayer, isSigner: false, isWritable: true }],
       }),
     })
+    const rElgRouter = await postSubmit({
+      cluster: options.cluster,
+      ...buildExecEscrowPayload({
+        payerB58: safePayer,
+        programId: safeProg,
+        poolId,
+        targetProgramId: targetProg,
+        routerAccounts: [{ pubkey: ELGAMAL_REGISTRY_PROGRAM_ID, isSigner: false, isWritable: false }],
+      }),
+    })
+    const rSysTarget = await postSubmit({
+      cluster: options.cluster,
+      ...buildExecEscrowPayload({
+        payerB58: safePayer,
+        programId: safeProg,
+        poolId,
+        targetProgramId: SYSTEM_PROGRAM_ID,
+      }),
+    })
     const ok =
       rPre.status === 400 && rPre.json.code === 'FIREWALL_REJECTED' &&
       rElg.status === 400 && rElg.json.code === 'FIREWALL_REJECTED' &&
-      rFeeOwner.status === 400 && rFeeOwner.json.code === 'FIREWALL_REJECTED'
-    record(10, 'Unauthorized preIx, ElGamal target & feeOwner in router_accounts blocked', ok, `pre=${rPre.status} elg=${rElg.status} feeOwner=${rFeeOwner.status}`)
+      rFeeOwner.status === 400 && rFeeOwner.json.code === 'FIREWALL_REJECTED' &&
+      rElgRouter.status === 400 && rElgRouter.json.code === 'FIREWALL_REJECTED' &&
+      rSysTarget.status === 400 && rSysTarget.json.code === 'FIREWALL_REJECTED'
+    record(
+      10,
+      'Unauthorized preIx, ElGamal target/router, SystemProgram target & feeOwner in router_accounts blocked',
+      ok,
+      `pre=${rPre.status} elg=${rElg.status} feeOwner=${rFeeOwner.status} elgRouter=${rElgRouter.status} sysTarget=${rSysTarget.status}`,
+    )
   }
 
   // Check 11: setupAtas rules (forbidden on private / unwrapWsol / >5 / unrelated)
@@ -605,7 +761,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     record(11, 'setupAtas strictly scoped, <= 5 & forbidden on private/unwrapWsol', ok, `priv=${rPriv.status} unwrap=${rUnwrap.status} unrelated=${rUnrelated.status} six=${rTooMany.status}`)
   }
 
-  // Check 12: Multi-ix batch (>2 outputs/ix rejected + intra-batch duplicate nullifier)
+  // Check 12: Multi-ix batch (>2 outputs/ix, mixed single+batch rejected + intra-ix & intra-batch duplicate nullifier)
   {
     const ixThreeOut = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, nf0Fill: 60, outputMask: 0x07 })
     const ixTwoOut = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, nf0Fill: 61, outputMask: 0x03 })
@@ -613,10 +769,24 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     const ixDupA = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, nf0Fill: 62, outputMask: 0x03 })
     const ixDupB = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, nf0Fill: 62, outputMask: 0x03 })
     const rDup = await postSubmit({ cluster: options.cluster, instructions: [ixDupA, ixDupB] })
+    const ixSameNf = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, nf0Fill: 63, nf1Fill: 63, outputMask: 0x03 })
+    const rSameNf = await postSubmit({ cluster: options.cluster, ...ixSameNf })
+    const rMixed = await postSubmit({
+      cluster: options.cluster,
+      ...ixTwoOut,
+      instructions: [ixTwoOut],
+    })
     const ok =
       rOut.status === 400 && rOut.json.code === 'FIREWALL_REJECTED' &&
-      rDup.status === 400 && rDup.json.code === 'DUPLICATE_NULLIFIER'
-    record(12, 'Batch output cap & intra-batch duplicate nullifier enforced', ok, `out=${rOut.status}/${rOut.json.code} dup=${rDup.status}/${rDup.json.code}`)
+      rDup.status === 400 && rDup.json.code === 'DUPLICATE_NULLIFIER' &&
+      rSameNf.status === 400 && rSameNf.json.code === 'DUPLICATE_NULLIFIER' &&
+      rMixed.status === 400
+    record(
+      12,
+      'Batch output cap, mixed-payload rejection & duplicate nullifiers enforced',
+      ok,
+      `out=${rOut.status}/${rOut.json.code} dup=${rDup.status}/${rDup.json.code} sameNf=${rSameNf.status}/${rSameNf.json.code} mixed=${rMixed.status}`,
+    )
   }
 
   const acceptSubmitStatus = (r: { status: number; json: Record<string, unknown> }) => {
@@ -710,7 +880,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     )
   }
 
-  // Check 16: Concurrent duplicate nf0 returns 409 NULLIFIER_IN_FLIGHT with Retry-After
+  // Check 16: Concurrent duplicate nf0 returns 409 NULLIFIER_IN_FLIGHT with positive integer Retry-After
   {
     const dupPayload = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, nf0Fill: 108 })
     const [a, b] = await Promise.all([
@@ -718,8 +888,15 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       postSubmit({ cluster: options.cluster, ...dupPayload }),
     ])
     const conflict = [a, b].find((r) => r.status === 409 && r.json.code === 'NULLIFIER_IN_FLIGHT')
-    const ok = Boolean(conflict && conflict.headers.get('retry-after'))
-    record(16, 'Concurrent duplicate nf0 returns 409 NULLIFIER_IN_FLIGHT + Retry-After', ok, `statuses=${a.status},${b.status}`)
+    const retryHdr = conflict?.headers.get('retry-after') ?? ''
+    const retryOk = /^\d+$/.test(retryHdr) && Number(retryHdr) >= 1
+    const ok = Boolean(conflict && retryOk)
+    record(
+      16,
+      'Concurrent duplicate nf0 returns 409 NULLIFIER_IN_FLIGHT + Retry-After',
+      ok,
+      `statuses=${a.status},${b.status} retryAfter=${retryHdr || 'none'}`,
+    )
   }
 
   // Check 17: Corrupted proof returns 422 SIMULATION_FAILED
@@ -756,13 +933,16 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     const payload = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, nf0Fill: 111 })
     const r = await postSubmit({ cluster: options.cluster, ...payload, computeUnitLimit: 1_400_000 })
     const observed = options.inspectLastObservedTx?.() ?? null
-    const cuOk = observed?.computeUnitLimit !== undefined ? observed.computeUnitLimit <= 280_000 : true
+    const cuOk =
+      observed?.computeUnitLimit !== undefined
+        ? observed.computeUnitLimit > 0 && observed.computeUnitLimit <= 280_000
+        : true
     const ok = acceptSubmitStatus(r) && cuOk
     record(
       19,
       'Inflated CU on Tag 5 PRIVATE clamped (<= 280,000 CU)',
       ok,
-      `status=${r.status} observedCu=${observed?.computeUnitLimit ?? 'black-box(no-wire-inspector)'}`,
+      `status=${r.status} observedCu=${observed?.computeUnitLimit ?? 'black-box(accepted; wire check requires mock-RPC inspector)'}`,
     )
   }
 
@@ -786,38 +966,119 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       20,
       'Unaudited Tag 6 router clamps priorityFeeLamports <= 5,000',
       ok,
-      `status=${r.status} code=${String(r.json.code ?? '')} observedPriority=${observed?.priorityFeeLamports?.toString() ?? 'black-box(no-wire-inspector)'}`,
+      `status=${r.status} code=${String(r.json.code ?? '')} observedPriority=${observed?.priorityFeeLamports?.toString() ?? 'black-box(accepted; wire check requires mock-RPC inspector)'}`,
     )
   }
 
-  // Check 21: CORS preflight OPTIONS returns 204 allowing content-type, authorization, x-api-key
+  // Check 21: CORS preflight OPTIONS returns 204 with allow/expose headers & methods
   {
     const res = await fetch(`${baseUrl}/v1/relay/submit`, { method: 'OPTIONS' })
     const allow = (res.headers.get('access-control-allow-headers') ?? '').toLowerCase()
+    const methods = (res.headers.get('access-control-allow-methods') ?? '').toUpperCase()
+    const expose = (res.headers.get('access-control-expose-headers') ?? '').toLowerCase()
+    const holdingsHeaderOk = !holdingsGate || allow.includes('x-audren-holdings-proof')
     const ok =
       res.status === 204 &&
+      methods.includes('GET') &&
+      methods.includes('POST') &&
+      methods.includes('OPTIONS') &&
       allow.includes('content-type') &&
       allow.includes('authorization') &&
-      allow.includes('x-api-key')
-    record(21, 'OPTIONS CORS preflight returns 204 with auth headers', ok, `status=${res.status} allow=${allow}`)
+      allow.includes('x-api-key') &&
+      holdingsHeaderOk &&
+      expose.includes('retry-after') &&
+      expose.includes('www-authenticate') &&
+      expose.includes('payment-required') &&
+      expose.includes('x-audren-holdings-challenge')
+    record(
+      21,
+      'OPTIONS CORS preflight returns 204 with auth, holdings & expose headers',
+      ok,
+      `status=${res.status} allow=${allow} expose=${expose}`,
+    )
   }
 
-  // Check 22: GET /v1/stats returns 404 (disabled) or 401 (unauthenticated)
+  // Check 22: Operator-private GET /v1/stats and POST /v1/admin/refill hidden (404) or admin-gated (401 + WWW-Authenticate)
   {
-    const res = await fetch(`${baseUrl}/v1/stats`)
-    const ok = res.status === 404 || res.status === 401
-    record(22, 'GET /v1/stats hidden (404) or admin-gated (401)', ok, `status=${res.status}`)
+    const resStats = await fetch(`${baseUrl}/v1/stats`)
+    const resRefill = await fetch(`${baseUrl}/v1/admin/refill`, { method: 'POST' })
+    const statsOk =
+      resStats.status === 404 ||
+      (resStats.status === 401 && Boolean(resStats.headers.get('www-authenticate')))
+    const refillOk =
+      resRefill.status === 404 ||
+      (resRefill.status === 401 && Boolean(resRefill.headers.get('www-authenticate')))
+    record(
+      22,
+      'Operator endpoints (/v1/stats & /v1/admin/refill) hidden (404) or admin-gated (401)',
+      statsOk && refillOk,
+      `stats=${resStats.status} refill=${resRefill.status}`,
+    )
   }
 
-  // Check 23: Auth enforcement
+  // Check 23: Auth & Mode 3 Holdings Gate enforcement
   {
+    let authCheckOk = true
+    const parts: string[] = []
     if (authRequired) {
       const r = await postSubmit({ cluster: options.cluster }, false)
-      const ok = r.status === 401 && r.json.code === 'AUTH_REQUIRED' && Boolean(r.headers.get('www-authenticate'))
-      record(23, 'AUTH_REQUIRED enforces 401 + WWW-Authenticate', ok, `status=${r.status} code=${r.json.code}`)
+      const okUnauth =
+        r.status === 401 && r.json.code === 'AUTH_REQUIRED' && Boolean(r.headers.get('www-authenticate'))
+      authCheckOk = authCheckOk && okUnauth
+      parts.push(`unauth=${r.status}/${r.json.code}`)
+    } else if (authMode !== 'none') {
+      const badHdr: Record<string, string> =
+        authMode === 'jwt'
+          ? { authorization: 'Bearer invalid.jwt.token' }
+          : { 'x-api-key': 'invalid-conformance-probe-key' }
+      const r = await postSubmit({ cluster: options.cluster }, false, badHdr)
+      const okBad =
+        r.status === 401 && r.json.code === 'AUTH_REQUIRED' && Boolean(r.headers.get('www-authenticate'))
+      authCheckOk = authCheckOk && okBad
+      parts.push(`badAuth=${r.status}/${r.json.code}`)
     } else {
-      record(23, 'Auth mode advertised cleanly (open/optional)', true, 'auth.required=false')
+      parts.push('auth.required=false')
     }
+
+    if (holdingsGate) {
+      const chalHeaderLower = BALANCE_PROOF_CHALLENGE_HTTP_HEADER.toLowerCase()
+      const malformedRes = await postSubmit(
+        { cluster: options.cluster },
+        false,
+        {
+          ...authHeaders,
+          [BALANCE_PROOF_HTTP_HEADER.toLowerCase()]: 'not-a-valid-holdings-proof',
+        },
+      )
+      const malformedChal = malformedRes.headers.get(chalHeaderLower) ?? ''
+      const malformedOk =
+        malformedRes.status === 403 &&
+        malformedRes.json.code === 'INVALID_HOLDINGS_PROOF' &&
+        (holdingsGate.challengeBucketSec === null || /^[0-9a-f]{64}$/.test(malformedChal))
+      authCheckOk = authCheckOk && malformedOk
+      parts.push(`badHoldings=${malformedRes.status}/${malformedRes.json.code}`)
+
+      if (holdingsGate.mode === 'require_proof') {
+        const missingRes = await postSubmit({ cluster: options.cluster }, false, authHeaders)
+        const missingChal = missingRes.headers.get(chalHeaderLower) ?? ''
+        const missingOk =
+          missingRes.status === 403 &&
+          missingRes.json.code === 'HOLDINGS_PROOF_REQUIRED' &&
+          (holdingsGate.challengeBucketSec === null || /^[0-9a-f]{64}$/.test(missingChal))
+        authCheckOk = authCheckOk && missingOk
+        parts.push(`missingHoldings=${missingRes.status}/${missingRes.json.code}`)
+      }
+    }
+    record(
+      23,
+      holdingsGate
+        ? 'Auth & Mode 3 holdingsGate enforcement (401/403 + challenge)'
+        : authRequired
+          ? 'AUTH_REQUIRED enforces 401 + WWW-Authenticate'
+          : 'Auth mode advertised cleanly (open/optional)',
+      authCheckOk,
+      parts.join(' '),
+    )
   }
 
   // Check 24: Fee quote & opaque 403 POLICY_DENIED screening
@@ -827,34 +1088,45 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     if (capabilities.includes('fee-quote')) {
       const quoteMint = acceptedFeeMints[0] ?? WSOL_MINT
       const probeAmount = '1000000000000000'
-      const qTransfer = await fetch(`${baseUrl}/v1/fee-quote?op=transfer&mint=${quoteMint}`, { headers: authHeaders })
+      const qTransfer = await fetch(`${baseUrl}/v1/fee-quote?op=transfer&mint=${quoteMint}`, {
+        headers: submitAuthHeaders,
+      })
       const qTransferWithAmt = await fetch(
         `${baseUrl}/v1/fee-quote?op=transfer&mint=${quoteMint}&amount=999000000000`,
-        { headers: authHeaders },
+        { headers: submitAuthHeaders },
       )
       const qWithdraw = await fetch(
         `${baseUrl}/v1/fee-quote?action=withdraw&mint=${quoteMint}&amount=${probeAmount}`,
-        { headers: authHeaders },
+        { headers: submitAuthHeaders },
       )
       const qSwap = await fetch(
         `${baseUrl}/v1/fee-quote?op=exec_escrow&mint=${quoteMint}&amount=${probeAmount}&targetProgramId=${targetProg}`,
-        { headers: authHeaders },
+        { headers: submitAuthHeaders },
       )
+      const qBadOp = await fetch(`${baseUrl}/v1/fee-quote?op=invalid_op`, {
+        headers: submitAuthHeaders,
+      })
       const qtJson = (await qTransfer.json().catch(() => ({}))) as Record<string, unknown>
       const qtAmtJson = (await qTransferWithAmt.json().catch(() => ({}))) as Record<string, unknown>
       const qwJson = (await qWithdraw.json().catch(() => ({}))) as Record<string, unknown>
       const qsJson = (await qSwap.json().catch(() => ({}))) as Record<string, unknown>
+      const qBadJson = (await qBadOp.json().catch(() => ({}))) as Record<string, unknown>
       const hasRequiredQuoteFields = (j: Record<string, unknown>) =>
         j.ok === true &&
-        typeof j.billingMode === 'string' &&
-        typeof j.feeSide === 'string' &&
+        j.cluster === options.cluster &&
+        typeof j.op === 'string' &&
+        (j.billingMode === 'self_paying' || j.billingMode === 'sponsored') &&
+        (j.feeSide === 'in' || j.feeSide === 'out' || j.feeSide === 'shielded_cm2') &&
+        typeof j.feeMint === 'string' &&
         typeof j.relayerFee === 'string' &&
+        typeof j.feeBps === 'number' &&
         typeof j.estimatedRelayCostLamports === 'string' &&
-        typeof j.validUntilUnix === 'number'
+        typeof j.validUntilUnix === 'number' &&
+        typeof j.reason === 'string'
       const transferRequiresFvk =
         !relayerShieldedAddress &&
         (feeModel === 'onchain' || (feeModel === 'hybrid' && !allowPublicOnboardingSubsidy))
-      const hasAuthCredentials = Object.keys(authHeaders).length > 0
+      const hasAuthCredentials = Object.keys(submitAuthHeaders).length > 0
       const transferValid200 =
         qTransfer.status === 200 &&
         qTransferWithAmt.status === 200 &&
@@ -876,8 +1148,10 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
         qWithdraw.status === 200 &&
         hasRequiredQuoteFields(qwJson) &&
         qSwap.status === 200 &&
-        hasRequiredQuoteFields(qsJson)
-      detail = `quote=${qTransfer.status}/${qWithdraw.status}/${qSwap.status} mint=${quoteMint.slice(0, 6)}...`
+        hasRequiredQuoteFields(qsJson) &&
+        qBadOp.status === 400 &&
+        qBadJson.code === 'INVALID_REQUEST'
+      detail = `quote=${qTransfer.status}/${qWithdraw.status}/${qSwap.status} badOp=${qBadOp.status} mint=${quoteMint.slice(0, 6)}...`
     } else {
       detail = 'fee-quote not advertised'
     }
@@ -931,10 +1205,20 @@ async function main() {
   let cluster: 'mainnet' | 'devnet' = 'devnet'
   let apiKey: string | undefined
   let bearerToken: string | undefined
+  let holdingsProof: string | undefined
   let testBlockedAddress: string | undefined
   let jsonOutput = false
   const usage =
-    'Usage: audren-gateway-conformance --url <https://...> [--cluster devnet|mainnet] [--api-key <key>] [--bearer <jwt>] [--test-blocked-address <pubkey>] [--json]'
+    'Usage: audren-gateway-conformance --url <https://...> [--cluster devnet|mainnet] [--api-key <key>] [--bearer <jwt>] [--holdings-proof <header>] [--test-blocked-address <pubkey>] [--json]'
+
+  const requireArg = (flag: string, idx: number): string => {
+    const v = args[idx + 1]
+    if (!v || v.startsWith('--')) {
+      console.error(`Missing value for ${flag}\n${usage}`)
+      process.exit(1)
+    }
+    return v
+  }
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i]
@@ -943,12 +1227,35 @@ async function main() {
       console.log('\nRuns all 24 Audren Gateway v1 (audren-gateway/v1) conformance checks against a live gateway URL.')
       process.exit(0)
     }
-    if (a === '--url' && args[i + 1]) url = args[++i]!
-    else if (a === '--cluster' && args[i + 1]) cluster = args[++i] === 'mainnet' ? 'mainnet' : 'devnet'
-    else if (a === '--api-key' && args[i + 1]) apiKey = args[++i]
-    else if (a === '--bearer' && args[i + 1]) bearerToken = args[++i]
-    else if (a === '--test-blocked-address' && args[i + 1]) testBlockedAddress = args[++i]
-    else if (a === '--json') jsonOutput = true
+    if (a === '--url') {
+      url = requireArg('--url', i)
+      i++
+    } else if (a === '--cluster') {
+      const c = requireArg('--cluster', i).trim().toLowerCase()
+      if (c !== 'mainnet' && c !== 'devnet') {
+        console.error(`Invalid --cluster "${c}" (expected "mainnet" or "devnet")\n${usage}`)
+        process.exit(1)
+      }
+      cluster = c
+      i++
+    } else if (a === '--api-key') {
+      apiKey = requireArg('--api-key', i)
+      i++
+    } else if (a === '--bearer') {
+      bearerToken = requireArg('--bearer', i)
+      i++
+    } else if (a === '--holdings-proof') {
+      holdingsProof = requireArg('--holdings-proof', i)
+      i++
+    } else if (a === '--test-blocked-address') {
+      testBlockedAddress = requireArg('--test-blocked-address', i)
+      i++
+    } else if (a === '--json') {
+      jsonOutput = true
+    } else {
+      console.error(`Unknown argument: ${a}\n${usage}`)
+      process.exit(1)
+    }
   }
 
   if (!url) {
@@ -961,6 +1268,7 @@ async function main() {
     cluster,
     apiKey,
     bearerToken,
+    holdingsProof,
     testBlockedAddress,
   })
 

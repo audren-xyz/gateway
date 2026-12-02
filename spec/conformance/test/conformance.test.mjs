@@ -6,10 +6,24 @@ import {
   AUDREN_PROGRAM_ID,
   LANE_MAGIC,
   PROTOCOL_VERSION,
+  ROOT_ENTRY_LEN,
+  ROOT_HISTORY_LEN,
+  RT_OFF_BUMP,
+  RT_OFF_EPOCH_COUNT,
+  RT_OFF_EPOCH_CURSOR,
+  RT_OFF_EPOCH_INTERVAL,
+  RT_OFF_EPOCH_RING,
+  RT_OFF_LATEST_SLOT,
+  RT_OFF_POOL_ID,
+  RT_OFF_SLOT_COUNT,
+  RT_OFF_SLOT_CURSOR,
+  RT_OFF_VERSION,
+  WSOL_MINT,
   base58Encode,
   deriveLanePdaSync,
   deriveSubtreePdaSync,
 } from '@audren-xyz/sdk'
+import { createHoldingsThresholdGateHook } from '../../../cloudflare/src/hooks/examples/holdings-threshold-gate.ts'
 import {
   SCREENING_SCHEMA,
   canonicalScreeningSigningBytes,
@@ -22,7 +36,10 @@ import { runConformanceSuite } from '../src/cli.ts'
 function parseV1TxHeader(wireBytes) {
   // SIMD-0385 v1 wireBytes = messageBytes || signatures:
   // [0]=0x81, [1..4]=header, [4..8]=configMask(u32 LE), [8..40]=blockhash, [40]=numIx, [41]=numAddresses,
-  // [42..42+numAddresses*32]=accountKeys, followed by configValues
+  // [42..42+numAddresses*32]=accountKeys, followed by configValues:
+  //   priorityFeeLamports = bits 0..1 (0x03, u64 = 8 B)
+  //   computeUnitLimit    = bit 2     (0x04, u32 = 4 B)
+  //   loadedDataSizeLimit = bit 3     (0x08, u32 = 4 B)
   assert.equal(wireBytes[0], 0x81, 'must be Solana Transaction v1 (0x81)')
   const dv = new DataView(wireBytes.buffer, wireBytes.byteOffset, wireBytes.byteLength)
   const mask = dv.getUint32(4, true)
@@ -30,11 +47,13 @@ function parseV1TxHeader(wireBytes) {
   let off = 42 + numAddresses * 32
   let priorityFeeLamports = 0n
   let computeUnitLimit = 0
-  if (mask & 0x01) {
+  const prioBits = mask & 0x03
+  assert.ok(prioBits === 0x00 || prioBits === 0x03, `invalid SIMD-0385 priorityFee mask bits: ${prioBits}`)
+  if (prioBits === 0x03) {
     priorityFeeLamports = dv.getBigUint64(off, true)
     off += 8
   }
-  if (mask & 0x02) {
+  if (mask & 0x04) {
     computeUnitLimit = dv.getUint32(off, true)
     off += 4
   }
@@ -138,7 +157,7 @@ test('All 24 @audren-xyz/gateway-conformance checks pass 24/24 against real Clou
         lastObserved = parseV1TxHeader(wireBytes)
         const wireAscii = Buffer.from(wireBytes).toString('latin1')
         if (wireAscii.includes('CORRUPT_PROOF')) {
-          return ok({ context: { slot: 777 }, value: { err: { InstructionError: [0, { Custom: 6003 }] }, logs: [], accounts: [] } })
+          return ok({ context: { slot: 777 }, value: { err: { InstructionError: [0, { Custom: 6010 }] }, logs: [], accounts: [] } })
         }
         const watch = params[1]?.accounts?.addresses ?? []
         return ok({
@@ -232,6 +251,167 @@ test('All 24 @audren-xyz/gateway-conformance checks pass 24/24 against real Clou
       report.passed,
       24,
       `Expected 24/24 conformance checks, failed: ${JSON.stringify(failures, null, 2)}`,
+    )
+  } finally {
+    globalThis.fetch = origFetch
+    await new Promise((resolve) => server.close(resolve))
+  }
+})
+
+test('All 24 conformance checks pass 24/24 against a mode=require_proof Mode 3 Holdings-Gated Gateway using --holdings-proof', async () => {
+  clearGatewayRuntimeCaches()
+  const { rpc } = createSqliteGuard()
+  const signer = makeSigner(56)
+  const rpcUrl = 'https://conformance-mode3-rpc.audren.test'
+  const lane0Pda = deriveLanePdaSync(0, 0, AUDREN_PROGRAM_ID).address
+  const nextSub1Pda = deriveSubtreePdaSync(0, 0, 999_999n, AUDREN_PROGRAM_ID).address
+  const lane0Bytes = makeFreshLaneHeaderBytes(0, 0)
+
+  // Canonical Mode 3 Groth16 proof vector from spec/test-vectors.json
+  const HEADER_B64URL =
+    'eyJzY2hlbWEiOiJhdWRyZW4tYmFsYW5jZS1wcm9vZi92MSIsInByb2dyYW1JZCI6IkFVRFJCSzZrVmtRb0VHbTNFQjdzd2QzNFNVUHFySFplTkVrQjV2WldWU3YzIiwicG9vbElkIjowLCJ2a0lkIjowLCJtaW50IjoiU28xMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMiIsIm1pblRocmVzaG9sZCI6IjEwMDAwMDAiLCJ2ZXJpZmllckRvbWFpbiI6ImF1ZHJlbi54eXoiLCJjaGFsbGVuZ2VIZXgiOiJjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzIiwiZXhwaXJlc0F0VW5peCI6MjAwMDAwMDAwMCwicHJvb2ZzIjpbeyJzdWJUaHJlc2hvbGQiOiIxMDAwMDAwIiwic3VwZXJSb290SGV4IjoiMDVlMDkzNjZiMWI5NjYxOGRjNjEwNzMzNzdmYzQ0NDUzZmZlMWRhZjRhYTA3MTJkYWZlNjAwMzhhNGQ5NTNlZCIsInJvb3RSaW5nS2luZCI6MSwicm9vdFJpbmdJZHgiOjAsIm51bGxpZmllcnNIZXgiOlsiMmVmNWYzNmZhYmViYmU3YTY3ZGVhMGEwZDhiOWZkM2Y3ZGVmM2QzZDUxNmI3MDlmMzM1ZWExMDA5ODMyZmVkOSIsIjEzZGU4ZGUwOGE2MzJiMjk3YjJjYmNkNzk5MTE5OWZkNzJiM2UyNzliNGEwYTAwZDU5ZGZlZDA0Mjc2YzhhYzIiXSwib3V0Q29tbWl0bWVudHNIZXgiOlsiMGJmYzFhMWJjMDliYmZiZDkxMzIxMjczZmE4NjMyZTMzZDRhNjlmZDFhNmZiYjM5ZTc2OWRkN2RiZDMwODliOSIsIjFhODMyMTM1OGM5MGIwY2QwNGEwNzNjODA5MWRhNGEyY2ZmZGY3ODVlN2YzNThiZTg0NDk0ZDdmMmQxNGY5NDciLCIxOTU2YTkyZmNmZmRhYzNmZmY2MmFlNmZhZGY4Y2FiZGY2Y2MyNDMxZDNkMDA5MDY4NzJlNWQwOTA4MzE0ZDMyIl0sInByb29mSGV4IjoiOWE2M2NlZjZhMDViZGJiYzgzOTc4NDc1NWJiM2RkMDZjNDAxYWI5NmU1MTYwNjM1NWE0NTQxMDA5ZTdmZGY3NzBjMTliMzliYzRmOWU3YTlhODIzYjk2NzUzMjY5Njc3YzVhZWQ1NGVhNjAzZmI3M2RmYjE1YmU3ZDQxOWE1YmYwYzZlZmFjNDY3NzBhNDgxYTY5ZmM5MTg4OTBjOGY1YjllY2M0ZGFjZGIwZjBmYmIxNDY2OTM4YmYwOWNkMTYxMDAyYjFiYWY0N2FjZjE2OTE5NzE5ODAxOGM5N2YxMjJlMGZmYzEwMGQxMzMwYWFhODUwNGQ5NjhmNTM2MTY1YzI1MDFjOTkxZmU3Mzc4NzUwNzY3ZGJmMWY1OTIzNDA0NzJhZDEzMzkyZjU2ODZlOTczNzU4N2MxYjFlZTcwZTkwNDZlZGQ4YzA0M2Q0ZjAxN2ExYzFlNjI0MjM4NWRmZmQ5YWEyNTY3YmM3YWZhMTE0MDYwNzU2YWZhMmY1YjMyIn1dfQ'
+  const SUPER_ROOT_HEX = '05e09366b1b96618dc61073377fc44453ffe1daf4aa0712dafe60038a4d953ed'
+  const rhBuf = new Uint8Array(ROOT_HISTORY_LEN)
+  const rhDv = new DataView(rhBuf.buffer)
+  rhBuf.set([65, 85, 68, 49, 82, 84, 48, 49], 0)
+  rhBuf[RT_OFF_VERSION] = 1
+  rhBuf[RT_OFF_BUMP] = 254
+  rhDv.setUint16(RT_OFF_SLOT_CURSOR, 0, true)
+  rhDv.setUint32(RT_OFF_POOL_ID, 0, true)
+  rhDv.setUint16(RT_OFF_EPOCH_CURSOR, 0, true)
+  rhDv.setUint16(RT_OFF_SLOT_COUNT, 1, true)
+  rhDv.setUint16(RT_OFF_EPOCH_COUNT, 1, true)
+  rhDv.setBigUint64(RT_OFF_LATEST_SLOT, 1_000n, true)
+  rhDv.setBigUint64(RT_OFF_EPOCH_INTERVAL, 32n, true)
+  for (let i = 0; i < 32; i++) {
+    rhBuf[RT_OFF_EPOCH_RING + i] = parseInt(SUPER_ROOT_HEX.slice(i * 2, i * 2 + 2), 16)
+  }
+  rhDv.setBigUint64(RT_OFF_EPOCH_RING + 32, 1_000n, true)
+
+  const holdingsHook = createHoldingsThresholdGateHook({
+    mint: WSOL_MINT,
+    minThreshold: 1_000_000n,
+    verifierDomain: 'audren.xyz',
+    mode: 'require_proof',
+    grantFeeExempt: true,
+    rateLimitPerMin: 200,
+    expectedChallenge: () => 'c3'.repeat(32),
+    nowUnix: () => 1_750_000_000,
+    fetchMultipleAccounts: async () => [rhBuf, null, null],
+  })
+
+  let lastObserved = null
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    if (String(url) === rpcUrl) {
+      const req = JSON.parse(String(init?.body ?? '{}'))
+      const { method, params, id } = req
+      const ok = (result) =>
+        new Response(JSON.stringify({ jsonrpc: '2.0', id, result }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      if (method === 'getMinimumBalanceForRentExemption') {
+        const len = params[0] ?? 0
+        return ok(Math.max(890_880, (len + 128) * 6_960))
+      }
+      if (method === 'getEpochInfo') return ok({ epoch: 800 })
+      if (method === 'getLatestBlockhash') {
+        return ok({ value: { blockhash: base58Encode(new Uint8Array(32).fill(45)), lastValidBlockHeight: 50_000 } })
+      }
+      if (method === 'getMultipleAccounts') {
+        const addrs = params[0]
+        return ok({
+          context: { slot: 779 },
+          value: addrs.map((a) => {
+            if (a === signer.pubkeyB58) {
+              return { lamports: 5_000_000_000, owner: '11111111111111111111111111111111', data: ['', 'base64'] }
+            }
+            if (a === lane0Pda) {
+              return { lamports: 5_000_000, owner: AUDREN_PROGRAM_ID, data: [Buffer.from(lane0Bytes).toString('base64'), 'base64'] }
+            }
+            if (a === nextSub1Pda) return null
+            return { lamports: 10_000_000, owner: AUDREN_PROGRAM_ID, data: [Buffer.from(new Uint8Array(64).fill(1)).toString('base64'), 'base64'] }
+          }),
+        })
+      }
+      if (method === 'simulateTransaction') {
+        await new Promise((r) => setTimeout(r, 15))
+        const wireBytes = new Uint8Array(Buffer.from(params[0], 'base64'))
+        lastObserved = parseV1TxHeader(wireBytes)
+        if (Buffer.from(wireBytes).toString('latin1').includes('CORRUPT_PROOF')) {
+          return ok({ context: { slot: 779 }, value: { err: { InstructionError: [0, { Custom: 6010 }] }, logs: [], accounts: [] } })
+        }
+        const watch = params[1]?.accounts?.addresses ?? []
+        return ok({
+          context: { slot: 779 },
+          value: {
+            err: null,
+            logs: [],
+            unitsConsumed: 120_000,
+            accounts: watch.map((a) =>
+              a === signer.pubkeyB58
+                ? { lamports: 4_998_000_000, owner: '11111111111111111111111111111111', data: ['', 'base64'] }
+                : { lamports: 10_000_000, owner: AUDREN_PROGRAM_ID, data: [Buffer.from(new Uint8Array(64).fill(1)).toString('base64'), 'base64'] },
+            ),
+          },
+        })
+      }
+      if (method === 'sendTransaction') return ok(base58Encode(new Uint8Array(64).fill(92)))
+      if (method === 'getSignatureStatuses') return ok({ value: [{ confirmationStatus: 'confirmed', err: null, slot: 780 }] })
+      throw new Error(`Unhandled RPC ${method}`)
+    }
+    return origFetch(url, init)
+  }
+
+  const env = {
+    CLUSTER: 'devnet',
+    RPC_URL: rpcUrl,
+    RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+    FEE_MODEL: 'free',
+  }
+
+  const server = http.createServer(async (req, res) => {
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    const bodyBuf = Buffer.concat(chunks)
+    const url = `http://127.0.0.1:${server.address().port}${req.url}`
+    const headers = new Headers()
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (typeof v === 'string') headers.set(k, v)
+    }
+    if (!headers.has('cf-connecting-ip')) headers.set('cf-connecting-ip', '198.51.100.78')
+    const webReq = new Request(url, {
+      method: req.method,
+      headers,
+      body: req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS' ? undefined : bodyBuf,
+    })
+    const execCtx = makeMockExecCtx()
+    const webRes = await handleGatewayRequest(webReq, env, execCtx, {
+      guardOverride: rpc,
+      extraHooks: [holdingsHook],
+    })
+    await execCtx.flush()
+    res.statusCode = webRes.status
+    webRes.headers.forEach((v, k) => res.setHeader(k, v))
+    res.end(Buffer.from(await webRes.arrayBuffer()))
+  })
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = server.address().port
+  try {
+    const report = await runConformanceSuite({
+      url: `http://127.0.0.1:${port}`,
+      cluster: 'devnet',
+      holdingsProof: HEADER_B64URL,
+      expectSyntheticConfirm: true,
+      inspectLastObservedTx: () => lastObserved,
+    })
+    const failures = report.results.filter((r) => !r.passed)
+    assert.equal(
+      report.passed,
+      24,
+      `Expected 24/24 conformance checks on require_proof Mode 3 gateway, failed: ${JSON.stringify(failures, null, 2)}`,
     )
   } finally {
     globalThis.fetch = origFetch

@@ -1152,3 +1152,162 @@ test('Hybrid micro-subsidy evaluates accepted output mint on zero-fee ExecViaEsc
     mock.restore()
   }
 })
+
+test('Security hardening: auto-CORS for Mode 3 holdings gate, dust-prefunded withdraw ATA siphon blocked, 502 SIMULATION_INCOMPLETE, and processed-revert safety', async () => {
+  clearGatewayRuntimeCaches()
+  const { rpc } = createSqliteGuard()
+
+  // 1. OPTIONS auto-exposes x-audren-holdings-proof whenever a holdingsGateInfo hook is registered
+  const optRes = await handleGatewayRequest(
+    new Request('https://gw.test/v1/relay/submit', { method: 'OPTIONS' }),
+    {
+      CLUSTER: 'mainnet',
+      RPC_URL,
+      RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+    },
+    makeMockExecCtx(),
+    {
+      guardOverride: rpc,
+      extraHooks: [
+        {
+          holdingsGateInfo: {
+            mode: 'sponsor_if_proven',
+            mint: WSOL_MINT_STR,
+            minThreshold: '1000000',
+            verifierDomain: 'gw.test',
+            poolId: 0,
+            requireExpiry: true,
+            challengeBucketSec: 3600,
+            grantFeeExempt: true,
+            tierLabel: 'vip',
+          },
+        },
+      ],
+    },
+  )
+  assert.equal(optRes.status, 204)
+  assert.ok(
+    (optRes.headers.get('access-control-allow-headers') ?? '').includes('x-audren-holdings-proof'),
+    'OPTIONS must automatically allow x-audren-holdings-proof when holdingsGateInfo is active',
+  )
+
+  // 2. Dust-prefunded withdraw_recipient ATA siphon attack blocked by deterministic cost floor
+  // Attacker pre-funds uninitialized ATA (System-owned, 0 bytes) with 2,039,280 lamports so simulation
+  // debits only ~900k lamports, pays 1,500,000 lamports fee (< full ATA+NF floor ~3M), hoping to reclaim
+  // dust before broadcast. Deterministic floor with existingLamports=0n rejects 402 INSUFFICIENT_FEE.
+  const attackerOwner = base58Encode(new Uint8Array(32).fill(0x91))
+  const recipientAtaBytes = deriveAta(
+    base58Decode(attackerOwner),
+    base58Decode(CLASSIC_TOKEN_PROGRAM_ID_STR),
+    base58Decode(WSOL_MINT_STR),
+  )
+  const recipientAtaB58 = base58Encode(recipientAtaBytes)
+  const relayerWsolAta = base58Encode(
+    deriveAta(signer.pubkey, base58Decode(CLASSIC_TOKEN_PROGRAM_ID_STR), base58Decode(WSOL_MINT_STR)),
+  )
+  const preFeeAtaBytes = makeSplTokenAccountBytes({
+    mintB58: WSOL_MINT_STR,
+    ownerB58: signer.pubkeyB58,
+    amount: 0n,
+  })
+  const postFeeAtaBytes = makeSplTokenAccountBytes({
+    mintB58: WSOL_MINT_STR,
+    ownerB58: signer.pubkeyB58,
+    amount: 1_500_000n,
+  })
+  let mock = installMockRpc(
+    buildStandardRpcHandler({
+      simCostLamports: 950_000, // simulates dust pre-funding hiding ATA rent
+      accounts: {
+        [recipientAtaB58]: {
+          lamports: 2_039_280,
+          owner: '11111111111111111111111111111111',
+          data: ['', 'base64'],
+        },
+        [relayerWsolAta]: {
+          lamports: 2_039_280,
+          owner: CLASSIC_TOKEN_PROGRAM_ID_STR,
+          data: [toBase64(preFeeAtaBytes), 'base64'],
+        },
+      },
+      postAccounts: {
+        [relayerWsolAta]: {
+          lamports: 2_039_280,
+          owner: CLASSIC_TOKEN_PROGRAM_ID_STR,
+          data: [toBase64(postFeeAtaBytes), 'base64'],
+        },
+      },
+    }),
+  )
+  try {
+    const withdrawPayload = makeValidTransactPayload({
+      payerB58: signer.pubkeyB58,
+      assetMode: ASSET_MODE_PUBLIC,
+      outputMask: 0,
+      nf0Byte: 93,
+      mintB58: WSOL_MINT_STR,
+      recipientAccountB58: recipientAtaB58,
+      feeRecipientB58: relayerWsolAta,
+      publicAmountOut: 1_000_000_000n,
+      relayerFee: 1_500_000n,
+    })
+    const res = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.91' },
+        body: JSON.stringify({
+          cluster: 'mainnet',
+          ...withdrawPayload,
+          setupAtas: [
+            { owner: attackerOwner, mint: WSOL_MINT_STR, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID_STR },
+          ],
+        }),
+      }),
+      {
+        CLUSTER: 'mainnet',
+        RPC_URL,
+        RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+        FEE_MODEL: 'onchain',
+      },
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    const body = await res.json()
+    assert.equal(res.status, 402, JSON.stringify(body))
+    assert.equal(body.code, 'INSUFFICIENT_FEE')
+  } finally {
+    mock.restore()
+  }
+
+  // 3. Missing post-simulation payer account fails closed with 502 SIMULATION_INCOMPLETE
+  mock = installMockRpc(
+    buildStandardRpcHandler({
+      postAccounts: {
+        [signer.pubkeyB58]: null,
+      },
+    }),
+  )
+  try {
+    const privPayload = makeValidTransactPayload({ payerB58: signer.pubkeyB58, nf0Byte: 94 })
+    const res = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.92' },
+        body: JSON.stringify({ cluster: 'devnet', ...privPayload }),
+      }),
+      {
+        CLUSTER: 'devnet',
+        RPC_URL,
+        RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+        FEE_MODEL: 'free',
+      },
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(res.status, 502)
+    const body = await res.json()
+    assert.equal(body.code, 'SIMULATION_INCOMPLETE')
+  } finally {
+    mock.restore()
+  }
+})

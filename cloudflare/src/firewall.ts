@@ -176,7 +176,11 @@ export function computeCalibratedAudrenCu(
     const v15Extra =
       (em.nativeSolIn ? 15_000 : 0) +
       (em.nativeSolOut ? 15_000 : 0) +
-      (em.refundLeftover ? 25_000 : 0)
+      (em.refundLeftover ? 25_000 : 0) +
+      (em.tokenProgIn === TOKEN_2022_PROGRAM_ID_STR ||
+      em.tokenProgOut === TOKEN_2022_PROGRAM_ID_STR
+        ? 25_000
+        : 0)
     minFloor = CU_LIMIT_EXEC_VIA_ESCROW_BASE + v15Extra
     maxCap = MAX_CU_TX_CEILING
   } else if (verdict.transactMeta) {
@@ -199,10 +203,11 @@ export function computeCalibratedAudrenCu(
     maxCap = MAX_CU_SINGLE_PRIVATE
   }
 
+  const defaultCu = verdict.execMeta ? Math.min(maxCap, minFloor + 165_000) : minFloor
   const parsed =
     typeof requestedRawCu === 'number' && Number.isFinite(requestedRawCu) && requestedRawCu > 0
       ? Math.trunc(requestedRawCu)
-      : minFloor
+      : defaultCu
   const baseCu = Math.min(maxCap, Math.max(minFloor, parsed))
   return { baseCu, maxAudrenCu: maxCap, minAudrenCuFloor: minFloor }
 }
@@ -361,6 +366,14 @@ function validateSingleAudrenPayload(
       }
     }
     if (
+      transactMeta.unwrapWsol &&
+      transactMeta.recipientAccount === relayerB58
+    ) {
+      throw new FirewallError(
+        `${labelPrefix}Transact unwrapWsol recipient cannot equal gateway fee payer`,
+      )
+    }
+    if (
       transactMeta.hasTrailingHookAccounts &&
       !(
         transactMeta.assetMode === ASSET_MODE_PUBLIC &&
@@ -447,15 +460,15 @@ function validateSingleAudrenPayload(
           `${labelPrefix}GlobalRootHistory cannot appear outside accounts[2] (found at accounts[${i}])`,
         )
       }
-      if (i >= execMeta.routerAccountsStartIdx && i < execMeta.routerAccountsEndIdx) {
+      if (i >= execMeta.routerAccountsStartIdx) {
         if (bytesEqual(pk, elgamalBytes)) {
           throw new FirewallError(
-            `${labelPrefix}ExecViaEscrow router_accounts (accounts[${i}]) cannot reference ElGamal Registry Program`,
+            `${labelPrefix}ExecViaEscrow trailing accounts (accounts[${i}]) cannot reference ElGamal Registry Program`,
           )
         }
         if (forbiddenRouterAccounts.some((fk) => bytesEqual(pk, fk))) {
           throw new FirewallError(
-            `${labelPrefix}ExecViaEscrow router_accounts (accounts[${i}]) cannot reference Audren custody or forbidden program accounts`,
+            `${labelPrefix}ExecViaEscrow trailing accounts (accounts[${i}]) cannot reference Audren custody or forbidden program accounts`,
           )
         }
       }
@@ -687,8 +700,21 @@ export function validateGatewaySubmission(
     }
   }
 
-  // Forbid hot fee payers, feeOwner (and their ATAs), and ElGamal Registry inside Transact trailingHookAccounts
+  // Forbid Audren program, custody/page/nullifier PDAs, hot fee payers, feeOwner (and their ATAs),
+  // and ElGamal Registry inside Transact trailingHookAccounts (Spec Invariant 10)
   if (transactMeta && transactMeta.hasTrailingHookAccounts) {
+    const programBytes = base58Decode(cfg.programId)
+    const withdrawVaultBytes = transactMeta.vaultAta ? base58Decode(transactMeta.vaultAta) : null
+    const fixedProtocolPdas: Uint8Array[] = [
+      programBytes,
+      poolPda,
+      rootsPda,
+      vaultAuthPda,
+      ...(withdrawVaultBytes ? [withdrawVaultBytes] : []),
+    ]
+    for (let k = 3; k <= 10 && k < single.decodedAccounts.length; k++) {
+      fixedProtocolPdas.push(single.decodedAccounts[k]!.pubkey)
+    }
     const protectedWithdrawAtas =
       transactMeta.mint && transactMeta.tokenProgram
         ? protectedPubkeys.map((pk) =>
@@ -700,6 +726,11 @@ export function validateGatewaySubmission(
       if (bytesEqual(pk, elgamalProgramBytes)) {
         throw new FirewallError(
           `Transact trailingHookAccounts[${i - transactMeta.trailingHookAccountsStartIdx}] cannot reference ElGamal Registry Program`,
+        )
+      }
+      if (fixedProtocolPdas.some((p) => bytesEqual(pk, p))) {
+        throw new FirewallError(
+          `Transact trailingHookAccounts[${i - transactMeta.trailingHookAccountsStartIdx}] cannot reference Audren program, custody, or pool/lane/page PDAs`,
         )
       }
       if (

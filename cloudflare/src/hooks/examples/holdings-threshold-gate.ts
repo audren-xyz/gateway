@@ -23,24 +23,48 @@ import type {
 
 export { deriveGatewayHoldingsChallenge }
 
-// Lazily initialized isolate-local salt for per-IP rate-limit callerId isolation.
+// Lazily initialized isolate-local salt for pre-pairing IP DoS throttling only (never used for cross-isolate rateLimitKey).
 // Initialized inside request execution (Cloudflare Workers forbids crypto.getRandomValues at module scope).
-let isolateCallerSalt: Uint8Array | null = null
+let isolateThrottleSalt: Uint8Array | null = null
 
-function getIsolateCallerSalt(): Uint8Array {
-  if (!isolateCallerSalt) {
-    isolateCallerSalt = crypto.getRandomValues(new Uint8Array(32))
+function getIsolateThrottleSalt(): Uint8Array {
+  if (!isolateThrottleSalt) {
+    isolateThrottleSalt = crypto.getRandomValues(new Uint8Array(32))
   }
-  return isolateCallerSalt
+  return isolateThrottleSalt
 }
 
-function isolatedHolderCallerId(tierLabel: string, clientIp: string): string {
-  const salt = getIsolateCallerSalt()
+function hashIpForLocalThrottle(clientIp: string): string {
+  const salt = getIsolateThrottleSalt()
   const ipBytes = utf8(clientIp)
   const preimage = new Uint8Array(salt.byteLength + ipBytes.byteLength)
   preimage.set(salt, 0)
   preimage.set(ipBytes, salt.byteLength)
-  return `holdings:${tierLabel}:${toHex(sha256(preimage)).slice(0, 16)}`
+  return toHex(sha256(preimage)).slice(0, 16)
+}
+
+const ZERO_NF_HEX = '00'.repeat(32)
+
+/**
+ * Derive a deterministic, cross-isolate, zero-IP-PII rate-limit key bound to the proof's sorted
+ * non-zero nullifier set. Distinct holders never collide across distinct notes, while sharing a
+ * single proof across arbitrary botnet IPs maps into ONE shared rate-limit bucket across all PoPs.
+ */
+function proofBoundRateLimitKey(tierLabel: string, proof: ThresholdBalanceProof): string {
+  const nfs: string[] = []
+  for (const sub of proof.proofs) {
+    if (!Array.isArray(sub.nullifiersHex)) continue
+    for (const raw of sub.nullifiersHex) {
+      if (typeof raw !== 'string') continue
+      const norm = raw.trim().replace(/^0x/i, '').toLowerCase()
+      if (norm.length === 64 && norm !== ZERO_NF_HEX) {
+        nfs.push(norm)
+      }
+    }
+  }
+  nfs.sort()
+  const preimage = utf8(`audren-gateway/v1/holdings-rl|${tierLabel}|${nfs.join(',')}`)
+  return `holdings:${tierLabel}:${toHex(sha256(preimage)).slice(0, 24)}`
 }
 
 function isAllowedRpcUrl(url: string, environment: string | undefined): boolean {
@@ -81,8 +105,20 @@ export interface HoldingsThresholdGateOptions {
   grantFeeExempt?: boolean
   /** Optional discounted fee schedule when `grantFeeExempt` is `false`. */
   feeOverride?: CallerFeeOverride
-  /** Optional elevated per-minute rate limit for verified holders. */
+  /** Optional elevated per-minute rate limit per proof nullifier set (default `30` / min). */
   rateLimitPerMin?: number
+  /** Maximum sub-proofs accepted per Mode 3 header before invoking BN254 pairings (default `4`, max `8`). */
+  maxSubProofs?: number
+  /**
+   * Maximum pure-JS BN254 pairing verification attempts per IP per 60s window before returning
+   * `429 RATE_LIMITED` (default `20`; pass `0` to disable local pre-pairing throttle).
+   */
+  maxVerifyAttemptsPerIpPerMin?: number
+  /**
+   * Optional maximum allowed proof lifetime in seconds (`expiresAtUnix - nowUnix <= maxProofAgeSec`).
+   * Useful with custom non-bucketed `expectedChallenge` callbacks to bound far-future expiry timestamps.
+   */
+  maxProofAgeSec?: number | null
   /** Metadata tier label written to `ctx.metadata.holdingsTier` (default `'verified_holder'`). */
   tierLabel?: string
   /**
@@ -139,8 +175,9 @@ export interface HoldingsThresholdGateOptions {
  * plus a single batched `getMultipleAccounts` RPC call confirming both `GlobalRootHistory` membership
  * and live `NullifierPDA` unspentness.
  *
- * Operators enabling this recipe for browser wallets MUST add `"x-audren-holdings-proof"` to
- * `CORS_EXTRA_ALLOW_HEADERS` in `wrangler.jsonc`.
+ * Gateways registering this hook automatically include `"x-audren-holdings-proof"` in CORS
+ * `Access-Control-Allow-Headers` on `OPTIONS` preflight and HTTP responses (and operators may also
+ * list it explicitly in `CORS_EXTRA_ALLOW_HEADERS`).
  *
  * Privacy boundary: live unspentness verification checks each backing note's `NullifierPDA` on
  * Solana, so the Gateway learns the backing note nullifier(s) and can observe when that specific
@@ -252,6 +289,31 @@ export function createHoldingsThresholdGateHook(
       `HoldingsThresholdGateOptions.rateLimitPerMin must be a positive integer, got ${String(options.rateLimitPerMin)}`,
     )
   }
+  const maxSubProofs = options.maxSubProofs ?? 4
+  if (!Number.isInteger(maxSubProofs) || maxSubProofs < 1 || maxSubProofs > 8) {
+    throw new RangeError(
+      `HoldingsThresholdGateOptions.maxSubProofs must be an integer in 1..=8, got ${String(options.maxSubProofs)}`,
+    )
+  }
+  const effectiveRateLimitPerMin = options.rateLimitPerMin ?? 30
+  const maxVerifyAttemptsPerIpPerMin =
+    options.maxVerifyAttemptsPerIpPerMin ?? Math.max(60, effectiveRateLimitPerMin * 2)
+  if (!Number.isInteger(maxVerifyAttemptsPerIpPerMin) || maxVerifyAttemptsPerIpPerMin < 0) {
+    throw new RangeError(
+      `HoldingsThresholdGateOptions.maxVerifyAttemptsPerIpPerMin must be a non-negative integer, got ${String(options.maxVerifyAttemptsPerIpPerMin)}`,
+    )
+  }
+  if (
+    options.maxProofAgeSec !== undefined &&
+    options.maxProofAgeSec !== null &&
+    (!Number.isInteger(options.maxProofAgeSec) || options.maxProofAgeSec < 1)
+  ) {
+    throw new RangeError(
+      `HoldingsThresholdGateOptions.maxProofAgeSec must be a positive integer or null, got ${String(options.maxProofAgeSec)}`,
+    )
+  }
+  const maxProofAgeSec = options.maxProofAgeSec ?? null
+  const localVerifyBuckets = new Map<string, { windowStartSec: number; count: number }>()
   const grantFeeExempt = options.grantFeeExempt ?? mode === 'sponsor_if_proven'
   const explicitProtectedRoutes = options.protectedRoutes !== undefined
   const defaultRoutes: GatewayRequestContext['route'][] =
@@ -376,6 +438,62 @@ export function createHoldingsThresholdGateHook(
         }
       }
 
+      // Enforce sub-proof ceiling and optional maxProofAgeSec BEFORE expensive BN254 pairings.
+      if (!Array.isArray(proof.proofs) || proof.proofs.length < 1 || proof.proofs.length > maxSubProofs) {
+        return {
+          allow: false,
+          status: 403,
+          code: 'INVALID_HOLDINGS_PROOF',
+          error: `Holdings proof must contain between 1 and ${maxSubProofs} sub-proof(s).`,
+          headers: primaryHex ? { [challengeHeaderLower]: primaryHex } : undefined,
+        }
+      }
+      if (maxProofAgeSec !== null) {
+        if (proof.expiresAtUnix === undefined) {
+          return {
+            allow: false,
+            status: 403,
+            code: 'INVALID_HOLDINGS_PROOF',
+            error: `Holdings proof must include expiresAtUnix within ${maxProofAgeSec}s.`,
+            headers: primaryHex ? { [challengeHeaderLower]: primaryHex } : undefined,
+          }
+        }
+        const expNum = Number(proof.expiresAtUnix)
+        if (!Number.isSafeInteger(expNum) || expNum <= 0 || expNum - nowSec > maxProofAgeSec) {
+          return {
+            allow: false,
+            status: 403,
+            code: 'INVALID_HOLDINGS_PROOF',
+            error: `Holdings proof expiry exceeds maximum allowed lifetime (${maxProofAgeSec}s).`,
+            headers: primaryHex ? { [challengeHeaderLower]: primaryHex } : undefined,
+          }
+        }
+      }
+
+      // Pre-pairing IP throttle to prevent pure-JS BN254 pairing CPU DoS on unauthenticated endpoints.
+      if (maxVerifyAttemptsPerIpPerMin > 0) {
+        const ipKey = hashIpForLocalThrottle(ctx.clientIp)
+        const existing = localVerifyBuckets.get(ipKey)
+        if (!existing || nowSec - existing.windowStartSec >= 60) {
+          if (!existing && localVerifyBuckets.size >= 4_096) {
+            const oldest = localVerifyBuckets.keys().next().value
+            if (oldest !== undefined) localVerifyBuckets.delete(oldest)
+          }
+          localVerifyBuckets.set(ipKey, { windowStartSec: nowSec, count: 1 })
+        } else if (existing.count >= maxVerifyAttemptsPerIpPerMin) {
+          const retryAfterSec = Math.max(1, 60 - (nowSec - existing.windowStartSec))
+          return {
+            allow: false,
+            status: 429,
+            code: 'RATE_LIMITED',
+            error: 'Too many holdings proof verification attempts; retry shortly.',
+            retryAfterSec,
+          }
+        } else {
+          existing.count += 1
+        }
+      }
+
       // Step 2: Single-pass Groth16 pairing verification (fail-fast BEFORE any RPC call)
       // followed by 1 batched `getMultipleAccounts` call for GlobalRootHistory + NullifierPDAs.
       const rpcUrl = options.rpcUrl?.trim() || ctx.env.RPC_URL?.trim() || ''
@@ -468,12 +586,14 @@ export function createHoldingsThresholdGateHook(
 
       return {
         allow: true,
-        // Keep anonymous Mode 3 rate-limiting isolated via `rateLimitKey` (never setting IP-derived
-        // `callerId`, which would cause zero-PII audit logs to persist IP hashes and country codes).
+        // Keep anonymous Mode 3 rate-limiting deterministic across isolates & PoPs via proof-bound
+        // nullifier hash (zero IP PII, stops multi-IP sharing of one proof) and mark anonymousIdentity
+        // so zero-PII audit logs never persist callerId or country alongside on-chain signatures.
         rateLimitKey:
-          ctx.rateLimitKey ?? ctx.callerId ?? isolatedHolderCallerId(tierLabel, ctx.clientIp),
+          ctx.rateLimitKey ?? ctx.callerId ?? proofBoundRateLimitKey(tierLabel, proof),
+        anonymousIdentity: ctx.callerId === null,
         feeExempt: ctx.feeExempt || grantFeeExempt,
-        rateLimitPerMin: options.rateLimitPerMin,
+        rateLimitPerMin: effectiveRateLimitPerMin,
         feeOverride: grantFeeExempt ? undefined : options.feeOverride,
         metadata: {
           holdingsVerified: 'true',

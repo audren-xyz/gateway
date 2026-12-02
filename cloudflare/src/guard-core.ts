@@ -8,7 +8,8 @@ export const PENDING_BROADCAST_NULLIFIER_TTL_MS = 90_000
 export const OPEN_PAGE_LOCK_TTL_MS = 60_000
 export const FAILED_SIM_PER_IP_PER_HOUR = 30
 export const MAX_CONCURRENT_SELF_PAY_PER_IP = 3
-const PENDING_BROADCAST_PRUNE_AGE_MS = 300_000
+// Generous 24h safety-net prune age so transient RPC/cron outages never silently drop unsettled broadcasts
+const PENDING_BROADCAST_PRUNE_AGE_MS = 86_400_000
 
 const MINUTE_MS = 60_000
 const TEN_MIN_MS = 600_000
@@ -668,7 +669,11 @@ export class RelayGuardCore {
     const ipHash = req.ipHash ?? this.hashClientIp(req.clientIp ?? 'unknown', nowMs)
 
     if (req.callerId && req.callerRateLimitPerMin && req.callerRateLimitPerMin > 0) {
-      const callerKey = `caller:${req.callerId}:1m`
+      // Salt proof-bound `holdings:` keys with the ephemeral RAM-only daily secret so zero
+      // linkable nullifier hashes ever touch SQLite disk while staying cross-isolate deterministic.
+      const callerKey = req.callerId.startsWith('holdings:')
+        ? `caller:h:${toHex(sha256(utf8(`audren-gateway/v1/caller-salt|${this.getOrCreateDailySaltHex(nowMs)}|${req.callerId}`))).slice(0, 32)}:1m`
+        : `caller:${req.callerId}:1m`
       const cur = this.readBucket(callerKey, MINUTE_MS, nowMs)
       if (cur.count >= req.callerRateLimitPerMin) {
         return {
@@ -830,8 +835,8 @@ export class RelayGuardCore {
         ? Math.trunc(req.maxRevertBurnLamports)
         : 0
 
-    // Self-paying OR authenticated fee-exempt callers
-    if (req.selfPaying || req.feeExempt || req.sponsoredLamports <= 0) {
+    // Self-paying OR authenticated fee-exempt callers (never bypass sponsored limits simply because sponsoredLamports <= 0)
+    if (req.selfPaying || req.feeExempt) {
       if (!req.feeExempt) {
         const activeSelf = Number(
           this.sql
@@ -979,7 +984,7 @@ export class RelayGuardCore {
       const pendingLastTs = Number(
         this.sql
           .exec(
-            'SELECT MAX(created_at_ms) AS ts FROM pending_reservations WHERE ip_hash = ? AND (sponsored_lamports > 0 OR untrusted_risk = 1)',
+            'SELECT MAX(created_at_ms) AS ts FROM pending_reservations WHERE ip_hash = ? AND (self_paying = 0 OR untrusted_risk = 1)',
             req.ipHash,
           )
           .toArray()[0]?.ts ?? 0,
@@ -1001,7 +1006,7 @@ export class RelayGuardCore {
     const pendingHour = Number(
       this.sql
         .exec(
-          'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND (sponsored_lamports > 0 OR untrusted_risk = 1) AND created_at_ms >= ?',
+          'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND (self_paying = 0 OR untrusted_risk = 1) AND created_at_ms >= ?',
           req.ipHash,
           nowMs - HOUR_MS,
         )
@@ -1020,7 +1025,7 @@ export class RelayGuardCore {
     const pendingDay = Number(
       this.sql
         .exec(
-          'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND (sponsored_lamports > 0 OR untrusted_risk = 1) AND created_at_ms >= ?',
+          'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND (self_paying = 0 OR untrusted_risk = 1) AND created_at_ms >= ?',
           req.ipHash,
           nowMs - DAY_MS,
         )
@@ -1090,7 +1095,7 @@ export class RelayGuardCore {
       }
     } else if (isSelf) {
       this.incrementBucket(`ip:${req.ipHash}:selfpay_10m`, TEN_MIN_MS, nowMs)
-    } else if (isSponsored && lamports > 0n) {
+    } else if (isSponsored) {
       this.incrementBucket(`ip:${req.ipHash}:subsidy_1h`, HOUR_MS, nowMs)
       this.incrementBucket(`ip:${req.ipHash}:subsidy_24h`, DAY_MS, nowMs)
     }

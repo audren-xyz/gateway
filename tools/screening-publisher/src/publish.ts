@@ -211,12 +211,20 @@ export function signScreeningSnapshot(params: {
   return { snapshot, publicKeyHex: toHex(pub) }
 }
 
+const MAX_SCREENING_SNAPSHOT_BYTES = 4 * 1024 * 1024
+
 export function verifyScreeningSnapshot(
   rawJson: string,
   signingPubkeyHex: string,
   maxAgeSec = 86_400,
   nowSec = Math.floor(Date.now() / 1000),
 ): { ok: true; snapshot: SignedScreeningSnapshot } | { ok: false; reason: string } {
+  if (Buffer.byteLength(rawJson, 'utf8') > MAX_SCREENING_SNAPSHOT_BYTES) {
+    return {
+      ok: false,
+      reason: `Snapshot exceeds ${MAX_SCREENING_SNAPSHOT_BYTES} B (4 MiB) gateway ceiling`,
+    }
+  }
   const pub = parseHexBytes(signingPubkeyHex, 32)
   if (!pub) return { ok: false, reason: 'Invalid signing public key hex' }
   let parsed: unknown
@@ -247,7 +255,7 @@ export function verifyScreeningSnapshot(
     !Array.isArray(snap.sources) ||
     !snap.sources.every((s) => typeof s === 'string') ||
     !Array.isArray(snap.addresses) ||
-    !snap.addresses.every((a) => typeof a === 'string' && isValidSolanaPubkey(a))
+    !snap.addresses.every((a) => typeof a === 'string' && a === a.trim() && isValidSolanaPubkey(a))
   ) {
     return { ok: false, reason: 'Invalid sources or addresses array' }
   }
@@ -287,7 +295,7 @@ async function fetchOfacSdnXml(urls: string[]): Promise<string> {
   for (const url of urls) {
     try {
       const res = await fetch(url, {
-        headers: { 'user-agent': 'audren-gateway-screening-publisher/1.0.4' },
+        headers: { 'user-agent': 'audren-gateway-screening-publisher/1.0.5' },
         signal: AbortSignal.timeout(60_000),
       })
       if (!res.ok) {
@@ -307,7 +315,10 @@ async function fetchOfacSdnXml(urls: string[]): Promise<string> {
 }
 
 async function loadExtraFeed(spec: string): Promise<{ name: string; addresses: string[] }> {
-  if (spec.startsWith('https://')) {
+  if (/^http:\/\//i.test(spec)) {
+    throw new Error(`Extra feed URL must use https:// (refusing plaintext http://): ${spec}`)
+  }
+  if (/^https:\/\//i.test(spec)) {
     const res = await fetch(spec, { signal: AbortSignal.timeout(15_000) })
     if (!res.ok) throw new Error(`Extra feed HTTP ${res.status}: ${spec}`)
     const text = await res.text()
@@ -360,12 +371,19 @@ export async function runCli(argv: string[]): Promise<void> {
       console.log('\nFetches official US Treasury OFAC SDN XML (plus optional supplementary feeds) and emits an Ed25519-signed audren-gateway-screen-v1 JSON snapshot.')
       return
     }
+    const requireValue = (flag: string): string => {
+      const val = argv[++i]
+      if (val === undefined || val.startsWith('--')) {
+        throw new Error(`Missing required value for ${flag}`)
+      }
+      return val
+    }
     if (arg === '--generate-key' || arg === '--keygen') {
       generateKey = true
     } else if (arg === '--out') {
-      outPath = argv[++i] ?? ''
+      outPath = requireValue('--out')
     } else if (arg === '--min-addresses') {
-      const rawMin = argv[++i] ?? ''
+      const rawMin = requireValue('--min-addresses')
       if (!/^\d+$/.test(rawMin)) {
         throw new Error(`Invalid --min-addresses value "${rawMin}" (must be a non-negative integer)`)
       }
@@ -373,12 +391,13 @@ export async function runCli(argv: string[]): Promise<void> {
     } else if (arg === '--skip-ofac') {
       skipOfac = true
     } else if (arg === '--ofac-file') {
-      ofacFile = argv[++i] ?? ''
+      ofacFile = requireValue('--ofac-file')
     } else if (arg === '--signing-key-hex') {
-      signingKeyHex = argv[++i] ?? ''
+      signingKeyHex = requireValue('--signing-key-hex')
     } else if (arg === '--extra-feed') {
-      const f = argv[++i]
-      if (f) extraFeeds.push(f)
+      extraFeeds.push(requireValue('--extra-feed'))
+    } else {
+      throw new Error(`Unknown CLI argument: ${arg} (run with --help for usage)`)
     }
   }
 

@@ -191,7 +191,7 @@ export async function runOpenPageLookahead(params: {
           [{ commitment: 'confirmed' }],
         )
         const tx = buildAndSignV1Transaction(signer.secret32, bh.blockhash, ixs, {
-          computeUnitLimit: Math.min(400_000, cuLimit),
+          computeUnitLimit: Math.min(1_400_000, cuLimit),
           priorityFeeLamports: LOOKAHEAD_PRIORITY_FEE_LAMPORTS,
         })
         const sim = await simulateV1Transaction(cfg.rpcUrl, tx.wireBytes, [])

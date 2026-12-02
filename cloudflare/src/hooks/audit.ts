@@ -29,9 +29,8 @@ export function buildZeroPiiAuditRecord(
   ctx: GatewayRequestContext,
   outcome: SubmitOutcome,
 ): ZeroPiiAuditRecord {
-  // Defense-in-depth: never persist synthetic anonymous ZK rate-limit keys (or country) alongside signatures.
-  const auditCallerId =
-    ctx.callerId && !ctx.callerId.startsWith('holdings:') ? ctx.callerId : null
+  // Never persist anonymous zero-knowledge credentials or country codes alongside on-chain signatures.
+  const auditCallerId = !ctx.anonymousIdentity && ctx.callerId ? ctx.callerId : null
   return {
     schema: 'audren-gateway-audit-v1',
     timestamp: new Date().toISOString(),

@@ -45,19 +45,25 @@ export async function reconcilePendingBroadcasts(
     const status = statuses.value?.[i] ?? null
 
     if (status) {
-      if (status.err) {
-        await guard.settlePendingBroadcast({ signature: rec.signature, outcome: 'failed' })
-        failed++
-        continue
-      }
-      if (status.confirmationStatus === 'confirmed' || status.confirmationStatus === 'finalized') {
+      const isConfirmed =
+        status.confirmationStatus === 'confirmed' || status.confirmationStatus === 'finalized'
+      if (isConfirmed) {
+        if (status.err) {
+          await guard.settlePendingBroadcast({ signature: rec.signature, outcome: 'failed' })
+          failed++
+          continue
+        }
         await guard.settlePendingBroadcast({ signature: rec.signature, outcome: 'confirmed' })
         confirmed++
         continue
       }
+      // Still `'processed'` on a candidate fork — wait for confirmation/finalization or drop
+      stillPending++
+      continue
     }
 
-    const blockExpired = rec.lastValidBlockHeight > 0 && currentHeight > rec.lastValidBlockHeight
+    const blockExpired =
+      rec.lastValidBlockHeight > 0 && currentHeight > rec.lastValidBlockHeight + 8
     const ageExpired = nowMs - rec.createdAtMs >= PENDING_MAX_AGE_MS
     if (blockExpired || ageExpired) {
       await guard.settlePendingBroadcast({ signature: rec.signature, outcome: 'expired' })

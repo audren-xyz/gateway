@@ -522,13 +522,15 @@ export async function confirmSignature(
     try {
       const st = await rpcCall<{
         value: Array<{ confirmationStatus?: string | null; err?: unknown; slot?: number } | null>
-      }>(rpcUrl, 'getSignatureStatuses', [[signature]])
+      }>(rpcUrl, 'getSignatureStatuses', [[signature], { searchTransactionHistory: true }])
       const cur = st.value?.[0]
       if (!cur) continue
-      if (cur.err) {
-        return { status: 'reverted', err: cur.err, slot: cur.slot ?? 0 }
-      }
-      if (cur.confirmationStatus === 'confirmed' || cur.confirmationStatus === 'finalized') {
+      const isConfirmed =
+        cur.confirmationStatus === 'confirmed' || cur.confirmationStatus === 'finalized'
+      if (isConfirmed) {
+        if (cur.err) {
+          return { status: 'reverted', err: cur.err, slot: cur.slot ?? 0 }
+        }
         return { status: 'confirmed', slot: cur.slot ?? 0 }
       }
     } catch {

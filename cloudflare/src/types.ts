@@ -74,6 +74,11 @@ export type HookDecision =
        * to zero-PII audit logs — used by anonymous ZK gates such as `createHoldingsThresholdGateHook`).
        */
       rateLimitKey?: string
+      /**
+       * Marks this caller identity as an anonymous zero-knowledge credential so zero-PII audit logs
+       * always redact `callerId` and `country` without relying on fragile string-prefix checks.
+       */
+      anonymousIdentity?: boolean
       feeExempt?: boolean
       rateLimitPerMin?: number
       feeOverride?: CallerFeeOverride
@@ -99,6 +104,7 @@ export interface GatewayRequestContext {
   readonly clientIp: string
   readonly callerId: string | null
   readonly rateLimitKey: string | null
+  readonly anonymousIdentity: boolean
   readonly feeExempt: boolean
   readonly rateLimitPerMin: number | null
   readonly feeOverride: CallerFeeOverride | null
