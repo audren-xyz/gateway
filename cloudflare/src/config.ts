@@ -256,7 +256,14 @@ function parseFeeSchedule(
     return map
   }
   for (const [mint, val] of Object.entries(parsed as Record<string, unknown>)) {
-    if (!isValidPubkey32(mint) || !val || typeof val !== 'object' || Array.isArray(val)) continue
+    if (!isValidPubkey32(mint)) {
+      configErrors.push(`FEE_SCHEDULE_JSON contains invalid mint pubkey "${mint}"`)
+      continue
+    }
+    if (!val || typeof val !== 'object' || Array.isArray(val)) {
+      configErrors.push(`FEE_SCHEDULE_JSON entry for mint "${mint}" must be a JSON object`)
+      continue
+    }
     const obj = val as Record<string, unknown>
     const ops: Partial<Record<AudrenOpKind, OpFeeScheduleOverride>> = {}
     if (obj.ops && typeof obj.ops === 'object' && !Array.isArray(obj.ops)) {
@@ -324,18 +331,26 @@ function parseFeeSchedule(
   return map
 }
 
-function parsePreIxRules(raw: string | undefined): PreIxRule[] {
+function parsePreIxRules(raw: string | undefined, configErrors: string[]): PreIxRule[] {
   if (!raw || !raw.trim()) return []
   let parsed: unknown
   try {
     parsed = JSON.parse(raw)
   } catch {
+    configErrors.push('Malformed ALLOWED_PRE_IX_RULES_JSON')
     return []
   }
-  if (!Array.isArray(parsed)) return []
+  if (!Array.isArray(parsed)) {
+    configErrors.push('ALLOWED_PRE_IX_RULES_JSON must be a JSON array')
+    return []
+  }
   const rules: PreIxRule[] = []
-  for (const item of parsed) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+  for (let i = 0; i < parsed.length; i++) {
+    const item = parsed[i]
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      configErrors.push(`ALLOWED_PRE_IX_RULES_JSON[${i}] must be a JSON object`)
+      continue
+    }
     const obj = item as Record<string, unknown>
     const programId = typeof obj.programId === 'string' ? obj.programId.trim() : ''
     const discHex =
@@ -344,9 +359,15 @@ function parsePreIxRules(raw: string | undefined): PreIxRule[] {
       typeof obj.maxDataLen === 'number' && Number.isInteger(obj.maxDataLen)
         ? Math.min(512, Math.max(1, obj.maxDataLen))
         : 0
-    if (!isValidPubkey32(programId) || !discHex || maxDataLen <= 0) continue
+    if (!isValidPubkey32(programId) || !discHex || maxDataLen <= 0) {
+      configErrors.push(`ALLOWED_PRE_IX_RULES_JSON[${i}] has invalid programId, discriminatorPrefixHex, or maxDataLen`)
+      continue
+    }
     const discBytes = parseHexBytes(discHex)
-    if (!discBytes || discBytes.byteLength === 0 || discBytes.byteLength > maxDataLen) continue
+    if (!discBytes || discBytes.byteLength === 0 || discBytes.byteLength > maxDataLen) {
+      configErrors.push(`ALLOWED_PRE_IX_RULES_JSON[${i}] has invalid discriminatorPrefixHex bytes`)
+      continue
+    }
     rules.push({
       programId,
       discriminatorPrefixHex: discHex.toLowerCase().replace(/^0x/, ''),
@@ -453,7 +474,14 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
   }
 
   const rawPriceUrl = env.PRICE_FEED_URL?.trim() || ''
-  const priceFeedUrl = rawPriceUrl && isSafePublicHttpsUrl(rawPriceUrl) ? rawPriceUrl.replace(/\/+$/, '') : null
+  let priceFeedUrl: string | null = null
+  if (rawPriceUrl) {
+    if (isSafePublicHttpsUrl(rawPriceUrl)) {
+      priceFeedUrl = rawPriceUrl.replace(/\/+$/, '')
+    } else {
+      configErrors.push('Invalid PRICE_FEED_URL (must be a safe public https:// URL)')
+    }
+  }
 
   const feeSchedule = parseFeeSchedule(env.FEE_SCHEDULE_JSON, configErrors)
   const acceptedFeeMints = new Set<string>()
@@ -490,9 +518,19 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
         ? maxDailySponsoredLamports
         : defaultRevertFloor
 
-  const rawAuditedRouters = parseCsvList(env.AUDITED_SWAP_ROUTER_PROGRAMS).filter(isValidPubkey32)
+  const rawAuditedRoutersCsv = env.AUDITED_SWAP_ROUTER_PROGRAMS?.trim() ?? ''
+  const rawAuditedRouterTokens = parseCsvList(rawAuditedRoutersCsv)
+  const validAuditedRouters: string[] = []
+  for (const tok of rawAuditedRouterTokens) {
+    if (isValidPubkey32(tok)) {
+      validAuditedRouters.push(tok)
+    } else {
+      configErrors.push(`Invalid AUDITED_SWAP_ROUTER_PROGRAMS entry "${tok}"`)
+    }
+  }
+  // Fail closed: if operator set AUDITED_SWAP_ROUTER_PROGRAMS explicitly, never fall back open to defaults.
   const auditedSwapRouters = new Set<string>(
-    rawAuditedRouters.length > 0 ? rawAuditedRouters : AUDREN_AUDITED_SWAP_ROUTERS,
+    rawAuditedRoutersCsv.length > 0 ? validAuditedRouters : AUDREN_AUDITED_SWAP_ROUTERS,
   )
 
   const rawTargetsCsv = env.ALLOWED_TARGET_PROGRAMS?.trim() ?? ''
@@ -619,6 +657,33 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
     }
   }
 
+  const allowedPreIxRules = parsePreIxRules(env.ALLOWED_PRE_IX_RULES_JSON, configErrors)
+
+  // Fail-closed secret syntax validation (strictly generic errors — never emit secret contents).
+  if (env.RELAYER_SECRETS_JSON?.trim()) {
+    try {
+      const parsed = JSON.parse(env.RELAYER_SECRETS_JSON) as unknown
+      if (!Array.isArray(parsed) || (parsed.length > 0 && loadRelayerSigners(env).length === 0)) {
+        configErrors.push('Malformed RELAYER_SECRETS_JSON (expected JSON array of base64 32/64-byte Ed25519 keys)')
+      }
+    } catch {
+      configErrors.push('Malformed RELAYER_SECRETS_JSON')
+    }
+  }
+  if (env.RELAYER_FVK_JSON?.trim() && loadRelayerFvk(env) === null) {
+    configErrors.push('Malformed RELAYER_FVK_JSON')
+  }
+  if (env.API_KEYS_JSON?.trim()) {
+    try {
+      const parsed = JSON.parse(env.API_KEYS_JSON) as unknown
+      if (!Array.isArray(parsed) || (parsed.length > 0 && loadApiKeys(env).length !== parsed.length)) {
+        configErrors.push('Malformed API_KEYS_JSON (expected JSON array of { keySha256Hex, callerId })')
+      }
+    } catch {
+      configErrors.push('Malformed API_KEYS_JSON')
+    }
+  }
+
   return {
     cluster,
     environment,
@@ -660,7 +725,7 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
     ),
     selfPayPerIpPer10m: parseIntClamped(env.SELF_PAY_PER_IP_PER_10M, 40, 1, 10_000),
     auditedSwapRouters,
-    allowedPreIxRules: parsePreIxRules(env.ALLOWED_PRE_IX_RULES_JSON),
+    allowedPreIxRules,
     allowedTargetPrograms,
     corsOrigins,
     corsExtraAllowHeaders: parseCsvList(env.CORS_EXTRA_ALLOW_HEADERS).map((h) => h.toLowerCase()),

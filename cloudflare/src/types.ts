@@ -69,6 +69,11 @@ export type HookDecision =
   | {
       allow: true
       callerId?: string
+      /**
+       * Optional per-caller rate-limiting key isolated from authenticated `callerId` (never written
+       * to zero-PII audit logs — used by anonymous ZK gates such as `createHoldingsThresholdGateHook`).
+       */
+      rateLimitKey?: string
       feeExempt?: boolean
       rateLimitPerMin?: number
       feeOverride?: CallerFeeOverride
@@ -93,6 +98,7 @@ export interface GatewayRequestContext {
   readonly regionCode: string | null
   readonly clientIp: string
   readonly callerId: string | null
+  readonly rateLimitKey: string | null
   readonly feeExempt: boolean
   readonly rateLimitPerMin: number | null
   readonly feeOverride: CallerFeeOverride | null
@@ -154,7 +160,21 @@ export interface SubmitOutcome {
   readonly errorCode: string | null
 }
 
+export interface HoldingsGateDiscoveryInfo {
+  readonly mode: 'sponsor_if_proven' | 'require_proof'
+  readonly mint: string
+  readonly minThreshold: string
+  readonly verifierDomain: string
+  readonly poolId: number
+  readonly requireExpiry: boolean
+  readonly challengeBucketSec: number | null
+  readonly grantFeeExempt: boolean
+  readonly tierLabel: string
+}
+
 export interface GatewayHooks {
+  /** Optional public non-sensitive Mode 3 holdings-gate discovery metadata exposed on `/v1/info`. */
+  readonly holdingsGateInfo?: HoldingsGateDiscoveryInfo
   onRequest?(ctx: GatewayRequestContext): Promise<HookDecision> | HookDecision
   onQuoteFee?(
     ctx: GatewayFeeQuoteContext,

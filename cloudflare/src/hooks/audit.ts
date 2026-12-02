@@ -29,14 +29,17 @@ export function buildZeroPiiAuditRecord(
   ctx: GatewayRequestContext,
   outcome: SubmitOutcome,
 ): ZeroPiiAuditRecord {
+  // Defense-in-depth: never persist synthetic anonymous ZK rate-limit keys (or country) alongside signatures.
+  const auditCallerId =
+    ctx.callerId && !ctx.callerId.startsWith('holdings:') ? ctx.callerId : null
   return {
     schema: 'audren-gateway-audit-v1',
     timestamp: new Date().toISOString(),
     requestId: ctx.requestId,
     cluster: ctx.cluster,
-    callerId: ctx.callerId,
-    // Omit country on unauthenticated requests to avoid correlating geo + on-chain signature
-    country: ctx.callerId ? ctx.country : null,
+    callerId: auditCallerId,
+    // Omit country on unauthenticated / anonymous ZK requests to avoid correlating geo + on-chain signature
+    country: auditCallerId ? ctx.country : null,
     op: outcome.op,
     status: outcome.status,
     httpStatus: outcome.httpStatus,
@@ -85,7 +88,7 @@ export async function onAuditAfterSubmit(
         body: serialized,
         redirect: 'manual',
         signal: AbortSignal.timeout(5_000),
-      }),
+      }).then((res) => res.body?.cancel?.().catch(() => {})),
     )
   }
 

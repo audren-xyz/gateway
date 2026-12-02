@@ -549,6 +549,19 @@ components:
             allowedTargetPrograms:
               type: [array, 'null']
               items: { type: string }
+            holdingsGate:
+              type: object
+              description: Optional public Mode 3 holdings-gate discovery summary when a holdings threshold gate hook is active
+              properties:
+                mode: { type: string, enum: [sponsor_if_proven, require_proof] }
+                mint: { type: string }
+                minThreshold: { type: string }
+                verifierDomain: { type: string }
+                poolId: { type: integer }
+                requireExpiry: { type: boolean }
+                challengeBucketSec: { type: [integer, 'null'] }
+                grantFeeExempt: { type: boolean }
+                tierLabel: { type: string }
         capabilities:
           type: array
           items: { type: string }

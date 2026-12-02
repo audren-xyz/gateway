@@ -109,6 +109,15 @@ export function createX402MicropaymentHook(options: X402MicropaymentOptions): Ga
           signal: AbortSignal.timeout(4_000),
         })
         if (!res.ok) {
+          await res.body?.cancel?.().catch(() => {})
+          if (res.status >= 500) {
+            return {
+              allow: false,
+              status: 503,
+              code: 'POLICY_ERROR',
+              error: 'Payment verification service unavailable.',
+            }
+          }
           return {
             allow: false,
             status: 402,
@@ -187,6 +196,10 @@ export function createX402MicropaymentHook(options: X402MicropaymentOptions): Ga
               signal: AbortSignal.timeout(4_000),
             })
             if (!settleRes.ok) {
+              await settleRes.body?.cancel?.().catch(() => {})
+              if (settleRes.status >= 500) {
+                return { allow: false, status: 503, code: 'POLICY_ERROR' }
+              }
               return { allow: false, status: 403, code: 'POLICY_DENIED' }
             }
             const settleBody = (await settleRes.json().catch(() => null)) as {

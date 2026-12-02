@@ -655,7 +655,7 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
   assert.equal(noHeader.feeExempt, undefined)
   assert.equal(rpcCalls, 0)
 
-  // 2. Valid live proof grants feeExempt + per-IP isolated callerId + metadata tier
+  // 2. Valid live proof grants feeExempt + per-IP isolated rateLimitKey (NO IP-derived callerId!) + metadata tier
   const ok = await hook.onRequest(
     makeCtx({
       clientIp: '198.51.100.1',
@@ -667,12 +667,41 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
   )
   assert.equal(ok.allow, true)
   assert.equal(ok.feeExempt, true)
-  assert.match(ok.callerId ?? '', /^holdings:vip_sol:[0-9a-f]{16}$/)
+  assert.equal(ok.callerId, undefined, 'anonymous ZK holder MUST NOT populate audit callerId')
+  assert.match(ok.rateLimitKey ?? '', /^holdings:vip_sol:[0-9a-f]{16}$/)
   assert.equal(ok.metadata?.holdingsVerified, 'true')
   assert.equal(ok.metadata?.holdingsTier, 'vip_sol')
+  assert.equal(hook.holdingsGateInfo?.mint, WSOL_MINT)
+  assert.equal(hook.holdingsGateInfo?.minThreshold, '1000000')
   assert.equal(rpcCalls, 1)
 
-  // Per-IP isolated callerId prevents one holder from exhausting rate-limit buckets for other holders
+  // P0-1 regression: zero-PII audit record MUST emit callerId=null & country=null for anonymous Mode 3 holder
+  const auditRec = buildZeroPiiAuditRecord(
+    makeCtx({
+      clientIp: '198.51.100.1',
+      country: 'DE',
+      callerId: ok.callerId ?? null,
+      rateLimitKey: ok.rateLimitKey ?? null,
+      feeExempt: true,
+    }),
+    {
+      op: 'transfer',
+      status: 'confirmed',
+      httpStatus: 200,
+      signature: '5FakeSig11111111111111111111111111111111111111111111111111111111111111111111111111111111',
+      relayerPubkey: '11111111111111111111111111111111',
+      feeMode: 'exempt',
+      feeMint: null,
+      feePaidUnits: '0',
+      simulatedCostLamports: '1000000',
+      openedPagesCount: 0,
+      errorCode: null,
+    },
+  )
+  assert.equal(auditRec.callerId, null)
+  assert.equal(auditRec.country, null)
+
+  // Per-IP isolated rateLimitKey prevents one holder from exhausting rate-limit buckets for other holders
   const okOtherIp = await hook.onRequest(
     makeCtx({
       clientIp: '198.51.100.2',
@@ -683,8 +712,9 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
     }),
   )
   assert.equal(okOtherIp.allow, true)
-  assert.match(okOtherIp.callerId ?? '', /^holdings:vip_sol:[0-9a-f]{16}$/)
-  assert.notEqual(ok.callerId, okOtherIp.callerId)
+  assert.equal(okOtherIp.callerId, undefined)
+  assert.match(okOtherIp.rateLimitKey ?? '', /^holdings:vip_sol:[0-9a-f]{16}$/)
+  assert.notEqual(ok.rateLimitKey, okOtherIp.rateLimitKey)
 
   // 3. onBeforeBroadcast enforces maxSimulatedCostLamports on holdings-exempt calls
   const txBase = {
@@ -975,12 +1005,36 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
     globalThis.fetch = origFetchLocal
   }
 
-  // minThreshold > u64::MAX rejected at construction
+  // minThreshold > u64::MAX and invalid poolId/programId/commitment/maxRootAgeSlots rejected at construction
   assert.throws(() =>
     createHoldingsThresholdGateHook({
       mint: WSOL_MINT,
       minThreshold: 0x1_0000_0000_0000_0000n,
       verifierDomain: 'audren.xyz',
+    }),
+  )
+  assert.throws(() =>
+    createHoldingsThresholdGateHook({
+      mint: WSOL_MINT,
+      minThreshold: 1n,
+      verifierDomain: 'audren.xyz',
+      poolId: -1,
+    }),
+  )
+  assert.throws(() =>
+    createHoldingsThresholdGateHook({
+      mint: WSOL_MINT,
+      minThreshold: 1n,
+      verifierDomain: 'audren.xyz',
+      programId: 'not-a-valid-pubkey!!!',
+    }),
+  )
+  assert.throws(() =>
+    createHoldingsThresholdGateHook({
+      mint: WSOL_MINT,
+      minThreshold: 1n,
+      verifierDomain: 'audren.xyz',
+      maxRootAgeSlots: -5,
     }),
   )
   // Whitespace-padded custom expectedChallenge is trimmed on X-Audren-Holdings-Challenge

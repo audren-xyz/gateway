@@ -27,6 +27,9 @@ export function createGeoHook(cfg: GatewayConfig) {
           error: 'Requests from this network region are not permitted by operator policy.',
         }
       }
+      // Tor (`T1`) masks the client's origin country. When `GEO_FAIL_CLOSED="true"`, requests whose
+      // jurisdiction cannot be determined still fail closed (503); operators who want to allow Tor
+      // while enforcing country blocks must explicitly set `GEO_FAIL_CLOSED="false"`.
       if (cfg.geoFailClosed) {
         return {
           allow: false,

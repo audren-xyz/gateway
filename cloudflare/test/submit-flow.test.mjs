@@ -720,14 +720,19 @@ test('Security regressions: recipient ATA siphon blocked in free mode, hybrid ju
     assert.equal(hybridRes.status, 402)
     assert.equal((await hybridRes.json()).code, 'FEE_REQUIRED')
 
-    // 4. Operator typos in CLUSTER / FEE_MODEL / AUTH_MODE / FEE_SCHEDULE_JSON / PROGRAM_ID / ALLOWED_POOL_IDS / JWT_JWKS_URL / bps>maxFeeBps fail closed 503 POLICY_ERROR
+    // 4. Operator typos in CLUSTER / FEE_MODEL / AUTH_MODE / FEE_SCHEDULE_JSON / PROGRAM_ID / ALLOWED_POOL_IDS / JWT_JWKS_URL / AUDITED_SWAP_ROUTER_PROGRAMS / PRICE_FEED_URL / bps>maxFeeBps fail closed 503 POLICY_ERROR
     for (const badPatch of [
       { CLUSTER: 'mainnet-beta' },
       { FEE_MODEL: 'on-chain' },
       { AUTH_MODE: 'api-key' },
       { FEE_SCHEDULE_JSON: '{bad-json' },
+      { FEE_SCHEDULE_JSON: JSON.stringify({ 'not-a-mint': { minFeeBaseUnits: '1' } }) },
       { PROGRAM_ID: 'not-a-pubkey' },
       { ALLOWED_POOL_IDS: 'pool-zero' },
+      { AUDITED_SWAP_ROUTER_PROGRAMS: 'not-a-valid-router' },
+      { PRICE_FEED_URL: 'http://127.0.0.1:8080/prices' },
+      { ALLOWED_PRE_IX_RULES_JSON: '{bad-json' },
+      { RELAYER_FVK_JSON: '{bad-fvk' },
       { AUTH_MODE: 'jwt', JWT_JWKS_URL: 'https://<your-idp>/.well-known/jwks.json' },
       { FEE_SCHEDULE_JSON: JSON.stringify({ [WSOL_MINT_STR]: { bps: 500, maxFeeBps: 450 } }) },
     ]) {
@@ -739,6 +744,24 @@ test('Security regressions: recipient ATA siphon blocked in free mode, hybrid ju
       )
       assert.equal(badRes.status, 503)
       assert.equal((await badRes.json()).code, 'POLICY_ERROR')
+    }
+
+    // 5. P1-8: /v1/fee-quote strictly rejects u64::MAX overflow amount & invalid outputCount/missingAtaCount/extraAtaMints
+    for (const badQuery of [
+      'op=withdraw&amount=18446744073709551616',
+      'op=withdraw&outputCount=abc',
+      'op=withdraw&outputCount=9',
+      'op=withdraw&missingAtaCount=-1',
+      'op=withdraw&extraAtaMints=not-a-valid-mint',
+    ]) {
+      const fqBad = await handleGatewayRequest(
+        new Request(`https://gw.test/v1/fee-quote?${badQuery}`),
+        envFree,
+        makeMockExecCtx(),
+        { guardOverride: rpc },
+      )
+      assert.equal(fqBad.status, 400, `expected 400 for ${badQuery}`)
+      assert.equal((await fqBad.json()).code, 'INVALID_REQUEST')
     }
   } finally {
     mock.restore()

@@ -197,6 +197,61 @@ export function createHoldingsThresholdGateHook(
   }
 
   const mode = options.mode ?? 'sponsor_if_proven'
+  if (mode !== 'sponsor_if_proven' && mode !== 'require_proof') {
+    throw new RangeError(
+      `HoldingsThresholdGateOptions.mode must be "sponsor_if_proven" or "require_proof", got "${String(mode)}"`,
+    )
+  }
+  const poolId = options.poolId ?? 0
+  if (!Number.isInteger(poolId) || poolId < 0 || poolId > 0xffff_ffff) {
+    throw new RangeError(
+      `HoldingsThresholdGateOptions.poolId must be an integer u32, got ${String(options.poolId)}`,
+    )
+  }
+  const programIdOverride = options.programId?.trim()
+  if (programIdOverride !== undefined && programIdOverride.length > 0) {
+    try {
+      toPubkeyBytes(programIdOverride)
+    } catch {
+      throw new RangeError(
+        `HoldingsThresholdGateOptions.programId is not a valid Solana base58 pubkey: "${programIdOverride}"`,
+      )
+    }
+  }
+  const commitment = options.commitment ?? 'confirmed'
+  if (commitment !== 'confirmed' && commitment !== 'finalized') {
+    throw new RangeError(
+      `HoldingsThresholdGateOptions.commitment must be "confirmed" or "finalized", got "${String(commitment)}"`,
+    )
+  }
+  if (options.maxRootAgeSlots !== undefined) {
+    const okAge =
+      (typeof options.maxRootAgeSlots === 'bigint' && options.maxRootAgeSlots >= 0n) ||
+      (typeof options.maxRootAgeSlots === 'number' &&
+        Number.isSafeInteger(options.maxRootAgeSlots) &&
+        options.maxRootAgeSlots >= 0)
+    if (!okAge) {
+      throw new RangeError(
+        `HoldingsThresholdGateOptions.maxRootAgeSlots must be a non-negative integer/bigint`,
+      )
+    }
+  }
+  if (
+    options.maxSimulatedCostLamports !== undefined &&
+    (typeof options.maxSimulatedCostLamports !== 'bigint' || options.maxSimulatedCostLamports < 0n)
+  ) {
+    throw new RangeError(
+      'HoldingsThresholdGateOptions.maxSimulatedCostLamports must be a non-negative bigint',
+    )
+  }
+  if (
+    options.rateLimitPerMin !== undefined &&
+    (!Number.isInteger(options.rateLimitPerMin) || options.rateLimitPerMin < 1)
+  ) {
+    throw new RangeError(
+      `HoldingsThresholdGateOptions.rateLimitPerMin must be a positive integer, got ${String(options.rateLimitPerMin)}`,
+    )
+  }
   const grantFeeExempt = options.grantFeeExempt ?? mode === 'sponsor_if_proven'
   const explicitProtectedRoutes = options.protectedRoutes !== undefined
   const defaultRoutes: GatewayRequestContext['route'][] =
@@ -207,8 +262,6 @@ export function createHoldingsThresholdGateHook(
   const rawBucket = options.challengeBucketSec ?? 3600
   const bucketSec = Number.isFinite(rawBucket) ? Math.max(60, Math.trunc(rawBucket)) : 3600
   const requireExpiry = options.requireExpiry ?? true
-  const poolId = options.poolId ?? 0
-  const commitment = options.commitment ?? 'confirmed'
   const tierLabel = options.tierLabel ?? 'verified_holder'
   const maxCostLamports = options.maxSimulatedCostLamports ?? 15_000_000n
   const nowFn = options.nowUnix ?? (() => Math.floor(Date.now() / 1000))
@@ -241,6 +294,18 @@ export function createHoldingsThresholdGateHook(
   }
 
   return {
+    holdingsGateInfo: {
+      mode,
+      mint: mintTrimmed,
+      minThreshold: options.minThreshold.toString(),
+      verifierDomain: domainTrimmed,
+      poolId,
+      requireExpiry,
+      challengeBucketSec: options.expectedChallenge ? null : bucketSec,
+      grantFeeExempt,
+      tierLabel,
+    },
+
     async onRequest(ctx: GatewayRequestContext): Promise<HookDecision> {
       if (!routes.has(ctx.route)) return { allow: true }
 
@@ -381,7 +446,9 @@ export function createHoldingsThresholdGateHook(
               : err.code === 'NOTE_SPENT'
                 ? 'One or more notes backing this holdings proof are already spent on-chain. Re-sync your wallet and generate a fresh proof.'
                 : err.code === 'ROOT_MISMATCH'
-                  ? 'Holdings proof Merkle root was not found on this gateway cluster. Verify cluster parity or regenerate from a settled note.'
+                  ? /maxRootAgeSlots/i.test(err.message)
+                    ? 'Holdings proof Merkle root is older than this gateway’s maxRootAgeSlots freshness window. Generate a fresher proof and retry.'
+                    : 'Holdings proof Merkle root was not found on this gateway cluster. Verify cluster parity or regenerate from a settled note.'
                   : `Holdings proof failed verification (${requirementSummary}).`
           return {
             allow: false,
@@ -401,7 +468,10 @@ export function createHoldingsThresholdGateHook(
 
       return {
         allow: true,
-        callerId: ctx.callerId ?? isolatedHolderCallerId(tierLabel, ctx.clientIp),
+        // Keep anonymous Mode 3 rate-limiting isolated via `rateLimitKey` (never setting IP-derived
+        // `callerId`, which would cause zero-PII audit logs to persist IP hashes and country codes).
+        rateLimitKey:
+          ctx.rateLimitKey ?? ctx.callerId ?? isolatedHolderCallerId(tierLabel, ctx.clientIp),
         feeExempt: ctx.feeExempt || grantFeeExempt,
         rateLimitPerMin: options.rateLimitPerMin,
         feeOverride: grantFeeExempt ? undefined : options.feeOverride,

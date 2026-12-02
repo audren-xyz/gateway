@@ -232,6 +232,7 @@ function buildInitialRequestContext(
     regionCode: typeof cf?.regionCode === 'string' ? cf.regionCode : null,
     clientIp: request.headers.get('cf-connecting-ip')?.trim() || 'unknown',
     callerId: null,
+    rateLimitKey: null,
     feeExempt: false,
     rateLimitPerMin: null,
     feeOverride: null,
@@ -272,6 +273,7 @@ async function runOnRequestHooks(
     ctx = {
       ...ctx,
       callerId: decision.callerId ?? ctx.callerId,
+      rateLimitKey: decision.rateLimitKey ?? ctx.rateLimitKey,
       feeExempt: decision.feeExempt !== undefined ? decision.feeExempt : ctx.feeExempt,
       rateLimitPerMin: decision.rateLimitPerMin ?? ctx.rateLimitPerMin,
       feeOverride: mergedOverride,
@@ -621,8 +623,10 @@ async function handleInfo(
   const activePubkey = healthySigners[0]?.pubkeyB58 ?? signers[0]?.pubkeyB58 ?? null
   const feeOwner = cfg.feeOwnerPubkey ?? activePubkey
   const rootsPda = base58Encode(deriveRootsPda(cfg.allowedPoolIdList[0] ?? 0, cfg.programId).address)
+  const holdingsGateInfo = hooks.find((h) => h.holdingsGateInfo !== undefined)?.holdingsGateInfo ?? null
   const capabilities = ['fee-quote', 'batch-private', 'auto-open-page', 'v1-tx']
   if (fvkBundle) capabilities.push('shielded-cm2-fee')
+  if (holdingsGateInfo) capabilities.push('holdings-gate')
 
   return jsonResponse(request, cfg, {
     spec: GATEWAY_SPEC_VERSION,
@@ -663,6 +667,7 @@ async function handleInfo(
       allowedTargetPrograms: cfg.allowedTargetPrograms
         ? Array.from(cfg.allowedTargetPrograms)
         : null,
+      ...(holdingsGateInfo ? { holdingsGate: holdingsGateInfo } : {}),
     },
     capabilities,
     rentSchedule: rentSchedule
@@ -739,10 +744,14 @@ async function handleFeeQuote(
   const rawAmount = url.searchParams.get('amount')?.trim()
   let basisAmount: bigint | null = null
   if (op !== 'transfer' && rawAmount) {
-    if (!/^\d+$/.test(rawAmount)) {
+    if (!/^\d{1,20}$/.test(rawAmount)) {
       return errorResponse(request, cfg, 400, 'INVALID_REQUEST', 'Invalid integer amount.')
     }
-    basisAmount = BigInt(rawAmount)
+    const parsedAmt = BigInt(rawAmount)
+    if (parsedAmt > 0xffff_ffff_ffff_ffffn) {
+      return errorResponse(request, cfg, 400, 'INVALID_REQUEST', 'Amount exceeds u64::MAX.')
+    }
+    basisAmount = parsedAmt
   }
 
   const unwrapWsol = url.searchParams.get('unwrapWsol') === 'true'
@@ -758,24 +767,57 @@ async function handleFeeQuote(
   const feeOnOutput = url.searchParams.get('feeOnOutput') === 'true'
   const omitNf1 = url.searchParams.get('omitNf1') === 'true'
   const maxOutputs = op === 'exec_escrow' ? 4 : 3
-  const outputCount = Math.max(
-    0,
-    Math.min(maxOutputs, Math.trunc(Number(url.searchParams.get('outputCount') ?? (op === 'withdraw' ? 1 : 2)) || 0)),
-  )
-  const missingAtaCount = Math.max(
-    0,
-    Math.min(5, Math.trunc(Number(url.searchParams.get('missingAtaCount') ?? '0') || 0)),
-  )
+  const rawOutputCount = url.searchParams.get('outputCount')?.trim()
+  let outputCount = op === 'withdraw' ? 1 : 2
+  if (rawOutputCount !== undefined && rawOutputCount !== '') {
+    if (!/^\d{1,2}$/.test(rawOutputCount)) {
+      return errorResponse(request, cfg, 400, 'INVALID_REQUEST', 'Invalid outputCount.')
+    }
+    const parsedOut = Number(rawOutputCount)
+    if (parsedOut > maxOutputs) {
+      return errorResponse(
+        request,
+        cfg,
+        400,
+        'INVALID_REQUEST',
+        `outputCount must be in 0..=${maxOutputs} for ${op}.`,
+      )
+    }
+    outputCount = parsedOut
+  }
+
+  const allowExtraAtas = op === 'exec_escrow' || (op === 'withdraw' && !unwrapWsol)
+  const rawMissingAta = url.searchParams.get('missingAtaCount')?.trim()
+  let missingAtaCount = 0
+  if (rawMissingAta !== undefined && rawMissingAta !== '') {
+    if (!/^\d{1,2}$/.test(rawMissingAta) || Number(rawMissingAta) > 5) {
+      return errorResponse(request, cfg, 400, 'INVALID_REQUEST', 'missingAtaCount must be an integer in 0..=5.')
+    }
+    missingAtaCount = allowExtraAtas ? Number(rawMissingAta) : 0
+  }
   const rawTargetProgram = url.searchParams.get('targetProgramId')?.trim() || null
   if (rawTargetProgram && !isValidPubkey(rawTargetProgram)) {
     return errorResponse(request, cfg, 400, 'INVALID_REQUEST', 'Invalid targetProgramId pubkey.')
   }
 
-  const extraAtaMints = (url.searchParams.get('extraAtaMints') ?? '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter((s) => isValidPubkey(s))
-    .slice(0, 5)
+  const rawExtraAtaMints = url.searchParams.get('extraAtaMints')?.trim() ?? ''
+  let extraAtaMints: string[] = []
+  if (rawExtraAtaMints !== '') {
+    const parts = rawExtraAtaMints
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+    if (parts.length > 5 || parts.some((p) => !isValidPubkey(p))) {
+      return errorResponse(
+        request,
+        cfg,
+        400,
+        'INVALID_REQUEST',
+        'extraAtaMints must contain at most 5 valid Solana mint pubkeys.',
+      )
+    }
+    extraAtaMints = allowExtraAtas ? parts : []
+  }
 
   const preferredRelayer = url.searchParams.get('relayerPubkey')?.trim()
   const activeSigner =
@@ -1171,7 +1213,7 @@ async function handleSubmit(
     reqCtx.rateLimitPerMin ?? (reqCtx.feeExempt ? cfg.jwtRateLimitPerMin : null)
   const beginRes = await guard.begin({
     clientIp: reqCtx.clientIp,
-    callerId: reqCtx.callerId,
+    callerId: reqCtx.rateLimitKey ?? reqCtx.callerId,
     callerRateLimitPerMin: effectiveCallerRateLimit,
     nullifiers: verdict.nullifiers,
     hasUntrustedCpiTarget: verdict.hasUntrustedCpiTarget,
@@ -2327,7 +2369,7 @@ async function handleSubmit(
         execCtx,
       )
       const decodedRevert =
-        verdict.opKind === 'exec_escrow'
+        verdict.opKind === 'exec_escrow' || verdict.transactMeta?.hasTrailingHookAccounts === true
           ? null
           : decodeAudrenProgramError(confirm.err, {
               programId: cfg.programId,
@@ -2438,6 +2480,7 @@ export async function handleGatewayRequest(
       cfg.configErrors.length > 0 &&
       (pathname === '/v1/info' || pathname === '/v1/fee-quote' || pathname === '/v1/relay/submit')
     ) {
+      console.error('[gateway] fail-closed configErrors:', cfg.configErrors.join('; '))
       return errorResponse(
         request,
         cfg,

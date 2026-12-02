@@ -39,7 +39,7 @@
     "test": "tsx --test test/*.test.mjs"
   },
   "dependencies": {
-    "@audren-xyz/sdk": "^1.5.8"
+    "@audren-xyz/sdk": "^1.5.10"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

@@ -61,6 +61,7 @@ export function createRealtimeRiskApiHook(options: RealtimeRiskApiOptions): Gate
           signal: AbortSignal.timeout(timeoutMs),
         })
         if (!res.ok) {
+          await res.body?.cancel?.().catch(() => {})
           return {
             allow: false,
             status: 503,
