@@ -1311,3 +1311,112 @@ test('Security hardening: auto-CORS for Mode 3 holdings gate, dust-prefunded wit
     mock.restore()
   }
 })
+
+test('Zero-friction Mainnet starter defaults, multi-format RELAYER_SECRETS_JSON & GET / root discovery', async () => {
+  const s1 = makeSigner(7)
+  const s2 = makeSigner(8)
+  const keypair64 = new Uint8Array(64)
+  keypair64.set(s1.secret32, 0)
+  keypair64.set(s1.pubkey, 32)
+  const keypair64B64 = toBase64(keypair64)
+  const keypair64B58 = base58Encode(keypair64)
+  const seed32B58 = base58Encode(s1.secret32)
+  const keypair64Nums = Array.from(keypair64)
+  const s2Keypair64 = new Uint8Array(64)
+  s2Keypair64.set(s2.secret32, 0)
+  s2Keypair64.set(s2.pubkey, 32)
+
+  // 1. All 4 Solana hot-payer key formats parse cleanly with zero configErrors
+  const validInputs = [
+    JSON.stringify([s1.secretB64]),
+    JSON.stringify([keypair64B64]),
+    JSON.stringify([keypair64B58]),
+    JSON.stringify([seed32B58]),
+    JSON.stringify(keypair64Nums),
+    JSON.stringify([keypair64Nums, Array.from(s2Keypair64)]),
+    keypair64B58, // Bare Phantom / Solflare Base58 export
+    JSON.stringify(keypair64B58), // Quoted Base58 JSON string
+    s1.secretB64, // Bare Base64 32-byte seed
+    keypair64B64, // Bare Base64 64-byte keypair
+  ]
+  for (const raw of validInputs) {
+    const cfg = loadGatewayConfig({
+      CLUSTER: 'mainnet',
+      RPC_URL: 'https://api.mainnet-beta.solana.com',
+      FEE_MODEL: 'hybrid',
+      ALLOW_PUBLIC_ONBOARDING_SUBSIDY: 'true',
+      CORS_ORIGINS: '*',
+      RELAYER_SECRETS_JSON: raw,
+    })
+    assert.equal(cfg.configErrors.length, 0, `unexpected configErrors for format: ${raw.slice(0, 24)}`)
+    assert.equal(cfg.cluster, 'mainnet')
+    assert.equal(cfg.feeModel, 'hybrid')
+    assert.equal(cfg.allowPublicOnboardingSubsidy, true)
+    assert.equal(cfg.acceptedFeeMints.has(WSOL_MINT_STR), true)
+    const signers = loadRelayerSigners({ RELAYER_SECRETS_JSON: raw })
+    assert.ok(signers.length >= 1, `expected >= 1 signer for format: ${raw.slice(0, 24)}`)
+    assert.equal(signers[0].pubkeyB58, s1.pubkeyB58)
+  }
+
+  // 2. All-zero seeds, corrupted 64-byte pubkey tails, mixed bad entries & garbage fail closed
+  const badTail = new Uint8Array(keypair64)
+  badTail[63] ^= 0xff
+  const invalidInputs = [
+    JSON.stringify([toBase64(new Uint8Array(32))]),
+    base58Encode(new Uint8Array(32)),
+    JSON.stringify(Array.from(new Uint8Array(64))),
+    JSON.stringify([toBase64(badTail)]),
+    base58Encode(badTail),
+    JSON.stringify(Array.from(badTail)),
+    JSON.stringify([s1.secretB64, 'not-a-valid-key']),
+    'not-a-valid-key',
+    '{}',
+  ]
+  for (const raw of invalidInputs) {
+    const cfg = loadGatewayConfig({ CLUSTER: 'mainnet', RELAYER_SECRETS_JSON: raw })
+    assert.ok(cfg.configErrors.length > 0, `expected configErrors for invalid secret: ${raw.slice(0, 24)}`)
+  }
+  // Empty array stays unconfigured without POLICY_ERROR
+  assert.equal(loadGatewayConfig({ CLUSTER: 'mainnet', RELAYER_SECRETS_JSON: '[]' }).configErrors.length, 0)
+
+  // 3. GET / returns 200 discovery JSON with security headers and redacts relayerPubkey when gated
+  const { rpc } = createSqliteGuard()
+  const rootRes = await handleGatewayRequest(
+    new Request('https://gw.test/'),
+    {
+      CLUSTER: 'mainnet',
+      RPC_URL: 'https://api.mainnet-beta.solana.com',
+      FEE_MODEL: 'hybrid',
+      ALLOW_PUBLIC_ONBOARDING_SUBSIDY: 'true',
+      CORS_ORIGINS: '*',
+      RELAYER_SECRETS_JSON: keypair64B58,
+    },
+    makeMockExecCtx(),
+    { guardOverride: rpc },
+  )
+  assert.equal(rootRes.status, 200)
+  assert.equal(rootRes.headers.get('x-content-type-options'), 'nosniff')
+  assert.equal(rootRes.headers.get('cache-control'), 'no-store')
+  const rootJson = await rootRes.json()
+  assert.equal(rootJson.ok, true)
+  assert.equal(rootJson.spec, 'audren-gateway/v1')
+  assert.equal(rootJson.cluster, 'mainnet')
+  assert.equal(rootJson.configured, true)
+  assert.equal(rootJson.relayerPubkey, s1.pubkeyB58)
+  assert.equal(rootJson.endpoints.health, '/health')
+
+  const gatedRootRes = await handleGatewayRequest(
+    new Request('https://gw.test/'),
+    {
+      CLUSTER: 'mainnet',
+      RPC_URL: 'https://api.mainnet-beta.solana.com',
+      RELAYER_SECRETS_JSON: keypair64B58,
+      REQUIRE_AUTH_ON_INFO: 'true',
+    },
+    makeMockExecCtx(),
+    { guardOverride: rpc },
+  )
+  assert.equal(gatedRootRes.status, 200)
+  const gatedJson = await gatedRootRes.json()
+  assert.equal(gatedJson.relayerPubkey, undefined)
+})

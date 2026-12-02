@@ -661,13 +661,11 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
 
   // Fail-closed secret syntax validation (strictly generic errors — never emit secret contents).
   if (env.RELAYER_SECRETS_JSON?.trim()) {
-    try {
-      const parsed = JSON.parse(env.RELAYER_SECRETS_JSON) as unknown
-      if (!Array.isArray(parsed) || (parsed.length > 0 && loadRelayerSigners(env).length === 0)) {
-        configErrors.push('Malformed RELAYER_SECRETS_JSON (expected JSON array of base64 32/64-byte Ed25519 keys)')
-      }
-    } catch {
-      configErrors.push('Malformed RELAYER_SECRETS_JSON')
+    const parsedSecrets = parseRelayerSecrets(env.RELAYER_SECRETS_JSON)
+    if (parsedSecrets.invalid) {
+      configErrors.push(
+        'Malformed RELAYER_SECRETS_JSON (expected a base64/base58 Ed25519 key, solana-keygen byte array, or JSON array of keys)',
+      )
     }
   }
   if (env.RELAYER_FVK_JSON?.trim() && loadRelayerFvk(env) === null) {
@@ -770,51 +768,146 @@ function fromBase64Strict(b64: string): Uint8Array {
   return out
 }
 
-/**
- * Load all configured hot fee-payer signers from `RELAYER_SECRETS_JSON`.
- * Accepts both 32-byte Ed25519 seeds AND 64-byte Solana CLI keypairs (verifying embedded pubkey).
- */
-export function loadRelayerSigners(env: GatewayEnv): RelayerSigner[] {
-  const raw = env.RELAYER_SECRETS_JSON?.trim()
-  if (!raw) return []
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(raw)
-  } catch {
-    return []
-  }
-  if (!Array.isArray(parsed)) return []
-  const signers: RelayerSigner[] = []
-  const seen = new Set<string>()
-  for (const entry of parsed) {
-    if (typeof entry !== 'string' || !entry.trim()) continue
+function decodeRelayerKeyString(raw: string): Uint8Array | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  // Any string containing +, /, or = is decoded strictly as canonical padded Base64.
+  if (/[+/=]/.test(trimmed)) {
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(trimmed) || trimmed.length % 4 !== 0) return null
     try {
-      const bytes = fromBase64Strict(entry)
-      if (bytes.byteLength !== 32 && bytes.byteLength !== 64) continue
-      const secret32 = bytes.slice(0, 32)
-      // Reject all-zero placeholder seeds (e.g. accidental template copy) so nobody funds a publicly known key!
-      if (secret32.every((b) => b === 0)) continue
-      const pubkey = ed25519.getPublicKey(secret32)
-      if (bytes.byteLength === 64) {
-        let match = true
-        for (let i = 0; i < 32; i++) {
-          if (pubkey[i] !== bytes[32 + i]) {
-            match = false
-            break
-          }
-        }
-        if (!match) continue
-      }
-      const pubkeyB58 = base58Encode(pubkey)
-      if (!seen.has(pubkeyB58)) {
-        seen.add(pubkeyB58)
-        signers.push({ secret32, pubkey, pubkeyB58 })
-      }
+      const bytes = fromBase64Strict(trimmed)
+      return bytes.byteLength === 32 || bytes.byteLength === 64 ? bytes : null
     } catch {
-      continue
+      return null
     }
   }
-  return signers
+  // Otherwise try Base58 first (Phantom / Solflare 64-byte keypair or 32-byte seed export).
+  try {
+    const b58 = base58Decode(trimmed)
+    if (b58.byteLength === 64) {
+      const pub = ed25519.getPublicKey(b58.slice(0, 32))
+      let tailMatches = true
+      for (let i = 0; i < 32; i++) {
+        if (pub[i] !== b58[32 + i]) {
+          tailMatches = false
+          break
+        }
+      }
+      if (tailMatches) return b58
+    } else if (b58.byteLength === 32) {
+      return b58
+    }
+  } catch {
+    // Fall through to unpadded Base64 check.
+  }
+  // Unpadded Base64 fallback (43 chars -> 32 bytes, 86 chars -> 64 bytes).
+  if (/^[A-Za-z0-9+/]+$/.test(trimmed) && (trimmed.length === 43 || trimmed.length === 86)) {
+    try {
+      const padded = trimmed + '='.repeat((4 - (trimmed.length % 4)) % 4)
+      const bytes = fromBase64Strict(padded)
+      if (bytes.byteLength === 32 || bytes.byteLength === 64) return bytes
+    } catch {
+      return null
+    }
+  }
+  return null
+}
+
+function isSolanaByteArray(val: unknown): val is number[] {
+  return (
+    Array.isArray(val) &&
+    (val.length === 32 || val.length === 64) &&
+    val.every((n) => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 255)
+  )
+}
+
+function bytesToRelayerSigner(bytes: Uint8Array): RelayerSigner | null {
+  if (bytes.byteLength !== 32 && bytes.byteLength !== 64) return null
+  const secret32 = bytes.slice(0, 32)
+  // Reject all-zero placeholder seeds (e.g. accidental template copy) so nobody funds a publicly known key!
+  if (secret32.every((b) => b === 0)) return null
+  const pubkey = ed25519.getPublicKey(secret32)
+  if (bytes.byteLength === 64) {
+    for (let i = 0; i < 32; i++) {
+      if (pubkey[i] !== bytes[32 + i]) return null
+    }
+  }
+  return { secret32, pubkey, pubkeyB58: base58Encode(pubkey) }
+}
+
+function parseRelayerSecrets(rawInput: string | undefined): {
+  signers: RelayerSigner[]
+  invalid: boolean
+} {
+  const raw = rawInput?.trim()
+  if (!raw) return { signers: [], invalid: false }
+
+  const signers: RelayerSigner[] = []
+  const seen = new Set<string>()
+  const pushBytes = (bytes: Uint8Array | null): boolean => {
+    if (!bytes) return false
+    const signer = bytesToRelayerSigner(bytes)
+    if (!signer) return false
+    if (!seen.has(signer.pubkeyB58)) {
+      seen.add(signer.pubkeyB58)
+      signers.push(signer)
+    }
+    return true
+  }
+
+  let parsed: unknown
+  let parsedAsJson = false
+  try {
+    parsed = JSON.parse(raw)
+    parsedAsJson = true
+  } catch {
+    parsedAsJson = false
+  }
+
+  if (parsedAsJson) {
+    // Format 1: raw `solana-keygen` 32- or 64-byte JSON integer array (`[12, 34, ...]`)
+    if (isSolanaByteArray(parsed)) {
+      const ok = pushBytes(Uint8Array.from(parsed))
+      return { signers, invalid: !ok }
+    }
+    // Format 2: JSON string containing a single base64 or base58 key
+    if (typeof parsed === 'string') {
+      const ok = pushBytes(decodeRelayerKeyString(parsed))
+      return { signers, invalid: !ok }
+    }
+    // Format 3: JSON array of key strings (`["base64"|"base58", ...]`) or nested byte arrays (`[[...64...]]`)
+    if (Array.isArray(parsed)) {
+      if (parsed.length === 0) return { signers: [], invalid: false }
+      let invalid = false
+      for (const entry of parsed) {
+        if (typeof entry === 'string') {
+          if (!pushBytes(decodeRelayerKeyString(entry))) invalid = true
+        } else if (isSolanaByteArray(entry)) {
+          if (!pushBytes(Uint8Array.from(entry))) invalid = true
+        } else {
+          invalid = true
+        }
+      }
+      return { signers, invalid: invalid || signers.length === 0 }
+    }
+    return { signers: [], invalid: true }
+  }
+
+  // Format 4: bare unquoted Base58 (Phantom/Solflare export) or Base64 key string
+  const ok = pushBytes(decodeRelayerKeyString(raw))
+  return { signers, invalid: !ok }
+}
+
+/**
+ * Load all configured hot fee-payer signers from `RELAYER_SECRETS_JSON`.
+ * Accepts:
+ *  - JSON array of base64 or base58 32-byte Ed25519 seeds / 64-byte Solana keypairs (`["..."]`)
+ *  - Raw `solana-keygen` 32- or 64-byte JSON integer array (`[12, 34, ...]`)
+ *  - Bare Phantom / Solflare Base58 or Base64 private key string
+ * Always rejects all-zero seeds and verifies the embedded 32-byte public key on 64-byte inputs.
+ */
+export function loadRelayerSigners(env: GatewayEnv): RelayerSigner[] {
+  return parseRelayerSecrets(env.RELAYER_SECRETS_JSON).signers
 }
 
 /** Load optional read-only `FullViewingKey` (zero spend authority) for shielded `cm2` transfer fee verification. */

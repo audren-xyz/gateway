@@ -2663,6 +2663,30 @@ export async function handleGatewayRequest(
     const url = new URL(request.url)
     const pathname = url.pathname.replace(/\/+$/, '') || '/'
 
+    if (request.method === 'GET' && pathname === '/') {
+      const rootsPda = base58Encode(deriveRootsPda(cfg.allowedPoolIdList[0] ?? 0, cfg.programId).address)
+      const rootSigners = loadRelayerSigners(env)
+      const configured = Boolean(cfg.rpcUrl && rootSigners.length > 0 && cfg.configErrors.length === 0)
+      return jsonResponse(request, cfg, {
+        ok: cfg.configErrors.length === 0,
+        spec: GATEWAY_SPEC_VERSION,
+        cluster: cfg.cluster,
+        configured,
+        programId: cfg.programId,
+        rootsPda,
+        ...(!cfg.requireAuthOnInfo && !cfg.geoBlockInfo && rootSigners[0]
+          ? { relayerPubkey: rootSigners[0].pubkeyB58 }
+          : {}),
+        endpoints: {
+          health: '/health',
+          info: '/v1/info',
+          feeQuote: '/v1/fee-quote',
+          submit: 'POST /v1/relay/submit',
+        },
+        docs: 'https://audren.xyz/gateways/',
+      })
+    }
+
     if (request.method === 'GET' && pathname === '/health') {
       return handleHealth(request, cfg)
     }

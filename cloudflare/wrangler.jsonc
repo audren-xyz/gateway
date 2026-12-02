@@ -2,14 +2,16 @@
   "$schema": "./node_modules/wrangler/config-schema.json",
   // Open-source, non-opinionated Cloudflare Workers template for Audren Gateway v1.
   //
-  // Quickstart (Devnet):
-  //   1. pnpm run deploy                                # registers the Worker service first
-  //   2. Fund a dedicated hot payer (>= 0.02 SOL) and run:
-  //      pnpm exec wrangler secret put RPC_URL
-  //   3. pnpm exec wrangler secret put RELAYER_SECRETS_JSON   # JSON array of base64 32B seed or 64B keypair(s)
+  // Out-of-the-gate Mainnet Starter (1-Click Cloudflare Deploy or CLI):
+  //   - Pre-configured for Solana Mainnet (CLUSTER="mainnet", public Mainnet RPC, FEE_MODEL="hybrid",
+  //     ALLOW_PUBLIC_ONBOARDING_SUBSIDY="true") so it works immediately after deploying.
+  //   - Paste a dedicated hot fee-payer keypair into RELAYER_SECRETS_JSON and fund it with ~0.05-0.25 SOL.
+  //   - Swap RPC_URL anytime for a dedicated QuickNode, Helius, or Triton endpoint for higher throughput.
   //
-  // All compliance, auth, and audit middlewares ship DISABLED by default.
-  // Configure your production rules in a gitignored `wrangler.prod.jsonc` and run `pnpm deploy:prod`.
+  // All compliance, auth, screening, and audit middlewares ship DISABLED by default.
+  // For custom production policies (OFAC screening, GeoIP, JWT, R2 buckets, fee schedules), copy this
+  // file to a gitignored `wrangler.prod.jsonc` (or generate one at https://audren.xyz/gateways/) and run
+  // `pnpm run deploy:prod`.
   "name": "audren-gateway",
   "main": "./src/index.ts",
   "compatibility_date": "2026-11-01",
@@ -40,56 +42,59 @@
       "new_sqlite_classes": ["RelayGuard"]
     }
   ],
+  // Keep only the 5 pre-filled starter vars here so Cloudflare's 1-click Deploy form has ZERO
+  // empty required inputs. Every optional setting below inherits safe fail-closed defaults when omitted.
+  // When using CLI `wrangler secret put RPC_URL` with wrangler.prod.jsonc, remove "RPC_URL" from "vars".
   "vars": {
-    "CLUSTER": "devnet",
-    "ENVIRONMENT": "production",
-    "PROGRAM_ID": "AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3",
-    "ALLOWED_POOL_IDS": "0",
-    "FEE_MODEL": "free",
-    "FEE_OWNER_PUBKEY": "",
-    "FEE_SCHEDULE_JSON": "{}",
-    "PRICE_FEED_URL": "",
-    "SELF_PAY_FEE_MINTS": "",
-    "SELF_PAY_MARGIN_BPS": "11000",
-    "ALLOW_PUBLIC_ONBOARDING_SUBSIDY": "false",
-    "ALLOW_MICRO_SUBSIDY": "false",
-    // Leave blank ("") to use safe cluster-aware defaults (devnet: 1.0 SOL / 40/h / 150/d / 2s; mainnet: 0.05 SOL / 6/h / 12/d / 15s)
-    "MAX_DAILY_SPONSORED_SOL": "",
-    "MAX_DAILY_EXEMPT_SOL": "",
-    "MAX_DAILY_REVERT_BURN_SOL": "",
-    "SPONSORED_PER_IP_PER_HOUR": "",
-    "SPONSORED_PER_IP_PER_DAY": "",
-    "SPONSORED_COOLDOWN_SEC": "",
-    "SELF_PAY_PER_IP_PER_10M": "40",
-    "AUDITED_SWAP_ROUTER_PROGRAMS": "",
-    "ALLOWED_PRE_IX_RULES_JSON": "[]",
-    "ALLOWED_TARGET_PROGRAMS": "",
-    "CORS_ORIGINS": "*",
-    // Comma-separated extra browser request headers (e.g. "x-audren-holdings-proof" for Mode 3 holdings gate, "payment-signature" for x402)
-    "CORS_EXTRA_ALLOW_HEADERS": "",
-    "BLOCKED_COUNTRIES": "",
-    "BLOCKED_US_STATES": "",
-    "GEO_FAIL_CLOSED": "true",
-    "GEO_BLOCK_INFO": "false",
-    "BLOCK_TOR_EXIT": "false",
-    "AUTH_MODE": "none",
-    "AUTH_REQUIRED": "false",
-    "REQUIRE_AUTH_ON_INFO": "false",
-    "JWT_JWKS_URL": "",
-    "JWT_ISSUER": "",
-    "JWT_AUDIENCE": "",
-    "JWT_REQUIRED_CLAIMS_JSON": "{}",
-    "JWT_ALLOWED_ALGS": "EdDSA,ES256,RS256",
-    "JWT_RATE_LIMIT_PER_MIN": "60",
-    "SCREENING_ENABLED": "false",
-    "SCREENING_LIST_URL": "",
-    "SCREENING_SIGNING_PUBKEY_HEX": "",
-    "SCREENING_MAX_AGE_SEC": "86400",
-    "ENABLE_OPEN_PAGE_LOOKAHEAD_CRON": "false",
-    "ENABLE_REFILL_CRON": "false",
-    "REFILL_MIN_SOL": "0.08",
-    "LEGACY_RETIRED_ROUTES_410": "false",
-    "TERMS_URL": "",
-    "POLICY_URL": ""
+    "CLUSTER": "mainnet",
+    "RPC_URL": "https://api.mainnet-beta.solana.com",
+    "FEE_MODEL": "hybrid",
+    "ALLOW_PUBLIC_ONBOARDING_SUBSIDY": "true",
+    "CORS_ORIGINS": "*"
+    // Optional overrides (uncomment in your gitignored wrangler.prod.jsonc as needed):
+    // "ENVIRONMENT": "production",
+    // "PROGRAM_ID": "AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3",
+    // "ALLOWED_POOL_IDS": "0",
+    // "FEE_OWNER_PUBKEY": "",
+    // "FEE_SCHEDULE_JSON": "{}",
+    // "PRICE_FEED_URL": "",
+    // "SELF_PAY_FEE_MINTS": "",
+    // "SELF_PAY_MARGIN_BPS": "11000",
+    // "ALLOW_MICRO_SUBSIDY": "false",
+    // "MAX_DAILY_SPONSORED_SOL": "",          // Defaults: mainnet 0.05 SOL/d, devnet 1.0 SOL/d
+    // "MAX_DAILY_EXEMPT_SOL": "",             // Defaults: mainnet 0.5 SOL/d, devnet 2.0 SOL/d
+    // "MAX_DAILY_REVERT_BURN_SOL": "",
+    // "SPONSORED_PER_IP_PER_HOUR": "",        // Defaults: mainnet 6/h, devnet 40/h
+    // "SPONSORED_PER_IP_PER_DAY": "",         // Defaults: mainnet 12/d, devnet 150/d
+    // "SPONSORED_COOLDOWN_SEC": "",           // Defaults: mainnet 15s, devnet 2s
+    // "SELF_PAY_PER_IP_PER_10M": "40",
+    // "AUDITED_SWAP_ROUTER_PROGRAMS": "",
+    // "ALLOWED_PRE_IX_RULES_JSON": "[]",
+    // "ALLOWED_TARGET_PROGRAMS": "",
+    // "CORS_EXTRA_ALLOW_HEADERS": "",         // e.g. "x-audren-holdings-proof" or "payment-signature"
+    // "BLOCKED_COUNTRIES": "",                // e.g. "CU,IR,KP,SY"
+    // "BLOCKED_US_STATES": "",
+    // "GEO_FAIL_CLOSED": "true",
+    // "GEO_BLOCK_INFO": "false",
+    // "BLOCK_TOR_EXIT": "false",
+    // "AUTH_MODE": "none",                    // "none" | "apikey" | "jwt" | "either"
+    // "AUTH_REQUIRED": "false",
+    // "REQUIRE_AUTH_ON_INFO": "false",
+    // "JWT_JWKS_URL": "",
+    // "JWT_ISSUER": "",
+    // "JWT_AUDIENCE": "",
+    // "JWT_REQUIRED_CLAIMS_JSON": "{}",
+    // "JWT_ALLOWED_ALGS": "EdDSA,ES256,RS256",
+    // "JWT_RATE_LIMIT_PER_MIN": "60",
+    // "SCREENING_ENABLED": "false",
+    // "SCREENING_LIST_URL": "",               // "r2://screening/ofac-solana.json" or public https://
+    // "SCREENING_SIGNING_PUBKEY_HEX": "",
+    // "SCREENING_MAX_AGE_SEC": "86400",
+    // "ENABLE_OPEN_PAGE_LOOKAHEAD_CRON": "false",
+    // "ENABLE_REFILL_CRON": "false",
+    // "REFILL_MIN_SOL": "0.08",
+    // "LEGACY_RETIRED_ROUTES_410": "false",
+    // "TERMS_URL": "",
+    // "POLICY_URL": ""
   }
 }

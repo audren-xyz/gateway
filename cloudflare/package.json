@@ -18,14 +18,26 @@
   },
   "cloudflare": {
     "bindings": {
-      "RPC_URL": {
-        "description": "Primary Solana RPC HTTPS endpoint for the configured CLUSTER (e.g. QuickNode, Helius, or Triton)."
-      },
       "RELAYER_SECRETS_JSON": {
-        "description": "JSON array of base64-encoded 32-byte Ed25519 seeds or 64-byte Solana keypairs funded with SOL to pay transaction fees, priority fees, and rent (e.g. [\"<base64-seed>\"])."
+        "description": "Dedicated Solana hot fee-payer private key funded with ~0.05-0.25 SOL for tx fees and rent. Paste a Phantom/Solflare Base58 private key, a solana-keygen 64-number JSON array, or a JSON array of base64 keys. Generate one locally at audren.xyz/gateways/."
+      },
+      "CLUSTER": {
+        "description": "Solana cluster: mainnet (production default) or devnet."
+      },
+      "RPC_URL": {
+        "description": "Solana HTTPS RPC endpoint. Pre-filled with Solana Mainnet public RPC so it works out of the gate; swap anytime for QuickNode, Helius, or Triton for higher throughput."
+      },
+      "FEE_MODEL": {
+        "description": "Commercial fee mode: hybrid (default self-paying WSOL + bounded onboarding), onchain, free, or offchain."
+      },
+      "ALLOW_PUBLIC_ONBOARDING_SUBSIDY": {
+        "description": "Allow bounded first-transfer onboarding sponsorship (capped at 0.05 SOL/day on Mainnet) so wallets work immediately without a separate viewing key."
+      },
+      "CORS_ORIGINS": {
+        "description": "Allowed browser origins (* for public wallets, or comma-separated https:// domains)."
       },
       "SEND_RPC_URL": {
-        "description": "Optional dedicated Solana transaction-landing HTTPS endpoint (e.g. SWQoS / Jito / Helius Sender)."
+        "description": "Optional dedicated Solana transaction-landing HTTPS endpoint (e.g. SWQoS, Jito, or Helius Sender)."
       },
       "API_KEYS_JSON": {
         "description": "Optional JSON array of { keySha256Hex, callerId, feeExempt } entries when AUTH_MODE is apikey or either."

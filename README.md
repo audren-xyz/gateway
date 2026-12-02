@@ -31,7 +31,7 @@ gateway/
 ├── tools/
 │   └── screening-publisher/       # Official US Treasury OFAC SDN XML -> Ed25519 signed snapshot CLI
 └── cloudflare/                    # 100% standalone Cloudflare Workers + SQLite Durable Object reference
-    ├── wrangler.jsonc             # Neutral defaults (devnet, free, all compliance hooks OFF)
+    ├── wrangler.jsonc             # Mainnet-ready starter defaults (hybrid self-paying, all compliance hooks OFF)
     └── src/
         ├── firewall.ts            # 15 non-overridable Core Firewall invariants
         ├── guard-core.ts          # 8 SQLite tables keeping inflight_nullifiers & open_page_locks free of ip_hash + RAM-only UTC-day IP salt
@@ -49,11 +49,18 @@ gateway/
 
 Requires **Node `>= 22.13`** (built-in `node:sqlite` for unit tests and Wrangler `>= 22.12`) and **`pnpm 10`** (`npx --yes pnpm@10`).
 
-### Option A: One-Click Cloudflare Workers Deploy
+### Option A: One-Click Cloudflare Workers Deploy (Mainnet Out of the Gate)
 
-Click **Deploy to Cloudflare Workers** above, or use the interactive visual policy builder at **[audren.xyz/gateways](https://audren.xyz/gateways/)** to generate your custom `wrangler.prod.jsonc` and CLI commands. Before pasting `RELAYER_SECRETS_JSON` in the Cloudflare setup screen, generate a dedicated hot fee-payer keypair locally (`solana-keygen new --no-bip39-passphrase -o hot-payer.json`), extract its base64 value with the `node -e` command below, wrap it as `["<base64>"]`, and fund its public key.
+Click **Deploy to Cloudflare Workers** above. `cloudflare/wrangler.jsonc` ships pre-configured for **Solana Mainnet** (`CLUSTER="mainnet"`, public Mainnet RPC pre-filled, `FEE_MODEL="hybrid"`, `ALLOW_PUBLIC_ONBOARDING_SUBSIDY="true"`, `CORS_ORIGINS="*"`, all compliance hooks OFF) so there are **zero blank optional fields**.
 
-### Option B: Devnet CLI Quickstart (`cloudflare/`)
+All you paste on the Cloudflare setup screen is **`RELAYER_SECRETS_JSON`** — any dedicated Solana hot fee-payer private key works verbatim:
+- **Browser 1-click keypair (local):** Generate a fresh fee-payer keypair locally on **[audren.xyz/gateways](https://audren.xyz/gateways/)**, save the backup, and paste its `RELAYER_SECRETS_JSON`.
+- **Phantom / Solflare export:** Paste the exported Base58 private key of a dedicated burner hot wallet directly.
+- **Solana CLI (`solana-keygen`):** Paste the raw `[64 numbers]` JSON from `solana-keygen new --no-bip39-passphrase -o hot-payer.json` or a JSON array of base64 keys (`["..."]`).
+
+Click **Deploy**, fund the fee-payer address with `~0.05-0.25 SOL` on Mainnet, and your Gateway is live immediately. Swap `RPC_URL` in Cloudflare Settings -> Variables & Secrets to a dedicated QuickNode, Helius, or Triton endpoint anytime for higher production throughput.
+
+### Option B: CLI Quickstart (`cloudflare/` — Mainnet Starter or Devnet)
 
 ```bash
 git clone https://github.com/audren-xyz/gateway.git
@@ -62,60 +69,63 @@ npx --yes pnpm@10 install --frozen-lockfile
 npx --yes pnpm@10 run typecheck && npx --yes pnpm@10 test
 npx --yes pnpm@10 exec wrangler login
 
-# 1. Deploy first so Cloudflare registers the Worker service
+# 1. Deploy first so Cloudflare registers the Worker service (Mainnet starter by default;
+#    set CLUSTER="devnet" and FEE_MODEL="free" in wrangler.prod.jsonc for a Devnet sandbox)
 npx --yes pnpm@10 run deploy
 
-# 2. Generate and fund a dedicated hot fee-payer keypair outside the repo (>= 0.02 SOL cutoff; fund >= 0.25 SOL working float)
-umask 077 && mkdir -p ~/.config/audren-gateway-devnet
-solana-keygen new --no-bip39-passphrase -o ~/.config/audren-gateway-devnet/hot-payer.json
-# Fund $(solana-keygen pubkey ~/.config/audren-gateway-devnet/hot-payer.json) on Devnet via https://faucet.solana.com or your Devnet RPC
-HOT_SECRET_B64=$(node -e 'console.log(Buffer.from(JSON.parse(require("fs").readFileSync(process.env.HOME+"/.config/audren-gateway-devnet/hot-payer.json","utf8"))).toString("base64"))')
+# 2. Generate and fund a dedicated hot fee-payer keypair outside the repo (>= 0.02 SOL cutoff; fund ~0.25 SOL working float)
+umask 077 && mkdir -p ~/.config/audren-gateway
+solana-keygen new --no-bip39-passphrase -o ~/.config/audren-gateway/hot-payer.json
+# Fund $(solana-keygen pubkey ~/.config/audren-gateway/hot-payer.json) with ~0.25 SOL
 
-# 3. Configure Cloudflare secrets (never commit keypairs or secrets to git)
-printf '%s' "https://your-devnet-rpc.example.com" | npx --yes pnpm@10 exec wrangler secret put RPC_URL
-printf '["%s"]' "$HOT_SECRET_B64" | npx --yes pnpm@10 exec wrangler secret put RELAYER_SECRETS_JSON
+# 3. Attach your fee-payer secret (accepts raw solana-keygen JSON, Phantom Base58, or ["<base64>"])
+npx --yes pnpm@10 exec wrangler secret put RELAYER_SECRETS_JSON < ~/.config/audren-gateway/hot-payer.json
 
 # 4. Verify against the 24-check conformance suite
-npx --yes @audren-xyz/gateway-conformance --url https://audren-gateway.<your-subdomain>.workers.dev --cluster devnet
+npx --yes @audren-xyz/gateway-conformance --url https://audren-gateway.<your-subdomain>.workers.dev --cluster mainnet
 ```
 
-### Option C: Mainnet Production Runbook (GeoIP + Signed OFAC Screening + Strict JWT)
+### Option C: Custom Production Runbook (Dedicated RPC + GeoIP + Signed OFAC Screening + Strict JWT)
 
 ```bash
 cd gateway/cloudflare
-cp wrangler.jsonc wrangler.prod.jsonc           # gitignored — rename "name" so Mainnet never shares Devnet DO/secrets
+cp wrangler.jsonc wrangler.prod.jsonc           # gitignored — rename "name" so production never shares starter DO/secrets
 
-# 1. Generate screening signing key (keep outside repo!) & publish initial signed OFAC snapshot to R2 BEFORE deploy
+# 1. Generate screening signing key (keep outside repo!) & create signed OFAC snapshot locally
 umask 077 && mkdir -p ~/.config/audren-gateway-mainnet
 npx --yes @audren-xyz/gateway-screening-publisher --generate-key > ~/.config/audren-gateway-mainnet/screening-key.json
-# Copy signingPubkeyHex into wrangler.prod.jsonc SCREENING_SIGNING_PUBKEY_HEX (never upload signingKeySeedHex to the Worker!)
-npx --yes pnpm@10 exec wrangler r2 bucket create audren-mainnet-screening --config wrangler.prod.jsonc
 SCREENING_SIGNING_KEY_HEX=$(node -p 'JSON.parse(require("fs").readFileSync(process.env.HOME+"/.config/audren-gateway-mainnet/screening-key.json","utf8")).signingKeySeedHex') \
   npx --yes @audren-xyz/gateway-screening-publisher --out ~/.config/audren-gateway-mainnet/ofac-solana.json --min-addresses 1
+
+# 2. Edit wrangler.prod.jsonc BEFORE provisioning R2 or deploying:
+#    - "name": "audren-gateway-mainnet"
+#    - "r2_buckets": [{ "binding": "SCREENING_BUCKET", "bucket_name": "audren-mainnet-screening" }]
+#    - Remove "RPC_URL" from "vars" so you can attach your private QuickNode / Helius / Triton URL as a Wrangler secret
+#    - "CLUSTER": "mainnet", "FEE_MODEL": "hybrid" (or "onchain" / "offchain" / "free")
+#      (omitted MAX_DAILY_SPONSORED_SOL / SPONSORED_* automatically use Mainnet defaults: 0.05 SOL/d, 6/h, 12/d, 15s)
+#    - GeoIP: "BLOCKED_COUNTRIES": "CU,IR,KP,SY", "GEO_FAIL_CLOSED": "true", "GEO_BLOCK_INFO": "false"
+#    - Screening: "SCREENING_ENABLED": "true", "SCREENING_LIST_URL": "r2://screening/ofac-solana.json",
+#                 "SCREENING_SIGNING_PUBKEY_HEX": "<signingPubkeyHex from step 1>", "SCREENING_MAX_AGE_SEC": "86400"
+#    - Strict JWT: "AUTH_MODE": "jwt", "AUTH_REQUIRED": "true", "JWT_JWKS_URL": "https://idp.example.com/.well-known/jwks.json",
+#                  "JWT_ISSUER": "https://idp.example.com/", "JWT_AUDIENCE": "audren-gateway", "JWT_ALLOWED_ALGS": "EdDSA,ES256"
+#      (Note: JWT_ISSUER is compared by exact string match — include or omit a trailing slash to match your IdP's iss claim.)
+
+# 3. Provision the R2 bucket & upload the initial signed OFAC snapshot BEFORE deploy
+npx --yes pnpm@10 exec wrangler r2 bucket create audren-mainnet-screening --config wrangler.prod.jsonc
 npx --yes pnpm@10 exec wrangler r2 object put audren-mainnet-screening/screening/ofac-solana.json \
   --file ~/.config/audren-gateway-mainnet/ofac-solana.json --content-type application/json --remote --config wrangler.prod.jsonc
 
-# 2. Edit wrangler.prod.jsonc:
-#    - "name": "audren-gateway-mainnet", "r2_buckets": [{ "binding": "SCREENING_BUCKET", "bucket_name": "audren-mainnet-screening" }]
-#    - "CLUSTER": "mainnet", "FEE_MODEL": "free" (or "onchain" / "offchain" / "hybrid")
-#      (blank MAX_DAILY_SPONSORED_SOL / SPONSORED_* automatically uses Mainnet defaults: 0.05 SOL/d, 6/h, 12/d, 15s)
-#    - GeoIP: "BLOCKED_COUNTRIES": "CU,IR,KP,SY", "GEO_FAIL_CLOSED": "true", "GEO_BLOCK_INFO": "false"
-#    - Screening: "SCREENING_ENABLED": "true", "SCREENING_LIST_URL": "r2://screening/ofac-solana.json",
-#                 "SCREENING_SIGNING_PUBKEY_HEX": "<64-hex>", "SCREENING_MAX_AGE_SEC": "86400"
-#    - Strict JWT: "AUTH_MODE": "jwt", "AUTH_REQUIRED": "true", "JWT_JWKS_URL": "https://idp.example.com/.well-known/jwks.json",
-#                  "JWT_ISSUER": "https://idp.example.com/", "JWT_AUDIENCE": "audren-gateway", "JWT_ALLOWED_ALGS": "EdDSA,ES256"
-
-# 3. Verify bundle < 150 KiB gzip & deploy FIRST with --config wrangler.prod.jsonc
+# 4. Verify bundle < 150 KiB gzip & deploy FIRST with --config wrangler.prod.jsonc
 npx --yes pnpm@10 exec wrangler deploy --dry-run --config wrangler.prod.jsonc
 npx --yes pnpm@10 run deploy:prod
 
-# 4. Generate & fund dedicated Mainnet hot payer (~0.25 SOL recommended; 0.02 SOL is the LOW_BALANCE cutoff) & attach secrets
+# 5. Generate & fund dedicated Mainnet hot payer (~0.25 SOL recommended; 0.02 SOL is the LOW_BALANCE cutoff) & attach secrets
 solana-keygen new --no-bip39-passphrase -o ~/.config/audren-gateway-mainnet/hot-payer.json
-HOT_SECRET_B64=$(node -e 'console.log(Buffer.from(JSON.parse(require("fs").readFileSync(process.env.HOME+"/.config/audren-gateway-mainnet/hot-payer.json","utf8"))).toString("base64"))')
 printf '%s' "https://your-mainnet-rpc.example.com" | npx --yes pnpm@10 exec wrangler secret put RPC_URL --config wrangler.prod.jsonc
-printf '["%s"]' "$HOT_SECRET_B64" | npx --yes pnpm@10 exec wrangler secret put RELAYER_SECRETS_JSON --config wrangler.prod.jsonc
+npx --yes pnpm@10 exec wrangler secret put RELAYER_SECRETS_JSON --config wrangler.prod.jsonc < ~/.config/audren-gateway-mainnet/hot-payer.json
 
-# 5. Verify all 24 conformance checks (pass --bearer / --api-key when AUTH_REQUIRED="true")
+# 6. Verify all 24 conformance checks (add --bearer / --api-key when AUTH_REQUIRED="true",
+#    and --test-blocked-address when SCREENING_ENABLED="true")
 npx --yes @audren-xyz/gateway-conformance \
   --url https://audren-gateway-mainnet.<your-subdomain>.workers.dev \
   --cluster mainnet --bearer "$VALID_JWT" --test-blocked-address "<sanctioned-sol-pubkey>"
@@ -127,7 +137,7 @@ Schedule snapshot refreshes well within `SCREENING_MAX_AGE_SEC` (e.g. `.github/w
 
 ## Pick & Choose Your Operator Rules
 
-`cloudflare/wrangler.jsonc` ships **100% neutral** by default (`CLUSTER="devnet"`, `FEE_MODEL="free"`, `observability.enabled=false`, and all compliance hooks disabled; blank sponsorship caps inherit cluster-aware defaults: `1.0 SOL/d` on Devnet, `0.05 SOL/d` on Mainnet). Operators opt into any combination of rules without touching the 15-invariant Core Firewall:
+`cloudflare/wrangler.jsonc` ships **Mainnet-ready and compliance-neutral** by default (`CLUSTER="mainnet"`, public Mainnet `RPC_URL`, `FEE_MODEL="hybrid"`, `ALLOW_PUBLIC_ONBOARDING_SUBSIDY="true"`, `observability.enabled=false`, and all compliance hooks disabled; omitted sponsorship caps inherit cluster-aware defaults: `0.05 SOL/d` on Mainnet, `1.0 SOL/d` on Devnet). Operators opt into any combination of rules without touching the 15-invariant Core Firewall:
 
 - **4 Commercial Fee Models (`FEE_MODEL`):**
   - `free` — Sponsor Solana transaction fees, priority fees, and rent under per-IP and daily SOL budgets.

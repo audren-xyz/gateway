@@ -1,14 +1,20 @@
 # Local development secrets for `wrangler dev` (copy to `.dev.vars`, never commit).
 # NOTE: Cloudflare's one-click Deploy button prompts for every uncommented entry below.
-# Keep non-secret config vars (CLUSTER, ENVIRONMENT) commented here so production deployments
-# always inherit safe defaults from wrangler.jsonc.
+# `wrangler.jsonc` ships pre-configured for Mainnet (CLUSTER=mainnet, RPC_URL=https://api.mainnet-beta.solana.com,
+# FEE_MODEL=hybrid, ALLOW_PUBLIC_ONBOARDING_SUBSIDY=true). Only RELAYER_SECRETS_JSON is required to start relaying.
+#
+# Dedicated Solana hot fee-payer private key (NEVER use an all-zero seed). Accepts:
+#   - Phantom / Solflare Base58 private key (pasted directly or inside ["..."])
+#   - solana-keygen 64-number JSON array ([12,34,...])
+#   - JSON array of base64 32-byte seeds or 64-byte keypairs (["YOUR_BASE64_KEY"])
+RELAYER_SECRETS_JSON=
+# Optional local overrides (uncomment for local dev or dedicated RPC endpoints;
+# remove RPC_URL from wrangler.prod.jsonc "vars" before setting RPC_URL as a Wrangler secret)
 # ENVIRONMENT=local
 # CLUSTER=devnet
-RPC_URL=
+# RPC_URL=https://your-mainnet-rpc.example.com
 # Optional dedicated SWQoS / Jito / Sender broadcast endpoint
 # SEND_RPC_URL=https://your-staked-sender.example
-# JSON array of base64 32-byte Ed25519 seeds or 64-byte Solana keypairs (NEVER use an all-zero seed)
-RELAYER_SECRETS_JSON=
 # Optional read-only Mode 2 FullViewingKey JSON for shielded cm2 transfer fees
 # RELAYER_FVK_JSON={"spendPkHex":"...","nkHex":"...","viewSkHex":"...","viewPkHex":"..."}
 # Optional API keys JSON array: [{"keySha256Hex":"...","callerId":"partner-1","feeExempt":true}]
