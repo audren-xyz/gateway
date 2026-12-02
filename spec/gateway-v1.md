@@ -1,6 +1,6 @@
 # Audren Gateway v1 Specification (`audren-gateway/v1`)
 
-**Status:** Normative (`v1.0.0`) · **Target Protocol:** Audren `v1.5.0` (`PROTOCOL_VERSION = 1`) · **License:** Apache-2.0
+**Status:** Normative (`v1.0.0`) · **Target Protocol:** Audren `v1.5.1` (`PROTOCOL_VERSION = 1`) · **License:** Apache-2.0
 
 ---
 
@@ -10,7 +10,7 @@ On Solana, every transaction requires a fee payer (`accounts[0]`) to pay the bas
 
 An **Audren Gateway** acts strictly as that optional third-party fee payer and sole on-chain transaction signer (`accounts[0]`). No user wallet signature is needed on-chain because spending authority is proven inside the BN254 Groth16 proof.
 
-**Gateways are 100% optional.** Because Audren `v1.5.0` updates `GlobalRootHistory` (`AUD1RT01`) inline on every note-appending write and lets any caller prepend idempotent `Tag 2 OpenPage` instructions directly, users always have three permissionless submission modes:
+**Gateways are 100% optional.** Because Audren `v1.5.1` updates `GlobalRootHistory` (`AUD1RT01`) inline on every note-appending write and lets any caller prepend idempotent `Tag 2 OpenPage` instructions directly, users always have three permissionless submission modes:
 
 1. **Mode A (Direct Self-Pay):** User signs and pays Solana transaction fees, priority fees, and rent directly from their connected public wallet.
 2. **Mode B (One-Time Burner Wallet):** User funds a fresh disposable wallet or `DefiSessionKeypair` via `Tag 5 WITHDRAW_FLAG_UNWRAP_WSOL` (or an external SOL source; note the initial funding withdrawal itself requires a funded payer such as a one-time Direct Self-Pay or Gateway), then signs and pays all subsequent Solana fees and rent directly via RPC with zero gateway involvement.
