@@ -19,7 +19,7 @@
   "cloudflare": {
     "bindings": {
       "RELAYER_SECRETS_JSON": {
-        "description": "Dedicated Solana hot fee-payer private key funded with ~0.05-0.25 SOL for tx fees and rent. Paste a Phantom/Solflare Base58 private key, a solana-keygen 64-number JSON array, or a JSON array of base64 keys. Generate one locally at audren.xyz/gateways/."
+        "description": "Solana hot fee-payer private key (fund ~0.05-0.25 SOL). Paste Phantom/Solflare Base58, solana-keygen JSON, or base64 array. Generate locally at audren.xyz/gateways/"
       },
       "CLUSTER": {
         "description": "Solana cluster: mainnet (production default) or devnet."
