@@ -58,7 +58,7 @@ All you paste on the Cloudflare setup screen is **`RELAYER_SECRETS_JSON`** — a
 - **Phantom / Solflare export:** Paste the exported Base58 private key of a dedicated burner hot wallet directly.
 - **Solana CLI (`solana-keygen`):** Paste the raw `[64 numbers]` JSON from `solana-keygen new --no-bip39-passphrase -o hot-payer.json` or a JSON array of base64 keys (`["..."]`).
 
-Click **Deploy**, fund the fee-payer address with `~0.05-0.25 SOL` on Mainnet, and your Gateway is live immediately. Swap `RPC_URL` in Cloudflare Settings -> Variables & Secrets to a dedicated QuickNode, Helius, or Triton endpoint anytime for higher production throughput.
+Click **Deploy**, fund the fee-payer address with `~0.05-0.25 SOL` on Mainnet, and your Gateway is live immediately. To switch `RPC_URL` permanently to a dedicated QuickNode, Helius, or Triton endpoint on your forked repo, remove `"RPC_URL"` from `"vars"` in `cloudflare/wrangler.jsonc` and add `RPC_URL` as a Cloudflare Secret (editing `"vars"` only in the Dashboard will be overwritten on the next Git push, and converting it to a Secret while `"RPC_URL"` remains in `"vars"` causes Wrangler deploy conflicts).
 
 ### Option B: CLI Quickstart (`cloudflare/` — Mainnet Starter or Devnet)
 
@@ -69,8 +69,11 @@ npx --yes pnpm@10 install --frozen-lockfile
 npx --yes pnpm@10 run typecheck && npx --yes pnpm@10 test
 npx --yes pnpm@10 exec wrangler login
 
-# 1. Deploy first so Cloudflare registers the Worker service (Mainnet starter by default;
-#    set CLUSTER="devnet" and FEE_MODEL="free" in wrangler.prod.jsonc for a Devnet sandbox)
+# 1. Deploy first so Cloudflare registers the Worker service (Mainnet starter via wrangler.jsonc).
+#    For a Devnet sandbox instead:
+#      cp wrangler.jsonc wrangler.prod.jsonc
+#      # edit wrangler.prod.jsonc: CLUSTER="devnet", RPC_URL="https://api.devnet.solana.com", FEE_MODEL="free"
+#      npx --yes pnpm@10 run deploy:prod
 npx --yes pnpm@10 run deploy
 
 # 2. Generate and fund a dedicated hot fee-payer keypair outside the repo (>= 0.02 SOL cutoff; fund ~0.25 SOL working float)
@@ -78,7 +81,8 @@ umask 077 && mkdir -p ~/.config/audren-gateway
 solana-keygen new --no-bip39-passphrase -o ~/.config/audren-gateway/hot-payer.json
 # Fund $(solana-keygen pubkey ~/.config/audren-gateway/hot-payer.json) with ~0.25 SOL
 
-# 3. Attach your fee-payer secret (accepts raw solana-keygen JSON, Phantom Base58, or ["<base64>"])
+# 3. Attach your fee-payer secret (accepts raw solana-keygen JSON, 64-byte Phantom Base58, or ["<base64>"])
+#    (add --config wrangler.prod.jsonc if you deployed a custom wrangler.prod.jsonc above)
 npx --yes pnpm@10 exec wrangler secret put RELAYER_SECRETS_JSON < ~/.config/audren-gateway/hot-payer.json
 
 # 4. Verify against the 24-check conformance suite
@@ -121,6 +125,7 @@ npx --yes pnpm@10 run deploy:prod
 
 # 5. Generate & fund dedicated Mainnet hot payer (~0.25 SOL recommended; 0.02 SOL is the LOW_BALANCE cutoff) & attach secrets
 solana-keygen new --no-bip39-passphrase -o ~/.config/audren-gateway-mainnet/hot-payer.json
+# Fund $(solana-keygen pubkey ~/.config/audren-gateway-mainnet/hot-payer.json) with ~0.25 SOL on Mainnet
 printf '%s' "https://your-mainnet-rpc.example.com" | npx --yes pnpm@10 exec wrangler secret put RPC_URL --config wrangler.prod.jsonc
 npx --yes pnpm@10 exec wrangler secret put RELAYER_SECRETS_JSON --config wrangler.prod.jsonc < ~/.config/audren-gateway-mainnet/hot-payer.json
 

@@ -35,12 +35,6 @@
       },
       "CORS_ORIGINS": {
         "description": "Allowed browser origins (* for public wallets, or comma-separated https:// domains)."
-      },
-      "SEND_RPC_URL": {
-        "description": "Optional dedicated Solana transaction-landing HTTPS endpoint (e.g. SWQoS, Jito, or Helius Sender)."
-      },
-      "API_KEYS_JSON": {
-        "description": "Optional JSON array of { keySha256Hex, callerId, feeExempt } entries when AUTH_MODE is apikey or either."
       }
     }
   },

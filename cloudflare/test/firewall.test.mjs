@@ -377,7 +377,7 @@ test('Firewall permits writable intermediate-hop escrow setupAtas (<=2) and bloc
   )
 })
 
-test('v1.5.0 Gateway Hardening: protocol-neutral ExecViaEscrow flags, S-5 custody/target rejection, and E-1 decoupling', async () => {
+test('v1.5.1 Gateway Hardening: protocol-neutral ExecViaEscrow flags, S-5 custody/target rejection, and E-1 decoupling', async () => {
   const {
     EXEC_EXT_FLAG_NATIVE_SOL_OUT,
     EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS,

@@ -14,6 +14,34 @@ servers:
   - url: https://devnet-relay.audren.xyz
     description: Audren Isolated Devnet Reference Gateway (standalone audren-gateway/v1)
 paths:
+  /:
+    get:
+      summary: Optional root discovery landing payload for freshly deployed Gateways
+      operationId: getRootDiscovery
+      responses:
+        '200':
+          description: Gateway root discovery metadata
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, spec, cluster, configured, programId, rootsPda, endpoints, docs]
+                properties:
+                  ok: { type: boolean }
+                  spec: { type: string, const: audren-gateway/v1 }
+                  cluster: { type: string, enum: [mainnet, devnet] }
+                  configured: { type: boolean }
+                  programId: { type: string }
+                  rootsPda: { type: string }
+                  relayerPubkey: { type: string, nullable: true }
+                  endpoints:
+                    type: object
+                    properties:
+                      health: { type: string }
+                      info: { type: string }
+                      feeQuote: { type: string }
+                      submit: { type: string }
+                  docs: { type: string }
   /health:
     get:
       summary: Gateway liveness and cluster identity probe

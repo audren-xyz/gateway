@@ -664,7 +664,7 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
     const parsedSecrets = parseRelayerSecrets(env.RELAYER_SECRETS_JSON)
     if (parsedSecrets.invalid) {
       configErrors.push(
-        'Malformed RELAYER_SECRETS_JSON (expected a base64/base58 Ed25519 key, solana-keygen byte array, or JSON array of keys)',
+        'Malformed RELAYER_SECRETS_JSON (expected a 64-byte Base58 keypair, canonical padded Base64 key, solana-keygen byte array, or JSON array of keys)',
       )
     }
   }
@@ -900,10 +900,11 @@ function parseRelayerSecrets(rawInput: string | undefined): {
 /**
  * Load all configured hot fee-payer signers from `RELAYER_SECRETS_JSON`.
  * Accepts:
- *  - JSON array of base64 or base58 32-byte Ed25519 seeds / 64-byte Solana keypairs (`["..."]`)
+ *  - JSON array of canonical padded Base64 keys (44-char 32-byte seed `=` or 88-char 64-byte keypair `==`) or full 64-byte Base58 keypairs (`["..."]`)
  *  - Raw `solana-keygen` 32- or 64-byte JSON integer array (`[12, 34, ...]`)
- *  - Bare Phantom / Solflare Base58 or Base64 private key string
- * Always rejects all-zero seeds and verifies the embedded 32-byte public key on 64-byte inputs.
+ *  - Bare Phantom / Solflare 64-byte Base58 keypair or canonical padded Base64 private key string
+ * Strictly rejects 32-byte Base58 strings (prevents accidental public wallet address paste), unpadded Base64,
+ * and all-zero seeds; always verifies the embedded 32-byte public key on 64-byte inputs.
  */
 export function loadRelayerSigners(env: GatewayEnv): RelayerSigner[] {
   const parsed = parseRelayerSecrets(env.RELAYER_SECRETS_JSON)

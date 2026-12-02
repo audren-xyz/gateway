@@ -9,10 +9,12 @@
 #   - JSON array of base64 32-byte seeds or 64-byte keypairs (["YOUR_BASE64_KEY"])
 RELAYER_SECRETS_JSON=
 # Optional local overrides (uncomment for local dev or dedicated RPC endpoints;
-# remove RPC_URL from wrangler.prod.jsonc "vars" before setting RPC_URL as a Wrangler secret)
+# remove RPC_URL from wrangler.prod.jsonc "vars" before setting RPC_URL as a Wrangler secret).
+# NOTE: If you uncomment CLUSTER=devnet, also override RPC_URL to a Devnet RPC (e.g. https://api.devnet.solana.com)
+# so local dev does not query wrangler.jsonc's Mainnet starter RPC.
 # ENVIRONMENT=local
 # CLUSTER=devnet
-# RPC_URL=https://your-mainnet-rpc.example.com
+# RPC_URL=https://api.devnet.solana.com
 # Optional dedicated SWQoS / Jito / Sender broadcast endpoint
 # SEND_RPC_URL=https://your-staked-sender.example
 # Optional read-only Mode 2 FullViewingKey JSON for shielded cm2 transfer fees

@@ -93,7 +93,7 @@ export interface HoldingsThresholdGateOptions {
    *   - `300_000_000n` -> `>= 300 USDC`
    */
   minThreshold: bigint
-  /** Exact verifier domain bound into the proof `ctx_hash` (e.g. `"relay.myapp.com"`). */
+  /** Exact verifier domain bound into the proof `ctx_hash` (e.g. `"gateway.myapp.com"`). */
   verifierDomain: string
   /**
    * Policy mode:
@@ -111,7 +111,7 @@ export interface HoldingsThresholdGateOptions {
   maxSubProofs?: number
   /**
    * Maximum pure-JS BN254 pairing verification attempts per IP per 60s window before returning
-   * `429 RATE_LIMITED` (default `20`; pass `0` to disable local pre-pairing throttle).
+   * `429 RATE_LIMITED` (default `Math.max(60, rateLimitPerMin * 2)`; pass `0` to disable local pre-pairing throttle).
    */
   maxVerifyAttemptsPerIpPerMin?: number
   /**
@@ -191,7 +191,7 @@ export interface HoldingsThresholdGateOptions {
  *   createHoldingsThresholdGateHook({
  *     mint: WSOL_MINT,
  *     minThreshold: 20_000_000_000n, // >= 20 SOL shielded
- *     verifierDomain: 'relay.myapp.com',
+ *     verifierDomain: 'gateway.myapp.com',
  *     mode: 'sponsor_if_proven',
  *   }),
  * ]
@@ -213,7 +213,7 @@ export function createHoldingsThresholdGateHook(
   }
   if (/:\/\/|\//.test(domainTrimmed)) {
     throw new RangeError(
-      `HoldingsThresholdGateOptions.verifierDomain must be a bare hostname without protocol or path (e.g. "relay.myapp.com"), got "${domainTrimmed}"`,
+      `HoldingsThresholdGateOptions.verifierDomain must be a bare hostname without protocol or path (e.g. "gateway.myapp.com"), got "${domainTrimmed}"`,
     )
   }
   try {

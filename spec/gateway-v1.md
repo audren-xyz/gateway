@@ -33,12 +33,13 @@ Any HTTP service (Cloudflare Workers, Rust, Go, Node.js, Bun) that implements th
 
 ---
 
-## 2. HTTP Surface (3 Required Endpoints + 1 Optional Extension + 2 Operator-Private Endpoints)
+## 2. HTTP Surface (3 Required Endpoints + 2 Optional Extensions + 2 Operator-Private Endpoints)
 
 Every Gateway instance MUST bind to a **single Solana cluster** (`"mainnet"` or `"devnet"`). Gateways ship **zero** DEX swap proxy endpoints (`/v1/swap/*`, `/v1/aggregators`) and **zero** root-checkpoint crank endpoints (`/v1/checkpoint`).
 
 | Endpoint | Requirement | Auth | Purpose |
 | :--- | :---: | :--- | :--- |
+| `GET /` | **Optional** | None | Human/browser-friendly root discovery returning `ok`, `spec`, `cluster`, `configured`, `programId`, `rootsPda`, `endpoints`, `docs` (and `relayerPubkey` only when `configured: true`, `!REQUIRE_AUTH_ON_INFO`, and `!GEO_BLOCK_INFO`). |
 | `GET /health` | **Required** | None | Liveness probe returning `spec: "audren-gateway/v1"`, `cluster`, `programId`, `rootsPda`, `ok: true`. |
 | `GET /v1/info` | **Required** | Optional (`REQUIRE_AUTH_ON_INFO`) | Advertises `spec`, `configured`, `protocolVersion`, `cluster`, `programId`, `allowedPoolIds`, `rootsPda`, `relayerPubkey`, `relayerPubkeys`, `feeOwner`, `relayerShieldedAddress`, `feeModel`, `acceptedFeeMints`, `auth`, `limits`, `policy` (including optional `policy.holdingsGate`), `capabilities`, `rentSchedule`, `termsUrl`, `policyUrl`, and `balanceSol: null` (never exposing exact hot-wallet SOL balance publicly). |
 | `POST /v1/relay/submit` | **Required** | Per operator (`AUTH_REQUIRED`) | Validates Audren `Tag 5` (single or `1..=4` private merge batch) or `Tag 6` instructions through the 15-invariant Core Firewall, runs operator hooks, auto-prepends idempotent `Tag 2 OpenPage` instructions, simulates slot-pinned, and broadcasts Solana Transaction v1 (`0x81`). |

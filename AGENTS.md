@@ -14,9 +14,9 @@ Standalone open-source repository for the **Audren Gateway v1** specification (`
 2. **Strict Solana Terminology:**
    - Never use EVM fee terminology anywhere in code, config keys, tests, error messages, or docs.
    - Always use **transaction fees**, **priority fees**, **rent**, **fee-sponsored**, **zero-SOL UX**, and **`costMultiplierBps`**.
-3. **Neutral Default Configuration (`cloudflare/wrangler.jsonc`):**
-   - Ship neutral defaults: `CLUSTER="devnet"`, `FEE_MODEL="free"`, `observability.enabled=false`, `ALLOWED_PRE_IX_RULES_JSON="[]"`, `LEGACY_RETIRED_ROUTES_410="false"`, all 4 compliance/audit hooks disabled, blank `MAX_DAILY_SPONSORED_SOL` / `SPONSORED_*` so `config.ts` applies safe cluster-aware defaults (`1.0 SOL/d` on Devnet, `0.05 SOL/d` on Mainnet), and `ADMIN_TOKEN` unset (`GET /v1/stats` & `POST /v1/admin/refill` return `404`).
-   - NEVER commit private RPC URLs, `account_id`, custom routes, R2 production buckets, or secrets. Keep operator overrides in gitignored `wrangler.prod.jsonc` and `.dev.vars`.
+3. **Mainnet Starter Default Configuration (`cloudflare/wrangler.jsonc`):**
+   - Ship working Mainnet starter defaults with zero blank optional vars so Cloudflare 1-click deploy works immediately: `CLUSTER="mainnet"`, `RPC_URL="https://solana.api.pocket.network"` (public decentralized Mainnet starter RPC verified from Cloudflare Workers edge IPs), `FEE_MODEL="hybrid"`, `ALLOW_PUBLIC_ONBOARDING_SUBSIDY="true"`, `CORS_ORIGINS="*"`, `observability.enabled=false`, and all optional compliance/auth/audit/override vars omitted from `"vars"` (documented in JSONC comments so `config.ts` applies safe cluster-aware defaults: `0.05 SOL/d`, `6/h`, `12/d`, `15s` on Mainnet; `1.0 SOL/d` on Devnet; `ALLOWED_PRE_IX_RULES_JSON="[]"`; `LEGACY_RETIRED_ROUTES_410="false"`; `ADMIN_TOKEN` unset so `GET /v1/stats` & `POST /v1/admin/refill` return `404`).
+   - NEVER commit private/paid RPC URLs (API keys), `account_id`, custom routes, R2 production buckets, or secrets. Keep operator overrides in gitignored `wrangler.prod.jsonc` and `.dev.vars`.
 4. **15 Non-Overridable Core Firewall Invariants (`cloudflare/src/firewall.ts`):**
    - Operator hooks MUST NEVER bypass or weaken any of the 15 invariants documented in [`spec/gateway-v1.md`](spec/gateway-v1.md).
    - `onBeforeBroadcast` denials MUST ALWAYS be force-normalized by `cloudflare/src/router.ts` into opaque `403 POLICY_DENIED` (zero oracle leakage) or fail-closed `503 SCREENING_UNAVAILABLE` / `503 POLICY_ERROR`.
