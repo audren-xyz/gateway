@@ -67,6 +67,7 @@ export async function rpcCall<T>(
       signal: AbortSignal.timeout(clampedTimeout),
     })
     if (res.status === 429 && attempt === 0) {
+      await res.body?.cancel?.().catch(() => {})
       await new Promise((r) => setTimeout(r, 350))
       continue
     }
@@ -366,7 +367,11 @@ function computeSysvarRentMinBalance(
   const totalBytes = 128n + BigInt(Math.max(0, Math.trunc(dataLen)))
   const baseLamports = Number(totalBytes * lamportsPerByteYear)
   if (!Number.isFinite(baseLamports) || baseLamports < 0) return null
-  return Math.max(0, Math.trunc(baseLamports * exemptionThreshold))
+  const scaled = baseLamports * exemptionThreshold
+  if (!Number.isFinite(scaled) || scaled < 0) return null
+  const floored = Math.trunc(scaled)
+  if (!Number.isSafeInteger(floored)) return null
+  return floored
 }
 
 export async function fetchLiveRentSchedule(

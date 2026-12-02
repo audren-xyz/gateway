@@ -2674,7 +2674,7 @@ export async function handleGatewayRequest(
         configured,
         programId: cfg.programId,
         rootsPda,
-        ...(!cfg.requireAuthOnInfo && !cfg.geoBlockInfo && rootSigners[0]
+        ...(configured && !cfg.requireAuthOnInfo && !cfg.geoBlockInfo && rootSigners[0]
           ? { relayerPubkey: rootSigners[0].pubkeyB58 }
           : {}),
         endpoints: {

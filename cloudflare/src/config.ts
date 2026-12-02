@@ -768,44 +768,43 @@ function fromBase64Strict(b64: string): Uint8Array {
   return out
 }
 
+function toBase64Local(bytes: Uint8Array): string {
+  let bin = ''
+  for (let i = 0; i < bytes.byteLength; i++) bin += String.fromCharCode(bytes[i]!)
+  return btoa(bin)
+}
+
 function decodeRelayerKeyString(raw: string): Uint8Array | null {
   const trimmed = raw.trim()
   if (!trimmed) return null
-  // Any string containing +, /, or = is decoded strictly as canonical padded Base64.
-  if (/[+/=]/.test(trimmed)) {
-    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(trimmed) || trimmed.length % 4 !== 0) return null
+  // Canonical padded Base64: 44 chars ending with '=' (32-byte seed) or 88 chars ending with '==' (64-byte keypair).
+  if (
+    (trimmed.length === 44 && trimmed.endsWith('=')) ||
+    (trimmed.length === 88 && trimmed.endsWith('=='))
+  ) {
+    if (!/^[A-Za-z0-9+/]+={1,2}$/.test(trimmed)) return null
     try {
       const bytes = fromBase64Strict(trimmed)
-      return bytes.byteLength === 32 || bytes.byteLength === 64 ? bytes : null
+      if ((bytes.byteLength !== 32 && bytes.byteLength !== 64) || toBase64Local(bytes) !== trimmed) {
+        return null
+      }
+      return bytes
     } catch {
       return null
     }
   }
-  // Otherwise try Base58 first (Phantom / Solflare 64-byte keypair or 32-byte seed export).
-  try {
-    const b58 = base58Decode(trimmed)
-    if (b58.byteLength === 64) {
-      const pub = ed25519.getPublicKey(b58.slice(0, 32))
-      let tailMatches = true
-      for (let i = 0; i < 32; i++) {
-        if (pub[i] !== b58[32 + i]) {
-          tailMatches = false
-          break
-        }
-      }
-      if (tailMatches) return b58
-    } else if (b58.byteLength === 32) {
-      return b58
-    }
-  } catch {
-    // Fall through to unpadded Base64 check.
-  }
-  // Unpadded Base64 fallback (43 chars -> 32 bytes, 86 chars -> 64 bytes).
-  if (/^[A-Za-z0-9+/]+$/.test(trimmed) && (trimmed.length === 43 || trimmed.length === 86)) {
+  // Base58: strictly require a full 64-byte Ed25519 Solana keypair (Phantom / Solflare / Backpack export)
+  // with a cryptographically matching 32-byte pubkey tail — NEVER accept 32-byte Base58 strings so an
+  // accidentally pasted public Solana wallet address always fails closed!
+  if (/^[1-9A-HJ-NP-Za-km-z]{80,92}$/.test(trimmed)) {
     try {
-      const padded = trimmed + '='.repeat((4 - (trimmed.length % 4)) % 4)
-      const bytes = fromBase64Strict(padded)
-      if (bytes.byteLength === 32 || bytes.byteLength === 64) return bytes
+      const b58 = base58Decode(trimmed)
+      if (b58.byteLength !== 64) return null
+      const pub = ed25519.getPublicKey(b58.slice(0, 32))
+      for (let i = 0; i < 32; i++) {
+        if (pub[i] !== b58[32 + i]) return null
+      }
+      return b58
     } catch {
       return null
     }
@@ -907,7 +906,8 @@ function parseRelayerSecrets(rawInput: string | undefined): {
  * Always rejects all-zero seeds and verifies the embedded 32-byte public key on 64-byte inputs.
  */
 export function loadRelayerSigners(env: GatewayEnv): RelayerSigner[] {
-  return parseRelayerSecrets(env.RELAYER_SECRETS_JSON).signers
+  const parsed = parseRelayerSecrets(env.RELAYER_SECRETS_JSON)
+  return parsed.invalid ? [] : parsed.signers
 }
 
 /** Load optional read-only `FullViewingKey` (zero spend authority) for shielded `cm2` transfer fee verification. */

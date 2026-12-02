@@ -1326,18 +1326,17 @@ test('Zero-friction Mainnet starter defaults, multi-format RELAYER_SECRETS_JSON 
   s2Keypair64.set(s2.secret32, 0)
   s2Keypair64.set(s2.pubkey, 32)
 
-  // 1. All 4 Solana hot-payer key formats parse cleanly with zero configErrors
+  // 1. All 4 safe Solana hot-payer key formats parse cleanly with zero configErrors
   const validInputs = [
     JSON.stringify([s1.secretB64]),
     JSON.stringify([keypair64B64]),
     JSON.stringify([keypair64B58]),
-    JSON.stringify([seed32B58]),
     JSON.stringify(keypair64Nums),
     JSON.stringify([keypair64Nums, Array.from(s2Keypair64)]),
-    keypair64B58, // Bare Phantom / Solflare Base58 export
+    keypair64B58, // Bare Phantom / Solflare 64-byte Base58 export
     JSON.stringify(keypair64B58), // Quoted Base58 JSON string
-    s1.secretB64, // Bare Base64 32-byte seed
-    keypair64B64, // Bare Base64 64-byte keypair
+    s1.secretB64, // Bare canonical padded Base64 32-byte seed
+    keypair64B64, // Bare canonical padded Base64 64-byte keypair
   ]
   for (const raw of validInputs) {
     const cfg = loadGatewayConfig({
@@ -1358,10 +1357,15 @@ test('Zero-friction Mainnet starter defaults, multi-format RELAYER_SECRETS_JSON 
     assert.equal(signers[0].pubkeyB58, s1.pubkeyB58)
   }
 
-  // 2. All-zero seeds, corrupted 64-byte pubkey tails, mixed bad entries & garbage fail closed
+  // 2. Public Solana addresses (32B Base58), unpadded/non-canonical Base64, all-zero seeds,
+  //    corrupted 64-byte pubkey tails, mixed bad entries & garbage fail closed with 0 signers
   const badTail = new Uint8Array(keypair64)
   badTail[63] ^= 0xff
   const invalidInputs = [
+    s1.pubkeyB58, // Public Solana address pasted by mistake MUST NEVER be treated as a secret seed!
+    seed32B58, // 32-byte Base58 rejected (Phantom/Solflare always export 64-byte Base58 keypairs)
+    s1.secretB64.replace(/=+$/, ''), // Unpadded Base64 rejected
+    '2' + '1'.repeat(42), // 43-char garbage rejected
     JSON.stringify([toBase64(new Uint8Array(32))]),
     base58Encode(new Uint8Array(32)),
     JSON.stringify(Array.from(new Uint8Array(64))),
@@ -1375,6 +1379,11 @@ test('Zero-friction Mainnet starter defaults, multi-format RELAYER_SECRETS_JSON 
   for (const raw of invalidInputs) {
     const cfg = loadGatewayConfig({ CLUSTER: 'mainnet', RELAYER_SECRETS_JSON: raw })
     assert.ok(cfg.configErrors.length > 0, `expected configErrors for invalid secret: ${raw.slice(0, 24)}`)
+    assert.equal(
+      loadRelayerSigners({ RELAYER_SECRETS_JSON: raw }).length,
+      0,
+      `loadRelayerSigners must fail closed to [] for invalid secret: ${raw.slice(0, 24)}`,
+    )
   }
   // Empty array stays unconfigured without POLICY_ERROR
   assert.equal(loadGatewayConfig({ CLUSTER: 'mainnet', RELAYER_SECRETS_JSON: '[]' }).configErrors.length, 0)
@@ -1419,4 +1428,22 @@ test('Zero-friction Mainnet starter defaults, multi-format RELAYER_SECRETS_JSON 
   assert.equal(gatedRootRes.status, 200)
   const gatedJson = await gatedRootRes.json()
   assert.equal(gatedJson.relayerPubkey, undefined)
+
+  // Typoed REQUIRE_AUTH_ON_INFO triggers configErrors -> GET / fails closed (ok: false, no relayerPubkey)
+  const typoGatedRes = await handleGatewayRequest(
+    new Request('https://gw.test/'),
+    {
+      CLUSTER: 'mainnet',
+      RPC_URL: 'https://solana.api.pocket.network',
+      RELAYER_SECRETS_JSON: keypair64B58,
+      REQUIRE_AUTH_ON_INFO: 'yep',
+    },
+    makeMockExecCtx(),
+    { guardOverride: rpc },
+  )
+  assert.equal(typoGatedRes.status, 200)
+  const typoJson = await typoGatedRes.json()
+  assert.equal(typoJson.ok, false)
+  assert.equal(typoJson.configured, false)
+  assert.equal(typoJson.relayerPubkey, undefined)
 })
