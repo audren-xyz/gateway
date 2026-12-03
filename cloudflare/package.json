@@ -48,5 +48,10 @@
   "engines": {
     "node": ">=22.13"
   },
+  "pnpm": {
+    "overrides": {
+      "ws": ">=8.23.0"
+    }
+  },
   "license": "Apache-2.0"
 }
