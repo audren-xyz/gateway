@@ -169,7 +169,7 @@ Schedule snapshot refreshes well within `SCREENING_MAX_AGE_SEC` (e.g. `.github/w
 | Instance | Cluster | Policy Profile |
 | :--- | :--- | :--- |
 | `https://gateway.audren.xyz` | Mainnet | Standalone `audren-gateway/v1` reference: `FEE_MODEL="hybrid"`, signed OFAC SDN screening (`screen.ts` via R2 `SCREENING_BUCKET`), GeoIP country blocking (`CU,IR,KP,SY` via `geo.ts`). Optional R2 audit archival (`audit.ts`) and WSOL refill cron are supported by the codebase and configurable per operator. |
-| `https://devnet-relay.audren.xyz` | Devnet | Free developer sandbox (`FEE_MODEL="free"`), signed OFAC SDN screening (`screen.ts`), GeoIP country blocking (`CU,IR,KP,SY`). |
+| `https://devnet-gateway.audren.xyz` | Devnet | Free developer sandbox (`FEE_MODEL="free"`), signed OFAC SDN screening (`screen.ts`), GeoIP country blocking (`CU,IR,KP,SY`). |
 
 ---
 
