@@ -220,3 +220,11 @@ Cloudflare Workers (`cloudflare/`) is the zero-ops reference implementation, not
 | 503 | `HOLDINGS_VERIFICATION_UNAVAILABLE` | Mode 3 holdings gate unable to verify `GlobalRootHistory` / `NullifierPDA` state against Solana RPC |
 | 503 | `POLICY_ERROR` | Fail-closed policy hook or invalid configuration error |
 | 503 | `LOW_BALANCE` | `RPC_URL`/`SEND_RPC_URL` or `RELAYER_SECRETS_JSON` unconfigured, or selected hot fee payer below `LOW_BALANCE_LAMPORTS` (`0.02 SOL`) |
+
+---
+
+## 8. Post-Quantum Transport & Cryptographic Hardening Recommendations
+
+- **Edge TLS:** Production deployments SHOULD enforce **Minimum TLS Version `1.3`** (disabling TLS 1.2 `kRSA`) with hybrid post-quantum **`X25519MLKEM768`** (RFC 10024) key exchange.
+- **Inbound Auth Policy (`T1` vs. `T3`):** Operators mitigating RSA-2048 (`T1`) SHOULD set `JWT_ALLOWED_ALGS="EdDSA,ES256"`. Operators responding to a 256-bit ECC / CNSA 2.0 advisory (`T3`) SHOULD use **`AUTH_MODE="apikey"`** (constant-time SHA-256, zero ECC) or RSA-3072+ `RS256` rather than pinning `EdDSA`/`ES256`.
+- **Emergency Protocol States & Key Hygiene:** Gateways MUST distinguish `503 POOL_PAUSED` (`PAUSE_SOFT = 1`, keeping full exits open) from `503 POOL_HARD_FROZEN` (`PAUSE_HARD_FREEZE = 2`, halting all spends) and `429 OUTFLOW_CAP_EXCEEDED` (`VaultGuard`), keep long-term revenue off hot Worker signers via `FEE_OWNER_PUBKEY`, and follow zero-downtime dual-key `RELAYER_SECRETS_JSON` rotation and the `T1`–`T5` incident response playbooks in [`audren-xyz/audren/docs/CRYPTOGRAPHIC_RESPONSE.md`](https://github.com/audren-xyz/audren/blob/main/docs/CRYPTOGRAPHIC_RESPONSE.md).
