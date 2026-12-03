@@ -142,6 +142,7 @@ export interface GuardStatsResponse {
   selfPayingTxs: number
   exemptTxs: number
   sponsoredLamports: string
+  exemptLamports: string
   dailyBudgetLamports: string
   burnedRevertLamports: string
   revertCount: number
@@ -288,8 +289,6 @@ export class RelayGuardCore {
 
   private initSchema(): void {
     this.sql.exec(`
-      DROP TABLE IF EXISTS daily_ip_salts;
-
       CREATE TABLE IF NOT EXISTS inflight_nullifiers (
         nf_hex        TEXT PRIMARY KEY,
         expires_at_ms INTEGER NOT NULL,
@@ -585,7 +584,7 @@ export class RelayGuardCore {
               .exec(
                 isBurnRiskCaller
                   ? 'SELECT MAX(created_at_ms) AS ts FROM pending_reservations WHERE ip_hash = ? AND (sponsored_lamports > 0 OR untrusted_risk = 1)'
-                  : 'SELECT MAX(created_at_ms) AS ts FROM pending_reservations WHERE ip_hash = ? AND self_paying = 1 AND untrusted_risk = 1',
+                  : 'SELECT MAX(created_at_ms) AS ts FROM pending_reservations WHERE ip_hash = ? AND untrusted_risk = 1',
                 ipHash,
               )
               .toArray()[0]?.ts ?? 0,
@@ -614,7 +613,7 @@ export class RelayGuardCore {
             .exec(
               isBurnRiskCaller
                 ? 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND (sponsored_lamports > 0 OR untrusted_risk = 1) AND created_at_ms >= ?'
-                : 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND self_paying = 1 AND untrusted_risk = 1 AND created_at_ms >= ?',
+                : 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND untrusted_risk = 1 AND created_at_ms >= ?',
               ipHash,
               nowMs - HOUR_MS,
             )
@@ -641,7 +640,7 @@ export class RelayGuardCore {
             .exec(
               isBurnRiskCaller
                 ? 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND (sponsored_lamports > 0 OR untrusted_risk = 1) AND created_at_ms >= ?'
-                : 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND self_paying = 1 AND untrusted_risk = 1 AND created_at_ms >= ?',
+                : 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND untrusted_risk = 1 AND created_at_ms >= ?',
               ipHash,
               nowMs - DAY_MS,
             )
@@ -669,26 +668,6 @@ export class RelayGuardCore {
   begin(req: GuardBeginRequest, nowMs = Date.now()): GuardDecision {
     this.prune(nowMs)
     const ipHash = req.ipHash ?? this.hashClientIp(req.clientIp ?? 'unknown', nowMs)
-
-    if (req.callerId && req.callerRateLimitPerMin && req.callerRateLimitPerMin > 0) {
-      // Salt proof-bound `holdings:` keys with the ephemeral RAM-only daily secret so zero
-      // linkable nullifier hashes ever touch SQLite disk while staying cross-isolate deterministic.
-      const callerKey = req.callerId.startsWith('holdings:')
-        ? `caller:h:${toHex(sha256(utf8(`audren-gateway/v1/caller-salt|${this.getOrCreateDailySaltHex(nowMs)}|${req.callerId}`))).slice(0, 32)}:1m`
-        : `caller:${req.callerId}:1m`
-      const cur = this.readBucket(callerKey, MINUTE_MS, nowMs)
-      if (cur.count >= req.callerRateLimitPerMin) {
-        return {
-          allowed: false,
-          ipHash,
-          status: 429,
-          code: 'RATE_LIMITED',
-          reason: 'Per-caller rate limit exceeded.',
-          retryAfterSec: 60,
-        }
-      }
-      this.incrementBucket(callerKey, MINUTE_MS, nowMs)
-    }
 
     const seenInReq = new Set<string>()
     for (const nf of req.nullifiers) {
@@ -762,6 +741,29 @@ export class RelayGuardCore {
       hasRecentRevert = revCheck.revertBurnsDay > 0
     }
 
+    // Check and charge per-caller quota only AFTER cheap duplicate/in-flight/breaker checks pass
+    // so duplicate or already-blocked submissions never burn legitimate caller quota.
+    let callerKeyToCharge: string | null = null
+    if (req.callerId && req.callerRateLimitPerMin && req.callerRateLimitPerMin > 0) {
+      // Salt proof-bound `holdings:` keys with the ephemeral RAM-only daily secret so zero
+      // linkable nullifier hashes ever touch SQLite disk while staying cross-isolate deterministic.
+      const callerKey = req.callerId.startsWith('holdings:')
+        ? `caller:h:${toHex(sha256(utf8(`audren-gateway/v1/caller-salt|${this.getOrCreateDailySaltHex(nowMs)}|${req.callerId}`))).slice(0, 32)}:1m`
+        : `caller:${req.callerId}:1m`
+      const cur = this.readBucket(callerKey, MINUTE_MS, nowMs)
+      if (cur.count >= req.callerRateLimitPerMin) {
+        return {
+          allowed: false,
+          ipHash,
+          status: 429,
+          code: 'RATE_LIMITED',
+          reason: 'Per-caller rate limit exceeded.',
+          retryAfterSec: 60,
+        }
+      }
+      callerKeyToCharge = callerKey
+    }
+
     const activeSelfPay = Number(
       this.sql
         .exec(
@@ -770,6 +772,10 @@ export class RelayGuardCore {
         )
         .one().cnt ?? 0,
     )
+
+    if (callerKeyToCharge) {
+      this.incrementBucket(callerKeyToCharge, MINUTE_MS, nowMs)
+    }
 
     const expiresAtMs = nowMs + INFLIGHT_NULLIFIER_TTL_MS
     const lockOwner = crypto.randomUUID()
@@ -1065,12 +1071,13 @@ export class RelayGuardCore {
 
     const reservationId = crypto.randomUUID()
     this.sql.exec(
-      'INSERT INTO pending_reservations (id, utc_day, ip_hash, sponsored_lamports, burn_risk_lamports, self_paying, created_at_ms, expires_at_ms) VALUES (?, ?, ?, ?, ?, 0, ?, ?)',
+      'INSERT INTO pending_reservations (id, utc_day, ip_hash, sponsored_lamports, burn_risk_lamports, untrusted_risk, self_paying, created_at_ms, expires_at_ms) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)',
       reservationId,
       day,
       req.ipHash,
       req.sponsoredLamports,
       txBurnRiskLamports,
+      req.hasUntrustedCpiTarget ? 1 : 0,
       nowMs,
       nowMs + AUTHORIZED_RESERVATION_TTL_MS,
     )
@@ -1083,8 +1090,13 @@ export class RelayGuardCore {
     const isFailed = req.recordFailure === true
     const isExempt = !isFailed && req.feeExempt === true
     const isSelf = !isFailed && !isExempt && req.selfPaying
-    const isSponsored = (!req.selfPaying && !isExempt) || isFailed
-    const lamports = isSponsored && req.sponsoredLamports > 0 ? BigInt(Math.trunc(req.sponsoredLamports)) : 0n
+    const isSponsored = !isFailed && !isExempt && !isSelf
+    const rawLamports =
+      Number.isFinite(req.sponsoredLamports) && req.sponsoredLamports > 0
+        ? BigInt(Math.trunc(req.sponsoredLamports))
+        : 0n
+    const burnLamports = isFailed ? rawLamports : 0n
+    const sponsoredSpend = isSponsored ? rawLamports : 0n
 
     if (req.reservationId) {
       this.sql.exec('DELETE FROM pending_reservations WHERE id = ?', req.reservationId)
@@ -1092,7 +1104,7 @@ export class RelayGuardCore {
 
     if (isFailed) {
       this.incrementBucket(`ip:${req.ipHash}:fail_1h`, HOUR_MS, nowMs)
-      if (lamports > 0n) {
+      if (burnLamports > 0n) {
         this.incrementBucket(`ip:${req.ipHash}:revert_1h`, HOUR_MS, nowMs)
         this.incrementBucket(`ip:${req.ipHash}:revert_24h`, DAY_MS, nowMs)
         const prevBurn = this.getDailyBurnedLamports(day)
@@ -1103,8 +1115,8 @@ export class RelayGuardCore {
              burned_lamports = ?,
              revert_count = revert_count + 1`,
           day,
-          lamports.toString(),
-          (prevBurn + lamports).toString(),
+          burnLamports.toString(),
+          (prevBurn + burnLamports).toString(),
         )
       }
     } else if (isSelf) {
@@ -1115,7 +1127,7 @@ export class RelayGuardCore {
     }
 
     const prevSponsored = this.getDailySponsoredLamports(day)
-    const nextSponsored = (prevSponsored + lamports).toString()
+    const nextSponsored = (prevSponsored + sponsoredSpend).toString()
     const exemptSpend =
       isExempt &&
       typeof req.exemptLamports === 'number' &&
@@ -1136,14 +1148,14 @@ export class RelayGuardCore {
          exempt_txs = exempt_txs + ?,
          tx_count = tx_count + 1`,
       day,
-      lamports.toString(),
+      sponsoredSpend.toString(),
       exemptSpend.toString(),
-      isSponsored && lamports > 0n ? 1 : 0,
+      isSponsored && sponsoredSpend > 0n ? 1 : 0,
       isSelf ? 1 : 0,
       isExempt ? 1 : 0,
       nextSponsored,
       nextExempt,
-      isSponsored && lamports > 0n ? 1 : 0,
+      isSponsored && sponsoredSpend > 0n ? 1 : 0,
       isSelf ? 1 : 0,
       isExempt ? 1 : 0,
     )
@@ -1490,7 +1502,7 @@ export class RelayGuardCore {
     this.prune(nowMs)
     const spendRow = this.sql
       .exec(
-        'SELECT sponsored_lamports, sponsored_txs, self_paying_txs, exempt_txs, tx_count FROM daily_spend WHERE utc_day = ?',
+        'SELECT sponsored_lamports, exempt_lamports, sponsored_txs, self_paying_txs, exempt_txs, tx_count FROM daily_spend WHERE utc_day = ?',
         day,
       )
       .toArray()[0]
@@ -1512,6 +1524,7 @@ export class RelayGuardCore {
       selfPayingTxs: Number(spendRow?.self_paying_txs ?? 0),
       exemptTxs: Number(spendRow?.exempt_txs ?? 0),
       sponsoredLamports: String(spendRow?.sponsored_lamports ?? '0'),
+      exemptLamports: String(spendRow?.exempt_lamports ?? '0'),
       dailyBudgetLamports: dailyBudgetLamports.toString(),
       burnedRevertLamports: String(burnRow?.burned_lamports ?? '0'),
       revertCount: Number(burnRow?.revert_count ?? 0),

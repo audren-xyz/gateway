@@ -215,7 +215,7 @@ export function estimateTxCostLamports(params: {
   const baseRent =
     nfCount *
       (params.rentSchedule.nullifierRentLamports + params.rentSchedule.nfPageRentPerNfLamports) +
-    outCount * params.rentSchedule.pageRentPerNoteLamports +
+    outCount * params.rentSchedule.noteRentPerLeafLamports +
     20_000n
   const extraAtas =
     params.extraAtaRentLamports !== undefined
@@ -433,9 +433,12 @@ export function computeFeeQuoteDraft(params: {
   const coreRequired = bpsFee > baseFloor ? bpsFee : baseFloor
   const requiredNetUnits = coreRequired + scaledFlatToll
 
-  if (op !== 'transfer' && basisAmount !== null && basisAmount > 0n && rules.maxFeeBps !== null) {
-    const maxAllowed = (basisAmount * BigInt(rules.maxFeeBps)) / 10_000n
-    if (requiredNetUnits > maxAllowed || requiredNetUnits >= basisAmount) {
+  if (op !== 'transfer' && basisAmount !== null && basisAmount > 0n) {
+    const exceedsMaxFeeBps =
+      rules.maxFeeBps !== null &&
+      requiredNetUnits > (basisAmount * BigInt(rules.maxFeeBps)) / 10_000n
+    const exceedsBasisAmount = requiredNetUnits >= basisAmount
+    if (exceedsMaxFeeBps || exceedsBasisAmount) {
       if (cfg.feeModel === 'hybrid' && cfg.allowMicroSubsidy) {
         return {
           ok: true,
@@ -456,7 +459,9 @@ export function computeFeeQuoteDraft(params: {
         ok: false,
         status: 400,
         code: 'AMOUNT_TOO_SMALL',
-        error: `Amount is too small to satisfy fee floor under maxFeeBps (${rules.maxFeeBps}).`,
+        error: exceedsMaxFeeBps
+          ? `Amount is too small to satisfy fee floor under maxFeeBps (${rules.maxFeeBps}).`
+          : 'Amount is too small to cover the minimum on-chain fee.',
       }
     }
   }

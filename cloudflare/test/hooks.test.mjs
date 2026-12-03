@@ -1113,3 +1113,291 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
   assert.equal(wsMissing.allow, false)
   assert.equal(wsMissing.headers?.['x-audren-holdings-challenge'], CHALLENGE_HEX)
 })
+
+test('Config validation fails closed on invalid target/self-pay mints, missing R2 bucket, malformed FEE_SCHEDULE_JSON numerics, and invalid API_KEYS_JSON', () => {
+  const badTargets = loadGatewayConfig({ ALLOWED_TARGET_PROGRAMS: 'not-a-valid-pubkey' })
+  assert.ok(badTargets.configErrors.some((e) => e.includes('ALLOWED_TARGET_PROGRAMS')))
+
+  const badSelfPay = loadGatewayConfig({ SELF_PAY_FEE_MINTS: 'bad-mint-pubkey' })
+  assert.ok(badSelfPay.configErrors.some((e) => e.includes('SELF_PAY_FEE_MINTS')))
+
+  const missingR2 = loadGatewayConfig({
+    SCREENING_ENABLED: 'true',
+    SCREENING_LIST_URL: 'r2://screening-v1.json',
+    SCREENING_SIGNING_PUBKEY_HEX: '11'.repeat(32),
+  })
+  assert.equal(missingR2.configErrors.length, 1)
+  assert.ok(missingR2.configErrors.some((e) => e.includes('SCREENING_BUCKET')))
+
+  const badScheduleNum = loadGatewayConfig({
+    FEE_SCHEDULE_JSON: JSON.stringify({
+      So11111111111111111111111111111111111111112: { bps: -10, maxFeeBps: 15000, minFeeBaseUnits: '-5' },
+    }),
+  })
+  assert.ok(badScheduleNum.configErrors.some((e) => e.includes('bps')))
+  assert.ok(badScheduleNum.configErrors.some((e) => e.includes('maxFeeBps')))
+  assert.ok(badScheduleNum.configErrors.some((e) => e.includes('minFeeBaseUnits')))
+
+  const badScheduleOp = loadGatewayConfig({
+    FEE_SCHEDULE_JSON: JSON.stringify({
+      So11111111111111111111111111111111111111112: { ops: { unknown_op: { bps: 5 } } },
+    }),
+  })
+  assert.ok(badScheduleOp.configErrors.some((e) => e.includes('unknown op')))
+
+  const badApiKeys = loadGatewayConfig({
+    API_KEYS_JSON: JSON.stringify([
+      {
+        callerId: 'partner-bad-rate',
+        keySha256Hex: 'ab'.repeat(32),
+        rateLimitPerMin: -1,
+      },
+      {
+        callerId: 'partner-bad-override',
+        keySha256Hex: 'cd'.repeat(32),
+        feeOverride: { bps: 600, maxFeeBps: 500, minFeeBaseUnits: 'abc' },
+      },
+    ]),
+  })
+  assert.ok(badApiKeys.configErrors.some((e) => e.includes('rateLimitPerMin')))
+  assert.ok(badApiKeys.configErrors.some((e) => e.includes('feeOverride')))
+})
+
+test('Screening snapshot enforces UTF-8 byte length ceiling (not UTF-16 .length)', async () => {
+  const { verifySignedScreeningSnapshot } = await import('../src/hooks/screen.ts')
+  const privKey = new Uint8Array(32).fill(9)
+  const pubKey = ed25519.getPublicKey(privKey)
+  const pubHex = Buffer.from(pubKey).toString('hex')
+  // Each '€' is 1 UTF-16 code unit (.length === 1) but 3 UTF-8 bytes (.byteLength === 3).
+  // 1_500_000 code units < 4_194_304 chars, yet 4_500_000 bytes > 4 MiB!
+  const multiBytePayload = '€'.repeat(1_500_000)
+  assert.ok(multiBytePayload.length < 4 * 1024 * 1024)
+  assert.ok(new TextEncoder().encode(multiBytePayload).byteLength > 4 * 1024 * 1024)
+  const res = verifySignedScreeningSnapshot(multiBytePayload, pubHex, 3600)
+  assert.equal(res.ok, false)
+  assert.match(res.reason, /ceiling/i)
+})
+
+test('x402 micropayment hook blocks concurrent in-flight replay races and settles non-submit protected routes', async () => {
+  const origFetch = globalThis.fetch
+  let verifyCalls = 0
+  let settleCalls = 0
+  let releaseVerify
+  const verifyBarrier = new Promise((r) => {
+    releaseVerify = r
+  })
+  try {
+    globalThis.fetch = async (url) => {
+      const s = String(url)
+      if (s.includes('/verify')) {
+        verifyCalls++
+        await verifyBarrier
+        return new Response(JSON.stringify({ valid: true, payer: 'payer-1' }), { status: 200 })
+      }
+      if (s.includes('/settle')) {
+        settleCalls++
+        return new Response(JSON.stringify({ success: true }), { status: 200 })
+      }
+      return new Response('not found', { status: 404 })
+    }
+
+    const hook = createX402MicropaymentHook({
+      facilitatorVerifyUrl: 'https://facilitator.example/verify',
+      facilitatorSettleUrl: 'https://facilitator.example/settle',
+      network: 'solana:mainnet',
+      assetMint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+      amountBaseUnits: '1000',
+      payToAddress: '11111111111111111111111111111111',
+      protectedRoutes: ['fee-quote', 'submit'],
+    })
+
+    // 1. Two concurrent /v1/fee-quote calls with identical PAYMENT-SIGNATURE:
+    //    second MUST be rejected synchronously BEFORE first's /verify resolves!
+    const mkQuoteCtx = (reqId, sig) =>
+      makeCtx({
+        requestId: reqId,
+        route: 'fee-quote',
+        request: new Request('https://gateway.example/v1/fee-quote?op=withdraw', {
+          headers: { 'payment-signature': sig },
+        }),
+      })
+
+    const p1 = hook.onRequest(mkQuoteCtx('req-1', 'sig-concurrent-1'))
+    const res2 = await hook.onRequest(mkQuoteCtx('req-2', 'sig-concurrent-1'))
+    assert.equal(res2.allow, false)
+    assert.equal(res2.status, 402)
+    assert.equal(verifyCalls, 1, 'Second concurrent duplicate must not even hit /verify')
+
+    releaseVerify()
+    const res1 = await p1
+    assert.equal(res1.allow, true)
+    assert.equal(settleCalls, 1, 'Non-submit protected route MUST settle in onRequest')
+
+    // 2. Replaying the same signature on /v1/fee-quote after completion is also rejected
+    const res3 = await hook.onRequest(mkQuoteCtx('req-3', 'sig-concurrent-1'))
+    assert.equal(res3.allow, false)
+    assert.equal(res3.status, 402)
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test('x402 inFlightPaymentSigs is released immediately on later onRequest reject, 400 FIREWALL_REJECTED, 503 LOW_BALANCE, and unexpected exception so retry succeeds', async () => {
+  const { clearGatewayRuntimeCaches, handleGatewayRequest } = await import('../src/router.ts')
+  const { createSqliteGuard, makeMockExecCtx, makeSigner, makeValidTransactPayload } = await import('./helpers.mjs')
+  clearGatewayRuntimeCaches()
+  const signer = makeSigner(31)
+  const origFetch = globalThis.fetch
+  let verifyCalls = 0
+  let payerLamports = 5_000_000_000
+  try {
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/verify')) {
+        verifyCalls++
+        return new Response(JSON.stringify({ valid: true, payer: 'payer-retry' }), { status: 200 })
+      }
+      return new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            value: [
+              {
+                lamports: payerLamports,
+                owner: '11111111111111111111111111111111',
+                data: ['', 'base64'],
+              },
+            ],
+          },
+        }),
+        { status: 200 },
+      )
+    }
+
+    const x402Hook = createX402MicropaymentHook({
+      facilitatorVerifyUrl: 'https://facilitator.example/verify',
+      facilitatorSettleUrl: 'https://facilitator.example/settle',
+      network: 'solana:mainnet',
+      assetMint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+      amountBaseUnits: '1000',
+      payToAddress: '11111111111111111111111111111111',
+      protectedRoutes: ['submit'],
+    })
+
+    const env = {
+      CLUSTER: 'devnet',
+      RPC_URL: 'https://mock-rpc.example',
+      SEND_RPC_URL: 'https://mock-rpc.example',
+      FEE_MODEL: 'free',
+      RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+    }
+    const { rpc } = createSqliteGuard()
+
+    // 1. Later onRequest hook rejects after x402 reserved inFlightPaymentSigs -> immediately released!
+    let rejectLater = true
+    const laterGate = {
+      onRequest() {
+        if (rejectLater) {
+          return { allow: false, status: 403, code: 'POLICY_DENIED', error: 'Secondary gate denied.' }
+        }
+        return { allow: true }
+      },
+    }
+    const sig = 'sig-release-on-early-reject'
+    const execCtx1 = makeMockExecCtx()
+    const res1 = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'payment-signature': sig },
+        body: JSON.stringify({ instructionDataB64: 'AA==', accounts: [] }),
+      }),
+      env,
+      execCtx1,
+      { guardOverride: rpc, extraHooks: [x402Hook, laterGate] },
+    )
+    await execCtx1.flush()
+    assert.equal(res1.status, 403)
+    assert.equal((await res1.json()).code, 'POLICY_DENIED')
+    assert.equal(verifyCalls, 1)
+
+    // 2. Retry with the SAME payment signature passes laterGate and fails pre-try with 400 FIREWALL_REJECTED
+    //    (NOT 402 PAYMENT_REQUIRED "currently in flight"!), and ALSO immediately releases inFlightPaymentSigs!
+    rejectLater = false
+    const execCtx2 = makeMockExecCtx()
+    const res2 = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'payment-signature': sig },
+        body: JSON.stringify({ instructionDataB64: 'AA==', accounts: [] }),
+      }),
+      env,
+      execCtx2,
+      { guardOverride: rpc, extraHooks: [x402Hook, laterGate] },
+    )
+    await execCtx2.flush()
+    assert.equal(res2.status, 400)
+    assert.equal((await res2.json()).code, 'FIREWALL_REJECTED')
+    assert.equal(verifyCalls, 2)
+
+    // 3. Pre-try 503 LOW_BALANCE rejection also immediately releases inFlightPaymentSigs!
+    payerLamports = 1_000
+    clearGatewayRuntimeCaches()
+    const execCtxLowBal = makeMockExecCtx()
+    const resLowBal = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'payment-signature': sig },
+        body: JSON.stringify(makeValidTransactPayload({ payerB58: signer.pubkeyB58, nf0Byte: 76 })),
+      }),
+      env,
+      execCtxLowBal,
+      { guardOverride: rpc, extraHooks: [x402Hook] },
+    )
+    await execCtxLowBal.flush()
+    assert.equal(resLowBal.status, 503)
+    assert.equal((await resLowBal.json()).code, 'LOW_BALANCE')
+    assert.equal(verifyCalls, 3)
+
+    // 4. Retry with an unexpected exception inside guard.begin() -> outer finally emits rejected outcome
+    //    and releases inFlightPaymentSigs so subsequent retry STILL succeeds in onRequest!
+    payerLamports = 5_000_000_000
+    clearGatewayRuntimeCaches()
+    const throwingGuard = {
+      ...rpc,
+      async begin() {
+        throw new Error('simulated DO storage failure')
+      },
+    }
+    const execCtx3 = makeMockExecCtx()
+    const res3 = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'payment-signature': sig },
+        body: JSON.stringify(makeValidTransactPayload({ payerB58: signer.pubkeyB58, nf0Byte: 77 })),
+      }),
+      env,
+      execCtx3,
+      { guardOverride: throwingGuard, extraHooks: [x402Hook] },
+    )
+    await execCtx3.flush()
+    assert.equal(res3.status, 500)
+    assert.equal((await res3.json()).code, 'INTERNAL_ERROR')
+    assert.equal(verifyCalls, 4)
+
+    // 5. Final retry with the exact same payment signature passes x402 onRequest again cleanly!
+    const retryDecision = await x402Hook.onRequest(
+      makeCtx({
+        requestId: 'req-retry-ok',
+        route: 'submit',
+        request: new Request('https://gw.test/v1/relay/submit', {
+          method: 'POST',
+          headers: { 'payment-signature': sig },
+        }),
+      }),
+    )
+    assert.equal(retryDecision.allow, true)
+    assert.equal(verifyCalls, 5)
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})

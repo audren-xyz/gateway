@@ -22,6 +22,7 @@ import {
   MEMO_PAGE_LEN,
   NF_PAGE_LEN,
   NF_PER_PAGE,
+  PAUSE_OPEN,
   SUBROOTS_PER_PAGE,
   SUBROOT_PAGE_LEN,
   SUBTREE_LEAVES,
@@ -44,6 +45,25 @@ export class SolanaRpcJsonError extends Error {
     this.code = code
     this.data = data
   }
+}
+
+/**
+ * Returns `true` ONLY when `sendTransaction` returned a definite JSON-RPC preflight/format rejection
+ * meaning the transaction was definitely NOT accepted into the validator/RPC broadcast pipeline.
+ * All transport errors, HTTP 5xx responses, and ambiguous JSON-RPC codes (e.g. `-32005` node
+ * unhealthy / rate limited) return `false` so callers preserve lock grace / pending reconciliation.
+ */
+export function isDefiniteSendPreflightRejection(err: unknown): boolean {
+  if (!(err instanceof SolanaRpcJsonError)) return false
+  if (/already been processed/i.test(err.message)) {
+    return false
+  }
+  if (err.code === -32002 || err.code === -32003 || err.code === -32600 || err.code === -32602) {
+    return true
+  }
+  return /blockhash not found|simulation failed|invalid transaction|insufficient funds/i.test(
+    err.message,
+  )
 }
 
 const SYSVAR_RENT_PUBKEY_STR = 'SysvarRent111111111111111111111111111111111'
@@ -73,7 +93,14 @@ export async function rpcCall<T>(
     }
     break
   }
-  if (!res || !res.ok) throw new Error(`Solana RPC HTTP ${res?.status ?? 0}`)
+  if (!res || res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+    await res?.body?.cancel?.().catch(() => {})
+    throw new Error(`Solana RPC unexpected HTTP ${res?.status ?? 0} redirect`)
+  }
+  if (!res.ok) {
+    await res.body?.cancel?.().catch(() => {})
+    throw new Error(`Solana RPC HTTP ${res.status}`)
+  }
   const body = (await res.json()) as {
     result?: T
     error?: { message?: string; code?: number; data?: unknown }
@@ -83,14 +110,6 @@ export async function rpcCall<T>(
     throw new SolanaRpcJsonError(baseMsg, body.error.code, body.error.data)
   }
   return body.result as T
-}
-
-export async function fetchBalance(rpcUrl: string, addressB58: string): Promise<number> {
-  const res = await rpcCall<{ value: number }>(rpcUrl, 'getBalance', [
-    addressB58,
-    { commitment: 'confirmed' },
-  ])
-  return res.value
 }
 
 export interface RpcAccountInfo {
@@ -344,7 +363,6 @@ export interface LiveRentSchedule {
   nullifierRentLamports: bigint
   nfPageRentPerNfLamports: bigint
   noteRentPerLeafLamports: bigint
-  pageRentPerNoteLamports: bigint
   ataRentLamports: bigint
   swapBaselineLamports: bigint
   laneRentVaultReserveLamports: bigint
@@ -354,7 +372,12 @@ export interface LiveRentSchedule {
   nfPageRentLamports: bigint
 }
 
-const RENT_CACHE = new Map<string, { schedule: LiveRentSchedule; fetchedAt: number }>()
+const PAUSED_RENT_CACHE_TTL_MS = 10_000
+const RENT_CACHE = new Map<string, { schedule: LiveRentSchedule; expiresAt: number }>()
+
+export function clearRentCache(): void {
+  RENT_CACHE.clear()
+}
 
 export function getCachedLiveRentSchedule(
   rpcUrl: string,
@@ -363,7 +386,7 @@ export function getCachedLiveRentSchedule(
 ): LiveRentSchedule | null {
   const entry = RENT_CACHE.get(`${rpcUrl}|${programId}|${poolId}`)
   if (!entry) return null
-  if (Date.now() - entry.fetchedAt >= RENT_CACHE_TTL_MS) return null
+  if (Date.now() >= entry.expiresAt) return null
   return entry.schedule
 }
 
@@ -394,7 +417,7 @@ export async function fetchLiveRentSchedule(
   const key = `${rpcUrl}|${programId}|${poolId}`
   const now = Date.now()
   const cached = RENT_CACHE.get(key)
-  if (cached && now - cached.fetchedAt < RENT_CACHE_TTL_MS) return cached.schedule
+  if (cached && now < cached.expiresAt) return cached.schedule
 
   const divCeil = (a: bigint, b: bigint) => (a + b - 1n) / b
   const poolPdaB58 = base58Encode(derivePoolPda(poolId, programId).address)
@@ -467,24 +490,30 @@ export async function fetchLiveRentSchedule(
     divCeil(memoPageRentLamports, BigInt(MEMO_NOTES_PER_PAGE))
   const livePerNf = divCeil(nfPageRentLamports, BigInt(NF_PER_PAGE))
 
-  let pageRentPerNoteLamports = livePerNote
+  let noteRentPerLeafLamports = livePerNote
   let nfPageRentPerNfLamports = livePerNf
+  let cacheTtlMs = RENT_CACHE_TTL_MS
   if (poolAcc && poolAcc.owner === programId && poolAcc.bytes.length > 0) {
     try {
       const pool = decodePoolState(poolAcc.bytes)
-      // Never zero cached rent fees on transient PoolState.paused transitions (avoids 5-minute
-      // RENT_CACHE poisoning on pause -> open transitions); handleSubmit reads live PoolState
-      // directly from initialPreInfos when computing minExpectedCostLamports.
-      pageRentPerNoteLamports =
-        pool.noteRentFee > 0n
-          ? deterministicNoteRentFee(
-              pool.noteRentFee,
-              subtreePageRentLamports,
-              subrootPageRentLamports,
-              memoPageRentLamports,
-            )
-          : 0n
-      nfPageRentPerNfLamports = pool.nfRentFee < livePerNf ? pool.nfRentFee : livePerNf
+      if (pool.paused !== PAUSE_OPEN) {
+        // Match on-chain Transact behavior (collect_lane_rent_fee skipped when paused != PAUSE_OPEN)
+        // with a short cache TTL so pause -> open transitions refresh promptly.
+        noteRentPerLeafLamports = 0n
+        nfPageRentPerNfLamports = 0n
+        cacheTtlMs = PAUSED_RENT_CACHE_TTL_MS
+      } else {
+        noteRentPerLeafLamports =
+          pool.noteRentFee > 0n
+            ? deterministicNoteRentFee(
+                pool.noteRentFee,
+                subtreePageRentLamports,
+                subrootPageRentLamports,
+                memoPageRentLamports,
+              )
+            : 0n
+        nfPageRentPerNfLamports = pool.nfRentFee < livePerNf ? pool.nfRentFee : livePerNf
+      }
     } catch {
       // keep live fallback
     }
@@ -492,14 +521,13 @@ export async function fetchLiveRentSchedule(
 
   const swapBaselineLamports =
     2n * (nullifierRentLamports + nfPageRentPerNfLamports) +
-    2n * pageRentPerNoteLamports +
+    2n * noteRentPerLeafLamports +
     20_000n
 
   const schedule: LiveRentSchedule = {
     nullifierRentLamports,
     nfPageRentPerNfLamports,
-    noteRentPerLeafLamports: pageRentPerNoteLamports,
-    pageRentPerNoteLamports,
+    noteRentPerLeafLamports,
     ataRentLamports,
     swapBaselineLamports,
     laneRentVaultReserveLamports,
@@ -508,7 +536,7 @@ export async function fetchLiveRentSchedule(
     memoPageRentLamports,
     nfPageRentLamports,
   }
-  RENT_CACHE.set(key, { schedule, fetchedAt: now })
+  RENT_CACHE.set(key, { schedule, expiresAt: now + cacheTtlMs })
   return schedule
 }
 

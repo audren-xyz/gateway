@@ -153,7 +153,6 @@ export interface GatewayConfig {
   enableOpenPageLookaheadCron: boolean
   enableRefillCron: boolean
   refillMinLamports: bigint
-  legacyRetiredRoutes410: boolean
   adminToken: string | null
   termsUrl: string | null
   policyUrl: string | null
@@ -225,17 +224,44 @@ function parseHexBytes(hex: string): Uint8Array | null {
   return out
 }
 
-function parseBigIntNonNeg(raw: unknown, fallback = 0n): bigint {
-  if (typeof raw === 'bigint' && raw >= 0n) return raw
-  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0) return BigInt(raw)
-  if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) return BigInt(raw.trim())
-  return fallback
+const U64_MAX = (1n << 64n) - 1n
+
+function parseStrictOptionalBigIntNonNeg(
+  raw: unknown,
+  label: string,
+  configErrors: string[],
+): bigint | undefined {
+  if (raw === undefined) return undefined
+  if (typeof raw === 'number') {
+    if (Number.isSafeInteger(raw) && raw >= 0) return BigInt(raw)
+    configErrors.push(`${label} must be a non-negative integer (<= u64::MAX)`)
+    return undefined
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (/^\d{1,20}$/.test(trimmed)) {
+      const v = BigInt(trimmed)
+      if (v <= U64_MAX) return v
+    }
+    configErrors.push(`${label} must be a non-negative integer string (<= u64::MAX)`)
+    return undefined
+  }
+  configErrors.push(`${label} must be a non-negative integer or unsigned decimal string`)
+  return undefined
 }
 
-function parseOptionalBigIntNonNeg(raw: unknown): bigint | undefined {
-  if (raw === undefined || raw === null) return undefined
-  if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) return BigInt(raw.trim())
-  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0) return BigInt(raw)
+function parseStrictOptionalIntRange(
+  raw: unknown,
+  min: number,
+  max: number,
+  label: string,
+  configErrors: string[],
+): number | undefined {
+  if (raw === undefined) return undefined
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= min && raw <= max) {
+    return raw
+  }
+  configErrors.push(`${label} must be an integer in ${min}..=${max}`)
   return undefined
 }
 
@@ -267,42 +293,87 @@ function parseFeeSchedule(
     }
     const obj = val as Record<string, unknown>
     const ops: Partial<Record<AudrenOpKind, OpFeeScheduleOverride>> = {}
-    if (obj.ops && typeof obj.ops === 'object' && !Array.isArray(obj.ops)) {
-      for (const opKey of ['transfer', 'withdraw', 'exec_escrow'] as const) {
-        const rawOp = (obj.ops as Record<string, unknown>)[opKey]
-        if (!rawOp || typeof rawOp !== 'object' || Array.isArray(rawOp)) continue
-        const opObj = rawOp as Record<string, unknown>
-        ops[opKey] = {
-          ...(parseOptionalBigIntNonNeg(opObj.minFeeBaseUnits) !== undefined
-            ? { minFeeBaseUnits: parseOptionalBigIntNonNeg(opObj.minFeeBaseUnits) }
-            : {}),
-          ...(parseOptionalBigIntNonNeg(opObj.flatTollBaseUnits) !== undefined
-            ? { flatTollBaseUnits: parseOptionalBigIntNonNeg(opObj.flatTollBaseUnits) }
-            : {}),
-          ...(typeof opObj.bps === 'number' && Number.isFinite(opObj.bps)
-            ? { bps: Math.min(2_000, Math.max(0, Math.trunc(opObj.bps))) }
-            : {}),
-          ...(opObj.maxFeeBps === null
-            ? { maxFeeBps: null }
-            : typeof opObj.maxFeeBps === 'number' && Number.isFinite(opObj.maxFeeBps)
-              ? { maxFeeBps: Math.min(5_000, Math.max(1, Math.trunc(opObj.maxFeeBps))) }
-              : {}),
-          ...(typeof opObj.costMultiplierBps === 'number' && Number.isFinite(opObj.costMultiplierBps)
-            ? { costMultiplierBps: Math.max(10_000, Math.trunc(opObj.costMultiplierBps)) }
-            : {}),
+    if (obj.ops !== undefined) {
+      if (!obj.ops || typeof obj.ops !== 'object' || Array.isArray(obj.ops)) {
+        configErrors.push(`FEE_SCHEDULE_JSON mint ${mint} ops must be a JSON object`)
+      } else {
+        for (const [opKey, rawOp] of Object.entries(obj.ops as Record<string, unknown>)) {
+          if (opKey !== 'transfer' && opKey !== 'withdraw' && opKey !== 'exec_escrow') {
+            configErrors.push(`FEE_SCHEDULE_JSON mint ${mint} contains unknown op "${opKey}"`)
+            continue
+          }
+          if (!rawOp || typeof rawOp !== 'object' || Array.isArray(rawOp)) {
+            configErrors.push(`FEE_SCHEDULE_JSON mint ${mint} op ${opKey} must be a JSON object`)
+            continue
+          }
+          const opObj = rawOp as Record<string, unknown>
+          const opMinFee = parseStrictOptionalBigIntNonNeg(
+            opObj.minFeeBaseUnits,
+            `FEE_SCHEDULE_JSON mint ${mint} op ${opKey}.minFeeBaseUnits`,
+            configErrors,
+          )
+          const opFlatToll = parseStrictOptionalBigIntNonNeg(
+            opObj.flatTollBaseUnits,
+            `FEE_SCHEDULE_JSON mint ${mint} op ${opKey}.flatTollBaseUnits`,
+            configErrors,
+          )
+          const opBps = parseStrictOptionalIntRange(
+            opObj.bps,
+            0,
+            2_000,
+            `FEE_SCHEDULE_JSON mint ${mint} op ${opKey}.bps`,
+            configErrors,
+          )
+          let opMaxFeeBps: number | null | undefined = undefined
+          if (opObj.maxFeeBps === null) {
+            opMaxFeeBps = null
+          } else if (opObj.maxFeeBps !== undefined) {
+            opMaxFeeBps = parseStrictOptionalIntRange(
+              opObj.maxFeeBps,
+              1,
+              5_000,
+              `FEE_SCHEDULE_JSON mint ${mint} op ${opKey}.maxFeeBps`,
+              configErrors,
+            )
+          }
+          const opCostMult = parseStrictOptionalIntRange(
+            opObj.costMultiplierBps,
+            10_000,
+            1_000_000,
+            `FEE_SCHEDULE_JSON mint ${mint} op ${opKey}.costMultiplierBps`,
+            configErrors,
+          )
+          ops[opKey] = {
+            ...(opMinFee !== undefined ? { minFeeBaseUnits: opMinFee } : {}),
+            ...(opFlatToll !== undefined ? { flatTollBaseUnits: opFlatToll } : {}),
+            ...(opBps !== undefined ? { bps: opBps } : {}),
+            ...(opMaxFeeBps !== undefined ? { maxFeeBps: opMaxFeeBps } : {}),
+            ...(opCostMult !== undefined ? { costMultiplierBps: opCostMult } : {}),
+          }
         }
       }
     }
-    const maxFeeBps =
-      obj.maxFeeBps === null
-        ? null
-        : typeof obj.maxFeeBps === 'number' && Number.isFinite(obj.maxFeeBps)
-          ? Math.min(5_000, Math.max(1, Math.trunc(obj.maxFeeBps)))
-          : null
+    let maxFeeBps: number | null = null
+    if (obj.maxFeeBps === null || obj.maxFeeBps === undefined) {
+      maxFeeBps = null
+    } else {
+      maxFeeBps =
+        parseStrictOptionalIntRange(
+          obj.maxFeeBps,
+          1,
+          5_000,
+          `FEE_SCHEDULE_JSON mint ${mint}.maxFeeBps`,
+          configErrors,
+        ) ?? null
+    }
     const bps =
-      typeof obj.bps === 'number' && Number.isFinite(obj.bps)
-        ? Math.min(2_000, Math.max(0, Math.trunc(obj.bps)))
-        : 0
+      parseStrictOptionalIntRange(
+        obj.bps,
+        0,
+        2_000,
+        `FEE_SCHEDULE_JSON mint ${mint}.bps`,
+        configErrors,
+      ) ?? 0
     if (maxFeeBps !== null && bps > maxFeeBps) {
       configErrors.push(`FEE_SCHEDULE_JSON mint ${mint} has bps (${bps}) > maxFeeBps (${maxFeeBps})`)
     }
@@ -315,17 +386,38 @@ function parseFeeSchedule(
         )
       }
     }
-    const costMultiplierBps =
-      typeof obj.costMultiplierBps === 'number' && Number.isFinite(obj.costMultiplierBps)
-        ? Math.max(10_000, Math.trunc(obj.costMultiplierBps))
-        : undefined
+    const costMultiplierBps = parseStrictOptionalIntRange(
+      obj.costMultiplierBps,
+      10_000,
+      1_000_000,
+      `FEE_SCHEDULE_JSON mint ${mint}.costMultiplierBps`,
+      configErrors,
+    )
+    const minFeeBaseUnits =
+      parseStrictOptionalBigIntNonNeg(
+        obj.minFeeBaseUnits,
+        `FEE_SCHEDULE_JSON mint ${mint}.minFeeBaseUnits`,
+        configErrors,
+      ) ?? 0n
+    const flatTollBaseUnits =
+      parseStrictOptionalBigIntNonNeg(
+        obj.flatTollBaseUnits,
+        `FEE_SCHEDULE_JSON mint ${mint}.flatTollBaseUnits`,
+        configErrors,
+      ) ?? 0n
+    const perMissingAtaBaseUnits =
+      parseStrictOptionalBigIntNonNeg(
+        obj.perMissingAtaBaseUnits,
+        `FEE_SCHEDULE_JSON mint ${mint}.perMissingAtaBaseUnits`,
+        configErrors,
+      ) ?? 0n
     map.set(mint, {
-      minFeeBaseUnits: parseBigIntNonNeg(obj.minFeeBaseUnits, 0n),
-      flatTollBaseUnits: parseBigIntNonNeg(obj.flatTollBaseUnits, 0n),
+      minFeeBaseUnits,
+      flatTollBaseUnits,
       bps,
       maxFeeBps,
       ...(costMultiplierBps !== undefined ? { costMultiplierBps } : {}),
-      perMissingAtaBaseUnits: parseBigIntNonNeg(obj.perMissingAtaBaseUnits, 0n),
+      perMissingAtaBaseUnits,
       ops,
     })
   }
@@ -493,7 +585,10 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
     }
   }
   for (const m of parseCsvList(env.SELF_PAY_FEE_MINTS)) {
-    if (!isValidPubkey32(m)) continue
+    if (!isValidPubkey32(m)) {
+      configErrors.push(`Invalid SELF_PAY_FEE_MINTS entry "${m}"`)
+      continue
+    }
     if (m === WSOL_MINT || priceFeedUrl !== null || (feeSchedule.get(m)?.minFeeBaseUnits ?? 0n) > 0n) {
       acceptedFeeMints.add(m)
     }
@@ -535,11 +630,19 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
   )
 
   const rawTargetsCsv = env.ALLOWED_TARGET_PROGRAMS?.trim() ?? ''
-  const rawTargets = parseCsvList(rawTargetsCsv).filter(isValidPubkey32)
+  const rawTargetTokens = parseCsvList(rawTargetsCsv)
+  const validTargets: string[] = []
+  for (const tok of rawTargetTokens) {
+    if (isValidPubkey32(tok)) {
+      validTargets.push(tok)
+    } else {
+      configErrors.push(`Invalid ALLOWED_TARGET_PROGRAMS entry "${tok}"`)
+    }
+  }
   // Fail closed: if operator set ALLOWED_TARGET_PROGRAMS with typos resulting in 0 valid pubkeys,
   // enforce an empty deny-all allowlist instead of silently opening all programs!
   const allowedTargetPrograms =
-    rawTargetsCsv.length > 0 ? new Set<string>(rawTargets) : null
+    rawTargetsCsv.length > 0 ? new Set<string>(validTargets) : null
 
   const rawCors = env.CORS_ORIGINS?.trim() || '*'
   const corsOrigins: string[] | '*' =
@@ -645,12 +748,17 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
   const rawScreeningListUrl = env.SCREENING_LIST_URL?.trim() || null
   const rawScreeningPubkeyHex = env.SCREENING_SIGNING_PUBKEY_HEX?.trim() || null
   if (screeningEnabled) {
+    const isR2 = rawScreeningListUrl !== null && rawScreeningListUrl.startsWith('r2://')
     const urlValid =
       rawScreeningListUrl !== null &&
-      ((rawScreeningListUrl.startsWith('r2://') && rawScreeningListUrl.length > 'r2://'.length) ||
+      ((isR2 && rawScreeningListUrl.length > 'r2://'.length) ||
         isSafePublicHttpsUrl(rawScreeningListUrl))
     if (!urlValid) {
       configErrors.push('SCREENING_ENABLED="true" requires a valid r2://<key> or safe public https:// SCREENING_LIST_URL')
+    } else if (isR2 && !env.SCREENING_BUCKET) {
+      configErrors.push(
+        'SCREENING_ENABLED="true" with r2:// SCREENING_LIST_URL requires a configured SCREENING_BUCKET R2 binding',
+      )
     }
     const pubBytes = rawScreeningPubkeyHex ? parseHexBytes(rawScreeningPubkeyHex) : null
     if (!pubBytes || pubBytes.byteLength !== 32) {
@@ -673,14 +781,7 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
     configErrors.push('Malformed RELAYER_FVK_JSON')
   }
   if (env.API_KEYS_JSON?.trim()) {
-    try {
-      const parsed = JSON.parse(env.API_KEYS_JSON) as unknown
-      if (!Array.isArray(parsed) || (parsed.length > 0 && loadApiKeys(env).length !== parsed.length)) {
-        configErrors.push('Malformed API_KEYS_JSON (expected JSON array of { keySha256Hex, callerId })')
-      }
-    } catch {
-      configErrors.push('Malformed API_KEYS_JSON')
-    }
+    parseApiKeysStrict(env.API_KEYS_JSON, configErrors)
   }
 
   return {
@@ -754,7 +855,6 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
     enableOpenPageLookaheadCron: parseBool(env.ENABLE_OPEN_PAGE_LOOKAHEAD_CRON, false),
     enableRefillCron: parseBool(env.ENABLE_REFILL_CRON, false),
     refillMinLamports: parseSolToLamports(env.REFILL_MIN_SOL, 0.08),
-    legacyRetiredRoutes410: parseBool(env.LEGACY_RETIRED_ROUTES_410, false),
     adminToken: env.ADMIN_TOKEN?.trim() || null,
     termsUrl: env.TERMS_URL?.trim() || null,
     policyUrl: env.POLICY_URL?.trim() || null,
@@ -950,33 +1050,118 @@ export function loadRelayerFvk(env: GatewayEnv): RelayerFvkBundle | null {
   }
 }
 
-export function loadApiKeys(env: GatewayEnv): ApiKeyEntry[] {
-  const raw = env.API_KEYS_JSON?.trim()
+function parseApiKeysStrict(rawInput: string | undefined, configErrors: string[]): ApiKeyEntry[] {
+  const raw = rawInput?.trim()
   if (!raw) return []
+  let parsed: unknown
   try {
-    const parsed = JSON.parse(raw) as unknown
-    if (!Array.isArray(parsed)) return []
-    const out: ApiKeyEntry[] = []
-    for (const item of parsed) {
-      if (!item || typeof item !== 'object' || Array.isArray(item)) continue
-      const obj = item as Record<string, unknown>
-      const hash = typeof obj.keySha256Hex === 'string' ? obj.keySha256Hex.trim().toLowerCase() : ''
-      const callerId = typeof obj.callerId === 'string' ? obj.callerId.trim() : ''
-      if (!/^[0-9a-f]{64}$/.test(hash) || !callerId) continue
-      out.push({
-        keySha256Hex: hash,
-        callerId,
-        feeExempt: obj.feeExempt === true,
-        ...(typeof obj.rateLimitPerMin === 'number' && Number.isFinite(obj.rateLimitPerMin) && obj.rateLimitPerMin > 0
-          ? { rateLimitPerMin: Math.trunc(obj.rateLimitPerMin) }
-          : {}),
-        ...(obj.feeOverride && typeof obj.feeOverride === 'object' && !Array.isArray(obj.feeOverride)
-          ? { feeOverride: obj.feeOverride as CallerFeeOverride }
-          : {}),
-      })
-    }
-    return out
+    parsed = JSON.parse(raw)
   } catch {
+    configErrors.push('Malformed API_KEYS_JSON')
     return []
   }
+  if (!Array.isArray(parsed)) {
+    configErrors.push('Malformed API_KEYS_JSON (expected JSON array of { keySha256Hex, callerId })')
+    return []
+  }
+  const out: ApiKeyEntry[] = []
+  for (let i = 0; i < parsed.length; i++) {
+    const item = parsed[i]
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      configErrors.push(`Malformed API_KEYS_JSON[${i}] (expected JSON object)`)
+      continue
+    }
+    const obj = item as Record<string, unknown>
+    const hash = typeof obj.keySha256Hex === 'string' ? obj.keySha256Hex.trim().toLowerCase() : ''
+    const callerId = typeof obj.callerId === 'string' ? obj.callerId.trim() : ''
+    if (!/^[0-9a-f]{64}$/.test(hash) || !callerId) {
+      configErrors.push(`Malformed API_KEYS_JSON[${i}] (expected 64-hex keySha256Hex and non-empty callerId)`)
+      continue
+    }
+    if (obj.feeExempt !== undefined && typeof obj.feeExempt !== 'boolean') {
+      configErrors.push(`Malformed API_KEYS_JSON[${i}].feeExempt (expected boolean)`)
+      continue
+    }
+    const rateLimitErrStart = configErrors.length
+    const rateLimitPerMin = parseStrictOptionalIntRange(
+      obj.rateLimitPerMin,
+      1,
+      100_000,
+      `API_KEYS_JSON[${i}].rateLimitPerMin`,
+      configErrors,
+    )
+    if (configErrors.length > rateLimitErrStart) continue
+
+    let feeOverride: CallerFeeOverride | undefined = undefined
+    if (obj.feeOverride !== undefined) {
+      if (!obj.feeOverride || typeof obj.feeOverride !== 'object' || Array.isArray(obj.feeOverride)) {
+        configErrors.push(`Malformed API_KEYS_JSON[${i}].feeOverride (expected JSON object)`)
+        continue
+      }
+      const fo = obj.feeOverride as Record<string, unknown>
+      const foErrStart = configErrors.length
+      const minFee = parseStrictOptionalBigIntNonNeg(
+        fo.minFeeBaseUnits,
+        `API_KEYS_JSON[${i}].feeOverride.minFeeBaseUnits`,
+        configErrors,
+      )
+      const flatToll = parseStrictOptionalBigIntNonNeg(
+        fo.flatTollBaseUnits,
+        `API_KEYS_JSON[${i}].feeOverride.flatTollBaseUnits`,
+        configErrors,
+      )
+      const bps = parseStrictOptionalIntRange(
+        fo.bps,
+        0,
+        2_000,
+        `API_KEYS_JSON[${i}].feeOverride.bps`,
+        configErrors,
+      )
+      let maxFeeBps: number | null | undefined = undefined
+      if (fo.maxFeeBps === null) {
+        maxFeeBps = null
+      } else if (fo.maxFeeBps !== undefined) {
+        maxFeeBps = parseStrictOptionalIntRange(
+          fo.maxFeeBps,
+          1,
+          5_000,
+          `API_KEYS_JSON[${i}].feeOverride.maxFeeBps`,
+          configErrors,
+        )
+      }
+      const costMultiplierBps = parseStrictOptionalIntRange(
+        fo.costMultiplierBps,
+        10_000,
+        1_000_000,
+        `API_KEYS_JSON[${i}].feeOverride.costMultiplierBps`,
+        configErrors,
+      )
+      if (bps !== undefined && maxFeeBps !== undefined && maxFeeBps !== null && bps > maxFeeBps) {
+        configErrors.push(
+          `API_KEYS_JSON[${i}].feeOverride has bps (${bps}) > maxFeeBps (${maxFeeBps})`,
+        )
+      }
+      if (configErrors.length > foErrStart) continue
+      feeOverride = {
+        ...(minFee !== undefined ? { minFeeBaseUnits: minFee.toString() } : {}),
+        ...(flatToll !== undefined ? { flatTollBaseUnits: flatToll.toString() } : {}),
+        ...(bps !== undefined ? { bps } : {}),
+        ...(maxFeeBps !== undefined ? { maxFeeBps } : {}),
+        ...(costMultiplierBps !== undefined ? { costMultiplierBps } : {}),
+      }
+    }
+
+    out.push({
+      keySha256Hex: hash,
+      callerId,
+      feeExempt: obj.feeExempt === true,
+      ...(rateLimitPerMin !== undefined ? { rateLimitPerMin } : {}),
+      ...(feeOverride !== undefined ? { feeOverride } : {}),
+    })
+  }
+  return out
+}
+
+export function loadApiKeys(env: GatewayEnv): ApiKeyEntry[] {
+  return parseApiKeysStrict(env.API_KEYS_JSON, [])
 }

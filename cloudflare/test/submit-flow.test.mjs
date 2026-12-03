@@ -15,7 +15,9 @@ import {
   ASSET_MODE_PUBLIC,
   DEFAULT_AUDREN_PROGRAM_ID_STR,
   WITHDRAW_FLAG_UNWRAP_WSOL,
+  derivePoolPda,
   deriveVaultAuthPda,
+  deriveVaultGuardPda,
 } from '../src/solana/audren.ts'
 import {
   CLASSIC_TOKEN_PROGRAM_ID_STR,
@@ -71,6 +73,31 @@ function installMockRpc(handler) {
   }
 }
 
+function makePoolStateMockAccount(poolId = 0, pausedLevel = 0) {
+  const buf = new Uint8Array(128)
+  buf.set(new TextEncoder().encode('AUD1PL01'), 0)
+  buf[8] = 1 // PROTOCOL_VERSION
+  buf[9] = 255 // bump
+  buf[10] = pausedLevel // PL_OFF_PAUSED
+  buf[11] = 4 // PL_OFF_ACTIVE_LANES
+  const dv = new DataView(buf.buffer)
+  dv.setUint32(12, poolId, true) // PL_OFF_POOL_ID
+  dv.setBigUint64(16, 32n, true) // PL_OFF_ROOT_EPOCH_INTERVAL
+  dv.setBigUint64(72, 1_000_000n, true) // PL_OFF_NOTE_RENT_FEE
+  dv.setBigUint64(80, 120_000n, true) // PL_OFF_NF_RENT_FEE
+  return {
+    lamports: 2_000_000,
+    owner: DEFAULT_AUDREN_PROGRAM_ID_STR,
+    data: [toBase64(buf), 'base64'],
+  }
+}
+
+const POOL0_PDA_B58 = base58Encode(derivePoolPda(0, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+const DEFAULT_UNINIT_VAULT_GUARDS = new Set([
+  base58Encode(deriveVaultGuardPda(0, WSOL_MINT_STR, DEFAULT_AUDREN_PROGRAM_ID_STR).address),
+  base58Encode(deriveVaultGuardPda(0, makePubkey(177).b58, DEFAULT_AUDREN_PROGRAM_ID_STR).address),
+])
+
 function defaultAccountMock(addr, opts = {}) {
   if (opts.accounts && addr in opts.accounts) return opts.accounts[addr]
   if (addr === signer.pubkeyB58) {
@@ -79,6 +106,12 @@ function defaultAccountMock(addr, opts = {}) {
       owner: '11111111111111111111111111111111',
       data: ['', 'base64'],
     }
+  }
+  if (addr === POOL0_PDA_B58) {
+    return makePoolStateMockAccount(0, 0)
+  }
+  if (DEFAULT_UNINIT_VAULT_GUARDS.has(addr)) {
+    return null
   }
   // Treat Audren page accounts as already initialized by default
   return {
@@ -152,7 +185,7 @@ function buildStandardRpcHandler(opts = {}) {
   }
 }
 
-test('GET /health, GET /v1/info, OPTIONS CORS, 413 body cap, retired routes toggle, and ADMIN_TOKEN isolation', async () => {
+test('GET /health, GET /v1/info, OPTIONS CORS, 413 body cap, unmatched routes 404, and ADMIN_TOKEN isolation', async () => {
   clearGatewayRuntimeCaches()
   const { rpc } = createSqliteGuard()
   const mock = installMockRpc(buildStandardRpcHandler())
@@ -229,23 +262,17 @@ test('GET /health, GET /v1/info, OPTIONS CORS, 413 body cap, retired routes togg
     assert.equal(bigRes.status, 413)
     assert.equal((await bigRes.json()).code, 'PAYLOAD_TOO_LARGE')
 
-    // Legacy retired routes: 404 by default, 410 when LEGACY_RETIRED_ROUTES_410=true
-    const legacy404 = await handleGatewayRequest(
-      new Request('https://gw.test/v1/swap/quote'),
-      env,
-      ctx,
-      { guardOverride: rpc },
-    )
-    assert.equal(legacy404.status, 404)
-
-    const legacy410 = await handleGatewayRequest(
-      new Request('https://gw.test/v1/swap/quote'),
-      { ...env, LEGACY_RETIRED_ROUTES_410: 'true' },
-      ctx,
-      { guardOverride: rpc },
-    )
-    assert.equal(legacy410.status, 410)
-    assert.equal((await legacy410.json()).code, 'ENDPOINT_RETIRED')
+    // Retired legacy paths always return 404 NOT_FOUND (zero legacy 410 shim)
+    for (const retiredPath of ['/v1/swap/quote', '/v1/aggregators', '/v1/checkpoint']) {
+      const legacy404 = await handleGatewayRequest(
+        new Request(`https://gw.test${retiredPath}`),
+        env,
+        ctx,
+        { guardOverride: rpc },
+      )
+      assert.equal(legacy404.status, 404)
+      assert.equal((await legacy404.json()).code, 'NOT_FOUND')
+    }
 
     // /v1/stats returns 404 when ADMIN_TOKEN unset, 401 on wrong token, 200 on valid token
     const stats404 = await handleGatewayRequest(
@@ -1835,7 +1862,14 @@ test('v1.6.0 PoolState.paused (PAUSE_SOFT vs PAUSE_HARD_FREEZE) and 429 OUTFLOW_
         { guardOverride: freshRpc },
       )
       assert.equal(resFast.status, 429)
-      assert.equal((await resFast.json()).code, 'OUTFLOW_CAP_EXCEEDED')
+      assert.equal(
+        resFast.headers.get('retry-after'),
+        null,
+        'Static maxSingleTx violation MUST NOT emit a bogus Retry-After hint',
+      )
+      const fastBody = await resFast.json()
+      assert.equal(fastBody.code, 'OUTFLOW_CAP_EXCEEDED')
+      assert.match(fastBody.error, /maxSingleTx=500000/)
     }
     assert.equal(
       simCallsOnPreflightCap,
@@ -1875,5 +1909,916 @@ test('v1.6.0 PoolState.paused (PAUSE_SOFT vs PAUSE_HARD_FREEZE) and 429 OUTFLOW_
     assert.equal(afterMinute.allowed, true, 'policy_throttle_1m MUST NOT poison fail_1h after 60s window expires')
   } finally {
     preflightVgMock.restore()
+  }
+})
+
+test('P0 regression: priorityFeeLamports accepts number or decimal string, rejects invalid BEFORE guard.begin, and never leaks locks on unexpected throw', async () => {
+  clearGatewayRuntimeCaches()
+  const { ASSET_MODE_PUBLIC, WITHDRAW_FLAG_UNWRAP_WSOL } = await import('../src/solana/audren.ts')
+  const env = {
+    CLUSTER: 'mainnet',
+    RPC_URL,
+    SEND_RPC_URL: RPC_URL,
+    FEE_MODEL: 'free',
+    SPONSORED_PER_IP_PER_HOUR: '20',
+    SPONSORED_PER_IP_PER_DAY: '50',
+    SPONSORED_COOLDOWN_SEC: '0',
+    CORS_ORIGINS: '*',
+    RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+  }
+  const { core, rpc } = createSqliteGuard()
+  let capturedWireB64 = null
+  const mock = installMockRpc((method, params) => {
+    if (method === 'sendTransaction') {
+      capturedWireB64 = params[0]
+      return '5' + '1'.repeat(87)
+    }
+    return buildStandardRpcHandler({ slot: 500 })(method, params)
+  })
+  try {
+    // 1. Numeric priorityFeeLamports: 1000 -> 200 OK (was crashing with TypeError: raw.trim is not a function!)
+    const numericPayload = {
+      ...makeValidTransactPayload({
+        payerB58: signer.pubkeyB58,
+        assetMode: ASSET_MODE_PUBLIC,
+        outputMask: 0,
+        flags: WITHDRAW_FLAG_UNWRAP_WSOL,
+        publicAmountOut: 1_000_000n,
+        nf0Byte: 201,
+      }),
+      priorityFeeLamports: 1000,
+    }
+    const resNum = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(numericPayload),
+      }),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(resNum.status, 200, `Expected 200 for numeric priorityFeeLamports, got ${resNum.status}`)
+    {
+      const wire = Buffer.from(capturedWireB64, 'base64')
+      const cfgStart = 42 + wire[41] * 32
+      assert.equal(wire.readBigUInt64LE(cfgStart), 1_000n)
+    }
+
+    // 2. Numeric 0 -> 200 OK and encodes 0n (NOT defaulted to 1000n)
+    const zeroPayload = {
+      ...makeValidTransactPayload({
+        payerB58: signer.pubkeyB58,
+        assetMode: ASSET_MODE_PUBLIC,
+        outputMask: 0,
+        flags: WITHDRAW_FLAG_UNWRAP_WSOL,
+        publicAmountOut: 1_000_000n,
+        nf0Byte: 202,
+      }),
+      priorityFeeLamports: 0,
+    }
+    const resZero = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(zeroPayload),
+      }),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(resZero.status, 200)
+    {
+      const wire = Buffer.from(capturedWireB64, 'base64')
+      const cfgStart = 42 + wire[41] * 32
+      assert.equal(wire.readBigUInt64LE(cfgStart), 0n)
+    }
+
+    // 3. Decimal string "2000" -> 200 OK
+    const strPayload = {
+      ...makeValidTransactPayload({
+        payerB58: signer.pubkeyB58,
+        assetMode: ASSET_MODE_PUBLIC,
+        outputMask: 0,
+        flags: WITHDRAW_FLAG_UNWRAP_WSOL,
+        publicAmountOut: 1_000_000n,
+        nf0Byte: 203,
+      }),
+      priorityFeeLamports: '2000',
+    }
+    const resStr = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(strPayload),
+      }),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(resStr.status, 200)
+    {
+      const wire = Buffer.from(capturedWireB64, 'base64')
+      const cfgStart = 42 + wire[41] * 32
+      assert.equal(wire.readBigUInt64LE(cfgStart), 2_000n)
+    }
+
+    // 4. Invalid priorityFeeLamports MUST return 400 INVALID_REQUEST BEFORE acquiring any DO lock!
+    // (The 3 prior confirmed txs retain their 10s post-confirm grace lock, so count must NOT increase!)
+    const inflightBeforeBad = core.stats(1_000_000n).activeInflightNullifiers
+    const badValues = [-5, 1.5, {}, null, true, '', 'abc', '-10', '18446744073709551616']
+    for (const bad of badValues) {
+      const badPayload = {
+        ...makeValidTransactPayload({
+          payerB58: signer.pubkeyB58,
+          assetMode: ASSET_MODE_PUBLIC,
+          outputMask: 0,
+          flags: WITHDRAW_FLAG_UNWRAP_WSOL,
+          publicAmountOut: 1_000_000n,
+          nf0Byte: 204,
+        }),
+        priorityFeeLamports: bad,
+      }
+      const resBad = await handleGatewayRequest(
+        new Request('https://gw.test/v1/relay/submit', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(badPayload),
+        }),
+        env,
+        makeMockExecCtx(),
+        { guardOverride: rpc },
+      )
+      assert.equal(resBad.status, 400, `Expected 400 for priorityFeeLamports=${JSON.stringify(bad)}`)
+      assert.equal((await resBad.json()).code, 'INVALID_REQUEST')
+      assert.equal(
+        core.stats(1_000_000n).activeInflightNullifiers,
+        inflightBeforeBad,
+        'Invalid priorityFeeLamports must never leak nullifier lock',
+      )
+    }
+
+    // 5. Unexpected uncaught throw AFTER guard.begin (e.g. transient DO failure in authorizeSpend)
+    //    MUST return 500 INTERNAL_ERROR AND release the nullifier lock via `finally`!
+    const throwingPayload = makeValidTransactPayload({
+      payerB58: signer.pubkeyB58,
+      assetMode: ASSET_MODE_PUBLIC,
+      outputMask: 0,
+      flags: WITHDRAW_FLAG_UNWRAP_WSOL,
+      publicAmountOut: 1_000_000n,
+      nf0Byte: 205,
+    })
+    const crashingGuard = {
+      ...rpc,
+      authorizeSpend: async () => {
+        throw new Error('simulated unexpected DO internal crash')
+      },
+    }
+    const resThrow = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(throwingPayload),
+      }),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: crashingGuard },
+    )
+    assert.equal(resThrow.status, 500)
+    assert.equal(
+      core.stats(1_000_000n).activeInflightNullifiers,
+      inflightBeforeBad,
+      'Unexpected post-begin crash MUST release in-flight nullifier lock via finally',
+    )
+  } finally {
+    mock.restore()
+  }
+})
+
+test('Canonical API cleanliness: /v1/info omits removed duplicate fields, /v1/stats exposes exemptLamports, and /v1/fee-quote drops ?action= alias', async () => {
+  clearGatewayRuntimeCaches()
+  const env = {
+    CLUSTER: 'mainnet',
+    RPC_URL,
+    SEND_RPC_URL: RPC_URL,
+    FEE_MODEL: 'onchain',
+    FEE_OWNER_PUBKEY: makePubkey(77).b58,
+    ADMIN_TOKEN: 'admin-secret-clean-check',
+    CORS_ORIGINS: '*',
+    RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+  }
+  const { rpc } = createSqliteGuard()
+  const mock = installMockRpc(buildStandardRpcHandler({ slot: 500 }))
+  try {
+    // /v1/info omits legacy policy.addressScreening & rentSchedule.pageRentPerNoteLamports
+    const infoRes = await handleGatewayRequest(
+      new Request('https://gw.test/v1/info'),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(infoRes.status, 200)
+    const info = await infoRes.json()
+    assert.equal(typeof info.policy.screeningEnabled, 'boolean')
+    assert.equal('addressScreening' in info.policy, false)
+    assert.equal(typeof info.rentSchedule.noteRentPerLeafLamports, 'string')
+    assert.equal('pageRentPerNoteLamports' in info.rentSchedule, false)
+
+    // /v1/stats includes exemptLamports
+    const statsRes = await handleGatewayRequest(
+      new Request('https://gw.test/v1/stats', {
+        headers: { authorization: 'Bearer admin-secret-clean-check' },
+      }),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(statsRes.status, 200)
+    const statsBody = await statsRes.json()
+    assert.equal(typeof statsBody.stats.exemptLamports, 'string')
+
+    // /v1/fee-quote no longer aliases ?action=withdraw (canonical ?op=withdraw only)
+    const legacyParamRes = await handleGatewayRequest(
+      new Request(`https://gw.test/v1/fee-quote?action=withdraw&mint=${WSOL_MINT_STR}&amount=1000000000`),
+      { ...env, FEE_MODEL: 'free' },
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(legacyParamRes.status, 200)
+    const legacyParamJson = await legacyParamRes.json()
+    assert.equal(legacyParamJson.op, 'transfer', '?action= MUST NOT be aliased to op')
+
+    const canonicalParamRes = await handleGatewayRequest(
+      new Request(`https://gw.test/v1/fee-quote?op=withdraw&mint=${WSOL_MINT_STR}&amount=1000000000`),
+      { ...env, FEE_MODEL: 'free' },
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(canonicalParamRes.status, 200)
+    const canonicalParamJson = await canonicalParamRes.json()
+    assert.equal(canonicalParamJson.op, 'withdraw')
+  } finally {
+    mock.restore()
+  }
+})
+
+test('VaultGuard & PoolState fail-closed on malformed/mismatched bytes, u64 overflow -> 400, rolling cap emits Retry-After: 15, and paused rent schedule zeroes fees', async () => {
+  clearGatewayRuntimeCaches()
+  const {
+    ASSET_MODE_PUBLIC,
+    DEFAULT_AUDREN_PROGRAM_ID_STR,
+    PAUSE_SOFT,
+    WITHDRAW_FLAG_UNWRAP_WSOL,
+    deriveVaultGuardPda,
+  } = await import('../src/solana/audren.ts')
+  const { fetchLiveRentSchedule } = await import('../src/solana/rpc.ts')
+  const { WSOL_MINT } = await import('../src/solana/codec.ts')
+
+  const wsolVgB58 = base58Encode(deriveVaultGuardPda(0, WSOL_MINT_STR, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const env = {
+    CLUSTER: 'mainnet',
+    RPC_URL,
+    SEND_RPC_URL: RPC_URL,
+    FEE_MODEL: 'free',
+    CORS_ORIGINS: '*',
+    RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+  }
+
+  // 1. Paused PoolState zeroes noteRentPerLeafLamports & nfPageRentPerNfLamports
+  clearGatewayRuntimeCaches()
+  const pausedRentMock = installMockRpc((method, params) => {
+    if (method === 'getMultipleAccounts') {
+      const addrs = params[0]
+      return {
+        context: { slot: 500 },
+        value: addrs.map((a) => (a === POOL0_PDA_B58 ? makePoolStateMockAccount(0, PAUSE_SOFT) : null)),
+      }
+    }
+    return buildStandardRpcHandler({ slot: 500 })(method, params)
+  })
+  try {
+    const sched = await fetchLiveRentSchedule(RPC_URL, DEFAULT_AUDREN_PROGRAM_ID_STR, 0)
+    assert.equal(sched.noteRentPerLeafLamports, 0n)
+    assert.equal(sched.nfPageRentPerNfLamports, 0n)
+  } finally {
+    pausedRentMock.restore()
+    clearGatewayRuntimeCaches()
+  }
+
+  // 2. Malformed PoolState bytes owned by PROGRAM_ID -> fail-closed 503 RPC_UNAVAILABLE (0 simulations)
+  let simCalls = 0
+  const badPoolMock = installMockRpc((method, params) => {
+    if (method === 'simulateTransaction') simCalls++
+    if (method === 'getMultipleAccounts') {
+      const base = buildStandardRpcHandler({ slot: 500 })(method, params)
+      const addrs = params[0]
+      return {
+        ...base,
+        value: addrs.map((a, idx) =>
+          a === POOL0_PDA_B58
+            ? { lamports: 2_000_000, owner: DEFAULT_AUDREN_PROGRAM_ID_STR, data: [Buffer.alloc(16, 0xde).toString('base64'), 'base64'] }
+            : base.value[idx],
+        ),
+      }
+    }
+    return buildStandardRpcHandler({ slot: 500 })(method, params)
+  })
+  try {
+    const { rpc } = createSqliteGuard()
+    const res = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(
+          makeValidTransactPayload({
+            payerB58: signer.pubkeyB58,
+            assetMode: ASSET_MODE_PUBLIC,
+            outputMask: 0,
+            flags: WITHDRAW_FLAG_UNWRAP_WSOL,
+            publicAmountOut: 1_000_000n,
+            nf0Byte: 210,
+          }),
+        ),
+      }),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(res.status, 503)
+    assert.equal((await res.json()).code, 'RPC_UNAVAILABLE')
+    assert.equal(simCalls, 0)
+  } finally {
+    badPoolMock.restore()
+  }
+
+  // 3. VaultGuard owned by PROGRAM_ID with mismatched poolId -> fail-closed 503 RPC_UNAVAILABLE
+  const mismatchedVgBuf = new Uint8Array(96)
+  mismatchedVgBuf.set(new TextEncoder().encode('AUD1VG01'), 0)
+  mismatchedVgBuf[8] = 1
+  mismatchedVgBuf[9] = 255
+  mismatchedVgBuf[10] = 1 // enabled
+  new DataView(mismatchedVgBuf.buffer).setUint32(12, 99, true) // WRONG poolId = 99 (expected 0)
+  const badVgMock = installMockRpc((method, params) => {
+    if (method === 'simulateTransaction') simCalls++
+    if (method === 'getMultipleAccounts') {
+      const base = buildStandardRpcHandler({ slot: 500 })(method, params)
+      const addrs = params[0]
+      return {
+        ...base,
+        value: addrs.map((a, idx) =>
+          a === wsolVgB58
+            ? { lamports: 2_000_000, owner: DEFAULT_AUDREN_PROGRAM_ID_STR, data: [Buffer.from(mismatchedVgBuf).toString('base64'), 'base64'] }
+            : base.value[idx],
+        ),
+      }
+    }
+    return buildStandardRpcHandler({ slot: 500 })(method, params)
+  })
+  try {
+    const { rpc } = createSqliteGuard()
+    const res = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(
+          makeValidTransactPayload({
+            payerB58: signer.pubkeyB58,
+            assetMode: ASSET_MODE_PUBLIC,
+            outputMask: 0,
+            flags: WITHDRAW_FLAG_UNWRAP_WSOL,
+            publicAmountOut: 1_000_000n,
+            nf0Byte: 211,
+          }),
+        ),
+      }),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(res.status, 503)
+    assert.equal((await res.json()).code, 'RPC_UNAVAILABLE')
+    assert.equal(simCalls, 0)
+  } finally {
+    badVgMock.restore()
+  }
+
+  // 4. Rolling-window VaultGuard exhaustion (requestedOutflow <= maxSingleTx, but used + req > maxOutflow)
+  //    MUST return 429 OUTFLOW_CAP_EXCEEDED WITH Retry-After: 15, AND requestedOutflow > u64Max -> 400!
+  const rollingVgBuf = new Uint8Array(96)
+  rollingVgBuf.set(new TextEncoder().encode('AUD1VG01'), 0)
+  rollingVgBuf[8] = 1
+  rollingVgBuf[9] = 255
+  rollingVgBuf[10] = 1 // enabled
+  const vgDv = new DataView(rollingVgBuf.buffer)
+  vgDv.setUint32(12, 0, true) // poolId = 0
+  rollingVgBuf.set(WSOL_MINT, 16)
+  vgDv.setBigUint64(48, 1_000_000n, true) // VG_OFF_MAX_OUTFLOW
+  vgDv.setBigUint64(56, 3600n, true) // VG_OFF_WINDOW_SLOTS
+  vgDv.setBigUint64(64, 900_000n, true) // VG_OFF_USED_OUTFLOW (near cap!)
+  vgDv.setBigUint64(72, 500n, true) // VG_OFF_LAST_SLOT (= current slot 500)
+  vgDv.setBigUint64(80, 500_000n, true) // VG_OFF_MAX_SINGLE_TX
+  const rollingVgMock = installMockRpc((method, params) => {
+    if (method === 'simulateTransaction') simCalls++
+    if (method === 'getMultipleAccounts') {
+      const base = buildStandardRpcHandler({ slot: 500 })(method, params)
+      const addrs = params[0]
+      return {
+        ...base,
+        value: addrs.map((a, idx) =>
+          a === wsolVgB58
+            ? { lamports: 2_000_000, owner: DEFAULT_AUDREN_PROGRAM_ID_STR, data: [Buffer.from(rollingVgBuf).toString('base64'), 'base64'] }
+            : base.value[idx],
+        ),
+      }
+    }
+    return buildStandardRpcHandler({ slot: 500 })(method, params)
+  })
+  try {
+    const { rpc } = createSqliteGuard()
+    const resRolling = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(
+          makeValidTransactPayload({
+            payerB58: signer.pubkeyB58,
+            assetMode: ASSET_MODE_PUBLIC,
+            outputMask: 0,
+            flags: WITHDRAW_FLAG_UNWRAP_WSOL,
+            publicAmountOut: 200_000n, // <= max_single_tx (500_000), but 900_000 + 200_000 > 1_000_000
+            nf0Byte: 212,
+          }),
+        ),
+      }),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(resRolling.status, 429)
+    assert.equal(resRolling.headers.get('retry-after'), '15', 'Rolling-window cap MUST emit Retry-After: 15')
+    assert.equal((await resRolling.json()).code, 'OUTFLOW_CAP_EXCEEDED')
+
+    // u64 overflow: publicAmountOut = u64::MAX, relayerFee = 10n -> 400 INVALID_REQUEST
+    const resOverflow = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(
+          makeValidTransactPayload({
+            payerB58: signer.pubkeyB58,
+            assetMode: ASSET_MODE_PUBLIC,
+            outputMask: 0,
+            flags: WITHDRAW_FLAG_UNWRAP_WSOL,
+            publicAmountOut: (1n << 64n) - 1n,
+            relayerFee: 10n,
+            nf0Byte: 213,
+          }),
+        ),
+      }),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(resOverflow.status, 400)
+    assert.equal((await resOverflow.json()).code, 'INVALID_REQUEST')
+    assert.equal(simCalls, 0)
+  } finally {
+    rollingVgMock.restore()
+  }
+})
+
+test('Custom onQuoteFee sponsored override with subsidyKind=none succeeds cleanly, and Token-2022 gross-up re-validates maxFeeBps/basisAmount', async () => {
+  clearGatewayRuntimeCaches()
+  const { ASSET_MODE_PUBLIC, WITHDRAW_FLAG_UNWRAP_WSOL } = await import('../src/solana/audren.ts')
+  const { TOKEN_2022_PROGRAM_ID_STR } = await import('../src/solana/codec.ts')
+  const feeOwner = makePubkey(79).b58
+  const t22Mint = makePubkey(84).b58
+
+  // Build Token-2022 Mint account with TransferFeeConfig (TLV type 1, 500 bps = 5%, maxFee = 10_000_000)
+  const makeT22FeeMintAccount = (bps, maxFee) => {
+    const buf = new Uint8Array(166 + 4 + 108)
+    buf[44] = 6 // decimals
+    buf[45] = 1 // isInitialized
+    buf[165] = 1 // AccountType::Mint
+    const dv = new DataView(buf.buffer)
+    dv.setUint16(166, 1, true) // ExtensionType::TransferFeeConfig = 1
+    dv.setUint16(168, 108, true) // length = 108
+    // olderTransferFee @ 170 + 72 = 242: epoch(8) + maxFee(8) + bps(2)
+    dv.setBigUint64(242, 0n, true)
+    dv.setBigUint64(250, BigInt(maxFee), true)
+    dv.setUint16(258, bps, true)
+    // newerTransferFee @ 170 + 90 = 260
+    dv.setBigUint64(260, 0n, true)
+    dv.setBigUint64(268, BigInt(maxFee), true)
+    dv.setUint16(276, bps, true)
+    return {
+      lamports: 2_000_000,
+      owner: TOKEN_2022_PROGRAM_ID_STR,
+      data: [Buffer.from(buf).toString('base64'), 'base64'],
+    }
+  }
+
+  const baseEnv = {
+    CLUSTER: 'mainnet',
+    RPC_URL,
+    SEND_RPC_URL: RPC_URL,
+    FEE_MODEL: 'onchain',
+    FEE_OWNER_PUBKEY: feeOwner,
+    CORS_ORIGINS: '*',
+    RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+    FEE_SCHEDULE_JSON: JSON.stringify({
+      [WSOL_MINT_STR]: { minFeeBaseUnits: '500000', bps: 25, maxFeeBps: 500 },
+      [t22Mint]: { minFeeBaseUnits: '48000', bps: 0, maxFeeBps: 500 },
+    }),
+  }
+
+  const t22VaultGuardB58 = base58Encode(
+    deriveVaultGuardPda(0, base58Decode(t22Mint), DEFAULT_AUDREN_PROGRAM_ID_STR).address,
+  )
+
+  const mock = installMockRpc((method, params) => {
+    if (method === 'getMultipleAccounts') {
+      const base = buildStandardRpcHandler({ slot: 500 })(method, params)
+      const addrs = params[0]
+      return {
+        ...base,
+        value: addrs.map((a, idx) => {
+          if (a === t22Mint) return makeT22FeeMintAccount(500, 10_000_000)
+          if (a === t22VaultGuardB58) return null
+          return base.value[idx]
+        }),
+      }
+    }
+    return buildStandardRpcHandler({ slot: 500 })(method, params)
+  })
+  try {
+    // 1. Custom onQuoteFee returning sponsored + subsidyKind: 'none' succeeds on submit (200, feeMode: 'sponsored')
+    const { rpc } = createSqliteGuard()
+    const resHookSponsor = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(
+          makeValidTransactPayload({
+            payerB58: signer.pubkeyB58,
+            assetMode: ASSET_MODE_PUBLIC,
+            outputMask: 0,
+            flags: WITHDRAW_FLAG_UNWRAP_WSOL,
+            publicAmountOut: 100_000_000n,
+            relayerFee: 0n,
+            nf0Byte: 215,
+          }),
+        ),
+      }),
+      baseEnv,
+      makeMockExecCtx(),
+      {
+        guardOverride: rpc,
+        extraHooks: [
+          {
+            onQuoteFee: (_ctx, draft) => ({
+              ...draft,
+              billingMode: 'sponsored',
+              requiredNetUnits: 0n,
+              subsidyKind: 'none',
+            }),
+          },
+        ],
+      },
+    )
+    const hookJson = await resHookSponsor.json()
+    assert.equal(resHookSponsor.status, 200, `Expected 200 for custom sponsored onQuoteFee, got ${resHookSponsor.status}: ${JSON.stringify(hookJson)}`)
+    assert.equal(hookJson.feeMode, 'sponsored')
+
+    // 2. Token-2022 2-hop gross-up pushes fee above maxFeeBps (500 bps of 1_000_000 = 50_000;
+    //    net=48_000 <= 50_000, but 2-hop 5% gross-up -> ~53_186 > 50_000!).
+    //    In FEE_MODEL=onchain -> 400 AMOUNT_TOO_SMALL; in hybrid + ALLOW_MICRO_SUBSIDY=true -> sponsored!
+    const resT22Onchain = await handleGatewayRequest(
+      new Request(`https://gw.test/v1/fee-quote?op=withdraw&mint=${t22Mint}&amount=1000000`),
+      baseEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(resT22Onchain.status, 400)
+    assert.equal((await resT22Onchain.json()).code, 'AMOUNT_TOO_SMALL')
+
+    const resT22Hybrid = await handleGatewayRequest(
+      new Request(`https://gw.test/v1/fee-quote?op=withdraw&mint=${t22Mint}&amount=1000000`),
+      { ...baseEnv, FEE_MODEL: 'hybrid', ALLOW_MICRO_SUBSIDY: 'true' },
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(resT22Hybrid.status, 200)
+    const hybridQuote = await resT22Hybrid.json()
+    assert.equal(hybridQuote.billingMode, 'sponsored')
+    assert.equal(hybridQuote.relayerFee, '0')
+
+    // 3. Submit-time Token-2022 2-hop gross-up re-validation parity:
+    //    FEE_MODEL=onchain -> 400 AMOUNT_TOO_SMALL; hybrid + ALLOW_MICRO_SUBSIDY -> 200 feeMode='sponsored'!
+    const resT22SubmitOnchain = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.84' },
+        body: JSON.stringify(
+          makeValidTransactPayload({
+            payerB58: signer.pubkeyB58,
+            assetMode: ASSET_MODE_PUBLIC,
+            outputMask: 0,
+            flags: 0,
+            publicAmountOut: 1_000_000n,
+            relayerFee: 0n,
+            mintB58: t22Mint,
+            tokenProgramB58: TOKEN_2022_PROGRAM_ID_STR,
+            nf0Byte: 216,
+          }),
+        ),
+      }),
+      baseEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    const t22SubmitOnchainJson = await resT22SubmitOnchain.json()
+    assert.equal(
+      resT22SubmitOnchain.status,
+      400,
+      `Expected 400 AMOUNT_TOO_SMALL for T22 submit onchain, got ${resT22SubmitOnchain.status}: ${JSON.stringify(t22SubmitOnchainJson)}`,
+    )
+    assert.equal(t22SubmitOnchainJson.code, 'AMOUNT_TOO_SMALL')
+
+    const resT22SubmitHybrid = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.85' },
+        body: JSON.stringify(
+          makeValidTransactPayload({
+            payerB58: signer.pubkeyB58,
+            assetMode: ASSET_MODE_PUBLIC,
+            outputMask: 0,
+            flags: 0,
+            publicAmountOut: 1_000_000n,
+            relayerFee: 0n,
+            mintB58: t22Mint,
+            tokenProgramB58: TOKEN_2022_PROGRAM_ID_STR,
+            nf0Byte: 217,
+          }),
+        ),
+      }),
+      { ...baseEnv, FEE_MODEL: 'hybrid', ALLOW_MICRO_SUBSIDY: 'true', SPONSORED_COOLDOWN_SEC: '0' },
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    const t22SubmitHybridJson = await resT22SubmitHybrid.json()
+    assert.equal(
+      resT22SubmitHybrid.status,
+      200,
+      `Expected 200 sponsored for T22 submit hybrid micro-subsidy, got ${resT22SubmitHybrid.status}: ${JSON.stringify(t22SubmitHybridJson)}`,
+    )
+    assert.equal(t22SubmitHybridJson.feeMode, 'sponsored')
+  } finally {
+    mock.restore()
+  }
+})
+
+test('Proactive OpenPage lock-renewal failure drops proactive ixs AND decrements finalTxConfig.computeUnitLimit', async () => {
+  clearGatewayRuntimeCaches()
+  const {
+    ASSET_MODE_PRIVATE,
+    DEFAULT_AUDREN_PROGRAM_ID_STR,
+    deriveLanePda,
+    deriveLaneRentVaultPda,
+    deriveSubtreePda,
+  } = await import('../src/solana/audren.ts')
+  const { CU_LIMIT_TRANSACT_PRIVATE } = await import('@audren-xyz/sdk')
+
+  const lane0B58 = base58Encode(deriveLanePda(0, 0, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const rentVault0B58 = base58Encode(deriveLaneRentVaultPda(0, 0, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const nextSub1B58 = base58Encode(deriveSubtreePda(0, 0, 1n, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+
+  // Lane at nextLeaf = 235 (>= 230/256 lookahead threshold) so proactive OpenPage(nextSub1) is planned
+  const laneBuf = new Uint8Array(1_824)
+  laneBuf.set(new TextEncoder().encode('AUD1LN01'), 0)
+  laneBuf[8] = 1
+  laneBuf[9] = 0 // LN_OFF_LANE_ID = 9
+  laneBuf[10] = 255 // LN_OFF_BUMP = 10
+  laneBuf[11] = 254 // LN_OFF_RENT_BUMP = 11
+  const ldv = new DataView(laneBuf.buffer)
+  ldv.setUint32(12, 0, true) // LN_OFF_POOL_ID = 12
+  ldv.setBigUint64(16, 235n, true) // LN_OFF_NEXT_LEAF = 16 (triggers subtree lookahead!)
+  ldv.setBigUint64(24, 0n, true) // LN_OFF_NF_COUNT = 24
+
+  let capturedWireB64 = null
+  const mock = installMockRpc((method, params) => {
+    if (method === 'sendTransaction') {
+      capturedWireB64 = params[0]
+      return '5' + '2'.repeat(87)
+    }
+    if (method === 'getMultipleAccounts') {
+      const base = buildStandardRpcHandler({ slot: 500 })(method, params)
+      const addrs = params[0]
+      return {
+        ...base,
+        value: addrs.map((a, idx) => {
+          if (a === lane0B58) {
+            return { lamports: 5_000_000, owner: DEFAULT_AUDREN_PROGRAM_ID_STR, data: [Buffer.from(laneBuf).toString('base64'), 'base64'] }
+          }
+          if (a === rentVault0B58) {
+            return { lamports: 500_000_000, owner: '11111111111111111111111111111111', data: ['', 'base64'] }
+          }
+          if (a === nextSub1B58) {
+            return null // triggers proactive OpenPage!
+          }
+          return base.value[idx]
+        }),
+      }
+    }
+    return buildStandardRpcHandler({ slot: 500 })(method, params)
+  })
+
+  const { rpc: baseGuard } = createSqliteGuard()
+  let renewCalls = 0
+  const droppingGuard = {
+    ...baseGuard,
+    renewOpenPageLock: async () => {
+      renewCalls++
+      return { allowed: false, retryAfterSec: 2 }
+    },
+  }
+
+  const env = {
+    CLUSTER: 'mainnet',
+    RPC_URL,
+    SEND_RPC_URL: RPC_URL,
+    FEE_MODEL: 'free',
+    CORS_ORIGINS: '*',
+    RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+  }
+  try {
+    const payload = makeValidTransactPayload({
+      payerB58: signer.pubkeyB58,
+      assetMode: ASSET_MODE_PRIVATE,
+      outputMask: 0x03,
+      nf0Byte: 220,
+    })
+    const res = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: droppingGuard },
+    )
+    assert.equal(res.status, 200)
+    assert.equal(renewCalls, 1, 'Proactive open_page_locks renewal must have been attempted')
+    const wire = Buffer.from(capturedWireB64, 'base64')
+    const numAddrs = wire[41]
+    const cfgStart = 42 + numAddrs * 32
+    // TransactionConfig order: priorityFee(8) + computeUnitLimit(4)
+    const encodedCu = wire.readUInt32LE(cfgStart + 8)
+    // Proactive OpenPage (+40_000 CU) MUST have been dropped from computeUnitLimit!
+    assert.equal(
+      encodedCu,
+      CU_LIMIT_TRANSACT_PRIVATE,
+      `Expected dropped proactive CU -> ${CU_LIMIT_TRANSACT_PRIVATE}, got ${encodedCu}`,
+    )
+  } finally {
+    mock.restore()
+  }
+})
+
+test('Cron hardening: open-page-lookahead rotates across funded signers, and refill verifies Classic WSOL owner & keeps grace TTL on ambiguous send error', async () => {
+  clearGatewayRuntimeCaches()
+  const { runOpenPageLookahead } = await import('../src/cron/open-page-lookahead.ts')
+  const { runWsolRefill } = await import('../src/cron/refill.ts')
+  const { loadGatewayConfig } = await import('../src/config.ts')
+  const {
+    DEFAULT_AUDREN_PROGRAM_ID_STR,
+    deriveLanePda,
+    deriveLaneRentVaultPda,
+    deriveSubtreePda,
+  } = await import('../src/solana/audren.ts')
+  const { CLASSIC_TOKEN_PROGRAM_ID_STR, TOKEN_2022_PROGRAM_ID_STR, deriveAta, CLASSIC_TOKEN_PROGRAM_ID, WSOL_MINT } =
+    await import('../src/solana/codec.ts')
+
+  const signer0 = makeSigner(31) // unfunded (0 lamports)
+  const signer1 = makeSigner(32) // funded (2 SOL)
+  const lane0B58 = base58Encode(deriveLanePda(0, 0, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const rentVault0B58 = base58Encode(deriveLaneRentVaultPda(0, 0, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const nextSub1B58 = base58Encode(deriveSubtreePda(0, 0, 1n, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+
+  const laneBuf = new Uint8Array(1_824)
+  laneBuf.set(new TextEncoder().encode('AUD1LN01'), 0)
+  laneBuf[8] = 1
+  laneBuf[9] = 0 // LN_OFF_LANE_ID
+  laneBuf[10] = 255 // LN_OFF_BUMP
+  laneBuf[11] = 254 // LN_OFF_RENT_BUMP
+  const ldv = new DataView(laneBuf.buffer)
+  ldv.setUint32(12, 0, true)
+  ldv.setBigUint64(16, 235n, true) // triggers subtree lookahead!
+  ldv.setBigUint64(24, 0n, true)
+
+  const pool1LaneBuf = makePoolStateMockAccount(0, 0)
+  // Patch active_lanes = 1 on pool1LaneBuf so lookahead only checks lane 0
+  const pBytes = new Uint8Array(Buffer.from(pool1LaneBuf.data[0], 'base64'))
+  pBytes[11] = 1
+  const poolOneLane = { ...pool1LaneBuf, data: [Buffer.from(pBytes).toString('base64'), 'base64'] }
+
+  let sentWireB64 = null
+  const lookaheadMock = installMockRpc((method, params) => {
+    if (method === 'sendTransaction') {
+      sentWireB64 = params[0]
+      return '5' + '3'.repeat(87)
+    }
+    if (method === 'getMultipleAccounts') {
+      const addrs = params[0]
+      return {
+        context: { slot: 500 },
+        value: addrs.map((a) => {
+          if (a === POOL0_PDA_B58) return poolOneLane
+          if (a === signer0.pubkeyB58) return { lamports: 0, owner: '11111111111111111111111111111111', data: ['', 'base64'] }
+          if (a === signer1.pubkeyB58) return { lamports: 2_000_000_000, owner: '11111111111111111111111111111111', data: ['', 'base64'] }
+          if (a === lane0B58) return { lamports: 5_000_000, owner: DEFAULT_AUDREN_PROGRAM_ID_STR, data: [Buffer.from(laneBuf).toString('base64'), 'base64'] }
+          if (a === rentVault0B58) return { lamports: 500_000_000, owner: '11111111111111111111111111111111', data: ['', 'base64'] }
+          if (a === nextSub1B58) return null
+          return { lamports: 2_000_000, owner: DEFAULT_AUDREN_PROGRAM_ID_STR, data: [Buffer.alloc(64).toString('base64'), 'base64'] }
+        }),
+      }
+    }
+    return buildStandardRpcHandler({ slot: 500 })(method, params)
+  })
+  try {
+    const cfg = loadGatewayConfig({ CLUSTER: 'mainnet', RPC_URL, SEND_RPC_URL: RPC_URL })
+    const { rpc } = createSqliteGuard()
+    const summary = await runOpenPageLookahead({ cfg, signers: [signer0, signer1], guard: rpc })
+    assert.equal(summary.pagesOpened, 1)
+    assert.ok(sentWireB64)
+    // First address in v1 wire message (offset 42..74) is the fee payer -> MUST be funded signer1, NOT unfunded signer0!
+    const wire = Buffer.from(sentWireB64, 'base64')
+    const feePayerB58 = base58Encode(wire.subarray(42, 74))
+    assert.equal(feePayerB58, signer1.pubkeyB58, 'Lookahead cron MUST rotate to funded signer1 when signer0 is empty')
+  } finally {
+    lookaheadMock.restore()
+  }
+
+  // Refill cron:
+  // (a) Non-Classic-Token-owned WSOL ATA is skipped safely (wsolBalance treated as 0)
+  // (b) Ambiguous transport error during sendTransaction retains grace TTL instead of releasing lock immediately
+  const wsolAta0B58 = base58Encode(deriveAta(signer0.pubkey, CLASSIC_TOKEN_PROGRAM_ID, WSOL_MINT))
+  const wsolAta1B58 = base58Encode(deriveAta(signer1.pubkey, CLASSIC_TOKEN_PROGRAM_ID, WSOL_MINT))
+  const wsolBytes = new Uint8Array(165)
+  new DataView(wsolBytes.buffer).setBigUint64(64, 50_000_000n, true) // 0.05 WSOL
+
+  let releasedGraceCalls = []
+  const { rpc: refillGuardBase } = createSqliteGuard()
+  const trackedRefillGuard = {
+    ...refillGuardBase,
+    releaseRefillLock: async (req) => {
+      releasedGraceCalls.push(req.graceTtlMs ?? 0)
+      return refillGuardBase.releaseRefillLock(req)
+    },
+  }
+  const refillMock = installMockRpc((method, params) => {
+    if (method === 'getMultipleAccounts') {
+      const addrs = params[0]
+      return {
+        context: { slot: 500 },
+        value: addrs.map((a) => {
+          if (a === signer0.pubkeyB58) return { lamports: 50_000_000, owner: '11111111111111111111111111111111', data: ['', 'base64'] }
+          if (a === signer1.pubkeyB58) return { lamports: 50_000_000, owner: '11111111111111111111111111111111', data: ['', 'base64'] }
+          // signer0 WSOL ATA has wrong owner (Token-2022 instead of Classic Token) -> MUST skip!
+          if (a === wsolAta0B58) return { lamports: 52_039_280, owner: TOKEN_2022_PROGRAM_ID_STR, data: [Buffer.from(wsolBytes).toString('base64'), 'base64'] }
+          // signer1 WSOL ATA has valid Classic Token owner
+          if (a === wsolAta1B58) return { lamports: 52_039_280, owner: CLASSIC_TOKEN_PROGRAM_ID_STR, data: [Buffer.from(wsolBytes).toString('base64'), 'base64'] }
+          return null
+        }),
+      }
+    }
+    if (method === 'simulateTransaction') {
+      return {
+        context: { slot: 500 },
+        value: {
+          err: null,
+          logs: [],
+          accounts: [{ lamports: 100_000_000, owner: '11111111111111111111111111111111', data: ['', 'base64'] }],
+        },
+      }
+    }
+    if (method === 'sendTransaction') {
+      throw new Error('504 Gateway Timeout (ambiguous send)')
+    }
+    return buildStandardRpcHandler({ slot: 500 })(method, params)
+  })
+  try {
+    const cfg = loadGatewayConfig({ CLUSTER: 'mainnet', RPC_URL, SEND_RPC_URL: RPC_URL })
+    const results = await runWsolRefill({ cfg, signers: [signer0, signer1], guard: trackedRefillGuard })
+    assert.equal(results[0].action, 'skipped_low_wsol', 'Non-Classic-Token-owned WSOL ATA must be ignored')
+    assert.equal(results[1].action, 'failed')
+    assert.ok(
+      releasedGraceCalls.some((ttl) => ttl > 0),
+      `Ambiguous send error in refill MUST retain positive graceTtlMs, got ${JSON.stringify(releasedGraceCalls)}`,
+    )
+  } finally {
+    refillMock.restore()
   }
 })

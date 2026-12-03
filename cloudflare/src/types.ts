@@ -54,7 +54,7 @@ export interface RelaySubmitRequest {
   preInstructions?: RelayPreInstruction[]
   computeUnitLimit?: number
   heapSize?: number
-  priorityFeeLamports?: string
+  priorityFeeLamports?: string | number
   innocenceProof?: InnocenceProofPayload
 }
 
@@ -266,7 +266,6 @@ export interface GatewayEnv {
   ENABLE_OPEN_PAGE_LOOKAHEAD_CRON?: string
   ENABLE_REFILL_CRON?: string
   REFILL_MIN_SOL?: string
-  LEGACY_RETIRED_ROUTES_410?: string
   TERMS_URL?: string
   POLICY_URL?: string
 }

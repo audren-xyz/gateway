@@ -75,6 +75,11 @@ paths:
           schema:
             type: string
             enum: [mainnet, devnet]
+        - name: X-Audren-Holdings-Proof
+          in: header
+          required: false
+          description: Optional compact base64url Mode 3 holdings proof (`audren-balance-proof/v1`, <= 16 KiB) when a holdings threshold gate protects `/v1/info`
+          schema: { type: string, maxLength: 16384 }
       responses:
         '200':
           description: Gateway metadata
@@ -135,7 +140,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '503':
-          description: Fail-closed policy or configuration error
+          description: Fail-closed policy, configuration error, or Mode 3 holdings verification RPC unavailability (`HOLDINGS_VERIFICATION_UNAVAILABLE`)
           content:
             application/json:
               schema:
@@ -153,11 +158,6 @@ paths:
           in: query
           required: false
           schema: { type: string, enum: [transfer, withdraw, exec_escrow], default: transfer }
-        - name: action
-          in: query
-          required: false
-          description: Alias for op
-          schema: { type: string, enum: [transfer, withdraw, exec_escrow] }
         - name: cluster
           in: query
           required: false
@@ -170,7 +170,7 @@ paths:
           in: query
           required: false
           description: Non-negative u64 integer string (ignored for private transfer)
-          schema: { type: string, pattern: '^\d+$' }
+          schema: { type: string, pattern: '^\d{1,20}$' }
         - name: unwrapWsol
           in: query
           required: false
@@ -374,10 +374,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '429':
-          description: Rate limit, per-mint VaultGuard outflow cap (`OUTFLOW_CAP_EXCEEDED`), or revert-burn circuit breaker triggered
+          description: Rate limit (including per-IP `policy_throttle_1m` throttle on repeated paused/outflow-cap denials), per-mint VaultGuard outflow cap (`OUTFLOW_CAP_EXCEEDED`), or revert-burn circuit breaker triggered
           headers:
             Retry-After:
-              description: Seconds to wait before retrying
+              description: Seconds to wait before retrying (omitted for static per-transaction or window-ceiling VaultGuard cap violations where waiting will not succeed)
               schema: { type: integer, minimum: 1 }
           content:
             application/json:
@@ -424,7 +424,7 @@ paths:
                   cluster: { type: string, enum: [mainnet, devnet] }
                   stats:
                     type: object
-                    required: [utcDay, totalTxs, sponsoredTxs, selfPayingTxs, exemptTxs, sponsoredLamports, dailyBudgetLamports, burnedRevertLamports, revertCount, activeInflightNullifiers, pendingBroadcasts]
+                    required: [utcDay, totalTxs, sponsoredTxs, selfPayingTxs, exemptTxs, sponsoredLamports, exemptLamports, dailyBudgetLamports, burnedRevertLamports, revertCount, activeInflightNullifiers, pendingBroadcasts]
                     properties:
                       utcDay: { type: string }
                       totalTxs: { type: integer }
@@ -432,6 +432,7 @@ paths:
                       selfPayingTxs: { type: integer }
                       exemptTxs: { type: integer }
                       sponsoredLamports: { type: string }
+                      exemptLamports: { type: string }
                       dailyBudgetLamports: { type: string }
                       burnedRevertLamports: { type: string }
                       revertCount: { type: integer }
@@ -612,7 +613,13 @@ components:
           items: { $ref: '#/components/schemas/PreInstruction' }
         computeUnitLimit: { type: integer, minimum: 1, maximum: 1400000 }
         heapSize: { type: integer, minimum: 32768, maximum: 262144, multipleOf: 1024 }
-        priorityFeeLamports: { type: string, pattern: '^\d+$' }
+        priorityFeeLamports:
+          description: Optional priority fee in lamports (non-negative u64 integer or unsigned decimal integer string; defaults to 1000 and clamped to gateway cap)
+          oneOf:
+            - type: string
+              pattern: '^\d{1,20}$'
+            - type: integer
+              minimum: 0
         innocenceProof: { $ref: '#/components/schemas/InnocenceProof' }
     SubmitResponse:
       type: object
@@ -672,10 +679,9 @@ components:
             selfPayPerIpPer10m: { type: integer }
         policy:
           type: object
-          required: [geoRestricted, addressScreening, screeningEnabled, allowPublicOnboardingSubsidy, allowMicroSubsidy, allowedTargetPrograms]
+          required: [geoRestricted, screeningEnabled, allowPublicOnboardingSubsidy, allowMicroSubsidy, allowedTargetPrograms]
           properties:
             geoRestricted: { type: boolean }
-            addressScreening: { type: boolean }
             screeningEnabled: { type: boolean }
             allowPublicOnboardingSubsidy: { type: boolean }
             allowMicroSubsidy: { type: boolean }
@@ -685,7 +691,7 @@ components:
             holdingsGate:
               type: object
               description: Optional public Mode 3 holdings-gate discovery summary when a holdings threshold gate hook is active
-              required: [mode, mint, minThreshold, verifierDomain, poolId, requireExpiry, challengeBucketSec, grantFeeExempt]
+              required: [mode, mint, minThreshold, verifierDomain, poolId, requireExpiry, challengeBucketSec, grantFeeExempt, tierLabel]
               properties:
                 mode: { type: string, enum: [sponsor_if_proven, require_proof] }
                 mint: { type: string, minLength: 32, maxLength: 44 }
@@ -695,7 +701,7 @@ components:
                 requireExpiry: { type: boolean }
                 challengeBucketSec: { type: [integer, 'null'], minimum: 60 }
                 grantFeeExempt: { type: boolean }
-                tierLabel: { type: string }
+                tierLabel: { type: string, minLength: 1 }
         capabilities:
           type: array
           items:
@@ -703,12 +709,11 @@ components:
             enum: [auto-open-page, v1-tx, fee-quote, batch-private, shielded-cm2-fee, holdings-gate]
         rentSchedule:
           type: [object, 'null']
-          required: [nullifierRentLamports, nfPageRentPerNfLamports, noteRentPerLeafLamports, pageRentPerNoteLamports, ataRentLamports, swapBaselineLamports]
+          required: [nullifierRentLamports, nfPageRentPerNfLamports, noteRentPerLeafLamports, ataRentLamports, swapBaselineLamports]
           properties:
             nullifierRentLamports: { type: string }
             nfPageRentPerNfLamports: { type: string }
             noteRentPerLeafLamports: { type: string }
-            pageRentPerNoteLamports: { type: string }
             ataRentLamports: { type: string }
             swapBaselineLamports: { type: string }
         termsUrl: { type: [string, 'null'] }
@@ -766,7 +771,6 @@ components:
             - POLICY_DENIED
             - NOT_FOUND
             - NULLIFIER_IN_FLIGHT
-            - ENDPOINT_RETIRED
             - PAYLOAD_TOO_LARGE
             - SIMULATION_FAILED
             - SIMULATION_INCOMPLETE

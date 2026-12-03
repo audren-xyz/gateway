@@ -9,6 +9,8 @@ import {
   OPEN_PAGE_KIND_SUBROOT,
   OPEN_PAGE_KIND_SUBTREE,
   OPEN_PAGE_MEMO_LOOKAHEAD_SLOT,
+  OPEN_PAGE_NF_LOOKAHEAD_SLOT,
+  OPEN_PAGE_SUBTREE_LOOKAHEAD_SLOT,
   OPEN_PAGE_WIRE_LEN,
   SUBROOTS_PER_PAGE,
   SUBTREE_LEAVES,
@@ -67,7 +69,6 @@ export function planMissingOpenPageIxs(params: {
   pageAccs: Array<FetchedAccountMeta | null | undefined>
   programId?: string
   outputCount?: number
-  nullifierCount?: number
   laneCounters?: { nextLeaf: bigint; nfCount: bigint }
   alreadyScheduledPdas?: Set<string>
   maxPayerDeficit?: bigint
@@ -82,7 +83,6 @@ export function planMissingOpenPageIxs(params: {
     pageAccs,
     programId = DEFAULT_AUDREN_PROGRAM_ID_STR,
     outputCount = 3,
-    nullifierCount = 2,
     laneCounters,
     alreadyScheduledPdas,
   } = params
@@ -190,7 +190,6 @@ export function planMissingOpenPageIxs(params: {
     }
 
     const clampedOut = Math.max(0, Math.min(4, Math.trunc(outputCount)))
-    const clampedNf = Math.max(0, Math.min(2, Math.trunc(nullifierCount)))
     if (
       clampedOut === 0 &&
       (item.slot === 'outSub' ||
@@ -204,7 +203,7 @@ export function planMissingOpenPageIxs(params: {
 
     if (item.slot === 'nextSub' && expectedSeq > curSub) {
       const subSlot = Number(nextLeaf % BigInt(SUBTREE_LEAVES))
-      if (subSlot + clampedOut < SUBTREE_LEAVES - 12) {
+      if (subSlot < Number(OPEN_PAGE_SUBTREE_LOOKAHEAD_SLOT)) {
         return {
           ok: false,
           error: `Premature rollover OpenPage rejected for nextSub (offset ${subSlot}/${SUBTREE_LEAVES})`,
@@ -220,18 +219,10 @@ export function planMissingOpenPageIxs(params: {
       }
     } else if (item.slot === 'nextNf' && expectedSeq > curNf) {
       const nfSlot = Number(nfCount % BigInt(NF_PER_PAGE))
-      if (nfSlot + clampedNf < NF_PER_PAGE - 8) {
+      if (nfSlot < Number(OPEN_PAGE_NF_LOOKAHEAD_SLOT)) {
         return {
           ok: false,
           error: `Premature rollover OpenPage rejected for nextNf (offset ${nfSlot}/${NF_PER_PAGE})`,
-        }
-      }
-    } else if (pageKind === OPEN_PAGE_KIND_SUBROOT && expectedSeq > curRoot) {
-      const subrootSlot = Number(curSub % BigInt(SUBROOTS_PER_PAGE))
-      if (subrootSlot < 280) {
-        return {
-          ok: false,
-          error: `Premature OpenPage rejected for outRoot (subroot slot ${subrootSlot}/${SUBROOTS_PER_PAGE})`,
         }
       }
     }
@@ -303,7 +294,6 @@ export function planBatchMissingOpenPageIxs(params: {
       pageAccs,
       programId,
       outputCount: entry.outputCount,
-      nullifierCount: entry.nullifierCount,
       laneCounters: counters,
       alreadyScheduledPdas,
       maxPayerDeficit: params.maxPayerDeficit,

@@ -9,13 +9,13 @@ Standalone open-source repository for the **Audren Gateway v1** specification (`
 1. **Strict Standalone Boundary (`cloudflare/`):**
    - `cloudflare/` MUST remain 100% self-contained so the Cloudflare one-click Deploy button (`https://deploy.workers.cloudflare.com/?url=https://github.com/audren-xyz/gateway/tree/main/cloudflare`) works on a fresh subdirectory clone.
    - NEVER add `workspace:*`, `file:..`, or any relative import escaping `cloudflare/` (no `../` pointing above `cloudflare/`).
-   - `cloudflare/package.json` and `spec/conformance/package.json` depend on published `"@audren-xyz/sdk": "^1.6.4"` from npm.
+   - `cloudflare/package.json` and `spec/conformance/package.json` depend on published `"@audren-xyz/sdk": "^1.6.5"` from npm.
    - Keep `wrangler deploy --dry-run` gzipped Worker bundle strictly **`< 150 KiB`**.
 2. **Strict Solana Terminology:**
    - Never use EVM fee terminology anywhere in code, config keys, tests, error messages, or docs.
    - Always use **transaction fees**, **priority fees**, **rent**, **fee-sponsored**, **zero-SOL UX**, and **`costMultiplierBps`**.
 3. **Mainnet Starter Default Configuration (`cloudflare/wrangler.jsonc`):**
-   - Ship working Mainnet starter defaults with zero blank optional vars so Cloudflare 1-click deploy works immediately: `CLUSTER="mainnet"`, `RPC_URL="https://solana.api.pocket.network"` (public decentralized Mainnet starter RPC verified from Cloudflare Workers edge IPs), `FEE_MODEL="hybrid"`, `ALLOW_PUBLIC_ONBOARDING_SUBSIDY="true"`, `CORS_ORIGINS="*"`, `observability.enabled=false`, and all optional compliance/auth/audit/override vars omitted from `"vars"` (documented in JSONC comments so `config.ts` applies safe cluster-aware defaults: `0.05 SOL/d`, `6/h`, `12/d`, `15s` on Mainnet; `1.0 SOL/d` on Devnet; `ALLOWED_PRE_IX_RULES_JSON="[]"`; `LEGACY_RETIRED_ROUTES_410="false"`; `ADMIN_TOKEN` unset so `GET /v1/stats` & `POST /v1/admin/refill` return `404`).
+   - Ship working Mainnet starter defaults with zero blank optional vars so Cloudflare 1-click deploy works immediately: `CLUSTER="mainnet"`, `RPC_URL="https://solana.api.pocket.network"` (public decentralized Mainnet starter RPC verified from Cloudflare Workers edge IPs), `FEE_MODEL="hybrid"`, `ALLOW_PUBLIC_ONBOARDING_SUBSIDY="true"`, `CORS_ORIGINS="*"`, `observability.enabled=false`, and all optional compliance/auth/audit/override vars omitted from `"vars"` (documented in JSONC comments so `config.ts` applies safe cluster-aware defaults: `0.05 SOL/d`, `6/h`, `12/d`, `15s` on Mainnet; `1.0 SOL/d` on Devnet; `ALLOWED_PRE_IX_RULES_JSON="[]"`; `ADMIN_TOKEN` unset so `GET /v1/stats` & `POST /v1/admin/refill` return `404`).
    - NEVER commit private/paid RPC URLs (API keys), `account_id`, custom routes, R2 production buckets, or secrets. Keep operator overrides in gitignored `wrangler.prod.jsonc` and `.dev.vars`.
 4. **15 Non-Overridable Core Firewall Invariants (`cloudflare/src/firewall.ts`):**
    - Operator hooks MUST NEVER bypass or weaken any of the 15 invariants documented in [`spec/gateway-v1.md`](spec/gateway-v1.md).

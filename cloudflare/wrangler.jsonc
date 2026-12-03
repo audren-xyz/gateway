@@ -93,7 +93,6 @@
     // "ENABLE_OPEN_PAGE_LOOKAHEAD_CRON": "false",
     // "ENABLE_REFILL_CRON": "false",
     // "REFILL_MIN_SOL": "0.08",
-    // "LEGACY_RETIRED_ROUTES_410": "false",
     // "TERMS_URL": "",
     // "POLICY_URL": ""
   }

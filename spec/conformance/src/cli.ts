@@ -379,7 +379,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
   let authRequired = false
   let authMode = 'none'
   let capabilities: string[] = []
-  let addressScreening = false
+  let screeningEnabled = false
   let feeModel = 'free'
   let acceptedFeeMints: string[] = []
   let relayerShieldedAddress: string | null = null
@@ -407,7 +407,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       typeof json.relayerShieldedAddress === 'string' && json.relayerShieldedAddress.length > 0
         ? json.relayerShieldedAddress
         : null
-    addressScreening = Boolean(pol?.addressScreening ?? pol?.screeningEnabled)
+    screeningEnabled = Boolean(pol?.screeningEnabled)
     allowPublicOnboardingSubsidy = Boolean(pol?.allowPublicOnboardingSubsidy)
     allowedTargetPrograms = Array.isArray(pol?.allowedTargetPrograms)
       ? (pol.allowedTargetPrograms as string[]).filter((p): p is string => typeof p === 'string' && p.length >= 32)
@@ -441,7 +441,9 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
         hgPoolId >= 0 &&
         typeof holdingsGate.requireExpiry === 'boolean' &&
         (hgBucket === null || (typeof hgBucket === 'number' && Number.isInteger(hgBucket) && hgBucket >= 60)) &&
-        typeof holdingsGate.grantFeeExempt === 'boolean'
+        typeof holdingsGate.grantFeeExempt === 'boolean' &&
+        typeof holdingsGate.tierLabel === 'string' &&
+        holdingsGate.tierLabel.length > 0
     }
     const expectedRoots = programId ? deriveRootsPdaSync(poolId, programId).address : ''
     const validFeeModels = new Set(['free', 'offchain', 'onchain', 'hybrid'])
@@ -1206,7 +1208,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
         { headers: submitAuthHeaders },
       )
       const qWithdraw = await fetch(
-        `${baseUrl}/v1/fee-quote?action=withdraw&mint=${quoteMint}&amount=${probeAmount}`,
+        `${baseUrl}/v1/fee-quote?op=withdraw&mint=${quoteMint}&amount=${probeAmount}`,
         { headers: submitAuthHeaders },
       )
       const qSwap = await fetch(
@@ -1267,7 +1269,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     }
 
     let screenOk = true
-    if (addressScreening && options.testBlockedAddress) {
+    if (screeningEnabled && options.testBlockedAddress) {
       const blockedPayload = buildTransactPayload({
         payerB58: safePayer,
         programId: safeProg,

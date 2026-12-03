@@ -41,7 +41,6 @@ import {
   grossUpToken2022Amount,
 } from './pricing'
 import {
-  ASSET_MODE_PRIVATE,
   ASSET_MODE_PUBLIC,
   NF_PER_PAGE,
   PAUSE_HARD_FREEZE,
@@ -97,10 +96,12 @@ import {
   confirmSignature,
   fetchCurrentEpoch,
   fetchLiveRentSchedule,
+  clearRentCache,
   fetchMintMetasWithData,
   fetchMultipleAccounts,
   fetchMultipleAccountsWithContext,
   getCachedLiveRentSchedule,
+  isDefiniteSendPreflightRejection,
   parseWorstCaseToken2022TransferFee,
   rpcCall,
   sendSignedTransaction,
@@ -139,6 +140,7 @@ const PAYER_BALANCE_INFLIGHT = new Map<string, Promise<Map<string, bigint>>>()
 export function clearGatewayRuntimeCaches(): void {
   PAYER_BALANCE_CACHE.clear()
   PAYER_BALANCE_INFLIGHT.clear()
+  clearRentCache()
 }
 
 export interface HandleGatewayOptions {
@@ -256,27 +258,55 @@ function buildInitialRequestContext(
 async function runOnRequestHooks(
   hooks: readonly GatewayHooks[],
   initialCtx: GatewayRequestContext,
+  execCtx?: ExecutionCtxLike,
 ): Promise<{ ok: true; ctx: GatewayRequestContext } | { ok: false; decision: Extract<HookDecision, { allow: false }> }> {
   let ctx = initialCtx
+  let ranCount = 0
+  const emitPartialSubmitRejection = (decision: Extract<HookDecision, { allow: false }>) => {
+    if (ctx.route === 'submit' && ranCount > 0 && execCtx) {
+      scheduleAfterSubmitHooks(
+        hooks,
+        ctx,
+        {
+          op: 'transfer',
+          status: 'rejected',
+          httpStatus: decision.status,
+          signature: null,
+          relayerPubkey: null,
+          feeMode: ctx.feeExempt ? 'exempt' : 'sponsored',
+          feeMint: null,
+          feePaidUnits: null,
+          simulatedCostLamports: null,
+          openedPagesCount: 0,
+          errorCode: decision.code,
+        },
+        execCtx,
+      )
+    }
+  }
   for (const hook of hooks) {
     if (!hook.onRequest) continue
     let decision: HookDecision
     try {
       decision = await hook.onRequest(ctx)
     } catch {
+      const failDecision: Extract<HookDecision, { allow: false }> = {
+        allow: false,
+        status: 503,
+        code: 'POLICY_ERROR',
+        error: 'Policy hook failed.',
+      }
+      emitPartialSubmitRejection(failDecision)
       return {
         ok: false,
-        decision: {
-          allow: false,
-          status: 503,
-          code: 'POLICY_ERROR',
-          error: 'Policy hook failed.',
-        },
+        decision: failDecision,
       }
     }
     if (!decision.allow) {
+      emitPartialSubmitRejection(decision)
       return { ok: false, decision }
     }
+    ranCount++
     const mergedMetadata = decision.metadata
       ? Object.freeze({ ...ctx.metadata, ...decision.metadata })
       : ctx.metadata
@@ -397,7 +427,15 @@ function scheduleAfterSubmitHooks(
   const afterHooks = hooks.filter((h) => typeof h.onAfterSubmit === 'function')
   if (afterHooks.length === 0) return
   execCtx.waitUntil(
-    Promise.allSettled(afterHooks.map((h) => Promise.resolve(h.onAfterSubmit!(ctx, outcome)))),
+    Promise.allSettled(
+      afterHooks.map((h) => {
+        try {
+          return Promise.resolve(h.onAfterSubmit!(ctx, outcome))
+        } catch (err) {
+          return Promise.reject(err)
+        }
+      }),
+    ),
   )
 }
 
@@ -555,12 +593,46 @@ function parseOptionalInnocenceProof(raw: unknown): InnocenceProofPayload | null
   return null
 }
 
-function parsePriorityFeeLamports(
-  raw: string | undefined,
-  maxCap: bigint,
-): bigint {
-  if (!raw || !/^\d+$/.test(raw.trim())) return 1_000n > maxCap ? maxCap : 1_000n
-  const v = BigInt(raw.trim())
+const U64_MAX = (1n << 64n) - 1n
+
+function parseOptionalPriorityFeeLamports(
+  raw: unknown,
+): { ok: true; value?: bigint } | { ok: false; error: string } {
+  if (raw === undefined) return { ok: true }
+  if (typeof raw === 'number') {
+    if (!Number.isSafeInteger(raw) || raw < 0) {
+      return {
+        ok: false,
+        error: 'priorityFeeLamports must be a non-negative integer or unsigned decimal string (<= u64::MAX).',
+      }
+    }
+    return { ok: true, value: BigInt(raw) }
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!/^\d{1,20}$/.test(trimmed)) {
+      return {
+        ok: false,
+        error: 'priorityFeeLamports must be a non-negative integer or unsigned decimal string (<= u64::MAX).',
+      }
+    }
+    const v = BigInt(trimmed)
+    if (v > U64_MAX) {
+      return {
+        ok: false,
+        error: 'priorityFeeLamports exceeds u64::MAX.',
+      }
+    }
+    return { ok: true, value: v }
+  }
+  return {
+    ok: false,
+    error: 'priorityFeeLamports must be a non-negative integer or unsigned decimal string (<= u64::MAX).',
+  }
+}
+
+function clampPriorityFeeLamports(requested: bigint | undefined, maxCap: bigint): bigint {
+  const v = requested ?? 1_000n
   return v > maxCap ? maxCap : v
 }
 
@@ -581,15 +653,6 @@ function parseOptionalHeapSize(
     }
   }
   return raw > 32_768 ? { ok: true, heapSize: raw } : { ok: true }
-}
-
-function isRetiredLegacyPath(pathname: string): boolean {
-  return (
-    pathname === '/v1/aggregators' ||
-    pathname === '/v1/checkpoint' ||
-    pathname === '/v1/swap' ||
-    pathname.startsWith('/v1/swap/')
-  )
 }
 
 function verifyAdminBearer(request: Request, cfg: GatewayConfig): boolean {
@@ -706,7 +769,6 @@ async function handleInfo(
     policy: {
       geoRestricted:
         cfg.blockedCountries.size > 0 || cfg.blockedUsStates.size > 0 || cfg.blockTorExit,
-      addressScreening: cfg.screeningEnabled,
       screeningEnabled: cfg.screeningEnabled,
       allowPublicOnboardingSubsidy: cfg.allowPublicOnboardingSubsidy,
       allowMicroSubsidy: cfg.allowMicroSubsidy,
@@ -721,7 +783,6 @@ async function handleInfo(
           nullifierRentLamports: rentSchedule.nullifierRentLamports.toString(),
           nfPageRentPerNfLamports: rentSchedule.nfPageRentPerNfLamports.toString(),
           noteRentPerLeafLamports: rentSchedule.noteRentPerLeafLamports.toString(),
-          pageRentPerNoteLamports: rentSchedule.pageRentPerNoteLamports.toString(),
           ataRentLamports: rentSchedule.ataRentLamports.toString(),
           swapBaselineLamports: rentSchedule.swapBaselineLamports.toString(),
         }
@@ -767,9 +828,7 @@ async function handleFeeQuote(
   }
   const reqCtx = hookRes.ctx
 
-  const rawOp = (url.searchParams.get('op') ?? url.searchParams.get('action') ?? 'transfer')
-    .trim()
-    .toLowerCase()
+  const rawOp = (url.searchParams.get('op') ?? 'transfer').trim().toLowerCase()
   if (rawOp !== 'transfer' && rawOp !== 'withdraw' && rawOp !== 'exec_escrow') {
     return errorResponse(
       request,
@@ -1008,10 +1067,13 @@ async function handleFeeQuote(
   }
   const finalDraft = hookDraftRes.draft
 
-  let relayerFee = finalDraft.requiredNetUnits
+  let effectiveBillingMode = finalDraft.billingMode
+  let effectiveFeeBps = finalDraft.feeBps
+  let effectiveReason = finalDraft.reason
+  let relayerFee = effectiveBillingMode === 'sponsored' ? 0n : finalDraft.requiredNetUnits
   let minFlatFeeUnits = finalDraft.minFlatFeeUnits
   if (
-    finalDraft.billingMode === 'self_paying' &&
+    effectiveBillingMode === 'self_paying' &&
     feeTokenProg === TOKEN_2022_PROGRAM_ID_STR &&
     feeMintEntry?.rawBytes
   ) {
@@ -1026,6 +1088,38 @@ async function handleFeeQuote(
     }
   }
 
+  // Re-validate grossed-up fee (including Token-2022 transfer-fee gross-up and hook adjustments)
+  // against basisAmount and maxFeeBps so we never quote a fee >= amount or above maxFeeBps.
+  if (
+    effectiveBillingMode === 'self_paying' &&
+    op !== 'transfer' &&
+    basisAmount !== null &&
+    basisAmount > 0n
+  ) {
+    const exceedsMaxFeeBps =
+      finalDraft.maxFeeBps !== null &&
+      relayerFee > (basisAmount * BigInt(finalDraft.maxFeeBps)) / 10_000n
+    const exceedsBasisAmount = relayerFee >= basisAmount
+    if (exceedsMaxFeeBps || exceedsBasisAmount) {
+      if (cfg.feeModel === 'hybrid' && cfg.allowMicroSubsidy) {
+        effectiveBillingMode = 'sponsored'
+        relayerFee = 0n
+        effectiveFeeBps = 0
+        effectiveReason = 'Small amount sponsored under micro-subsidy rate limits.'
+      } else {
+        return errorResponse(
+          request,
+          cfg,
+          400,
+          'AMOUNT_TOO_SMALL',
+          exceedsMaxFeeBps
+            ? `Amount is too small to satisfy grossed-up fee floor under maxFeeBps (${finalDraft.maxFeeBps}).`
+            : 'Amount is too small to cover the grossed-up on-chain fee.',
+        )
+      }
+    }
+  }
+
   const solUsd = pricesUsd[WSOL_MINT_STR] ?? null
   const estimatedRelayCostUsd =
     solUsd !== null ? Number(((Number(estimatedCostLamports) / 1e9) * solUsd).toFixed(6)) : null
@@ -1036,7 +1130,7 @@ async function handleFeeQuote(
     op,
     relayerPubkey,
     feeOwner,
-    billingMode: finalDraft.billingMode,
+    billingMode: effectiveBillingMode,
     feeSide,
     feeMint: rawMint,
     feeTokenProgram: feeTokenProg,
@@ -1047,12 +1141,12 @@ async function handleFeeQuote(
     needsFeeAtaSetup,
     relayerFee: relayerFee.toString(),
     minFlatFeeUnits: minFlatFeeUnits.toString(),
-    feeBps: finalDraft.feeBps,
+    feeBps: effectiveFeeBps,
     maxFeeBps: finalDraft.maxFeeBps,
     estimatedRelayCostLamports: estimatedCostLamports.toString(),
     estimatedRelayCostUsd,
     validUntilUnix: Math.floor(Date.now() / 1000) + QUOTE_TTL_SEC,
-    reason: finalDraft.reason,
+    reason: effectiveReason,
   })
 }
 
@@ -1217,9 +1311,16 @@ async function handleSubmit(
   }
   const requestedHeapSize = parsedHeap.heapSize
 
+  const parsedPriorityFee = parseOptionalPriorityFeeLamports(body.priorityFeeLamports)
+  if (!parsedPriorityFee.ok) {
+    return errorResponse(request, cfg, 400, 'INVALID_REQUEST', parsedPriorityFee.error)
+  }
+  const requestedPriorityFeeLamports = parsedPriorityFee.value
+
   const hookReqRes = await runOnRequestHooks(
     hooks,
     buildInitialRequestContext(request, env, cfg, 'submit'),
+    execCtx,
   )
   if (!hookReqRes.ok) {
     return errorResponse(
@@ -1236,143 +1337,158 @@ async function handleSubmit(
   }
   const reqCtx = hookReqRes.ctx
 
-  if (!cfg.rpcUrl || !cfg.sendRpcUrl || signers.length === 0) {
-    return errorResponse(request, cfg, 503, 'LOW_BALANCE', 'Gateway fee payer is not configured.')
-  }
+  let outcomeEmitted = false
+  let resolvedOp: AudrenOpKind = 'transfer'
+  let resolvedRelayerPubkey: string | null = null
 
-  const signer = pickRequestedSigner(body, signers)
-  let verdict: FirewallVerdict
-  try {
-    verdict = validateGatewaySubmission(body, signer.pubkey, cfg, fvkBundle?.fvk ?? null, {
-      relayerPoolPubkeys: signers.map((s) => s.pubkey),
-      deferCm2Verification: true,
-    })
-  } catch (err) {
-    if (err instanceof FirewallError) {
-      return errorResponse(request, cfg, err.status, err.code, err.message)
-    }
-    return errorResponse(request, cfg, 400, 'FIREWALL_REJECTED', 'Invalid submission payload.')
-  }
-
-  const balances = await fetchPayerBalancesCached(cfg.rpcUrl, [signer])
-  const knownBal = balances.get(signer.pubkeyB58)
-  if (knownBal !== undefined && knownBal < LOW_BALANCE_LAMPORTS) {
-    return errorResponse(
-      request,
-      cfg,
-      503,
-      'LOW_BALANCE',
-      'Selected gateway fee payer balance is below operational threshold.',
-    )
-  }
-
-  const effectiveCallerRateLimit =
-    reqCtx.rateLimitPerMin ?? (reqCtx.feeExempt ? cfg.jwtRateLimitPerMin : null)
-  const beginRes = await guard.begin({
-    clientIp: reqCtx.clientIp,
-    callerId: reqCtx.rateLimitKey ?? reqCtx.callerId,
-    callerRateLimitPerMin: effectiveCallerRateLimit,
-    nullifiers: verdict.nullifiers,
-    hasUntrustedCpiTarget: verdict.hasUntrustedCpiTarget,
-    limits: {
-      ipCooldownSec: cfg.sponsoredCooldownSec,
-      ipMaxSponsoredPerHour: cfg.sponsoredPerIpPerHour,
-      ipMaxSponsoredPerDay: cfg.sponsoredPerIpPerDay,
-      maxDailySponsoredLamports: Number(cfg.maxDailySponsoredLamports),
-      maxDailyRevertBurnLamports: Number(cfg.maxDailyRevertBurnLamports),
-    },
-  })
-  if (!beginRes.allowed) {
-    return errorResponse(
-      request,
-      cfg,
-      beginRes.status ?? 429,
-      beginRes.code ?? 'RATE_LIMITED',
-      beginRes.reason ?? 'Request rejected by rate limiter.',
-      { retryAfterSec: beginRes.retryAfterSec },
-    )
-  }
-
-  const ipHash = beginRes.ipHash!
-  const lockOwner = beginRes.lockOwner
-  const hasRecentRevert = beginRes.hasRecentRevert === true
-  const hasActiveSelfPay = beginRes.hasActiveSelfPay === true
-  const openPageLeaseId = crypto.randomUUID()
-  let heldExactOpenPageLanes: number[] = []
-  let heldProactiveOpenPageLanes: number[] = []
-  const getAllHeldOpenPageLanes = () =>
-    Array.from(new Set([...heldExactOpenPageLanes, ...heldProactiveOpenPageLanes]))
-  const releaseProactiveOpenPageLanes = async () => {
-    if (heldProactiveOpenPageLanes.length === 0) return
-    const toRelease = heldProactiveOpenPageLanes.filter((l) => !heldExactOpenPageLanes.includes(l))
-    heldProactiveOpenPageLanes = []
-    if (toRelease.length > 0) {
-      await guard
-        .releaseOpenPageLock({
-          poolId: verdict.poolId,
-          laneIds: toRelease,
-          leaseId: openPageLeaseId,
-        })
-        .catch(() => {})
-    }
-  }
-  let reservationId: string | undefined
-  let guardSettled = false
-
-  const releaseAll = async (recordFailure: boolean, recordPolicyThrottle = false) => {
-    const allHeld = getAllHeldOpenPageLanes()
-    if (allHeld.length > 0) {
-      await guard
-        .releaseOpenPageLock({
-          poolId: verdict.poolId,
-          laneIds: allHeld,
-          leaseId: openPageLeaseId,
-        })
-        .catch(() => {})
-      heldExactOpenPageLanes = []
-      heldProactiveOpenPageLanes = []
-    }
-    if (!guardSettled) {
-      guardSettled = true
-      await guard
-        .release({
-          reservationId,
-          lockOwner,
-          ipHash,
-          nullifiers: verdict.nullifiers,
-          recordFailure,
-          recordPolicyThrottle,
-        })
-        .catch(() => {})
-    }
+  const emitSubmitOutcome = (outcome: SubmitOutcome) => {
+    if (outcomeEmitted) return
+    outcomeEmitted = true
+    scheduleAfterSubmitHooks(hooks, reqCtx, outcome, execCtx)
   }
 
   const emitRejectedOutcome = (
     httpStatus: number,
     errorCode: string,
-    feeMode: SubmitOutcome['feeMode'] = 'sponsored',
+    feeMode: SubmitOutcome['feeMode'] = reqCtx.feeExempt ? 'exempt' : 'sponsored',
   ) => {
-    scheduleAfterSubmitHooks(
-      hooks,
-      reqCtx,
-      {
-        op: verdict.opKind,
-        status: 'rejected',
-        httpStatus,
-        signature: null,
-        relayerPubkey: signer.pubkeyB58,
-        feeMode,
-        feeMint: null,
-        feePaidUnits: null,
-        simulatedCostLamports: null,
-        openedPagesCount: 0,
-        errorCode,
-      },
-      execCtx,
-    )
+    emitSubmitOutcome({
+      op: resolvedOp,
+      status: 'rejected',
+      httpStatus,
+      signature: null,
+      relayerPubkey: resolvedRelayerPubkey,
+      feeMode,
+      feeMint: null,
+      feePaidUnits: null,
+      simulatedCostLamports: null,
+      openedPagesCount: 0,
+      errorCode,
+    })
   }
 
   try {
+    if (!cfg.rpcUrl || !cfg.sendRpcUrl || signers.length === 0) {
+      emitRejectedOutcome(503, 'LOW_BALANCE')
+      return errorResponse(request, cfg, 503, 'LOW_BALANCE', 'Gateway fee payer is not configured.')
+    }
+
+    const signer = pickRequestedSigner(body, signers)
+    resolvedRelayerPubkey = signer.pubkeyB58
+    let verdict: FirewallVerdict
+    try {
+      verdict = validateGatewaySubmission(body, signer.pubkey, cfg, fvkBundle?.fvk ?? null, {
+        relayerPoolPubkeys: signers.map((s) => s.pubkey),
+        deferCm2Verification: true,
+      })
+    } catch (err) {
+      if (err instanceof FirewallError) {
+        emitRejectedOutcome(err.status, err.code)
+        return errorResponse(request, cfg, err.status, err.code, err.message)
+      }
+      emitRejectedOutcome(400, 'FIREWALL_REJECTED')
+      return errorResponse(request, cfg, 400, 'FIREWALL_REJECTED', 'Invalid submission payload.')
+    }
+    resolvedOp = verdict.opKind
+
+    const balances = await fetchPayerBalancesCached(cfg.rpcUrl, [signer])
+    const knownBal = balances.get(signer.pubkeyB58)
+    if (knownBal !== undefined && knownBal < LOW_BALANCE_LAMPORTS) {
+      emitRejectedOutcome(503, 'LOW_BALANCE')
+      return errorResponse(
+        request,
+        cfg,
+        503,
+        'LOW_BALANCE',
+        'Selected gateway fee payer balance is below operational threshold.',
+      )
+    }
+
+    const effectiveCallerRateLimit =
+      reqCtx.rateLimitPerMin ?? (reqCtx.feeExempt ? cfg.jwtRateLimitPerMin : null)
+    const beginRes = await guard.begin({
+      clientIp: reqCtx.clientIp,
+      callerId: reqCtx.rateLimitKey ?? reqCtx.callerId,
+      callerRateLimitPerMin: effectiveCallerRateLimit,
+      nullifiers: verdict.nullifiers,
+      hasUntrustedCpiTarget: verdict.hasUntrustedCpiTarget,
+      limits: {
+        ipCooldownSec: cfg.sponsoredCooldownSec,
+        ipMaxSponsoredPerHour: cfg.sponsoredPerIpPerHour,
+        ipMaxSponsoredPerDay: cfg.sponsoredPerIpPerDay,
+        maxDailySponsoredLamports: Number(cfg.maxDailySponsoredLamports),
+        maxDailyRevertBurnLamports: Number(cfg.maxDailyRevertBurnLamports),
+      },
+    })
+    if (!beginRes.allowed) {
+      const status = beginRes.status ?? 429
+      const code = beginRes.code ?? 'RATE_LIMITED'
+      emitRejectedOutcome(status, code)
+      return errorResponse(
+        request,
+        cfg,
+        status,
+        code,
+        beginRes.reason ?? 'Request rejected by rate limiter.',
+        { retryAfterSec: beginRes.retryAfterSec },
+      )
+    }
+
+    const ipHash = beginRes.ipHash!
+    const lockOwner = beginRes.lockOwner
+    const hasRecentRevert = beginRes.hasRecentRevert === true
+    const hasActiveSelfPay = beginRes.hasActiveSelfPay === true
+    const openPageLeaseId = crypto.randomUUID()
+    let heldExactOpenPageLanes: number[] = []
+    let heldProactiveOpenPageLanes: number[] = []
+    const getAllHeldOpenPageLanes = () =>
+      Array.from(new Set([...heldExactOpenPageLanes, ...heldProactiveOpenPageLanes]))
+    const releaseProactiveOpenPageLanes = async () => {
+      if (heldProactiveOpenPageLanes.length === 0) return
+      const toRelease = heldProactiveOpenPageLanes.filter((l) => !heldExactOpenPageLanes.includes(l))
+      heldProactiveOpenPageLanes = []
+      if (toRelease.length > 0) {
+        await guard
+          .releaseOpenPageLock({
+            poolId: verdict.poolId,
+            laneIds: toRelease,
+            leaseId: openPageLeaseId,
+          })
+          .catch(() => {})
+      }
+    }
+    let reservationId: string | undefined
+    let guardSettled = false
+
+    const releaseAll = async (recordFailure: boolean, recordPolicyThrottle = false) => {
+      const allHeld = getAllHeldOpenPageLanes()
+      if (allHeld.length > 0) {
+        await guard
+          .releaseOpenPageLock({
+            poolId: verdict.poolId,
+            laneIds: allHeld,
+            leaseId: openPageLeaseId,
+          })
+          .catch(() => {})
+        heldExactOpenPageLanes = []
+        heldProactiveOpenPageLanes = []
+      }
+      if (!guardSettled) {
+        guardSettled = true
+        await guard
+          .release({
+            reservationId,
+            lockOwner,
+            ipHash,
+            nullifiers: verdict.nullifiers,
+            recordFailure,
+            recordPolicyThrottle,
+          })
+          .catch(() => {})
+      }
+    }
+
+    try {
     // Deferred X25519 + Poseidon cm2 fee decryption (only after guard.begin succeeds)
     resolveShieldedCm2Fees(verdict, fvkBundle?.fvk ?? null)
 
@@ -1470,13 +1586,32 @@ async function handleSubmit(
     // - PAUSE_SOFT (1): permit ONLY single whole-note full-exit Transact (outputMask === 0).
     let decodedPrePool: ReturnType<typeof decodePoolState> | null = null
     const prePoolAcc = preInfoMap.get(poolPdaB58)
-    if (prePoolAcc && prePoolAcc.owner === cfg.programId && prePoolAcc.bytes.length > 0) {
+    if (prePoolAcc && prePoolAcc.owner === cfg.programId) {
       try {
         decodedPrePool = decodePoolState(prePoolAcc.bytes)
       } catch {
-        // Ignore malformed mock pool bytes in unit tests
+        await releaseAll(false)
+        emitRejectedOutcome(503, 'RPC_UNAVAILABLE')
+        return errorResponse(
+          request,
+          cfg,
+          503,
+          'RPC_UNAVAILABLE',
+          'PoolState account bytes from RPC are malformed; refusing to proceed fail-closed.',
+        )
       }
-      if (decodedPrePool && decodedPrePool.paused >= PAUSE_HARD_FREEZE) {
+      if (decodedPrePool.poolId !== verdict.poolId) {
+        await releaseAll(false)
+        emitRejectedOutcome(503, 'RPC_UNAVAILABLE')
+        return errorResponse(
+          request,
+          cfg,
+          503,
+          'RPC_UNAVAILABLE',
+          'PoolState account header poolId mismatch; refusing to proceed fail-closed.',
+        )
+      }
+      if (decodedPrePool.paused >= PAUSE_HARD_FREEZE) {
         await releaseAll(false, true)
         emitRejectedOutcome(503, 'POOL_HARD_FROZEN')
         return errorResponse(
@@ -1487,7 +1622,7 @@ async function handleSubmit(
           'Shielded pool is cryptographically hard-frozen (PAUSE_HARD_FREEZE); all spends and withdrawals are halted.',
         )
       }
-      if (decodedPrePool && decodedPrePool.paused === PAUSE_SOFT && !isSoftPauseAllowedFullExit) {
+      if (decodedPrePool.paused === PAUSE_SOFT && !isSoftPauseAllowedFullExit) {
         await releaseAll(false, true)
         emitRejectedOutcome(503, 'POOL_PAUSED')
         return errorResponse(
@@ -1503,32 +1638,89 @@ async function handleSubmit(
     // Pre-evaluate per-mint VaultGuard outflow cap from the already-fetched account before
     // paying getLatestBlockhash + simulateTransaction RPC costs (blocks unauthenticated
     // pre-Groth16 6033 simulation DoS amplification while allowing a +4-slot decay grace margin).
-    if (
-      activeVaultGuardB58 &&
-      initialPreCtx.slot !== null &&
-      Number.isSafeInteger(initialPreCtx.slot) &&
-      initialPreCtx.slot >= 0
-    ) {
+    let decodedPreVg: ReturnType<typeof decodeVaultGuard> | null = null
+    let requestedPreOutflow = 0n
+    if (activeVaultGuardB58) {
+      const expectedVgMint = verdict.transactMeta?.mint ?? verdict.execMeta?.mintIn ?? null
+      requestedPreOutflow = verdict.transactMeta
+        ? verdict.transactMeta.publicAmountOut + verdict.transactMeta.relayerFee
+        : verdict.execMeta
+          ? verdict.execMeta.amountIn + (verdict.execMeta.feeOnOutput ? 0n : verdict.execMeta.relayerFee)
+          : 0n
+      if (requestedPreOutflow > U64_MAX) {
+        await releaseAll(true)
+        emitRejectedOutcome(400, 'INVALID_REQUEST')
+        return errorResponse(
+          request,
+          cfg,
+          400,
+          'INVALID_REQUEST',
+          'Requested public outflow plus relayer fee exceeds u64::MAX.',
+        )
+      }
       const vgAcc = preInfoMap.get(activeVaultGuardB58)
-      if (vgAcc && vgAcc.owner === cfg.programId && vgAcc.bytes.length > 0) {
-        let decodedVg: ReturnType<typeof decodeVaultGuard> | null = null
+      if (vgAcc && vgAcc.owner === cfg.programId) {
         try {
-          decodedVg = decodeVaultGuard(vgAcc.bytes)
+          decodedPreVg = decodeVaultGuard(vgAcc.bytes)
         } catch {
-          // Malformed mock bytes fall through to simulation
+          await releaseAll(false)
+          emitRejectedOutcome(503, 'RPC_UNAVAILABLE')
+          return errorResponse(
+            request,
+            cfg,
+            503,
+            'RPC_UNAVAILABLE',
+            'VaultGuard account bytes from RPC are malformed; refusing to proceed fail-closed.',
+          )
         }
-        if (decodedVg && decodedVg.enabled) {
-          const requestedOutflow = verdict.transactMeta
-            ? verdict.transactMeta.publicAmountOut + verdict.transactMeta.relayerFee
-            : verdict.execMeta
-              ? verdict.execMeta.amountIn + (verdict.execMeta.feeOnOutput ? 0n : verdict.execMeta.relayerFee)
-              : 0n
-          const u64Max = (1n << 64n) - 1n
-          if (requestedOutflow > 0n && requestedOutflow <= u64Max) {
+        if (
+          decodedPreVg.poolId !== verdict.poolId ||
+          (expectedVgMint !== null && decodedPreVg.mint !== expectedVgMint)
+        ) {
+          await releaseAll(false)
+          emitRejectedOutcome(503, 'RPC_UNAVAILABLE')
+          return errorResponse(
+            request,
+            cfg,
+            503,
+            'RPC_UNAVAILABLE',
+            'VaultGuard account header does not match submitted pool or mint; refusing to proceed fail-closed.',
+          )
+        }
+        if (decodedPreVg.enabled && requestedPreOutflow > 0n) {
+          // Static per-transaction cap violation: waiting will never help, so omit Retry-After.
+          if (decodedPreVg.maxSingleTx > 0n && requestedPreOutflow > decodedPreVg.maxSingleTx) {
+            await releaseAll(false, true)
+            emitRejectedOutcome(429, 'OUTFLOW_CAP_EXCEEDED')
+            return errorResponse(
+              request,
+              cfg,
+              429,
+              'OUTFLOW_CAP_EXCEEDED',
+              `Requested outflow (${requestedPreOutflow.toString()}) exceeds this mint's per-transaction VaultGuard cap (maxSingleTx=${decodedPreVg.maxSingleTx.toString()}); split into smaller transactions.`,
+            )
+          }
+          // Static window-ceiling violation: a single tx larger than maxOutflow can never fit by waiting.
+          if (decodedPreVg.maxOutflow === 0n || requestedPreOutflow > decodedPreVg.maxOutflow) {
+            await releaseAll(false, true)
+            emitRejectedOutcome(429, 'OUTFLOW_CAP_EXCEEDED')
+            return errorResponse(
+              request,
+              cfg,
+              429,
+              'OUTFLOW_CAP_EXCEEDED',
+              `Requested outflow (${requestedPreOutflow.toString()}) exceeds this mint's VaultGuard rolling window cap (maxOutflow=${decodedPreVg.maxOutflow.toString()}); split into smaller transactions.`,
+            )
+          }
+          if (
+            initialPreCtx.slot !== null &&
+            Number.isSafeInteger(initialPreCtx.slot) &&
+            initialPreCtx.slot >= 0
+          ) {
             const evalWithGrace = evaluateVaultGuardOutflow(
-              decodedVg,
-              requestedOutflow,
-              BigInt(Math.max(0, initialPreCtx.slot)) + 4n,
+              decodedPreVg,
+              requestedPreOutflow,
+              BigInt(initialPreCtx.slot) + 4n,
             )
             if (evalWithGrace === null) {
               await releaseAll(false, true)
@@ -1704,7 +1896,10 @@ async function handleSubmit(
       verdict.hasUntrustedCpiTarget || hasRecentRevert || hasActiveSelfPay
         ? MAX_UNTRUSTED_CPI_PRIORITY_FEE_LAMPORTS
         : MAX_PRIORITY_FEE_LAMPORTS
-    const priorityFeeLamports = parsePriorityFeeLamports(body.priorityFeeLamports, maxPriorityCap)
+    const priorityFeeLamports = clampPriorityFeeLamports(
+      requestedPriorityFeeLamports,
+      maxPriorityCap,
+    )
 
     // Slot-pinned simulation + setupAtas convergence + exact OpenPage deficit tightening (max 5 passes)
     let activeSetupAtas: ValidatedSetupAta[] = [...verdict.setupAtas]
@@ -1879,6 +2074,24 @@ async function handleSubmit(
         await releaseAll(!isProtocolPolicyThrottle, isProtocolPolicyThrottle)
         if (isOutflowCap) {
           emitRejectedOutcome(429, 'OUTFLOW_CAP_EXCEEDED')
+          const isStaticSingleTxCap =
+            decodedPreVg?.enabled === true &&
+            decodedPreVg.maxSingleTx > 0n &&
+            requestedPreOutflow > decodedPreVg.maxSingleTx
+          const isStaticWindowCap =
+            decodedPreVg?.enabled === true &&
+            (decodedPreVg.maxOutflow === 0n || requestedPreOutflow > decodedPreVg.maxOutflow)
+          if (isStaticSingleTxCap || isStaticWindowCap) {
+            return errorResponse(
+              request,
+              cfg,
+              429,
+              'OUTFLOW_CAP_EXCEEDED',
+              isStaticSingleTxCap
+                ? `Requested outflow (${requestedPreOutflow.toString()}) exceeds this mint's per-transaction VaultGuard cap (maxSingleTx=${decodedPreVg!.maxSingleTx.toString()}); split into smaller transactions.`
+                : `Requested outflow (${requestedPreOutflow.toString()}) exceeds this mint's VaultGuard rolling window cap (maxOutflow=${decodedPreVg!.maxOutflow.toString()}); split into smaller transactions.`,
+            )
+          }
           return errorResponse(
             request,
             cfg,
@@ -2158,7 +2371,7 @@ async function handleSubmit(
               rentSchedule.memoPageRentLamports,
             )
           : 0n
-      : rentSchedule.pageRentPerNoteLamports
+      : rentSchedule.noteRentPerLeafLamports
     const livePoolNfRentPerNf = decodedPrePool
       ? decodedPrePool.paused !== PAUSE_OPEN
         ? 0n
@@ -2244,6 +2457,7 @@ async function handleSubmit(
       applySubmitJitterTolerance: true,
     })
 
+    const hasCustomOnQuoteFee = hooks.some((h) => Boolean(h.onQuoteFee))
     let effectiveDraft: FeeQuoteDraft
     if (!draftRes.ok) {
       await releaseAll(true)
@@ -2276,6 +2490,56 @@ async function handleSubmit(
         )
       }
       effectiveDraft = hooked.draft
+    }
+
+    // Re-validate grossed-up fee (including Token-2022 2-hop transfer-fee gross-up and hook adjustments)
+    // against basisAmount and maxFeeBps so submit-time policy matches /v1/fee-quote 100%.
+    if (
+      effectiveDraft.billingMode === 'self_paying' &&
+      verdict.opKind !== 'transfer' &&
+      basisAmount !== null &&
+      basisAmount > 0n
+    ) {
+      let grossRequiredFee = effectiveDraft.requiredNetUnits
+      if (
+        pricingMintEntry?.meta.tokenProgram === TOKEN_2022_PROGRAM_ID_STR &&
+        pricingMintEntry.rawBytes &&
+        grossRequiredFee > 0n
+      ) {
+        const activeFee = parseWorstCaseToken2022TransferFee(pricingMintEntry.rawBytes, currentEpoch)
+        if (activeFee && activeFee.bps > 0n) {
+          grossRequiredFee = grossUpToken2022Amount(grossRequiredFee, activeFee, 2)
+        }
+      }
+      const exceedsMaxFeeBps =
+        effectiveDraft.maxFeeBps !== null &&
+        grossRequiredFee > (basisAmount * BigInt(effectiveDraft.maxFeeBps)) / 10_000n
+      const exceedsBasisAmount = grossRequiredFee >= basisAmount
+      if (exceedsMaxFeeBps || exceedsBasisAmount) {
+        if (cfg.feeModel === 'hybrid' && cfg.allowMicroSubsidy) {
+          effectiveDraft = {
+            ...effectiveDraft,
+            billingMode: 'sponsored',
+            requiredNetUnits: 0n,
+            feeBps: 0,
+            flatTollUnits: 0n,
+            subsidyKind: 'micro',
+            reason: 'Small amount sponsored under micro-subsidy rate limits.',
+          }
+        } else {
+          await releaseAll(true)
+          emitRejectedOutcome(400, 'AMOUNT_TOO_SMALL')
+          return errorResponse(
+            request,
+            cfg,
+            400,
+            'AMOUNT_TOO_SMALL',
+            exceedsMaxFeeBps
+              ? `Amount is too small to satisfy grossed-up fee floor under maxFeeBps (${effectiveDraft.maxFeeBps}).`
+              : 'Amount is too small to cover the grossed-up on-chain fee.',
+          )
+        }
+      }
     }
 
     let isSelfPaying = false
@@ -2334,6 +2598,15 @@ async function handleSubmit(
         isSelfPaying = false
         feeMode = 'sponsored'
       }
+    } else if (
+      hasCustomOnQuoteFee &&
+      effectiveDraft.billingMode === 'sponsored' &&
+      (effectiveDraft.subsidyKind === undefined || effectiveDraft.subsidyKind === 'none')
+    ) {
+      // Honor explicit operator `onQuoteFee` hook sponsorship override (still bounded by
+      // daily sponsored SOL limits, IP rate limits, and anti-siphon ATA guards below).
+      isSelfPaying = false
+      feeMode = 'sponsored'
     } else {
       // Fail closed in onchain/hybrid: never fall through to free sponsorship without an explicit authorized subsidy
       await releaseAll(true)
@@ -2529,8 +2802,27 @@ async function handleSubmit(
           activeProactiveIxs.filter((ix) => lostSet.has(ix.data[6]!)),
         )
         activeProactiveIxs = activeProactiveIxs.filter((ix) => !droppedProactive.has(ix))
-        heldProactiveOpenPageLanes = []
+        await releaseProactiveOpenPageLanes()
         finalAllIxs = finalAllIxs.filter((ix) => !droppedProactive.has(ix))
+        const remainingProactiveCu = activeProactiveIxs.reduce(
+          (sum, ix) => sum + computeOpenPageIxCuLimit(ix, cfg.programId),
+          0,
+        )
+        const remainingSetupCu = activeSetupAtas.reduce(
+          (sum, s) =>
+            sum +
+            (base58Encode(s.tokenProgram) === TOKEN_2022_PROGRAM_ID_STR
+              ? CU_LIMIT_SETUP_ATA_TOKEN_2022
+              : CU_LIMIT_SETUP_ATA_CLASSIC),
+          0,
+        )
+        finalTxConfig = {
+          ...finalTxConfig,
+          computeUnitLimit: Math.min(
+            MAX_CU_TX_CEILING,
+            baseCu + remainingSetupCu + exactOpenCu + remainingProactiveCu + preIxCu,
+          ),
+        }
       }
     }
 
@@ -2556,16 +2848,6 @@ async function handleSubmit(
       finalTxConfig,
     )
     const openedPagesCount = activeExactOpenIxs.length + activeProactiveIxs.length
-
-    const isDefiniteSendPreflightRejection = (err: unknown): boolean => {
-      if (!(err instanceof SolanaRpcJsonError)) return false
-      if (err.code === -32002 || err.code === -32003 || err.code === -32600 || err.code === -32602) {
-        return true
-      }
-      return /blockhash not found|simulation failed|already been processed|invalid transaction|insufficient funds/i.test(
-        err.message,
-      )
-    }
 
     let signature: string
     try {
@@ -2615,24 +2897,19 @@ async function handleSubmit(
         heldExactOpenPageLanes = []
         heldProactiveOpenPageLanes = []
       }
-      scheduleAfterSubmitHooks(
-        hooks,
-        reqCtx,
-        {
-          op: verdict.opKind,
-          status: 'sent_unconfirmed',
-          httpStatus: 202,
-          signature,
-          relayerPubkey: signer.pubkeyB58,
-          feeMode,
-          feeMint: verifiedFeeMint,
-          feePaidUnits: verifiedNetFeeUnits.toString(),
-          simulatedCostLamports: grossCostLamports.toString(),
-          openedPagesCount,
-          errorCode: null,
-        },
-        execCtx,
-      )
+      emitSubmitOutcome({
+        op: verdict.opKind,
+        status: 'sent_unconfirmed',
+        httpStatus: 202,
+        signature,
+        relayerPubkey: signer.pubkeyB58,
+        feeMode,
+        feeMint: verifiedFeeMint,
+        feePaidUnits: verifiedNetFeeUnits.toString(),
+        simulatedCostLamports: grossCostLamports.toString(),
+        openedPagesCount,
+        errorCode: null,
+      })
       return jsonResponse(
         request,
         cfg,
@@ -2679,24 +2956,19 @@ async function handleSubmit(
         heldExactOpenPageLanes = []
         heldProactiveOpenPageLanes = []
       }
-      scheduleAfterSubmitHooks(
-        hooks,
-        reqCtx,
-        {
-          op: verdict.opKind,
-          status: 'confirmed',
-          httpStatus: 200,
-          signature,
-          relayerPubkey: signer.pubkeyB58,
-          feeMode,
-          feeMint: verifiedFeeMint,
-          feePaidUnits: verifiedNetFeeUnits.toString(),
-          simulatedCostLamports: grossCostLamports.toString(),
-          openedPagesCount,
-          errorCode: null,
-        },
-        execCtx,
-      )
+      emitSubmitOutcome({
+        op: verdict.opKind,
+        status: 'confirmed',
+        httpStatus: 200,
+        signature,
+        relayerPubkey: signer.pubkeyB58,
+        feeMode,
+        feeMint: verifiedFeeMint,
+        feePaidUnits: verifiedNetFeeUnits.toString(),
+        simulatedCostLamports: grossCostLamports.toString(),
+        openedPagesCount,
+        errorCode: null,
+      })
       return jsonResponse(
         request,
         cfg,
@@ -2740,24 +3012,19 @@ async function handleSubmit(
         heldExactOpenPageLanes = []
         heldProactiveOpenPageLanes = []
       }
-      scheduleAfterSubmitHooks(
-        hooks,
-        reqCtx,
-        {
-          op: verdict.opKind,
-          status: 'reverted',
-          httpStatus: 422,
-          signature,
-          relayerPubkey: signer.pubkeyB58,
-          feeMode,
-          feeMint: verifiedFeeMint,
-          feePaidUnits: verifiedNetFeeUnits.toString(),
-          simulatedCostLamports: grossCostLamports.toString(),
-          openedPagesCount,
-          errorCode: 'TRANSACTION_REVERTED',
-        },
-        execCtx,
-      )
+      emitSubmitOutcome({
+        op: verdict.opKind,
+        status: 'reverted',
+        httpStatus: 422,
+        signature,
+        relayerPubkey: signer.pubkeyB58,
+        feeMode,
+        feeMint: verifiedFeeMint,
+        feePaidUnits: verifiedNetFeeUnits.toString(),
+        simulatedCostLamports: grossCostLamports.toString(),
+        openedPagesCount,
+        errorCode: 'TRANSACTION_REVERTED',
+      })
       const decodedRevert =
         verdict.opKind === 'exec_escrow' || verdict.transactMeta?.hasTrailingHookAccounts === true
           ? null
@@ -2810,24 +3077,19 @@ async function handleSubmit(
       heldExactOpenPageLanes = []
       heldProactiveOpenPageLanes = []
     }
-    scheduleAfterSubmitHooks(
-      hooks,
-      reqCtx,
-      {
-        op: verdict.opKind,
-        status: 'sent_unconfirmed',
-        httpStatus: 202,
-        signature,
-        relayerPubkey: signer.pubkeyB58,
-        feeMode,
-        feeMint: verifiedFeeMint,
-        feePaidUnits: verifiedNetFeeUnits.toString(),
-        simulatedCostLamports: grossCostLamports.toString(),
-        openedPagesCount,
-        errorCode: null,
-      },
-      execCtx,
-    )
+    emitSubmitOutcome({
+      op: verdict.opKind,
+      status: 'sent_unconfirmed',
+      httpStatus: 202,
+      signature,
+      relayerPubkey: signer.pubkeyB58,
+      feeMode,
+      feeMint: verifiedFeeMint,
+      feePaidUnits: verifiedNetFeeUnits.toString(),
+      simulatedCostLamports: grossCostLamports.toString(),
+      openedPagesCount,
+      errorCode: null,
+    })
     return jsonResponse(
       request,
       cfg,
@@ -2843,8 +3105,13 @@ async function handleSubmit(
       },
       202,
     )
+    } finally {
+      await releaseAll(false)
+    }
   } finally {
-    await releaseAll(false)
+    if (!outcomeEmitted) {
+      emitRejectedOutcome(500, 'INTERNAL_ERROR')
+    }
   }
 }
 
@@ -2960,20 +3227,6 @@ export async function handleGatewayRequest(
       return jsonResponse(request, cfg, { ok: true, cluster: cfg.cluster, results })
     }
 
-    // Retired legacy endpoints (opt-in 410 transition toggle; 404 by default)
-    if (isRetiredLegacyPath(pathname)) {
-      if (cfg.legacyRetiredRoutes410) {
-        return errorResponse(
-          request,
-          cfg,
-          410,
-          'ENDPOINT_RETIRED',
-          'Legacy swap and checkpoint endpoints were retired in Audren Gateway v1.',
-        )
-      }
-      return errorResponse(request, cfg, 404, 'NOT_FOUND', 'Not found.')
-    }
-
     return errorResponse(request, cfg, 404, 'NOT_FOUND', 'Not found.')
   } catch {
     return errorResponse(request, cfg, 500, 'INTERNAL_ERROR', 'Unexpected gateway error.')
@@ -2997,7 +3250,7 @@ export async function handleGatewayScheduled(
   }
 
   if (cfg.enableOpenPageLookaheadCron && signers.length > 0) {
-    await runOpenPageLookahead({ cfg, signer: signers[0]!, guard }).catch(() => {})
+    await runOpenPageLookahead({ cfg, signers, guard }).catch(() => {})
   }
 }
 

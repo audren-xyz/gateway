@@ -312,3 +312,51 @@ test('Pricing safety: applySubmitJitterTolerance never drops below 1.00x break-e
   assert.equal(protoDraft.feeBps, 25)
   assert.equal(protoDraft.flatTollUnits, 50_000n)
 })
+
+test('Pricing enforces requiredNetUnits >= basisAmount even when maxFeeBps is null', () => {
+  const cfg = loadGatewayConfig({
+    CLUSTER: 'mainnet',
+    FEE_MODEL: 'onchain',
+    ALLOW_MICRO_SUBSIDY: 'false',
+    FEE_SCHEDULE_JSON: JSON.stringify({
+      [WSOL_MINT_STR]: { minFeeBaseUnits: '500000', bps: 0, maxFeeBps: null },
+    }),
+  })
+  const res = computeFeeQuoteDraft({
+    cfg,
+    op: 'withdraw',
+    feeMint: WSOL_MINT_STR,
+    feeDecimals: 9,
+    basisAmount: 400_000n, // smaller than requiredNetUnits = 500_000n
+    estimatedCostLamports: 10_000n,
+    missingAtaCount: 0,
+    feeExempt: false,
+    mintSafeForSelfPay: true,
+    hasShieldedFvk: true,
+    callerOverride: null,
+    solPriceUsd: null,
+    feeTokenPriceUsd: null,
+  })
+  assert.equal(res.ok, false)
+  assert.equal(res.status, 400)
+  assert.equal(res.code, 'AMOUNT_TOO_SMALL')
+
+  // Equal to basisAmount (100% fee, 0 user payout) is also rejected
+  const eqRes = computeFeeQuoteDraft({
+    cfg,
+    op: 'withdraw',
+    feeMint: WSOL_MINT_STR,
+    feeDecimals: 9,
+    basisAmount: 500_000n,
+    estimatedCostLamports: 10_000n,
+    missingAtaCount: 0,
+    feeExempt: false,
+    mintSafeForSelfPay: true,
+    hasShieldedFvk: true,
+    callerOverride: null,
+    solPriceUsd: null,
+    feeTokenPriceUsd: null,
+  })
+  assert.equal(eqRes.ok, false)
+  assert.equal(eqRes.code, 'AMOUNT_TOO_SMALL')
+})

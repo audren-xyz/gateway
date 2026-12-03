@@ -50,7 +50,10 @@ export function verifySignedScreeningSnapshot(
   maxAgeSec: number,
   nowSec = Math.floor(Date.now() / 1000),
 ): { ok: true; blockedSet: ReadonlySet<string>; verifiedAt: number } | { ok: false; reason: string } {
-  if (rawJson.length > SCREENING_MAX_SNAPSHOT_BYTES) {
+  if (
+    rawJson.length > SCREENING_MAX_SNAPSHOT_BYTES ||
+    utf8(rawJson).byteLength > SCREENING_MAX_SNAPSHOT_BYTES
+  ) {
     return { ok: false, reason: 'Screening snapshot exceeds byte ceiling' }
   }
   const pubkey = fromHex(signingPubkeyHex)

@@ -21,7 +21,9 @@ import {
   WSOL_MINT,
   base58Encode,
   deriveLanePdaSync,
+  derivePoolPdaSync,
   deriveSubtreePdaSync,
+  deriveVaultGuardPdaSync,
 } from '@audren-xyz/sdk'
 import { createHoldingsThresholdGateHook } from '../../../cloudflare/src/hooks/examples/holdings-threshold-gate.ts'
 import {
@@ -58,6 +60,21 @@ function parseV1TxHeader(wireBytes) {
     off += 4
   }
   return { priorityFeeLamports, computeUnitLimit }
+}
+
+function makeFreshPoolStateBytes(poolId = 0) {
+  const b = new Uint8Array(128)
+  b.set(new TextEncoder().encode('AUD1PL01'), 0)
+  b[8] = PROTOCOL_VERSION
+  b[9] = 255
+  b[10] = 0 // PAUSE_OPEN
+  b[11] = 4 // activeLanes
+  const dv = new DataView(b.buffer)
+  dv.setUint32(12, poolId, true)
+  dv.setBigUint64(16, 32n, true)
+  dv.setBigUint64(72, 1_000_000n, true)
+  dv.setBigUint64(80, 120_000n, true)
+  return b
 }
 
 function makeFreshLaneHeaderBytes(poolId = 0, laneId = 0) {
@@ -104,6 +121,9 @@ test('All 24 @audren-xyz/gateway-conformance checks pass 24/24 against real Clou
     signatureHex: snapSigHex,
   })
 
+  const pool0Pda = derivePoolPdaSync(0, AUDREN_PROGRAM_ID).address
+  const wsolVgPda = deriveVaultGuardPdaSync(0, WSOL_MINT, AUDREN_PROGRAM_ID).address
+  const pool0Bytes = makeFreshPoolStateBytes(0)
   const lane0Pda = deriveLanePdaSync(0, 0, AUDREN_PROGRAM_ID).address
   const nextSub1Pda = deriveSubtreePdaSync(0, 0, 999_999n, AUDREN_PROGRAM_ID).address
   const lane0Bytes = makeFreshLaneHeaderBytes(0, 0)
@@ -135,6 +155,10 @@ test('All 24 @audren-xyz/gateway-conformance checks pass 24/24 against real Clou
             if (a === signer.pubkeyB58) {
               return { lamports: 5_000_000_000, owner: '11111111111111111111111111111111', data: ['', 'base64'] }
             }
+            if (a === pool0Pda) {
+              return { lamports: 2_000_000, owner: AUDREN_PROGRAM_ID, data: [Buffer.from(pool0Bytes).toString('base64'), 'base64'] }
+            }
+            if (a === wsolVgPda) return null
             if (a === lane0Pda) {
               return { lamports: 5_000_000, owner: AUDREN_PROGRAM_ID, data: [Buffer.from(lane0Bytes).toString('base64'), 'base64'] }
             }
@@ -263,6 +287,9 @@ test('All 24 conformance checks pass 24/24 against a mode=require_proof Mode 3 H
   const { rpc } = createSqliteGuard()
   const signer = makeSigner(56)
   const rpcUrl = 'https://conformance-mode3-rpc.audren.test'
+  const pool0Pda = derivePoolPdaSync(0, AUDREN_PROGRAM_ID).address
+  const wsolVgPda = deriveVaultGuardPdaSync(0, WSOL_MINT, AUDREN_PROGRAM_ID).address
+  const pool0Bytes = makeFreshPoolStateBytes(0)
   const lane0Pda = deriveLanePdaSync(0, 0, AUDREN_PROGRAM_ID).address
   const nextSub1Pda = deriveSubtreePdaSync(0, 0, 999_999n, AUDREN_PROGRAM_ID).address
   const lane0Bytes = makeFreshLaneHeaderBytes(0, 0)
@@ -327,6 +354,10 @@ test('All 24 conformance checks pass 24/24 against a mode=require_proof Mode 3 H
             if (a === signer.pubkeyB58) {
               return { lamports: 5_000_000_000, owner: '11111111111111111111111111111111', data: ['', 'base64'] }
             }
+            if (a === pool0Pda) {
+              return { lamports: 2_000_000, owner: AUDREN_PROGRAM_ID, data: [Buffer.from(pool0Bytes).toString('base64'), 'base64'] }
+            }
+            if (a === wsolVgPda) return null
             if (a === lane0Pda) {
               return { lamports: 5_000_000, owner: AUDREN_PROGRAM_ID, data: [Buffer.from(lane0Bytes).toString('base64'), 'base64'] }
             }

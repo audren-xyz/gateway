@@ -832,3 +832,77 @@ test('v1.6.0 Blast-Radius & PQ Self-Memo Firewall: VaultGuard, PoolGuardian, Tag
     )
   }
 })
+
+test('OpenPage rollover lookahead thresholds match audren-core (230/256 subtree, 540/600 nullifier)', async () => {
+  const { planMissingOpenPageIxs } = await import('../src/solana/open-page.ts')
+  const {
+    listReferencedPageSlots,
+    deriveSubtreePda,
+    deriveSubrootPda,
+    deriveMemoPda,
+    deriveNfPagePda,
+  } = await import('../src/solana/audren.ts')
+  const {
+    AUDREN_PROGRAM_ID,
+    OPEN_PAGE_SUBTREE_LOOKAHEAD_SLOT,
+    OPEN_PAGE_NF_LOOKAHEAD_SLOT,
+  } = await import('@audren-xyz/sdk')
+
+  assert.equal(OPEN_PAGE_SUBTREE_LOOKAHEAD_SLOT, 230n)
+  assert.equal(OPEN_PAGE_NF_LOOKAHEAD_SLOT, 540n)
+
+  const payerB58 = signer.pubkeyB58
+  const outSub = base58Encode(deriveSubtreePda(0, 0, 0n, AUDREN_PROGRAM_ID).address)
+  const outRoot = base58Encode(deriveSubrootPda(0, 0, 0n, AUDREN_PROGRAM_ID).address)
+  const outMemo = base58Encode(deriveMemoPda(0, 0, 0n, AUDREN_PROGRAM_ID).address)
+  const nfPage = base58Encode(deriveNfPagePda(0, 0, 0n, AUDREN_PROGRAM_ID).address)
+  const nextSub = base58Encode(deriveSubtreePda(0, 0, 1n, AUDREN_PROGRAM_ID).address)
+  const nextNf = base58Encode(deriveNfPagePda(0, 0, 1n, AUDREN_PROGRAM_ID).address)
+  const initAcc = { owner: AUDREN_PROGRAM_ID, bytes: new Uint8Array(64) }
+
+  // 1. Subtree at 229/256 -> premature rejected; at 230/256 -> accepted
+  const pagesSub = { outSub, outRoot, outMemo, nfPage, nextSub }
+  const slotsSub = listReferencedPageSlots(pagesSub)
+  const accsSub = slotsSub.map((s) => (s.pda === nextSub ? null : initAcc))
+  for (const [leaf, ok] of [
+    [229n, false],
+    [230n, true],
+  ]) {
+    const plan = planMissingOpenPageIxs({
+      payerB58,
+      poolId: 0,
+      outLaneId: 0,
+      laneAcc: null,
+      laneCounters: { nextLeaf: leaf, nfCount: 0n },
+      pages: pagesSub,
+      pageSlots: slotsSub,
+      pageAccs: accsSub,
+      programId: AUDREN_PROGRAM_ID,
+      outputCount: 1,
+    })
+    assert.equal(plan.ok, ok, `nextSub at ${leaf}/256 expected ok=${ok}`)
+  }
+
+  // 2. Nullifier page at 539/600 -> premature rejected; at 540/600 -> accepted
+  const pagesNf = { outSub, outRoot, outMemo, nfPage, nextNf }
+  const slotsNf = listReferencedPageSlots(pagesNf)
+  const accsNf = slotsNf.map((s) => (s.pda === nextNf ? null : initAcc))
+  for (const [nf, ok] of [
+    [539n, false],
+    [540n, true],
+  ]) {
+    const plan = planMissingOpenPageIxs({
+      payerB58,
+      poolId: 0,
+      outLaneId: 0,
+      laneAcc: null,
+      laneCounters: { nextLeaf: 0n, nfCount: nf },
+      pages: pagesNf,
+      pageSlots: slotsNf,
+      pageAccs: accsNf,
+      programId: AUDREN_PROGRAM_ID,
+      outputCount: 1,
+    })
+    assert.equal(plan.ok, ok, `nextNf at ${nf}/600 expected ok=${ok}`)
+  }
+})

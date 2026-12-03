@@ -112,7 +112,6 @@ export interface FirewallVerdict {
   outLaneId: number
   pages: ParsedPageAccounts
   setupAtas: ValidatedSetupAta[]
-  hasWithdrawRecipientAta: boolean
   preInstructions: SolanaInstruction[]
   transactMeta: ParsedTransactMeta | null
   execMeta: ParsedExecEscrowMeta | null
@@ -648,7 +647,6 @@ export function validateGatewaySubmission(
       outLaneId: first.outLaneId,
       pages: first.pages,
       setupAtas: [],
-      hasWithdrawRecipientAta: false,
       preInstructions: [],
       transactMeta: first.transactMeta,
       execMeta: null,
@@ -892,7 +890,6 @@ export function validateGatewaySubmission(
   // Validate setupAtas (max 5; forbidden on Tag 5 PRIVATE and Tag 5 unwrapWsol)
   const setupAtas: ValidatedSetupAta[] = []
   const seenSetupAtas = new Set<string>()
-  let hasWithdrawRecipientAta = false
   if (Array.isArray(body.setupAtas) && body.setupAtas.length > 0) {
     if (body.setupAtas.length > MAX_SETUP_ATAS) {
       throw new FirewallError(`setupAtas supports at most ${MAX_SETUP_ATAS} entries`)
@@ -1021,7 +1018,6 @@ export function validateGatewaySubmission(
       }
       let role: SetupAtaRole = 'vault_or_escrow'
       if (isWithdrawRecipientAta) {
-        hasWithdrawRecipientAta = true
         role = 'withdraw_recipient'
       } else if (isIntermediateEscrowAta) {
         role = 'intermediate_escrow'
@@ -1116,7 +1112,6 @@ export function validateGatewaySubmission(
     outLaneId: single.outLaneId,
     pages: single.pages,
     setupAtas,
-    hasWithdrawRecipientAta,
     preInstructions,
     transactMeta,
     execMeta,

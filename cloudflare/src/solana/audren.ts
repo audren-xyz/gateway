@@ -2,17 +2,12 @@ import {
   ASSET_MODE_PRIVATE,
   ASSET_MODE_PUBLIC,
   AUDREN_PROGRAM_ID as DEFAULT_AUDREN_PROGRAM_ID_STR,
-  AUTO_OPEN_MEMO_REM_THRESHOLD,
-  AUTO_OPEN_NF_REM_THRESHOLD,
-  AUTO_OPEN_SUBROOT_SLOT_THRESHOLD,
-  AUTO_OPEN_SUBTREE_REM_THRESHOLD,
   CU_LIMIT_EXEC_VIA_ESCROW_BASE,
   CU_LIMIT_OPEN_PAGE,
   CU_LIMIT_TRANSACT_FULL_EXIT,
   CU_LIMIT_TRANSACT_PRIVATE,
   CU_LIMIT_TRANSACT_WITHDRAW,
   CU_LIMIT_TRANSACT_WITHDRAW_HOOK,
-  CU_LIMIT_TRIP_SOUNDNESS_CANARY,
   EPOCH_RING_LEN,
   EXEC_EXT_FLAG_NATIVE_SOL_OUT,
   EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS,
@@ -21,7 +16,6 @@ import {
   EXEC_FLAG_NATIVE_SOL_IN,
   EXEC_FLAG_REFUND_LEFTOVER,
   EXEC_FLAG_ZERO_OUTPUT,
-  MAX_ROOT_EPOCH_INTERVAL,
   MEMO_ENTRY_WIRE_LEN,
   MEMO_NOTES_PER_PAGE,
   MEMO_PAGE_LEN,
@@ -34,26 +28,15 @@ import {
   OPEN_PAGE_KIND_SUBROOT,
   OPEN_PAGE_KIND_SUBTREE,
   OPEN_PAGE_MEMO_LOOKAHEAD_SLOT,
+  OPEN_PAGE_NF_LOOKAHEAD_SLOT,
+  OPEN_PAGE_SUBTREE_LOOKAHEAD_SLOT,
   OPEN_PAGE_WIRE_LEN,
   PAUSE_HARD_FREEZE,
   PAUSE_OPEN,
   PAUSE_SOFT,
   PROTOCOL_VERSION,
-  ROOTS_MAGIC,
   ROOT_RING_EPOCH,
   ROOT_RING_SLOT,
-  RT_OFF_BUMP,
-  RT_OFF_EPOCH_COUNT,
-  RT_OFF_EPOCH_CURSOR,
-  RT_OFF_EPOCH_INTERVAL,
-  RT_OFF_LATEST_SLOT,
-  RT_OFF_POOL_ID,
-  RT_OFF_SAME_SLOT_BUMPED,
-  RT_OFF_SLOT_COUNT,
-  RT_OFF_SLOT_CURSOR,
-  RT_OFF_STABLE_EPOCH_ID,
-  RT_OFF_STABLE_SLOT,
-  RT_OFF_VERSION,
   SLOT_RING_LEN,
   SUBROOTS_PER_PAGE,
   SUBROOT_PAGE_LEN,
@@ -69,10 +52,8 @@ import {
   WITHDRAW_FLAG_UNWRAP_WSOL,
   buildOpenPageInstruction,
   decodeLaneHeader,
-  decodePoolGuardian,
   decodePoolState,
   decodeVaultGuard,
-  decayedVaultGuardUsed,
   deriveEscrowPdaSync,
   deriveGuardianPdaSync,
   deriveLanePdaSync,
@@ -93,7 +74,6 @@ import {
   planAutoOpenPages,
   tryDecryptAndVerifyX25519StaticMemo,
   type DecodedLaneHeader,
-  type DecodedPoolState,
   type FullViewingKey,
 } from '@audren-xyz/sdk'
 import { TRUSTED_FREEZE_AUTHORITY_MINTS } from '../config'
@@ -115,19 +95,12 @@ import {
 export {
   ASSET_MODE_PRIVATE,
   ASSET_MODE_PUBLIC,
-  AUTO_OPEN_MEMO_REM_THRESHOLD,
-  AUTO_OPEN_NF_REM_THRESHOLD,
-  AUTO_OPEN_SUBROOT_SLOT_THRESHOLD,
-  AUTO_OPEN_SUBTREE_REM_THRESHOLD,
   CU_LIMIT_EXEC_VIA_ESCROW_BASE,
-  CU_LIMIT_OPEN_PAGE,
   CU_LIMIT_TRANSACT_FULL_EXIT,
   CU_LIMIT_TRANSACT_PRIVATE,
   CU_LIMIT_TRANSACT_WITHDRAW,
   CU_LIMIT_TRANSACT_WITHDRAW_HOOK,
-  CU_LIMIT_TRIP_SOUNDNESS_CANARY,
   DEFAULT_AUDREN_PROGRAM_ID_STR,
-  EPOCH_RING_LEN,
   EXEC_EXT_FLAG_NATIVE_SOL_OUT,
   EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS,
   EXEC_FLAG_EXTENDED,
@@ -140,21 +113,19 @@ export {
   MEMO_PAGE_LEN,
   NF_PAGE_LEN,
   NF_PER_PAGE,
-  NUM_ESCROW_SHARDS,
-  NUM_LANES,
   OPEN_PAGE_KIND_MEMO,
   OPEN_PAGE_KIND_NULLIFIER,
   OPEN_PAGE_KIND_SUBROOT,
   OPEN_PAGE_KIND_SUBTREE,
   OPEN_PAGE_MEMO_LOOKAHEAD_SLOT,
+  OPEN_PAGE_NF_LOOKAHEAD_SLOT,
+  OPEN_PAGE_SUBTREE_LOOKAHEAD_SLOT,
   OPEN_PAGE_WIRE_LEN,
   PAUSE_HARD_FREEZE,
   PAUSE_OPEN,
   PAUSE_SOFT,
   PROTOCOL_VERSION,
-  ROOT_RING_EPOCH,
   ROOT_RING_SLOT,
-  SLOT_RING_LEN,
   SUBROOTS_PER_PAGE,
   SUBROOT_PAGE_LEN,
   SUBTREE_LEAVES,
@@ -162,21 +133,17 @@ export {
   TAG_DEPOSIT,
   TAG_EXEC_VIA_ESCROW,
   TAG_INIT_ROOT_HISTORY,
-  TAG_OPEN_PAGE,
   TAG_TRANSACT,
   TAG_TRIP_SOUNDNESS_CANARY,
   VK_ID_DEFAULT,
   WITHDRAW_FLAG_UNWRAP_WSOL,
   decodeLaneHeader,
-  decodePoolGuardian,
   decodePoolState,
   decodeVaultGuard,
-  decayedVaultGuardUsed,
   deterministicNoteRentFee,
   evaluateVaultGuardOutflow,
   planAutoOpenPages,
   type DecodedLaneHeader,
-  type DecodedPoolState,
 }
 
 const toPdaBytes = (derived: { addressBytes: Uint8Array; bump: number }) => ({
@@ -248,67 +215,6 @@ export const deriveVaultGuardPda = (
   mint: string | Uint8Array,
   programId: string | Uint8Array = DEFAULT_AUDREN_PROGRAM_ID_STR,
 ) => toPdaBytes(deriveVaultGuardPdaSync(poolId, mint, programId))
-
-export interface DecodedGlobalRootHistoryHeader {
-  version: number
-  bump: number
-  slotCursor: number
-  poolId: number
-  epochCursor: number
-  slotCount: number
-  epochCount: number
-  sameSlotBumped: boolean
-  latestSlot: bigint
-  stableEpochId: bigint
-  stableSlot: bigint
-  epochInterval: bigint
-}
-
-const ASCII_DECODER = new TextDecoder('ascii')
-
-export function decodeGlobalRootHistoryHeader(data: Uint8Array): DecodedGlobalRootHistoryHeader {
-  if (data.byteLength < 64 || ASCII_DECODER.decode(data.subarray(0, 8)) !== ROOTS_MAGIC) {
-    throw new Error(`Invalid GlobalRootHistory header (len=${data.byteLength})`)
-  }
-  const version = data[RT_OFF_VERSION]!
-  if (version !== PROTOCOL_VERSION) {
-    throw new Error(`Invalid GlobalRootHistory version=${version}`)
-  }
-  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength)
-  const slotCursor = dv.getUint16(RT_OFF_SLOT_CURSOR, true)
-  const epochCursor = dv.getUint16(RT_OFF_EPOCH_CURSOR, true)
-  const slotCount = dv.getUint16(RT_OFF_SLOT_COUNT, true)
-  const epochCount = dv.getUint16(RT_OFF_EPOCH_COUNT, true)
-  const sameSlotBumpedRaw = data[RT_OFF_SAME_SLOT_BUMPED]!
-  const epochInterval = dv.getBigUint64(RT_OFF_EPOCH_INTERVAL, true)
-  if (
-    slotCount < 1 ||
-    slotCount > SLOT_RING_LEN ||
-    slotCursor >= slotCount ||
-    epochCount < 1 ||
-    epochCount > EPOCH_RING_LEN ||
-    epochCursor >= epochCount ||
-    sameSlotBumpedRaw > 1 ||
-    epochInterval < 1n ||
-    epochInterval > MAX_ROOT_EPOCH_INTERVAL
-  ) {
-    throw new Error('Malformed GlobalRootHistory header counters')
-  }
-  return {
-    version,
-    bump: data[RT_OFF_BUMP]!,
-    slotCursor,
-    poolId: dv.getUint32(RT_OFF_POOL_ID, true),
-    epochCursor,
-    slotCount,
-    epochCount,
-    sameSlotBumped: sameSlotBumpedRaw !== 0,
-    latestSlot: dv.getBigUint64(RT_OFF_LATEST_SLOT, true),
-    stableEpochId: dv.getBigUint64(RT_OFF_STABLE_EPOCH_ID, true),
-    stableSlot: dv.getBigUint64(RT_OFF_STABLE_SLOT, true),
-    epochInterval,
-  }
-}
 
 export const CLASSIC_SPL_ATA_LEN = 165
 export const TOKEN_2022_BASE_ATA_LEN = 170
@@ -755,11 +661,16 @@ export function parseTransactMeta(
     vaultAta = base58Encode(vaultAtaBytes)
     recipientAccount = base58Encode(accounts[16]!.pubkey)
     feeRecipient = base58Encode(accounts[17]!.pubkey)
+    // Gateways strictly require writable VaultGuard (matching all official SDK builders and
+    // Gateway v1 Invariant 6) so mid-flight VaultGuard enablement never causes on-chain revert burn.
     const expectedVaultGuard = deriveVaultGuardPda(poolId, mintBytes, programId).address
     if (!bytesEqual(accounts[18]!.pubkey, expectedVaultGuard) || !accounts[18]!.isWritable) {
       return null
     }
     vaultGuard = base58Encode(expectedVaultGuard)
+    if (recipientAccount === vaultGuard || (relayerFee > 0n && feeRecipient === vaultGuard)) {
+      return null
+    }
     if (unwrapWsol) {
       if (mint !== WSOL_MINT_STR || tokenProgram !== CLASSIC_TOKEN_PROGRAM_ID_STR) return null
       if (
@@ -988,6 +899,8 @@ export function parseExecEscrowMeta(
   const mintIn = base58Encode(mintInBytes)
   if (!bytesEqual(vaInBytes, expectedVaultAuth) || !isSupportedTokenProgram(tokenProgIn)) return null
   if (!bytesEqual(vaultInBytes, deriveAta(expectedVaultAuth, tokenProgInBytes, mintInBytes))) return null
+  // Gateways strictly require writable VaultGuard (matching all official SDK builders and
+  // Gateway v1 Invariant 6) so mid-flight VaultGuard enablement never causes on-chain revert burn.
   const expectedVaultGuardIn = deriveVaultGuardPda(poolId, mintInBytes, programId).address
   if (!bytesEqual(vaultGuardInAcc.pubkey, expectedVaultGuardIn) || !vaultGuardInAcc.isWritable) {
     return null
@@ -1006,6 +919,7 @@ export function parseExecEscrowMeta(
   if (relayerFee > 0n && !feeOnOutput) {
     if (cursor >= accounts.length) return null
     feeRecipient = base58Encode(accounts[cursor++]!.pubkey)
+    if (feeRecipient === vaultGuardIn) return null
   }
 
   if (cursor + 5 > accounts.length) return null

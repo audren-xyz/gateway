@@ -2,6 +2,7 @@ import type { GatewayConfig, RelayerSigner } from '../config'
 import type { RelayGuardRpc } from '../guard-core'
 import {
   CLASSIC_TOKEN_PROGRAM_ID,
+  CLASSIC_TOKEN_PROGRAM_ID_STR,
   WSOL_MINT,
   base58Encode,
   buildAndSignV1Transaction,
@@ -14,6 +15,7 @@ import {
   confirmSignature,
   fetchMultipleAccounts,
   fetchMultipleAccountsWithContext,
+  isDefiniteSendPreflightRejection,
   rpcCall,
   sendSignedTransaction,
   simulateV1Transaction,
@@ -58,7 +60,6 @@ export async function runWsolRefill(params: {
   for (let i = 0; i < signers.length; i++) {
     const signer = signers[i]!
     const wsolAta = wsolAtas[i]!
-    const wsolAtaB58 = wsolAtaB58s[i]!
     const payerInfo = infos[i]
     const wsolInfo = infos[signers.length + i]
 
@@ -68,7 +69,10 @@ export async function runWsolRefill(params: {
       continue
     }
 
-    const wsolBalance = readSplTokenAccountAmount(wsolInfo?.bytes)
+    const wsolBalance =
+      wsolInfo?.owner === CLASSIC_TOKEN_PROGRAM_ID_STR
+        ? readSplTokenAccountAmount(wsolInfo.bytes)
+        : 0n
     if (wsolBalance < MIN_WSOL_UNWRAP_LAMPORTS) {
       results.push({
         payerPubkey: signer.pubkeyB58,
@@ -159,9 +163,22 @@ export async function runWsolRefill(params: {
         continue
       }
 
-      const sig = await sendSignedTransaction(cfg.sendRpcUrl, finalTx.wireBytes)
+      let sig: string
+      try {
+        sig = await sendSignedTransaction(cfg.sendRpcUrl, finalTx.wireBytes)
+      } catch (sendErr) {
+        // Non-definite send errors (network timeout, HTTP 5xx, ambiguous JSON-RPC errors) may have
+        // dispatched the tx: hold the refill lock grace TTL so a concurrent tick does not double-submit.
+        if (!isDefiniteSendPreflightRejection(sendErr)) {
+          keepGrace = true
+        }
+        throw sendErr
+      }
+      // Transaction was accepted by RPC; keep grace TTL if confirmation throws or times out.
+      keepGrace = true
       const outcome = await confirmSignature(cfg.rpcUrl, sig, 15_000, 500)
       if (outcome.status === 'reverted') {
+        keepGrace = false
         results.push({
           payerPubkey: signer.pubkeyB58,
           action: 'failed',
@@ -169,7 +186,6 @@ export async function runWsolRefill(params: {
           reason: 'Refill transaction reverted on-chain',
         })
       } else if (outcome.status === 'timeout') {
-        keepGrace = true
         results.push({
           payerPubkey: signer.pubkeyB58,
           action: 'sent_unconfirmed',
@@ -177,6 +193,7 @@ export async function runWsolRefill(params: {
           netGainLamports: netGainLamports.toString(),
         })
       } else {
+        keepGrace = false
         results.push({
           payerPubkey: signer.pubkeyB58,
           action: 'unwrapped',
