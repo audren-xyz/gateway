@@ -126,7 +126,12 @@ export async function fetchMultipleAccountsWithContext(
         ...(opts?.dataSlice ? { dataSlice: opts.dataSlice } : {}),
       },
     ])
-    const chunkSlot = typeof res.context?.slot === 'number' ? res.context.slot : null
+    const chunkSlot =
+      typeof res.context?.slot === 'number' &&
+      Number.isSafeInteger(res.context.slot) &&
+      res.context.slot >= 0
+        ? res.context.slot
+        : null
     if (offset === 0) contextSlot = chunkSlot
     else if (chunkSlot !== contextSlot) slotMismatch = true
     for (const acc of res.value ?? []) {
@@ -351,8 +356,15 @@ export interface LiveRentSchedule {
 
 const RENT_CACHE = new Map<string, { schedule: LiveRentSchedule; fetchedAt: number }>()
 
-export function getCachedLiveRentSchedule(rpcUrl: string, programId: string): LiveRentSchedule | null {
-  return RENT_CACHE.get(`${rpcUrl}|${programId}`)?.schedule ?? null
+export function getCachedLiveRentSchedule(
+  rpcUrl: string,
+  programId: string,
+  poolId = 0,
+): LiveRentSchedule | null {
+  const entry = RENT_CACHE.get(`${rpcUrl}|${programId}|${poolId}`)
+  if (!entry) return null
+  if (Date.now() - entry.fetchedAt >= RENT_CACHE_TTL_MS) return null
+  return entry.schedule
 }
 
 function computeSysvarRentMinBalance(
@@ -460,6 +472,9 @@ export async function fetchLiveRentSchedule(
   if (poolAcc && poolAcc.owner === programId && poolAcc.bytes.length > 0) {
     try {
       const pool = decodePoolState(poolAcc.bytes)
+      // Never zero cached rent fees on transient PoolState.paused transitions (avoids 5-minute
+      // RENT_CACHE poisoning on pause -> open transitions); handleSubmit reads live PoolState
+      // directly from initialPreInfos when computing minExpectedCostLamports.
       pageRentPerNoteLamports =
         pool.noteRentFee > 0n
           ? deterministicNoteRentFee(
@@ -494,7 +509,6 @@ export async function fetchLiveRentSchedule(
     nfPageRentLamports,
   }
   RENT_CACHE.set(key, { schedule, fetchedAt: now })
-  RENT_CACHE.set(`${rpcUrl}|${programId}`, { schedule, fetchedAt: now })
   return schedule
 }
 

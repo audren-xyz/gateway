@@ -21,6 +21,7 @@ import {
   TAG_OPEN_PAGE,
   TAG_SET_PAUSED,
   TAG_TRANSACT,
+  TAG_TRIP_SOUNDNESS_CANARY,
   TAG_UPDATE_POOL,
   WITHDRAW_FLAG_UNWRAP_WSOL,
   WSOL_MINT,
@@ -28,6 +29,7 @@ import {
   base58Encode,
   deriveAssociatedTokenAddressSync,
   deriveEscrowPdaSync,
+  deriveGuardianPdaSync,
   deriveLanePdaSync,
   deriveLaneRentVaultPdaSync,
   deriveMemoPdaSync,
@@ -39,6 +41,7 @@ import {
   deriveSubtreePdaSync,
   deriveUnwrapPdaSync,
   deriveVaultAuthPdaSync,
+  deriveVaultGuardPdaSync,
   isGatewayVerifierDomainAllowed,
 } from '@audren-xyz/sdk'
 
@@ -179,6 +182,11 @@ function buildTransactPayload(params: {
       { pubkey: CLASSIC_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
       { pubkey: recipient, isSigner: false, isWritable: true },
       { pubkey: feeRecipient, isSigner: false, isWritable: true },
+      {
+        pubkey: deriveVaultGuardPdaSync(params.poolId, WSOL_MINT, params.programId).address,
+        isSigner: false,
+        isWritable: true,
+      },
     )
     if (unwrapWsol) {
       accounts.push({
@@ -268,6 +276,11 @@ function buildExecEscrowPayload(params: {
     { pubkey: deriveAtaB58(vaultAuth, WSOL_MINT), isSigner: false, isWritable: true },
     { pubkey: deriveAtaB58(escrow, WSOL_MINT), isSigner: false, isWritable: true },
     { pubkey: CLASSIC_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+    {
+      pubkey: deriveVaultGuardPdaSync(params.poolId, WSOL_MINT, params.programId).address,
+      isSigner: false,
+      isWritable: true,
+    },
   ]
 
   if ((params.relayerFee ?? 0n) > 0n && !params.feeOnOutput) {
@@ -519,6 +532,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       TAG_INIT_ROOT_HISTORY,
       TAG_SET_PAUSED,
       TAG_UPDATE_POOL,
+      TAG_TRIP_SOUNDNESS_CANARY,
     ]
     const base = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId })
     let allRejected = true
@@ -621,17 +635,75 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     )
   }
 
-  // Check 8: Mismatched nf0_pda / nf1_pda
+  // Check 8: Mismatched nf0_pda / nf1_pda and invalid / read-only VaultGuard PDAs (v1.6.0)
   {
     const base = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, nf0Fill: 15, nf1Fill: 16 })
     const badNf0 = { ...base, accounts: base.accounts.map((a, i) => (i === 3 ? { ...a, pubkey: makeDummyPubkey(93) } : a)) }
     const badNf1 = { ...base, accounts: base.accounts.map((a, i) => (i === 4 ? { ...a, pubkey: makeDummyPubkey(94) } : a)) }
+    const pubWithdraw = buildTransactPayload({
+      payerB58: safePayer,
+      programId: safeProg,
+      poolId,
+      outputMask: 0,
+      assetMode: ASSET_MODE_PUBLIC,
+      publicAmountOut: 100_000n,
+    })
+    const badWithdrawVgPda = {
+      ...pubWithdraw,
+      accounts: pubWithdraw.accounts.map((a, i) => (i === 18 ? { ...a, pubkey: makeDummyPubkey(95) } : a)),
+    }
+    const badWithdrawVgRo = {
+      ...pubWithdraw,
+      accounts: pubWithdraw.accounts.map((a, i) => (i === 18 ? { ...a, isWritable: false } : a)),
+    }
+    const execBase = buildExecEscrowPayload({
+      payerB58: safePayer,
+      programId: safeProg,
+      poolId,
+      targetProgramId: targetProg,
+    })
+    const badExecVgPda = {
+      ...execBase,
+      accounts: execBase.accounts.map((a, i) => (i === 19 ? { ...a, pubkey: makeDummyPubkey(96) } : a)),
+    }
+    const badExecVgRo = {
+      ...execBase,
+      accounts: execBase.accounts.map((a, i) => (i === 19 ? { ...a, isWritable: false } : a)),
+    }
+    const unwrapBase = buildTransactPayload({
+      payerB58: safePayer,
+      programId: safeProg,
+      poolId,
+      outputMask: 0,
+      assetMode: ASSET_MODE_PUBLIC,
+      flags: WITHDRAW_FLAG_UNWRAP_WSOL,
+      publicAmountOut: 100_000n,
+    })
+    const badUnwrapRo = {
+      ...unwrapBase,
+      accounts: unwrapBase.accounts.map((a, i) => (i === 19 ? { ...a, isWritable: false } : a)),
+    }
     const r1 = await postSubmit({ cluster: options.cluster, ...badNf0 })
     const r2 = await postSubmit({ cluster: options.cluster, ...badNf1 })
+    const r3 = await postSubmit({ cluster: options.cluster, ...badWithdrawVgPda })
+    const r4 = await postSubmit({ cluster: options.cluster, ...badWithdrawVgRo })
+    const r5 = await postSubmit({ cluster: options.cluster, ...badExecVgPda })
+    const r6 = await postSubmit({ cluster: options.cluster, ...badExecVgRo })
+    const r7 = await postSubmit({ cluster: options.cluster, ...badUnwrapRo })
     const ok =
       r1.status === 400 && r1.json.code === 'FIREWALL_REJECTED' &&
-      r2.status === 400 && r2.json.code === 'FIREWALL_REJECTED'
-    record(8, 'Mismatched nf0_pda / nf1_pda rejected', ok, `r1=${r1.status} r2=${r2.status}`)
+      r2.status === 400 && r2.json.code === 'FIREWALL_REJECTED' &&
+      r3.status === 400 && r3.json.code === 'FIREWALL_REJECTED' &&
+      r4.status === 400 && r4.json.code === 'FIREWALL_REJECTED' &&
+      r5.status === 400 && r5.json.code === 'FIREWALL_REJECTED' &&
+      r6.status === 400 && r6.json.code === 'FIREWALL_REJECTED' &&
+      r7.status === 400 && r7.json.code === 'FIREWALL_REJECTED'
+    record(
+      8,
+      'Mismatched nf0_pda / nf1_pda, invalid/read-only VaultGuard & read-only unwrapPda rejected',
+      ok,
+      `r1=${r1.status} r2=${r2.status} vgPda=${r3.status} vgRo=${r4.status} execVgPda=${r5.status} execVgRo=${r6.status} unwrapRo=${r7.status}`,
+    )
   }
 
   // Check 9: Secondary isSigner: true rejected
@@ -696,17 +768,41 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
         targetProgramId: SYSTEM_PROGRAM_ID,
       }),
     })
+    const guardianPda = deriveGuardianPdaSync(poolId, safeProg).address
+    const wsolVaultGuardPda = deriveVaultGuardPdaSync(poolId, WSOL_MINT, safeProg).address
+    const rGuardianRouter = await postSubmit({
+      cluster: options.cluster,
+      ...buildExecEscrowPayload({
+        payerB58: safePayer,
+        programId: safeProg,
+        poolId,
+        targetProgramId: targetProg,
+        routerAccounts: [{ pubkey: guardianPda, isSigner: false, isWritable: true }],
+      }),
+    })
+    const rVaultGuardRouter = await postSubmit({
+      cluster: options.cluster,
+      ...buildExecEscrowPayload({
+        payerB58: safePayer,
+        programId: safeProg,
+        poolId,
+        targetProgramId: targetProg,
+        routerAccounts: [{ pubkey: wsolVaultGuardPda, isSigner: false, isWritable: true }],
+      }),
+    })
     const ok =
       rPre.status === 400 && rPre.json.code === 'FIREWALL_REJECTED' &&
       rElg.status === 400 && rElg.json.code === 'FIREWALL_REJECTED' &&
       rFeeOwner.status === 400 && rFeeOwner.json.code === 'FIREWALL_REJECTED' &&
       rElgRouter.status === 400 && rElgRouter.json.code === 'FIREWALL_REJECTED' &&
-      rSysTarget.status === 400 && rSysTarget.json.code === 'FIREWALL_REJECTED'
+      rSysTarget.status === 400 && rSysTarget.json.code === 'FIREWALL_REJECTED' &&
+      rGuardianRouter.status === 400 && rGuardianRouter.json.code === 'FIREWALL_REJECTED' &&
+      rVaultGuardRouter.status === 400 && rVaultGuardRouter.json.code === 'FIREWALL_REJECTED'
     record(
       10,
-      'Unauthorized preIx, ElGamal target/router, SystemProgram target & feeOwner in router_accounts blocked',
+      'Unauthorized preIx, ElGamal target/router, SystemProgram target, PoolGuardian/VaultGuard & feeOwner in router_accounts blocked',
       ok,
-      `pre=${rPre.status} elg=${rElg.status} feeOwner=${rFeeOwner.status} elgRouter=${rElgRouter.status} sysTarget=${rSysTarget.status}`,
+      `pre=${rPre.status} elg=${rElg.status} feeOwner=${rFeeOwner.status} elgRouter=${rElgRouter.status} sysTarget=${rSysTarget.status} guardian=${rGuardianRouter.status} vg=${rVaultGuardRouter.status}`,
     )
   }
 
@@ -753,12 +849,26 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       ...exec,
       setupAtas: sixSetupAtas,
     })
+    const guardianPda = deriveGuardianPdaSync(poolId, safeProg).address
+    const wsolVaultGuardPda = deriveVaultGuardPdaSync(poolId, WSOL_MINT, safeProg).address
+    const rGuardianSetup = await postSubmit({
+      cluster: options.cluster,
+      ...exec,
+      setupAtas: [{ owner: guardianPda, mint: WSOL_MINT, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID }],
+    })
+    const rVgSetup = await postSubmit({
+      cluster: options.cluster,
+      ...exec,
+      setupAtas: [{ owner: wsolVaultGuardPda, mint: WSOL_MINT, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID }],
+    })
     const ok =
       rPriv.status === 400 && rPriv.json.code === 'FIREWALL_REJECTED' &&
       rUnwrap.status === 400 && rUnwrap.json.code === 'FIREWALL_REJECTED' &&
       rUnrelated.status === 400 && rUnrelated.json.code === 'FIREWALL_REJECTED' &&
-      rTooMany.status === 400 && rTooMany.json.code === 'FIREWALL_REJECTED'
-    record(11, 'setupAtas strictly scoped, <= 5 & forbidden on private/unwrapWsol', ok, `priv=${rPriv.status} unwrap=${rUnwrap.status} unrelated=${rUnrelated.status} six=${rTooMany.status}`)
+      rTooMany.status === 400 && rTooMany.json.code === 'FIREWALL_REJECTED' &&
+      rGuardianSetup.status === 400 && rGuardianSetup.json.code === 'FIREWALL_REJECTED' &&
+      rVgSetup.status === 400 && rVgSetup.json.code === 'FIREWALL_REJECTED'
+    record(11, 'setupAtas strictly scoped, <= 5 & forbidden on private/unwrapWsol/PoolGuardian/VaultGuard', ok, `priv=${rPriv.status} unwrap=${rUnwrap.status} unrelated=${rUnrelated.status} six=${rTooMany.status} guardian=${rGuardianSetup.status} vg=${rVgSetup.status}`)
   }
 
   // Check 12: Multi-ix batch (>2 outputs/ix, mixed single+batch rejected + intra-ix & intra-batch duplicate nullifier)

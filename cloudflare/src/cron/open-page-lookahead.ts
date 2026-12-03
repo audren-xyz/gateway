@@ -1,6 +1,8 @@
 import { OPEN_PAGE_GRACE_TTL_MS, type GatewayConfig, type RelayerSigner } from '../config'
 import type { RelayGuardRpc } from '../guard-core'
 import {
+  PAUSE_HARD_FREEZE,
+  PAUSE_SOFT,
   buildOpenPageSolanaIx,
   computeOpenPageIxCuLimit,
   decodeLaneHeader,
@@ -74,9 +76,11 @@ export async function runOpenPageLookahead(params: {
     if (!poolAcc || poolAcc.owner !== cfg.programId || poolAcc.bytes.length === 0) continue
 
     let activeLanes = 0
+    let poolPaused = 0
     try {
       const pool = decodePoolState(poolAcc.bytes)
-      if (pool.paused) continue
+      if (pool.paused >= PAUSE_HARD_FREEZE) continue
+      poolPaused = pool.paused
       activeLanes = Math.min(16, Math.max(0, pool.activeLanes))
     } catch {
       continue
@@ -115,7 +119,9 @@ export async function runOpenPageLookahead(params: {
         laneId,
         nextLeaf: hdr.nextLeaf,
         nfCount: hdr.nfCount,
-        numOutputs: 3,
+        // Under PAUSE_SOFT, only whole-note full exits (0 new notes, up to 2 nullifiers) execute;
+        // keep NullifierPage lookahead active so emergency exits avoid inline page rollover latency.
+        numOutputs: poolPaused === PAUSE_SOFT ? 0 : 3,
         numNfs: 2,
       })
       for (const t of targets) {

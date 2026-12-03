@@ -16,10 +16,13 @@ import {
   TAG_EXEC_VIA_ESCROW,
   TAG_INIT_ROOT_HISTORY,
   TAG_TRANSACT,
+  TAG_TRIP_SOUNDNESS_CANARY,
   VK_ID_DEFAULT,
+  deriveGuardianPda,
   derivePoolPda,
   deriveRootsPda,
   deriveVaultAuthPda,
+  deriveVaultGuardPda,
   extractNullifierPdas,
   parseExecEscrowMeta,
   parseTransactMeta,
@@ -269,6 +272,11 @@ function validateSingleAudrenPayload(
   if (tag === TAG_INIT_ROOT_HISTORY) {
     throw new FirewallError(`${labelPrefix}InitRootHistory (Tag 4) is not permitted on this gateway.`)
   }
+  if (tag === TAG_TRIP_SOUNDNESS_CANARY) {
+    throw new FirewallError(
+      `${labelPrefix}TripSoundnessCanary (Tag 9) is a permissionless emergency instruction and is not permitted on this gateway.`,
+    )
+  }
   if (requirePrivateTransact) {
     if (tag !== TAG_TRANSACT) {
       throw new FirewallError(
@@ -433,15 +441,24 @@ function validateSingleAudrenPayload(
     const programIdBytes = base58Decode(cfg.programId)
     const elgamalBytes = base58Decode(ELGAMAL_REGISTRY_PROGRAM_ID)
     const expectedVaultAuthPda = deriveVaultAuthPda(poolId, cfg.programId).address
+    const expectedGuardianPda = deriveGuardianPda(poolId, cfg.programId).address
     const vaultInBytes = base58Decode(execMeta.vaultIn)
     const vaultOutBytes = base58Decode(execMeta.vaultOut)
+    const vaultGuardInBytes = base58Decode(execMeta.vaultGuardIn)
+    const vaultGuardOutBytes = deriveVaultGuardPda(poolId, execMeta.mintOut, cfg.programId).address
     const forbiddenRouterAccounts: Uint8Array[] = [
       programIdBytes,
       expectedPoolPda,
       expectedVaultAuthPda,
+      expectedGuardianPda,
       vaultInBytes,
       vaultOutBytes,
+      vaultGuardInBytes,
+      vaultGuardOutBytes,
     ]
+    if (execMeta.nextSub) forbiddenRouterAccounts.push(base58Decode(execMeta.nextSub))
+    if (execMeta.nextMemo) forbiddenRouterAccounts.push(base58Decode(execMeta.nextMemo))
+    if (execMeta.nextNf) forbiddenRouterAccounts.push(base58Decode(execMeta.nextNf))
     if (execMeta.nativeSolIn) {
       forbiddenRouterAccounts.push(base58Decode(execMeta.escrowIn))
     }
@@ -663,7 +680,13 @@ export function validateGatewaySubmission(
   const poolPda = derivePoolPda(poolId, cfg.programId).address
   const rootsPda = deriveRootsPda(poolId, cfg.programId).address
   const vaultAuthPda = deriveVaultAuthPda(poolId, cfg.programId).address
+  const guardianPda = deriveGuardianPda(poolId, cfg.programId).address
   const vaultAuthB58 = base58Encode(vaultAuthPda)
+  const transactVaultGuardBytes = transactMeta?.vaultGuard ? base58Decode(transactMeta.vaultGuard) : null
+  const execVaultGuardInBytes = execMeta ? base58Decode(execMeta.vaultGuardIn) : null
+  const execVaultGuardOutBytes = execMeta
+    ? deriveVaultGuardPda(poolId, execMeta.mintOut, cfg.programId).address
+    : null
 
   const protectedExecInAtas = execMeta
     ? protectedPubkeys.map((pk) =>
@@ -710,10 +733,20 @@ export function validateGatewaySubmission(
       poolPda,
       rootsPda,
       vaultAuthPda,
+      guardianPda,
       ...(withdrawVaultBytes ? [withdrawVaultBytes] : []),
+      ...(transactVaultGuardBytes ? [transactVaultGuardBytes] : []),
+      ...(transactMeta.relayerFee > 0n && transactMeta.feeRecipient
+        ? [base58Decode(transactMeta.feeRecipient)]
+        : []),
+      ...(transactMeta.nextSub ? [base58Decode(transactMeta.nextSub)] : []),
+      ...(transactMeta.nextMemo ? [base58Decode(transactMeta.nextMemo)] : []),
+      ...(transactMeta.nextNf ? [base58Decode(transactMeta.nextNf)] : []),
     ]
     for (let k = 3; k <= 10 && k < single.decodedAccounts.length; k++) {
-      fixedProtocolPdas.push(single.decodedAccounts[k]!.pubkey)
+      const corePk = single.decodedAccounts[k]!.pubkey
+      if (k === 4 && bytesEqual(corePk, SYSTEM_PROGRAM_ID)) continue
+      fixedProtocolPdas.push(corePk)
     }
     const protectedWithdrawAtas =
       transactMeta.mint && transactMeta.tokenProgram
@@ -815,19 +848,39 @@ export function validateGatewaySubmission(
         if (acc.isSigner) {
           throw new FirewallError(`preInstructions[${i}].accounts[${j}] must NOT require a signer`)
         }
+        const preForbiddenProtocolPdas: Uint8Array[] = [
+          elgamalProgramBytes,
+          base58Decode(cfg.programId),
+          poolPda,
+          rootsPda,
+          vaultAuthPda,
+          guardianPda,
+          ...(execVaultInBytes !== null ? [execVaultInBytes] : []),
+          ...(execVaultOutBytes !== null ? [execVaultOutBytes] : []),
+          ...(execVaultGuardInBytes !== null ? [execVaultGuardInBytes] : []),
+          ...(execVaultGuardOutBytes !== null ? [execVaultGuardOutBytes] : []),
+          ...(execMeta?.nextSub ? [base58Decode(execMeta.nextSub)] : []),
+          ...(execMeta?.nextMemo ? [base58Decode(execMeta.nextMemo)] : []),
+          ...(execMeta?.nextNf ? [base58Decode(execMeta.nextNf)] : []),
+          ...(execMeta?.nativeSolIn ? [base58Decode(execMeta.escrowIn)] : []),
+          ...(execMeta && execMeta.relayerFee > 0n && execMeta.feeRecipient
+            ? [base58Decode(execMeta.feeRecipient)]
+            : []),
+        ]
+        for (let k = 3; k <= 10 && k < single.decodedAccounts.length; k++) {
+          const corePk = single.decodedAccounts[k]!.pubkey
+          if (k === 4 && bytesEqual(corePk, SYSTEM_PROGRAM_ID)) continue
+          preForbiddenProtocolPdas.push(corePk)
+        }
         if (
           protectedPubkeys.some((p) => bytesEqual(pk, p)) ||
-          bytesEqual(pk, poolPda) ||
-          bytesEqual(pk, rootsPda) ||
-          bytesEqual(pk, vaultAuthPda) ||
-          (execVaultInBytes !== null && bytesEqual(pk, execVaultInBytes)) ||
-          (execVaultOutBytes !== null && bytesEqual(pk, execVaultOutBytes)) ||
+          preForbiddenProtocolPdas.some((p) => bytesEqual(pk, p)) ||
           protectedWsolAtas.some((ata) => bytesEqual(pk, ata)) ||
           protectedExecInAtas.some((ata) => bytesEqual(pk, ata)) ||
           protectedExecOutAtas.some((ata) => bytesEqual(pk, ata))
         ) {
           throw new FirewallError(
-            `preInstructions[${i}] cannot reference gateway fee payer, fee owner, or Audren PDAs`,
+            `preInstructions[${i}] cannot reference gateway fee payer, fee owner, ElGamal Registry, or Audren PDAs`,
           )
         }
         return { pubkey: pk, isSigner: false, isWritable: Boolean(acc.isWritable) }
@@ -887,12 +940,19 @@ export function validateGatewaySubmission(
       }
       const ata = deriveAta(ownerBytes, tpBytes, mintBytes)
       const ataB58 = base58Encode(ata)
+      const forbiddenSetupPdas: Uint8Array[] = [
+        rootsPda,
+        guardianPda,
+        ...(transactVaultGuardBytes ? [transactVaultGuardBytes] : []),
+        ...(execVaultGuardInBytes ? [execVaultGuardInBytes] : []),
+        ...(execVaultGuardOutBytes ? [execVaultGuardOutBytes] : []),
+      ]
       if (
-        bytesEqual(ownerBytes, rootsPda) ||
-        bytesEqual(mintBytes, rootsPda) ||
-        bytesEqual(ata, rootsPda)
+        forbiddenSetupPdas.some(
+          (pda) => bytesEqual(ownerBytes, pda) || bytesEqual(mintBytes, pda) || bytesEqual(ata, pda),
+        )
       ) {
-        throw new FirewallError('setupAtas cannot reference GlobalRootHistory (audren_roots)')
+        throw new FirewallError('setupAtas cannot reference GlobalRootHistory, PoolGuardian, or VaultGuard PDAs')
       }
       if (seenSetupAtas.has(ataB58)) continue
 

@@ -7,6 +7,7 @@ export const AUTHORIZED_RESERVATION_TTL_MS = 60_000
 export const PENDING_BROADCAST_NULLIFIER_TTL_MS = 90_000
 export const OPEN_PAGE_LOCK_TTL_MS = 60_000
 export const FAILED_SIM_PER_IP_PER_HOUR = 30
+export const POLICY_THROTTLE_PER_IP_PER_MIN = 20
 export const MAX_CONCURRENT_SELF_PAY_PER_IP = 3
 // Generous 24h safety-net prune age so transient RPC/cron outages never silently drop unsettled broadcasts
 const PENDING_BROADCAST_PRUNE_AGE_MS = 86_400_000
@@ -96,6 +97,7 @@ export interface GuardReleaseRequest {
   ipHash: string
   nullifiers: string[]
   recordFailure?: boolean
+  recordPolicyThrottle?: boolean
 }
 
 export interface PendingBroadcastRecord {
@@ -727,6 +729,18 @@ export class RelayGuardCore {
       }
     }
 
+    const policyThrottle1m = this.readBucket(`ip:${ipHash}:policy_throttle_1m`, MINUTE_MS, nowMs)
+    if (policyThrottle1m.count >= POLICY_THROTTLE_PER_IP_PER_MIN) {
+      return {
+        allowed: false,
+        ipHash,
+        status: 429,
+        code: 'RATE_LIMITED',
+        reason: 'Too many policy-throttled requests from this IP. Please wait before retrying.',
+        retryAfterSec: 15,
+      }
+    }
+
     let hasRecentRevert = false
     if (req.limits) {
       const globalBreaker = this.checkGlobalRevertBurnCircuitBreaker({
@@ -1181,6 +1195,9 @@ export class RelayGuardCore {
     }
     if (req.recordFailure) {
       this.incrementBucket(`ip:${req.ipHash}:fail_1h`, HOUR_MS, nowMs)
+    }
+    if (req.recordPolicyThrottle) {
+      this.incrementBucket(`ip:${req.ipHash}:policy_throttle_1m`, MINUTE_MS, nowMs)
     }
   }
 

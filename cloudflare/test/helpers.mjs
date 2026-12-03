@@ -22,6 +22,7 @@ import {
   deriveSubtreePda,
   deriveUnwrapPda,
   deriveVaultAuthPda,
+  deriveVaultGuardPda,
 } from '../src/solana/audren.ts'
 import {
   CLASSIC_TOKEN_PROGRAM_ID,
@@ -210,6 +211,11 @@ export function makeValidTransactPayload({
         isSigner: false,
         isWritable: true,
       },
+      {
+        pubkey: base58Encode(deriveVaultGuardPda(poolId, mintBytes, programId).address),
+        isSigner: false,
+        isWritable: true,
+      },
     )
     if (unwrapWsol) {
       accounts.push({
@@ -301,6 +307,11 @@ export function makeValidExecEscrowPayload({
     { pubkey: base58Encode(vaultIn), isSigner: false, isWritable: true },
     { pubkey: base58Encode(escrowIn), isSigner: false, isWritable: true },
     { pubkey: tokenProgInB58, isSigner: false, isWritable: false },
+    {
+      pubkey: base58Encode(deriveVaultGuardPda(poolId, mintInBytes, programId).address),
+      isSigner: false,
+      isWritable: true,
+    },
   ]
 
   if (relayerFee > 0n && !feeOnOutput) {

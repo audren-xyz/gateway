@@ -12,6 +12,7 @@ import {
   CU_LIMIT_TRANSACT_PRIVATE,
   CU_LIMIT_TRANSACT_WITHDRAW,
   CU_LIMIT_TRANSACT_WITHDRAW_HOOK,
+  CU_LIMIT_TRIP_SOUNDNESS_CANARY,
   EPOCH_RING_LEN,
   EXEC_EXT_FLAG_NATIVE_SOL_OUT,
   EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS,
@@ -34,6 +35,9 @@ import {
   OPEN_PAGE_KIND_SUBTREE,
   OPEN_PAGE_MEMO_LOOKAHEAD_SLOT,
   OPEN_PAGE_WIRE_LEN,
+  PAUSE_HARD_FREEZE,
+  PAUSE_OPEN,
+  PAUSE_SOFT,
   PROTOCOL_VERSION,
   ROOTS_MAGIC,
   ROOT_RING_EPOCH,
@@ -60,12 +64,17 @@ import {
   TAG_INIT_ROOT_HISTORY,
   TAG_OPEN_PAGE,
   TAG_TRANSACT,
+  TAG_TRIP_SOUNDNESS_CANARY,
   VK_ID_DEFAULT,
   WITHDRAW_FLAG_UNWRAP_WSOL,
   buildOpenPageInstruction,
   decodeLaneHeader,
+  decodePoolGuardian,
   decodePoolState,
+  decodeVaultGuard,
+  decayedVaultGuardUsed,
   deriveEscrowPdaSync,
+  deriveGuardianPdaSync,
   deriveLanePdaSync,
   deriveLaneRentVaultPdaSync,
   deriveMemoPdaSync,
@@ -77,10 +86,12 @@ import {
   deriveSubtreePdaSync,
   deriveUnwrapPdaSync,
   deriveVaultAuthPdaSync,
+  deriveVaultGuardPdaSync,
   deterministicNoteRentFee,
+  evaluateVaultGuardOutflow,
   inspectToken2022UnsafeSelfPay,
   planAutoOpenPages,
-  tryDecryptAndVerifyMemo,
+  tryDecryptAndVerifyX25519StaticMemo,
   type DecodedLaneHeader,
   type DecodedPoolState,
   type FullViewingKey,
@@ -114,6 +125,7 @@ export {
   CU_LIMIT_TRANSACT_PRIVATE,
   CU_LIMIT_TRANSACT_WITHDRAW,
   CU_LIMIT_TRANSACT_WITHDRAW_HOOK,
+  CU_LIMIT_TRIP_SOUNDNESS_CANARY,
   DEFAULT_AUDREN_PROGRAM_ID_STR,
   EPOCH_RING_LEN,
   EXEC_EXT_FLAG_NATIVE_SOL_OUT,
@@ -136,6 +148,9 @@ export {
   OPEN_PAGE_KIND_SUBTREE,
   OPEN_PAGE_MEMO_LOOKAHEAD_SLOT,
   OPEN_PAGE_WIRE_LEN,
+  PAUSE_HARD_FREEZE,
+  PAUSE_OPEN,
+  PAUSE_SOFT,
   PROTOCOL_VERSION,
   ROOT_RING_EPOCH,
   ROOT_RING_SLOT,
@@ -149,11 +164,16 @@ export {
   TAG_INIT_ROOT_HISTORY,
   TAG_OPEN_PAGE,
   TAG_TRANSACT,
+  TAG_TRIP_SOUNDNESS_CANARY,
   VK_ID_DEFAULT,
   WITHDRAW_FLAG_UNWRAP_WSOL,
   decodeLaneHeader,
+  decodePoolGuardian,
   decodePoolState,
+  decodeVaultGuard,
+  decayedVaultGuardUsed,
   deterministicNoteRentFee,
+  evaluateVaultGuardOutflow,
   planAutoOpenPages,
   type DecodedLaneHeader,
   type DecodedPoolState,
@@ -219,6 +239,15 @@ export const deriveUnwrapPda = (
   nf0: Uint8Array,
   programId: string | Uint8Array = DEFAULT_AUDREN_PROGRAM_ID_STR,
 ) => toPdaBytes(deriveUnwrapPdaSync(poolId, nf0, programId))
+export const deriveGuardianPda = (
+  poolId: number,
+  programId: string | Uint8Array = DEFAULT_AUDREN_PROGRAM_ID_STR,
+) => toPdaBytes(deriveGuardianPdaSync(poolId, programId))
+export const deriveVaultGuardPda = (
+  poolId: number,
+  mint: string | Uint8Array,
+  programId: string | Uint8Array = DEFAULT_AUDREN_PROGRAM_ID_STR,
+) => toPdaBytes(deriveVaultGuardPdaSync(poolId, mint, programId))
 
 export interface DecodedGlobalRootHistoryHeader {
   version: number
@@ -626,6 +655,7 @@ export interface ParsedTransactMeta extends ParsedPageAccounts {
   tokenProgram: string | null
   recipientAccount: string | null
   feeRecipient: string | null
+  vaultGuard: string | null
   hasTrailingHookAccounts: boolean
   trailingHookAccountsStartIdx: number
   cm2Memo: Uint8Array | null
@@ -706,10 +736,11 @@ export function parseTransactMeta(
   let tokenProgram: string | null = null
   let recipientAccount: string | null = null
   let feeRecipient: string | null = null
+  let vaultGuard: string | null = null
   let cursor = 12
 
   if (assetMode === ASSET_MODE_PUBLIC) {
-    const minAccs = unwrapWsol ? 19 : 18
+    const minAccs = unwrapWsol ? 20 : 19
     if (accounts.length < minAccs) return null
     const expectedVaultAuth = deriveVaultAuthPda(poolId, programId).address
     if (!bytesEqual(accounts[12]!.pubkey, expectedVaultAuth)) return null
@@ -724,9 +755,19 @@ export function parseTransactMeta(
     vaultAta = base58Encode(vaultAtaBytes)
     recipientAccount = base58Encode(accounts[16]!.pubkey)
     feeRecipient = base58Encode(accounts[17]!.pubkey)
+    const expectedVaultGuard = deriveVaultGuardPda(poolId, mintBytes, programId).address
+    if (!bytesEqual(accounts[18]!.pubkey, expectedVaultGuard) || !accounts[18]!.isWritable) {
+      return null
+    }
+    vaultGuard = base58Encode(expectedVaultGuard)
     if (unwrapWsol) {
       if (mint !== WSOL_MINT_STR || tokenProgram !== CLASSIC_TOKEN_PROGRAM_ID_STR) return null
-      if (!bytesEqual(accounts[18]!.pubkey, deriveUnwrapPda(poolId, nf0, programId).address)) return null
+      if (
+        !bytesEqual(accounts[19]!.pubkey, deriveUnwrapPda(poolId, nf0, programId).address) ||
+        !accounts[19]!.isWritable
+      ) {
+        return null
+      }
     }
     cursor = minAccs
   }
@@ -765,6 +806,7 @@ export function parseTransactMeta(
     tokenProgram,
     recipientAccount,
     feeRecipient,
+    vaultGuard,
     hasTrailingHookAccounts,
     trailingHookAccountsStartIdx: cursor,
     cm2Memo,
@@ -783,7 +825,7 @@ export function verifyShieldedCm2RelayerFee(
   meta: ParsedTransactMeta,
 ): { mint: string; amount: bigint } | null {
   if (meta.assetMode !== ASSET_MODE_PRIVATE || !meta.cm2Memo) return null
-  const dec = tryDecryptAndVerifyMemo(fvk, meta.cm2Memo, meta.cm2)
+  const dec = tryDecryptAndVerifyX25519StaticMemo(fvk, meta.cm2Memo, meta.cm2)
   if (!dec || dec.amount <= 0n || isAllZero32(dec.mint)) return null
   return {
     mint: base58Encode(dec.mint),
@@ -816,6 +858,7 @@ export interface ParsedExecEscrowMeta extends ParsedPageAccounts {
   vaultIn: string
   escrowIn: string
   tokenProgIn: string
+  vaultGuardIn: string
   mintOut: string
   vaultOut: string
   escrowOut: string
@@ -836,7 +879,7 @@ export function parseExecEscrowMeta(
   programId: string | Uint8Array = DEFAULT_AUDREN_PROGRAM_ID_STR,
 ): ParsedExecEscrowMeta | null {
   const BASE_HEADER_LEN = 560
-  if (ixData.length < BASE_HEADER_LEN || ixData[0] !== TAG_EXEC_VIA_ESCROW || accounts.length < 25) {
+  if (ixData.length < BASE_HEADER_LEN || ixData[0] !== TAG_EXEC_VIA_ESCROW || accounts.length < 26) {
     return null
   }
   const poolId = readU32le(ixData, 1)
@@ -933,17 +976,23 @@ export function parseExecEscrowMeta(
   let cursor = 14
   let feeRecipient: string | null = null
 
-  if (cursor + 5 > accounts.length) return null
+  if (cursor + 6 > accounts.length) return null
   const vaInBytes = accounts[cursor++]!.pubkey
   const mintInBytes = accounts[cursor++]!.pubkey
   const vaultInBytes = accounts[cursor++]!.pubkey
   const escrowInAcc = accounts[cursor++]!
   const escrowInBytes = escrowInAcc.pubkey
   const tokenProgInBytes = accounts[cursor++]!.pubkey
+  const vaultGuardInAcc = accounts[cursor++]!
   const tokenProgIn = base58Encode(tokenProgInBytes)
   const mintIn = base58Encode(mintInBytes)
   if (!bytesEqual(vaInBytes, expectedVaultAuth) || !isSupportedTokenProgram(tokenProgIn)) return null
   if (!bytesEqual(vaultInBytes, deriveAta(expectedVaultAuth, tokenProgInBytes, mintInBytes))) return null
+  const expectedVaultGuardIn = deriveVaultGuardPda(poolId, mintInBytes, programId).address
+  if (!bytesEqual(vaultGuardInAcc.pubkey, expectedVaultGuardIn) || !vaultGuardInAcc.isWritable) {
+    return null
+  }
+  const vaultGuardIn = base58Encode(expectedVaultGuardIn)
   if (nativeSolIn) {
     if (mintIn !== WSOL_MINT_STR || tokenProgIn !== CLASSIC_TOKEN_PROGRAM_ID_STR) return null
     if (!escrowInAcc.isWritable) return null
@@ -1033,6 +1082,7 @@ export function parseExecEscrowMeta(
     vaultIn,
     escrowIn,
     tokenProgIn,
+    vaultGuardIn,
     mintOut,
     vaultOut,
     escrowOut,

@@ -6,9 +6,10 @@ import {
   base58Decode,
   base58Encode,
   formatAudrenAddress,
+  validateNk,
   type FullViewingKey,
 } from '@audren-xyz/sdk'
-import { ed25519 } from '@noble/curves/ed25519.js'
+import { ed25519, x25519 } from '@noble/curves/ed25519.js'
 import type {
   AudrenOpKind,
   AuthMode,
@@ -930,6 +931,14 @@ export function loadRelayerFvk(env: GatewayEnv): RelayerFvkBundle | null {
       viewSk.byteLength !== 32 ||
       !viewPk ||
       viewPk.byteLength !== 32
+    ) {
+      return null
+    }
+    validateNk(nk)
+    const derivedViewPk = x25519.getPublicKey(viewSk)
+    if (
+      derivedViewPk.byteLength !== viewPk.byteLength ||
+      derivedViewPk.some((b, i) => b !== viewPk[i])
     ) {
       return null
     }

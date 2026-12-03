@@ -427,7 +427,7 @@ test('v1.5.1 Gateway Hardening: protocol-neutral ExecViaEscrow flags, S-5 custod
   zeroNativeData[9] = EXEC_FLAG_ZERO_OUTPUT | EXEC_FLAG_NATIVE_SOL_IN
   for (const outSlot of [escrowPda, unwrapPda]) {
     const znAccs = zeroAccs.map((a, i) =>
-      i === 17 ? { ...a, pubkey: unwrapPda } : i === 22 ? { ...a, pubkey: outSlot } : a,
+      i === 17 ? { ...a, pubkey: unwrapPda } : i === 23 ? { ...a, pubkey: outSlot } : a,
     )
     const vZn = validateGatewaySubmission(
       { instructionDataB64: toBase64(zeroNativeData), accounts: znAccs },
@@ -487,7 +487,7 @@ test('v1.5.1 Gateway Hardening: protocol-neutral ExecViaEscrow flags, S-5 custod
   revData[9] = EXEC_FLAG_EXTENDED
   revData[560] = EXEC_EXT_FLAG_NATIVE_SOL_OUT
   revData.set(revRaw.subarray(560, 560 + revRouterIxLen), 561)
-  const revAccs = revBase.accounts.map((a, i) => (i === 22 ? { ...a, pubkey: escrowPda } : a))
+  const revAccs = revBase.accounts.map((a, i) => (i === 23 ? { ...a, pubkey: escrowPda } : a))
   const vRev = validateGatewaySubmission(
     { instructionDataB64: toBase64(revData), accounts: revAccs },
     signer.pubkey,
@@ -503,7 +503,7 @@ test('v1.5.1 Gateway Hardening: protocol-neutral ExecViaEscrow flags, S-5 custod
   aliasedData[560] = EXEC_EXT_FLAG_NATIVE_SOL_OUT
   aliasedData.set(raw.subarray(560, 560 + routerIxLen), 561)
   const aliasedAccs = base.accounts.map((a, i) =>
-    i === 17 ? { ...a, pubkey: unwrapPda } : i === 22 ? { ...a, pubkey: escrowPda } : a,
+    i === 17 ? { ...a, pubkey: unwrapPda } : i === 23 ? { ...a, pubkey: escrowPda } : a,
   )
   assert.throws(
     () =>
@@ -587,4 +587,248 @@ test('v1.5.1 Gateway Hardening: protocol-neutral ExecViaEscrow flags, S-5 custod
     },
   })
   assert.equal(auth.allowed, true)
+})
+
+test('v1.6.0 Blast-Radius & PQ Self-Memo Firewall: VaultGuard, PoolGuardian, Tag 9, and X25519-only cm2', async () => {
+  const {
+    ASSET_MODE_PRIVATE,
+    ASSET_MODE_PUBLIC,
+    TAG_TRIP_SOUNDNESS_CANARY,
+    WITHDRAW_FLAG_UNWRAP_WSOL,
+    deriveGuardianPda,
+    deriveVaultGuardPda,
+    verifyShieldedCm2RelayerFee,
+    parseTransactMeta,
+  } = await import('../src/solana/audren.ts')
+  const {
+    deriveKeysFromSeed,
+    exportFullViewingKey,
+    encryptNoteMemo,
+    encryptSelfNoteMemo,
+    computeNoteCommitment,
+    deriveAssetId,
+    deriveStealthOwner,
+    frToBeBytes,
+  } = await import('@audren-xyz/sdk')
+
+  const signer = makeSigner(77)
+  const cfg = loadGatewayConfig({})
+  const guardianPdaB58 = base58Encode(deriveGuardianPda(0, cfg.programId).address)
+  const wsolVaultGuardB58 = base58Encode(deriveVaultGuardPda(0, WSOL_MINT_STR, cfg.programId).address)
+
+  // 1. Tag 9 (TripSoundnessCanary) is rejected explicitly
+  const canaryData = new Uint8Array(400)
+  canaryData[0] = TAG_TRIP_SOUNDNESS_CANARY
+  const canaryAccounts = Array.from({ length: 12 }, (_, idx) => ({
+    pubkey: idx === 0 ? signer.pubkeyB58 : makePubkey(idx + 1).b58,
+    isSigner: idx === 0,
+    isWritable: idx === 0,
+  }))
+  assert.throws(
+    () =>
+      validateGatewaySubmission(
+        { instructionDataB64: toBase64(canaryData), accounts: canaryAccounts },
+        signer.pubkey,
+        cfg,
+      ),
+    /TripSoundnessCanary \(Tag 9\)/,
+  )
+
+  // 2. Transact(PUBLIC) requires canonical writable VaultGuard at accounts[18]
+  const wd = makeValidTransactPayload({
+    payerB58: signer.pubkeyB58,
+    assetMode: ASSET_MODE_PUBLIC,
+    outputMask: 0,
+    flags: WITHDRAW_FLAG_UNWRAP_WSOL,
+    publicAmountOut: 1_000_000n,
+  })
+  assert.equal(validateGatewaySubmission(wd, signer.pubkey, cfg).transactMeta?.vaultGuard, wsolVaultGuardB58)
+  const wdRoVg = {
+    ...wd,
+    accounts: wd.accounts.map((a, i) => (i === 18 ? { ...a, isWritable: false } : a)),
+  }
+  assert.throws(() => validateGatewaySubmission(wdRoVg, signer.pubkey, cfg), FirewallError)
+  const wdBadVg = {
+    ...wd,
+    accounts: wd.accounts.map((a, i) => (i === 18 ? { ...a, pubkey: makePubkey(99).b58 } : a)),
+  }
+  assert.throws(() => validateGatewaySubmission(wdBadVg, signer.pubkey, cfg), FirewallError)
+
+  // 3. ExecViaEscrow requires canonical writable VaultGuard at accounts[19] and blocks PoolGuardian/VaultGuard in router_accounts
+  const ex = makeValidExecEscrowPayload({ payerB58: signer.pubkeyB58 })
+  assert.equal(validateGatewaySubmission(ex, signer.pubkey, cfg).execMeta?.vaultGuardIn, wsolVaultGuardB58)
+  const exRoVg = {
+    ...ex,
+    accounts: ex.accounts.map((a, i) => (i === 19 ? { ...a, isWritable: false } : a)),
+  }
+  assert.throws(() => validateGatewaySubmission(exRoVg, signer.pubkey, cfg), FirewallError)
+  for (const forbidden of [guardianPdaB58, wsolVaultGuardB58]) {
+    const exBadRouter = makeValidExecEscrowPayload({
+      payerB58: signer.pubkeyB58,
+      routerAccounts: [{ pubkey: forbidden, isSigner: false, isWritable: true }],
+    })
+    assert.throws(
+      () => validateGatewaySubmission(exBadRouter, signer.pubkey, cfg),
+      /cannot reference Audren custody/,
+    )
+  }
+
+  // 4. Shielded cm2 relayer fee accepts X25519 static memos and rejects PQ symmetric nk self-memos
+  const relayerKeys = deriveKeysFromSeed(new Uint8Array(32).fill(42))
+  const relayerFvk = exportFullViewingKey(relayerKeys)
+  const wsolBytes = base58Decode(WSOL_MINT_STR)
+  const assetId = deriveAssetId(wsolBytes)
+  const ephemSeed = new Uint8Array(32).fill(19)
+  const x25519Enc = encryptNoteMemo(relayerKeys.viewPk, ephemSeed, 500_000n, wsolBytes)
+  const x25519Cm = frToBeBytes(
+    computeNoteCommitment(
+      deriveStealthOwner(relayerKeys.spendPk, x25519Enc.tweak),
+      assetId,
+      500_000n,
+      x25519Enc.blinding,
+    ),
+  )
+  const privBase = makeValidTransactPayload({
+    payerB58: signer.pubkeyB58,
+    assetMode: ASSET_MODE_PRIVATE,
+    outputMask: 0x04,
+  })
+  const x25519Data = new Uint8Array(Buffer.from(privBase.instructionDataB64, 'base64'))
+  x25519Data.set(x25519Cm, 332)
+  x25519Data.set(x25519Enc.memo, 380)
+  const x25519Meta = parseTransactMeta(
+    x25519Data,
+    privBase.accounts.map((a) => ({
+      pubkey: base58Decode(a.pubkey),
+      isSigner: a.isSigner,
+      isWritable: a.isWritable,
+    })),
+    cfg.programId,
+  )
+  assert.ok(x25519Meta)
+  const verifiedX25519 = verifyShieldedCm2RelayerFee(relayerFvk, x25519Meta)
+  assert.deepEqual(verifiedX25519, { mint: WSOL_MINT_STR, amount: 500_000n })
+
+  // Even using the relayer's own nk, PQ symmetric self-memo MUST be rejected on cm2
+  const pqSelfEnc = encryptSelfNoteMemo(relayerKeys.nkBytes, ephemSeed, 500_000n, wsolBytes)
+  const pqSelfCm = frToBeBytes(
+    computeNoteCommitment(
+      deriveStealthOwner(relayerKeys.spendPk, pqSelfEnc.tweak),
+      assetId,
+      500_000n,
+      pqSelfEnc.blinding,
+    ),
+  )
+  const pqSelfData = new Uint8Array(Buffer.from(privBase.instructionDataB64, 'base64'))
+  pqSelfData.set(pqSelfCm, 332)
+  pqSelfData.set(pqSelfEnc.memo, 380)
+  const pqSelfMeta = parseTransactMeta(
+    pqSelfData,
+    privBase.accounts.map((a) => ({
+      pubkey: base58Decode(a.pubkey),
+      isSigner: a.isSigner,
+      isWritable: a.isWritable,
+    })),
+    cfg.programId,
+  )
+  assert.ok(pqSelfMeta)
+  assert.equal(
+    verifyShieldedCm2RelayerFee(relayerFvk, pqSelfMeta),
+    null,
+    'PQ symmetric self-memo MUST NOT pass X25519-only cm2 fee verification',
+  )
+
+  // 5. Economy 1-input (nf1==0) Token-2022 TransferHook withdraw allows SYSTEM_PROGRAM_ID in trailingHookAccounts
+  const {
+    SYSTEM_PROGRAM_ID: SDK_SYSTEM_PROGRAM_ID,
+    TOKEN_2022_PROGRAM_ID: SDK_TOKEN_2022_PROGRAM_ID,
+    ELGAMAL_REGISTRY_PROGRAM_ID: SDK_ELGAMAL_ID,
+  } = await import('@audren-xyz/sdk')
+  const hookWithdraw = makeValidTransactPayload({
+    payerB58: signer.pubkeyB58,
+    assetMode: ASSET_MODE_PUBLIC,
+    outputMask: 0,
+    publicAmountOut: 1_000_000n,
+    nf0Byte: 71,
+    nf1Byte: 0,
+    mintB58: makePubkey(88).b58,
+    tokenProgramB58: SDK_TOKEN_2022_PROGRAM_ID,
+    extraAccounts: [
+      { pubkey: makePubkey(89).b58, isSigner: false, isWritable: false },
+      { pubkey: SDK_SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+  })
+  assert.doesNotThrow(() => validateGatewaySubmission(hookWithdraw, signer.pubkey, cfg))
+
+  // 6. WITHDRAW_FLAG_UNWRAP_WSOL rejects read-only unwrap PDA at accounts[19]
+  const unwrapRo = makeValidTransactPayload({
+    payerB58: signer.pubkeyB58,
+    assetMode: ASSET_MODE_PUBLIC,
+    outputMask: 0,
+    flags: WITHDRAW_FLAG_UNWRAP_WSOL,
+    publicAmountOut: 1_000_000n,
+    nf0Byte: 72,
+  })
+  unwrapRo.accounts[19] = { ...unwrapRo.accounts[19], isWritable: false }
+  assert.throws(() => validateGatewaySubmission(unwrapRo, signer.pubkey, cfg))
+
+  // 7. loadRelayerFvk rejects mismatched viewSk/viewPk
+  const { loadRelayerFvk } = await import('../src/config.ts')
+  const badViewPk = new Uint8Array(relayerKeys.viewPk)
+  badViewPk[0] ^= 0xff
+  const toHex = (b) => Buffer.from(b).toString('hex')
+  assert.equal(
+    loadRelayerFvk({
+      RELAYER_FVK_JSON: JSON.stringify({
+        spendPkHex: toHex(relayerKeys.spendPkBytes),
+        nkHex: toHex(relayerKeys.nkBytes),
+        viewSkHex: toHex(relayerKeys.viewSk),
+        viewPkHex: toHex(badViewPk),
+      }),
+    }),
+    null,
+  )
+  assert.ok(
+    loadRelayerFvk({
+      RELAYER_FVK_JSON: JSON.stringify({
+        spendPkHex: toHex(relayerKeys.spendPkBytes),
+        nkHex: toHex(relayerKeys.nkBytes),
+        viewSkHex: toHex(relayerKeys.viewSk),
+        viewPkHex: toHex(relayerKeys.viewPk),
+      }),
+    }),
+  )
+
+  // 8. preInstructions rejects ELGAMAL_REGISTRY_PROGRAM_ID, programId, and nf0 PDA inside pre.accounts
+  const preProg = makePubkey(190).b58
+  const cfgWithPre = loadGatewayConfig({
+    ALLOWED_PRE_IX_RULES_JSON: JSON.stringify([
+      { programId: preProg, discriminatorPrefixHex: 'aabbccdd', maxDataLen: 32 },
+    ]),
+  })
+  const execForPre = makeValidExecEscrowPayload({ payerB58: signer.pubkeyB58 })
+  for (const forbiddenPreAcc of [
+    SDK_ELGAMAL_ID,
+    cfgWithPre.programId,
+    execForPre.accounts[3].pubkey, // nf0 PDA
+  ]) {
+    assert.throws(
+      () =>
+        validateGatewaySubmission(
+          {
+            ...execForPre,
+            preInstructions: [
+              {
+                programId: preProg,
+                accounts: [{ pubkey: forbiddenPreAcc, isSigner: false, isWritable: false }],
+                data: Buffer.from([0xaa, 0xbb, 0xcc, 0xdd]).toString('base64'),
+              },
+            ],
+          },
+          signer.pubkey,
+          cfgWithPre,
+        ),
+      /cannot reference gateway fee payer/,
+    )
+  }
 })

@@ -43,15 +43,26 @@ import {
 import {
   ASSET_MODE_PRIVATE,
   ASSET_MODE_PUBLIC,
+  NF_PER_PAGE,
+  PAUSE_HARD_FREEZE,
+  PAUSE_OPEN,
+  PAUSE_SOFT,
   PROTOCOL_VERSION,
   TAG_EXEC_VIA_ESCROW,
+  TAG_TRANSACT,
   computeOpenPageIxCuLimit,
   computeToken2022AtaByteLen,
+  decodePoolState,
+  decodeVaultGuard,
+  deriveGuardianPda,
   deriveLanePda,
   deriveLaneRentVaultPda,
   derivePoolPda,
   deriveRootsPda,
   deriveVaultAuthPda,
+  deriveVaultGuardPda,
+  deterministicNoteRentFee,
+  evaluateVaultGuardOutflow,
   listReferencedPageSlots,
 } from './solana/audren'
 import {
@@ -644,7 +655,7 @@ async function handleInfo(
     const [balances, liveRent] = await Promise.all([
       fetchPayerBalancesCached(cfg.rpcUrl, signers),
       fetchLiveRentSchedule(cfg.rpcUrl, cfg.programId, cfg.allowedPoolIdList[0] ?? 0).catch(
-        () => getCachedLiveRentSchedule(cfg.rpcUrl!, cfg.programId),
+        () => getCachedLiveRentSchedule(cfg.rpcUrl!, cfg.programId, cfg.allowedPoolIdList[0] ?? 0),
       ),
     ])
     rentSchedule = liveRent
@@ -1064,17 +1075,21 @@ function collectExcludedProtocolAddresses(
     excluded.add(base58Encode(derivePoolPda(ix.poolId, cfg.programId).address))
     excluded.add(base58Encode(deriveRootsPda(ix.poolId, cfg.programId).address))
     excluded.add(base58Encode(deriveVaultAuthPda(ix.poolId, cfg.programId).address))
+    excluded.add(base58Encode(deriveGuardianPda(ix.poolId, cfg.programId).address))
     excluded.add(base58Encode(deriveLanePda(ix.poolId, ix.outLaneId, cfg.programId).address))
     excluded.add(base58Encode(deriveLaneRentVaultPda(ix.poolId, ix.outLaneId, cfg.programId).address))
     for (const nf of ix.nullifiers) excluded.add(nf)
     for (const slot of listReferencedPageSlots(ix.pages)) excluded.add(slot.pda)
     if (ix.transactMeta?.vaultAta) excluded.add(ix.transactMeta.vaultAta)
+    if (ix.transactMeta?.vaultGuard) excluded.add(ix.transactMeta.vaultGuard)
     if (ix.execMeta) {
       excluded.add(ix.execMeta.escrowPda)
       excluded.add(ix.execMeta.vaultIn)
       excluded.add(ix.execMeta.escrowIn)
+      excluded.add(ix.execMeta.vaultGuardIn)
       excluded.add(ix.execMeta.vaultOut)
       excluded.add(ix.execMeta.escrowOut)
+      excluded.add(base58Encode(deriveVaultGuardPda(ix.poolId, ix.execMeta.mintOut, cfg.programId).address))
     }
   }
   return excluded
@@ -1304,7 +1319,7 @@ async function handleSubmit(
   let reservationId: string | undefined
   let guardSettled = false
 
-  const releaseAll = async (recordFailure: boolean) => {
+  const releaseAll = async (recordFailure: boolean, recordPolicyThrottle = false) => {
     const allHeld = getAllHeldOpenPageLanes()
     if (allHeld.length > 0) {
       await guard
@@ -1326,6 +1341,7 @@ async function handleSubmit(
           ipHash,
           nullifiers: verdict.nullifiers,
           recordFailure,
+          recordPolicyThrottle,
         })
         .catch(() => {})
     }
@@ -1394,8 +1410,12 @@ async function handleSubmit(
       new Set([feeMintCandidate, WSOL_MINT_STR, ...setupT22Mints].filter((m): m is string => Boolean(m))),
     )
 
-    // Build initial pre-fetch set (lanes, lane rent vaults, referenced page PDAs, setupAtas, fee ATA, payer)
-    const preFetchSet = new Set<string>([signer.pubkeyB58])
+    // Build initial pre-fetch set (pool, vaultGuard, lanes, lane rent vaults, referenced page PDAs, setupAtas, fee ATA, payer)
+    const poolPdaB58 = base58Encode(derivePoolPda(verdict.poolId, cfg.programId).address)
+    const preFetchSet = new Set<string>([signer.pubkeyB58, poolPdaB58])
+    const activeVaultGuardB58 =
+      verdict.transactMeta?.vaultGuard ?? verdict.execMeta?.vaultGuardIn ?? null
+    if (activeVaultGuardB58) preFetchSet.add(activeVaultGuardB58)
     if (verdict.watchedRelayerFeeAta) preFetchSet.add(verdict.watchedRelayerFeeAta)
     if (verdict.nativeSolFeeRecipient) preFetchSet.add(verdict.nativeSolFeeRecipient)
     for (const s of verdict.setupAtas) preFetchSet.add(base58Encode(s.ata))
@@ -1407,14 +1427,14 @@ async function handleSubmit(
 
     const preFetchList = Array.from(preFetchSet)
     let rentSchedule: Awaited<ReturnType<typeof fetchLiveRentSchedule>>
-    let initialPreInfos: Awaited<ReturnType<typeof fetchMultipleAccounts>>
+    let initialPreCtx: Awaited<ReturnType<typeof fetchMultipleAccountsWithContext>>
     let mintMetas: Awaited<ReturnType<typeof fetchMintMetasWithData>>
     let currentEpoch: bigint | null
     let pricesUsd: Awaited<ReturnType<typeof fetchOptInMintPricesUsd>>
     try {
-      ;[rentSchedule, initialPreInfos, mintMetas, currentEpoch, pricesUsd] = await Promise.all([
+      ;[rentSchedule, initialPreCtx, mintMetas, currentEpoch, pricesUsd] = await Promise.all([
         fetchLiveRentSchedule(cfg.rpcUrl, cfg.programId, verdict.poolId),
-        fetchMultipleAccounts(cfg.rpcUrl, preFetchList),
+        fetchMultipleAccountsWithContext(cfg.rpcUrl, preFetchList),
         fetchMintMetasWithData(cfg.rpcUrl, uniqueMintsToFetch, cfg.cluster),
         fetchCurrentEpoch(cfg.rpcUrl).catch(() => null),
         fetchOptInMintPricesUsd(cfg, uniqueMintsToFetch),
@@ -1428,10 +1448,104 @@ async function handleSubmit(
     const preInfoMap = new Map<string, RpcAccountInfo | null>()
     const fetchedPageMap = new Map<string, FetchedAccountMeta | null>()
     preFetchList.forEach((addr, idx) => {
-      const acc = initialPreInfos[idx] ?? null
+      const acc = initialPreCtx.accounts[idx] ?? null
       preInfoMap.set(addr, acc)
       fetchedPageMap.set(addr, acc ? { bytes: acc.bytes, owner: acc.owner } : null)
     })
+
+    const singleIxForPause =
+      !verdict.isBatch && verdict.audrenInstructions.length === 1
+        ? verdict.audrenInstructions[0]!
+        : null
+    const isSoftPauseAllowedFullExit =
+      singleIxForPause !== null &&
+      singleIxForPause.tag === TAG_TRANSACT &&
+      singleIxForPause.transactMeta !== null &&
+      singleIxForPause.transactMeta.assetMode === ASSET_MODE_PUBLIC &&
+      singleIxForPause.transactMeta.outputMask === 0 &&
+      singleIxForPause.transactMeta.publicAmountOut > 0n
+
+    // Enforce on-chain PoolState.paused before OpenPage planning, simulation, or spend:
+    // - PAUSE_HARD_FREEZE (2): reject ALL submissions (503 POOL_HARD_FROZEN, policy-throttled without fail_1h strike).
+    // - PAUSE_SOFT (1): permit ONLY single whole-note full-exit Transact (outputMask === 0).
+    let decodedPrePool: ReturnType<typeof decodePoolState> | null = null
+    const prePoolAcc = preInfoMap.get(poolPdaB58)
+    if (prePoolAcc && prePoolAcc.owner === cfg.programId && prePoolAcc.bytes.length > 0) {
+      try {
+        decodedPrePool = decodePoolState(prePoolAcc.bytes)
+      } catch {
+        // Ignore malformed mock pool bytes in unit tests
+      }
+      if (decodedPrePool && decodedPrePool.paused >= PAUSE_HARD_FREEZE) {
+        await releaseAll(false, true)
+        emitRejectedOutcome(503, 'POOL_HARD_FROZEN')
+        return errorResponse(
+          request,
+          cfg,
+          503,
+          'POOL_HARD_FROZEN',
+          'Shielded pool is cryptographically hard-frozen (PAUSE_HARD_FREEZE); all spends and withdrawals are halted.',
+        )
+      }
+      if (decodedPrePool && decodedPrePool.paused === PAUSE_SOFT && !isSoftPauseAllowedFullExit) {
+        await releaseAll(false, true)
+        emitRejectedOutcome(503, 'POOL_PAUSED')
+        return errorResponse(
+          request,
+          cfg,
+          503,
+          'POOL_PAUSED',
+          'Shielded pool is currently soft-paused (PAUSE_SOFT); only whole-note full exits (output_mask == 0) remain enabled.',
+        )
+      }
+    }
+
+    // Pre-evaluate per-mint VaultGuard outflow cap from the already-fetched account before
+    // paying getLatestBlockhash + simulateTransaction RPC costs (blocks unauthenticated
+    // pre-Groth16 6033 simulation DoS amplification while allowing a +4-slot decay grace margin).
+    if (
+      activeVaultGuardB58 &&
+      initialPreCtx.slot !== null &&
+      Number.isSafeInteger(initialPreCtx.slot) &&
+      initialPreCtx.slot >= 0
+    ) {
+      const vgAcc = preInfoMap.get(activeVaultGuardB58)
+      if (vgAcc && vgAcc.owner === cfg.programId && vgAcc.bytes.length > 0) {
+        let decodedVg: ReturnType<typeof decodeVaultGuard> | null = null
+        try {
+          decodedVg = decodeVaultGuard(vgAcc.bytes)
+        } catch {
+          // Malformed mock bytes fall through to simulation
+        }
+        if (decodedVg && decodedVg.enabled) {
+          const requestedOutflow = verdict.transactMeta
+            ? verdict.transactMeta.publicAmountOut + verdict.transactMeta.relayerFee
+            : verdict.execMeta
+              ? verdict.execMeta.amountIn + (verdict.execMeta.feeOnOutput ? 0n : verdict.execMeta.relayerFee)
+              : 0n
+          const u64Max = (1n << 64n) - 1n
+          if (requestedOutflow > 0n && requestedOutflow <= u64Max) {
+            const evalWithGrace = evaluateVaultGuardOutflow(
+              decodedVg,
+              requestedOutflow,
+              BigInt(Math.max(0, initialPreCtx.slot)) + 4n,
+            )
+            if (evalWithGrace === null) {
+              await releaseAll(false, true)
+              emitRejectedOutcome(429, 'OUTFLOW_CAP_EXCEEDED')
+              return errorResponse(
+                request,
+                cfg,
+                429,
+                'OUTFLOW_CAP_EXCEEDED',
+                'Per-mint rolling outflow cap (VaultGuard) temporarily exceeded; retry shortly or split into a smaller amount.',
+                { retryAfterSec: 15 },
+              )
+            }
+          }
+        }
+      }
+    }
 
     const batchPageEntries = verdict.audrenInstructions.map((ix) => ({
       poolId: ix.poolId,
@@ -1753,14 +1867,43 @@ async function handleSubmit(
       }
 
       if (sim.err) {
-        await releaseAll(true)
-        emitRejectedOutcome(422, 'SIMULATION_FAILED')
         const decoded = decodeAudrenProgramError(sim.err, {
           logs: sim.logs,
           programId: cfg.programId,
           requireProgramAttribution: true,
           includeGenericSolanaErrors: false,
         })
+        const isOutflowCap = decoded?.code === 6033
+        const isPoolPaused = decoded?.code === 6027
+        const isProtocolPolicyThrottle = isOutflowCap || isPoolPaused
+        await releaseAll(!isProtocolPolicyThrottle, isProtocolPolicyThrottle)
+        if (isOutflowCap) {
+          emitRejectedOutcome(429, 'OUTFLOW_CAP_EXCEEDED')
+          return errorResponse(
+            request,
+            cfg,
+            429,
+            'OUTFLOW_CAP_EXCEEDED',
+            decoded.message ||
+              'Per-mint rolling outflow cap (VaultGuard) temporarily exceeded; retry shortly or split into a smaller amount.',
+            { retryAfterSec: 15 },
+          )
+        }
+        if (isPoolPaused) {
+          // A whole-note full exit can only fail with PoolPaused (6027) under PAUSE_HARD_FREEZE.
+          const pauseCode = isSoftPauseAllowedFullExit ? 'POOL_HARD_FROZEN' : 'POOL_PAUSED'
+          emitRejectedOutcome(503, pauseCode)
+          return errorResponse(
+            request,
+            cfg,
+            503,
+            pauseCode,
+            isSoftPauseAllowedFullExit
+              ? 'Shielded pool is cryptographically hard-frozen (PAUSE_HARD_FREEZE); all spends and withdrawals are halted.'
+              : decoded.message || 'Shielded pool is currently paused.',
+          )
+        }
+        emitRejectedOutcome(422, 'SIMULATION_FAILED')
         const simMsg = decoded
           ? `Pre-flight simulation failed: ${decoded.message} ${decoded.hint}`
           : 'Pre-flight transaction simulation failed.'
@@ -2002,12 +2145,33 @@ async function handleSubmit(
       }
     }
     const totalOutputs = verdict.audrenInstructions.reduce((sum, ix) => sum + ix.outputCount, 0)
+    const liveNfRentCap =
+      (rentSchedule.nfPageRentLamports + BigInt(NF_PER_PAGE) - 1n) / BigInt(NF_PER_PAGE)
+    const livePoolNoteRentPerNote = decodedPrePool
+      ? decodedPrePool.paused !== PAUSE_OPEN
+        ? 0n
+        : decodedPrePool.noteRentFee > 0n
+          ? deterministicNoteRentFee(
+              decodedPrePool.noteRentFee,
+              rentSchedule.subtreePageRentLamports,
+              rentSchedule.subrootPageRentLamports,
+              rentSchedule.memoPageRentLamports,
+            )
+          : 0n
+      : rentSchedule.pageRentPerNoteLamports
+    const livePoolNfRentPerNf = decodedPrePool
+      ? decodedPrePool.paused !== PAUSE_OPEN
+        ? 0n
+        : decodedPrePool.nfRentFee < liveNfRentCap
+          ? decodedPrePool.nfRentFee
+          : liveNfRentCap
+      : rentSchedule.nfPageRentPerNfLamports
     const minExpectedCostLamports =
       5_000n +
       priorityFeeLamports +
       BigInt(verdict.nullifiers.length) *
-        (rentSchedule.nullifierRentLamports + rentSchedule.nfPageRentPerNfLamports) +
-      BigInt(totalOutputs) * rentSchedule.pageRentPerNoteLamports +
+        (rentSchedule.nullifierRentLamports + livePoolNfRentPerNf) +
+      BigInt(totalOutputs) * livePoolNoteRentPerNote +
       setupAtaDeficitFloor +
       finalOpenPageDeficitFloor
 

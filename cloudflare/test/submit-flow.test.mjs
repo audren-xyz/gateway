@@ -1532,3 +1532,348 @@ test('submit validates optional heapSize, encodes v1 heapSize config, and recogn
     mock.restore()
   }
 })
+
+test('v1.6.0 PoolState.paused (PAUSE_SOFT vs PAUSE_HARD_FREEZE) and 429 OUTFLOW_CAP_EXCEEDED / 503 POOL_PAUSED without strike', async () => {
+  clearGatewayRuntimeCaches()
+  const {
+    ASSET_MODE_PRIVATE,
+    ASSET_MODE_PUBLIC,
+    DEFAULT_AUDREN_PROGRAM_ID_STR,
+    PAUSE_HARD_FREEZE,
+    PAUSE_SOFT,
+    WITHDRAW_FLAG_UNWRAP_WSOL,
+    derivePoolPda,
+  } = await import('../src/solana/audren.ts')
+
+  const makePoolStateBytes = (pausedLevel) => {
+    const buf = new Uint8Array(128)
+    buf.set(new TextEncoder().encode('AUD1PL01'), 0)
+    buf[8] = 1 // PROTOCOL_VERSION
+    buf[9] = 255 // bump
+    buf[10] = pausedLevel // PL_OFF_PAUSED
+    buf[11] = 4 // PL_OFF_ACTIVE_LANES
+    const dv = new DataView(buf.buffer)
+    dv.setUint32(12, 0, true) // PL_OFF_POOL_ID
+    dv.setBigUint64(16, 32n, true) // PL_OFF_ROOT_EPOCH_INTERVAL
+    dv.setBigUint64(72, 1_000_000n, true) // PL_OFF_NOTE_RENT_FEE
+    dv.setBigUint64(80, 120_000n, true) // PL_OFF_NF_RENT_FEE
+    return Buffer.from(buf).toString('base64')
+  }
+
+  const pool0B58 = base58Encode(derivePoolPda(0, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const env = {
+    CLUSTER: 'mainnet',
+    RPC_URL,
+    SEND_RPC_URL: RPC_URL,
+    FEE_MODEL: 'free',
+    CORS_ORIGINS: '*',
+    RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+  }
+  const { rpc } = createSqliteGuard()
+
+  // 1. PAUSE_HARD_FREEZE (2): rejects even whole-note full-exit withdraw with 503 POOL_HARD_FROZEN
+  const hardFreezeMock = installMockRpc((method, params) => {
+    if (method === 'getMultipleAccounts') {
+      const addrs = params[0]
+      const base = buildStandardRpcHandler()(method, params)
+      return {
+        ...base,
+        value: addrs.map((a, idx) =>
+          a === pool0B58
+            ? {
+                lamports: 2_000_000,
+                owner: DEFAULT_AUDREN_PROGRAM_ID_STR,
+                data: [makePoolStateBytes(PAUSE_HARD_FREEZE), 'base64'],
+              }
+            : base.value[idx],
+        ),
+      }
+    }
+    return buildStandardRpcHandler()(method, params)
+  })
+  try {
+    const fullExitPayload = makeValidTransactPayload({
+      payerB58: signer.pubkeyB58,
+      assetMode: ASSET_MODE_PUBLIC,
+      outputMask: 0,
+      flags: WITHDRAW_FLAG_UNWRAP_WSOL,
+      publicAmountOut: 1_000_000n,
+      nf0Byte: 91,
+    })
+    const res = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(fullExitPayload),
+      }),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(res.status, 503)
+    const json = await res.json()
+    assert.equal(json.code, 'POOL_HARD_FROZEN')
+  } finally {
+    hardFreezeMock.restore()
+  }
+
+  // 2. PAUSE_SOFT (1): blocks private transfer (503 POOL_PAUSED) but allows whole-note full exit (200)
+  const softPauseMock = installMockRpc((method, params) => {
+    if (method === 'getMultipleAccounts') {
+      const addrs = params[0]
+      const base = buildStandardRpcHandler()(method, params)
+      return {
+        ...base,
+        value: addrs.map((a, idx) =>
+          a === pool0B58
+            ? {
+                lamports: 2_000_000,
+                owner: DEFAULT_AUDREN_PROGRAM_ID_STR,
+                data: [makePoolStateBytes(PAUSE_SOFT), 'base64'],
+              }
+            : base.value[idx],
+        ),
+      }
+    }
+    return buildStandardRpcHandler()(method, params)
+  })
+  try {
+    const privTransfer = makeValidTransactPayload({
+      payerB58: signer.pubkeyB58,
+      assetMode: ASSET_MODE_PRIVATE,
+      outputMask: 0x03,
+      nf0Byte: 92,
+    })
+    const resPriv = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(privTransfer),
+      }),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(resPriv.status, 503)
+    assert.equal((await resPriv.json()).code, 'POOL_PAUSED')
+
+    const fullExit = makeValidTransactPayload({
+      payerB58: signer.pubkeyB58,
+      assetMode: ASSET_MODE_PUBLIC,
+      outputMask: 0,
+      flags: WITHDRAW_FLAG_UNWRAP_WSOL,
+      publicAmountOut: 1_000_000n,
+      nf0Byte: 93,
+    })
+    const resExit = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(fullExit),
+      }),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(resExit.status, 200)
+  } finally {
+    softPauseMock.restore()
+  }
+
+  // 3. Simulation Custom(6033) OutflowCapExceeded -> 429 OUTFLOW_CAP_EXCEEDED with Retry-After: 15
+  const capMock = installMockRpc((method, params) => {
+    if (method === 'simulateTransaction') {
+      return {
+        context: { slot: 500 },
+        value: {
+          err: { InstructionError: [0, { Custom: 6033 }] },
+          logs: [
+            `Program ${DEFAULT_AUDREN_PROGRAM_ID_STR} invoke [1]`,
+            `Program ${DEFAULT_AUDREN_PROGRAM_ID_STR} failed: custom program error: 0x1791`,
+          ],
+          accounts: [],
+        },
+      }
+    }
+    return buildStandardRpcHandler({ slot: 500 })(method, params)
+  })
+  try {
+    const withdrawCap = makeValidTransactPayload({
+      payerB58: signer.pubkeyB58,
+      assetMode: ASSET_MODE_PUBLIC,
+      outputMask: 0,
+      flags: WITHDRAW_FLAG_UNWRAP_WSOL,
+      publicAmountOut: 1_000_000n,
+      nf0Byte: 94,
+    })
+    const resCap = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(withdrawCap),
+      }),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(resCap.status, 429)
+    assert.equal(resCap.headers.get('retry-after'), '15')
+    const jsonCap = await resCap.json()
+    assert.equal(jsonCap.code, 'OUTFLOW_CAP_EXCEEDED')
+  } finally {
+    capMock.restore()
+  }
+
+  // 4. Simulation Custom(6027) on whole-note full exit -> 503 POOL_HARD_FROZEN (only hard-freeze blocks full exit)
+  const hardFreezeSimMock = installMockRpc((method, params) => {
+    if (method === 'simulateTransaction') {
+      return {
+        context: { slot: 500 },
+        value: {
+          err: { InstructionError: [0, { Custom: 6027 }] },
+          logs: [
+            `Program ${DEFAULT_AUDREN_PROGRAM_ID_STR} invoke [1]`,
+            `Program ${DEFAULT_AUDREN_PROGRAM_ID_STR} failed: custom program error: 0x178b`,
+          ],
+          accounts: [],
+        },
+      }
+    }
+    return buildStandardRpcHandler({ slot: 500 })(method, params)
+  })
+  try {
+    const withdrawHardSim = makeValidTransactPayload({
+      payerB58: signer.pubkeyB58,
+      assetMode: ASSET_MODE_PUBLIC,
+      outputMask: 0,
+      flags: WITHDRAW_FLAG_UNWRAP_WSOL,
+      publicAmountOut: 1_000_000n,
+      nf0Byte: 95,
+    })
+    const resHardSim = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(withdrawHardSim),
+      }),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(resHardSim.status, 503)
+    const jsonHardSim = await resHardSim.json()
+    assert.equal(jsonHardSim.code, 'POOL_HARD_FROZEN')
+  } finally {
+    hardFreezeSimMock.restore()
+  }
+
+  // 5. Pre-flight VaultGuard fast-reject returns 429 OUTFLOW_CAP_EXCEEDED with zero simulateTransaction call
+  //    and caps unauthenticated floods via policy_throttle_1m without poisoning fail_1h
+  const { deriveVaultGuardPda } = await import('../src/solana/audren.ts')
+  const wsolVgB58 = base58Encode(deriveVaultGuardPda(0, WSOL_MINT_STR, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const makeVaultGuardBytes = (maxSingleTx, maxOutflow) => {
+    const buf = new Uint8Array(96)
+    buf.set(new TextEncoder().encode('AUD1VG01'), 0)
+    buf[8] = 1 // PROTOCOL_VERSION
+    buf[9] = 255 // bump
+    buf[10] = 1 // enabled
+    const dv = new DataView(buf.buffer)
+    dv.setUint32(12, 0, true) // pool_id
+    buf.set(base58Decode(WSOL_MINT_STR), 16) // mint
+    dv.setBigUint64(48, maxOutflow, true) // max_outflow
+    dv.setBigUint64(56, 1_000n, true) // window_slots
+    dv.setBigUint64(64, 0n, true) // used_outflow
+    dv.setBigUint64(72, 500n, true) // last_slot
+    dv.setBigUint64(80, maxSingleTx, true) // max_single_tx
+    return Buffer.from(buf).toString('base64')
+  }
+  let simCallsOnPreflightCap = 0
+  let preflightMultiCalls = 0
+  const preflightVgMock = installMockRpc((method, params) => {
+    if (method === 'simulateTransaction') {
+      simCallsOnPreflightCap++
+    }
+    if (method === 'getMultipleAccounts') {
+      preflightMultiCalls++
+      const addrs = params[0]
+      const base = buildStandardRpcHandler({ slot: 500 })(method, params)
+      return {
+        ...base,
+        value: addrs.map((a, idx) =>
+          a === wsolVgB58
+            ? {
+                lamports: 2_000_000,
+                owner: DEFAULT_AUDREN_PROGRAM_ID_STR,
+                data: [makeVaultGuardBytes(500_000n, 1_000_000n), 'base64'],
+              }
+            : base.value[idx],
+        ),
+      }
+    }
+    return buildStandardRpcHandler({ slot: 500 })(method, params)
+  })
+  try {
+    const { core: freshCore, rpc: freshRpc } = createSqliteGuard()
+    const { POLICY_THROTTLE_PER_IP_PER_MIN } = await import('../src/guard-core.ts')
+    for (let i = 0; i < POLICY_THROTTLE_PER_IP_PER_MIN; i++) {
+      const oversizedWithdraw = makeValidTransactPayload({
+        payerB58: signer.pubkeyB58,
+        assetMode: ASSET_MODE_PUBLIC,
+        outputMask: 0,
+        flags: WITHDRAW_FLAG_UNWRAP_WSOL,
+        publicAmountOut: 1_000_000n, // exceeds max_single_tx = 500_000n
+        nf0Byte: 100 + i,
+      })
+      const resFast = await handleGatewayRequest(
+        new Request('https://gw.test/v1/relay/submit', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(oversizedWithdraw),
+        }),
+        env,
+        makeMockExecCtx(),
+        { guardOverride: freshRpc },
+      )
+      assert.equal(resFast.status, 429)
+      assert.equal((await resFast.json()).code, 'OUTFLOW_CAP_EXCEEDED')
+    }
+    assert.equal(
+      simCallsOnPreflightCap,
+      0,
+      'Pre-flight VaultGuard check MUST short-circuit before simulateTransaction',
+    )
+    const multiCallsBeforeFloodCap = preflightMultiCalls
+    // 21st request within 60s MUST be capped by policy_throttle_1m with 429 RATE_LIMITED before any RPC call
+    const resFlood = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(
+          makeValidTransactPayload({
+            payerB58: signer.pubkeyB58,
+            assetMode: ASSET_MODE_PUBLIC,
+            outputMask: 0,
+            flags: WITHDRAW_FLAG_UNWRAP_WSOL,
+            publicAmountOut: 1_000_000n,
+            nf0Byte: 199,
+          }),
+        ),
+      }),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: freshRpc },
+    )
+    assert.equal(resFlood.status, 429)
+    assert.equal(resFlood.headers.get('retry-after'), '15')
+    assert.equal((await resFlood.json()).code, 'RATE_LIMITED')
+    assert.equal(preflightMultiCalls, multiCallsBeforeFloodCap, 'policy_throttle_1m MUST reject before RPC calls')
+    // Verify fail_1h was NOT poisoned: once 60s elapse, guard.begin succeeds cleanly
+    const afterMinute = freshCore.begin(
+      { clientIp: 'unknown', nullifiers: ['aa'.repeat(32)] },
+      Date.now() + 61_000,
+    )
+    assert.equal(afterMinute.allowed, true, 'policy_throttle_1m MUST NOT poison fail_1h after 60s window expires')
+  } finally {
+    preflightVgMock.restore()
+  }
+})
