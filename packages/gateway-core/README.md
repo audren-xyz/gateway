@@ -1,12 +1,13 @@
 # `@audren-xyz/gateway-core`
 
-Runtime-agnostic core library for **Audren Gateway v1 (`audren-gateway/v1`)** — zero `cloudflare:workers` dependencies.
+Runtime-agnostic core library for **Audren Gateway v1 (`audren-gateway/v1`)** — zero `cloudflare:workers` dependencies (currently consumed from source in `audren-xyz/gateway/packages/gateway-core/`; npm publish pending).
 
 Embed the exact same 15-invariant Audren Core Firewall, multi-model Fee Engine (`free`, `offchain`, `onchain`, `hybrid`), SQLite-backed `RelayGuardCore` (pre-broadcast WAL, zero IP-to-signature disk correlation, block-height-driven nullifier expiry, deterministic payload-matched idempotent retries), `maxValidBlockHeight` deadline enforcement (`408 DEADLINE_EXCEEDED`), `ALLOWED_ESCROW_SHARDS`, `SEND_RPC_HEADERS_JSON`, `STATS_TOKEN` isolation, and composable hook pipeline inside **Node.js, Bun, Deno, Hono, Fastify, Express, or custom Cloudflare Workers**.
 
 ## Quickstart (Node.js 22+)
 
 ```ts
+// Until npm publish, resolve `@audren-xyz/gateway-core` via a local workspace/path dependency on `packages/gateway-core/`.
 import {
   createNodeSqliteRelayGuard,
   handleGatewayRequest,

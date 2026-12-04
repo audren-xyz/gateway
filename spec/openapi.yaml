@@ -1,10 +1,10 @@
 openapi: 3.1.0
 info:
   title: Audren Gateway v1 API
-  version: 1.0.0
+  version: 1.1.0
   description: >
     Language-agnostic HTTP specification for Audren Gateways (optional third-party
-    Solana fee payers and Transaction v1 0x81 signers for Audren Protocol v1.6.0).
+    Solana fee payers and Transaction v1 0x81 signers for Audren Protocol v1.6.0 deployed / v1.7.0 source).
   license:
     name: Apache-2.0
     url: https://www.apache.org/licenses/LICENSE-2.0.html
@@ -36,6 +36,7 @@ paths:
                   relayerPubkey: { type: [string, 'null'] }
                   endpoints:
                     type: object
+                    required: [health, info, feeQuote, submit]
                     properties:
                       health: { type: string }
                       info: { type: string }
@@ -445,7 +446,7 @@ paths:
                       activeInflightNullifiers: { type: integer }
                       pendingBroadcasts: { type: integer }
         '401':
-          description: Missing or invalid ADMIN_TOKEN
+          description: Missing or invalid STATS_TOKEN / ADMIN_TOKEN
           headers:
             WWW-Authenticate:
               description: Bearer authentication challenge
@@ -618,7 +619,7 @@ components:
           maxItems: 2
           items: { $ref: '#/components/schemas/PreInstruction' }
         computeUnitLimit: { type: integer, minimum: 1, maximum: 1400000 }
-        heapSize: { type: integer, minimum: 32768, maximum: 262144, multipleOf: 1024 }
+        heapSize: { type: [integer, 'null'], minimum: 32768, maximum: 262144, multipleOf: 1024 }
         priorityFeeLamports:
           description: Optional priority fee in lamports (non-negative u64 integer or unsigned decimal integer string; defaults to 1000 and clamped to gateway cap)
           oneOf:
@@ -628,7 +629,7 @@ components:
               minimum: 0
         maxValidBlockHeight:
           description: Optional caller deadline block height (positive safe integer). Solana getLatestBlockhash returns lastValidBlockHeight around currentBlockHeight + 150, so set maxValidBlockHeight >= currentBlockHeight + 150 + slack. If the fresh blockhash lastValidBlockHeight exceeds this value, the gateway aborts before broadcast with HTTP 408 DEADLINE_EXCEEDED.
-          type: integer
+          type: [integer, 'null']
           minimum: 1
         innocenceProof: { $ref: '#/components/schemas/InnocenceProof' }
     SubmitResponse:

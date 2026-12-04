@@ -1,6 +1,6 @@
 # Contributing to Audren Gateway
 
-Audren Gateway is Apache-2.0 open source. Contributions are welcome across the normative specification (`spec/`), the standalone Cloudflare Workers reference implementation (`cloudflare/`), and the signed-snapshot screening publisher (`tools/screening-publisher/`).
+Audren Gateway is Apache-2.0 open source. Contributions are welcome across the normative specification (`spec/`), the runtime-agnostic core library (`packages/gateway-core/`), the standalone Cloudflare Workers reference implementation (`cloudflare/`), and the signed-snapshot screening publisher (`tools/screening-publisher/`).
 
 ## Design Principles
 
@@ -18,6 +18,7 @@ Install dependencies in `cloudflare/` first (the `spec/conformance` integration 
 pnpm --dir cloudflare install
 pnpm --dir cloudflare typecheck && pnpm --dir cloudflare test
 pnpm --dir cloudflare exec wrangler deploy --dry-run --outdir /tmp/gw-dry && rm -rf /tmp/gw-dry
+pnpm --dir packages/gateway-core install && pnpm --dir packages/gateway-core typecheck && pnpm --dir packages/gateway-core test
 pnpm --dir tools/screening-publisher install && pnpm --dir tools/screening-publisher typecheck && pnpm --dir tools/screening-publisher build && pnpm --dir tools/screening-publisher test
 pnpm --dir spec/conformance install && pnpm --dir spec/conformance typecheck && pnpm --dir spec/conformance build && pnpm --dir spec/conformance test
 ```

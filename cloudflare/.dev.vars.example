@@ -15,8 +15,11 @@ RELAYER_SECRETS_JSON=
 # ENVIRONMENT=local
 # CLUSTER=devnet
 # RPC_URL=https://api.devnet.solana.com
-# Optional dedicated SWQoS / Jito / Sender broadcast endpoint
+# Optional dedicated SWQoS / Jito / Sender broadcast endpoint & send-only custom headers JSON
 # SEND_RPC_URL=https://your-staked-sender.example
+# SEND_RPC_HEADERS_JSON={"x-api-key":"your-sender-key"}
+# Optional comma-separated ExecViaEscrow shard allowlist (0..15; omit to allow all 16 shards)
+# ALLOWED_ESCROW_SHARDS=0,1,2,3
 # Optional read-only Mode 2 FullViewingKey JSON for shielded cm2 transfer fees
 # RELAYER_FVK_JSON={"spendPkHex":"...","nkHex":"...","viewSkHex":"...","viewPkHex":"..."}
 # Optional API keys JSON array: [{"keySha256Hex":"...","callerId":"partner-1","feeExempt":true}]
@@ -26,5 +29,7 @@ RELAYER_SECRETS_JSON=
 # Optional async zero-PII audit webhook destination & Authorization header
 # AUDIT_WEBHOOK_URL=https://siem.example.com/audren-audit
 # AUDIT_WEBHOOK_AUTH=Bearer your-webhook-token
+# Optional read-only Bearer secret unlocking GET /v1/stats ONLY (cannot call /v1/admin/refill)
+# STATS_TOKEN=change-me-readonly
 # Optional Bearer secret unlocking GET /v1/stats and POST /v1/admin/refill
 # ADMIN_TOKEN=change-me

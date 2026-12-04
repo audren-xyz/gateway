@@ -9,20 +9,20 @@ Standalone open-source repository for the **Audren Gateway v1** specification (`
 1. **Strict Standalone Boundary (`cloudflare/`):**
    - `cloudflare/` MUST remain 100% self-contained so the Cloudflare one-click Deploy button (`https://deploy.workers.cloudflare.com/?url=https://github.com/audren-xyz/gateway/tree/main/cloudflare`) works on a fresh subdirectory clone.
    - NEVER add `workspace:*`, `file:..`, or any relative import escaping `cloudflare/` (no `../` pointing above `cloudflare/`).
-   - `cloudflare/package.json` and `spec/conformance/package.json` depend on published `"@audren-xyz/sdk": "^1.6.5"` from npm.
+   - `cloudflare/package.json`, `packages/gateway-core/package.json`, and `spec/conformance/package.json` depend on published `"@audren-xyz/sdk": "^1.6.5"` from npm.
    - Keep `wrangler deploy --dry-run` gzipped Worker bundle strictly **`< 150 KiB`**.
 2. **Strict Solana Terminology:**
    - Never use EVM fee terminology anywhere in code, config keys, tests, error messages, or docs.
    - Always use **transaction fees**, **priority fees**, **rent**, **fee-sponsored**, **zero-SOL UX**, and **`costMultiplierBps`**.
 3. **Mainnet Starter Default Configuration (`cloudflare/wrangler.jsonc`):**
-   - Ship working Mainnet starter defaults with zero blank optional vars so Cloudflare 1-click deploy works immediately: `CLUSTER="mainnet"`, `RPC_URL="https://solana.api.pocket.network"` (public decentralized Mainnet starter RPC verified from Cloudflare Workers edge IPs), `FEE_MODEL="hybrid"`, `ALLOW_PUBLIC_ONBOARDING_SUBSIDY="true"`, `CORS_ORIGINS="*"`, `observability.enabled=false`, and all optional compliance/auth/audit/override vars omitted from `"vars"` (documented in JSONC comments so `config.ts` applies safe cluster-aware defaults: `0.05 SOL/d`, `6/h`, `12/d`, `15s` on Mainnet; `1.0 SOL/d` on Devnet; `ALLOWED_PRE_IX_RULES_JSON="[]"`; `ADMIN_TOKEN` unset so `GET /v1/stats` & `POST /v1/admin/refill` return `404`).
+   - Ship working Mainnet starter defaults with zero blank optional vars so Cloudflare 1-click deploy works immediately: `CLUSTER="mainnet"`, `RPC_URL="https://solana.api.pocket.network"` (public decentralized Mainnet starter RPC verified from Cloudflare Workers edge IPs), `FEE_MODEL="hybrid"`, `ALLOW_PUBLIC_ONBOARDING_SUBSIDY="true"`, `CORS_ORIGINS="*"`, `observability.enabled=false`, and all optional compliance/auth/audit/override vars omitted from `"vars"` (documented in JSONC comments so `config.ts` applies safe cluster-aware defaults: `0.05 SOL/d`, `6/h`, `12/d`, `15s` on Mainnet; `1.0 SOL/d` on Devnet; `ALLOWED_PRE_IX_RULES_JSON="[]"`; `STATS_TOKEN` & `ADMIN_TOKEN` unset so `GET /v1/stats` & `POST /v1/admin/refill` return `404`).
    - NEVER commit private/paid RPC URLs (API keys), `account_id`, custom routes, R2 production buckets, or secrets. Keep operator overrides in gitignored `wrangler.prod.jsonc` and `.dev.vars`.
 4. **15 Non-Overridable Core Firewall Invariants (`cloudflare/src/firewall.ts`):**
    - Operator hooks MUST NEVER bypass or weaken any of the 15 invariants documented in [`spec/gateway-v1.md`](spec/gateway-v1.md).
    - `onBeforeBroadcast` denials MUST ALWAYS be force-normalized by `cloudflare/src/router.ts` into opaque `403 POLICY_DENIED` (zero oracle leakage) or fail-closed `503 SCREENING_UNAVAILABLE` / `503 POLICY_ERROR`.
    - `POST /v1/relay/submit` MUST enforce a streaming `32,768 B` body cap (`413 PAYLOAD_TOO_LARGE`) before JSON parsing.
    - `GET /v1/info` MUST ALWAYS return `balanceSol: null`.
-   - `RelayGuard` SQLite (`cloudflare/src/guard-core.ts`) MUST keep `inflight_nullifiers`, `open_page_locks`, and `pending_broadcasts` completely free of any `ip_hash` or `reservation_id` column on disk (ephemeral per-IP accounting metadata for in-flight broadcasts lives strictly in RAM alongside the UTC-day CSPRNG IP salt and is never persisted to SQLite). `inflight_nullifiers` stores only non-PII `(nf_hex, expires_at_ms, owner_token, payload_hash, last_valid_block_height, tx_signature, relayer_pubkey, tx_status)` for block-height-driven expiry and deterministic payload-matched idempotent retries (where `payload_hash` hashes ONLY client-supplied canonical inputs, excluding the server-selected fee payer key).
+   - `RelayGuard` SQLite (`cloudflare/src/guard-core.ts`) MUST keep `inflight_nullifiers`, `open_page_locks`, and `pending_broadcasts` completely free of any `ip_hash` or `reservation_id` column on disk (ephemeral per-IP accounting metadata for in-flight broadcasts lives strictly in RAM alongside the UTC-day CSPRNG IP salt and is never persisted to SQLite). `inflight_nullifiers` stores only non-PII `(nf_hex, expires_at_ms, owner_token, payload_hash, last_valid_block_height, tx_signature, relayer_pubkey, tx_status, fee_mode)` for block-height-driven expiry and deterministic payload-matched idempotent retries (where `payload_hash` hashes ONLY client-supplied canonical inputs, excluding the server-selected fee payer key).
    - Pre-broadcast durable WAL: `router.ts` MUST persist `pending_broadcasts` BEFORE `sendSignedTransaction` (rolling back via `cancelPendingBroadcast` ONLY on definite preflight rejections), enforce `maxValidBlockHeight` (`408 DEADLINE_EXCEEDED`), forward `SEND_RPC_HEADERS_JSON` strictly to `sendTransaction`, enforce `ALLOWED_ESCROW_SHARDS` (`0..=15`), and isolate read-only `STATS_TOKEN` (`GET /v1/stats` only) from privileged `ADMIN_TOKEN` (`POST /v1/admin/refill`).
 5. **Signed Screening Snapshot Parity (`audren-gateway-screen-v1`):**
    - `tools/screening-publisher/src/publish.ts` and `cloudflare/src/hooks/screen.ts` MUST stay byte-for-byte synchronized on the canonical `audren-gateway-screen-v1\n` Ed25519 signing preimage.
@@ -34,7 +34,7 @@ Standalone open-source repository for the **Audren Gateway v1** specification (`
 | Package | Purpose | Verification Commands |
 | :--- | :--- | :--- |
 | `cloudflare/` | Standalone Cloudflare Workers reference Gateway | `pnpm --dir cloudflare typecheck && pnpm --dir cloudflare test && pnpm --dir cloudflare exec wrangler deploy --dry-run` |
-| `packages/gateway-core/` | Runtime-agnostic `@audren-xyz/gateway-core` npm library (Node 22+, Bun, Deno, Fastify, Hono, Express; zero `cloudflare:workers` imports) | `pnpm --dir packages/gateway-core typecheck && pnpm --dir packages/gateway-core test && (cd packages/gateway-core && npm pack --dry-run)` |
+| `packages/gateway-core/` | Runtime-agnostic `@audren-xyz/gateway-core` library (available from source pending npm publish; Node 22+, Bun, Deno, Fastify, Hono, Express; zero `cloudflare:workers` imports) | `pnpm --dir packages/gateway-core typecheck && pnpm --dir packages/gateway-core test && (cd packages/gateway-core && npm pack --dry-run)` |
 | `tools/screening-publisher/` | Official US Treasury OFAC SDN XML + multi-feed Ed25519 publisher | `pnpm --dir tools/screening-publisher typecheck && pnpm --dir tools/screening-publisher build && pnpm --dir tools/screening-publisher test` |
 | `spec/conformance/` | 24-check `@audren-xyz/gateway-conformance` CLI (integration test requires `pnpm --dir cloudflare install` first) | `pnpm --dir spec/conformance typecheck && pnpm --dir spec/conformance build && pnpm --dir spec/conformance test` |
 
@@ -49,16 +49,18 @@ Standalone open-source repository for the **Audren Gateway v1** specification (`
 
 ## 4. Upgrading `@audren-xyz/sdk` & Publishing Gateway CLIs
 
-- **Upgrading `@audren-xyz/sdk` across this repository:** After a new version of `@audren-xyz/sdk` is published from `audren-xyz/audren`, upgrade both consumers using CI-pinned **`pnpm 10`** (never commit `file:` or `workspace:` specifiers):
+- **Upgrading `@audren-xyz/sdk` across this repository:** After a new version of `@audren-xyz/sdk` is published from `audren-xyz/audren`, upgrade all three consumers (`cloudflare`, `packages/gateway-core`, `spec/conformance`) using CI-pinned **`pnpm 10`** (never commit `file:` or `workspace:` specifiers):
   ```bash
   CI=1 npx --yes pnpm@10 --dir cloudflare update @audren-xyz/sdk --latest
+  CI=1 npx --yes pnpm@10 --dir packages/gateway-core update @audren-xyz/sdk --latest
   CI=1 npx --yes pnpm@10 --dir spec/conformance update @audren-xyz/sdk --latest
   CI=1 npx --yes pnpm@10 --dir cloudflare typecheck && CI=1 npx --yes pnpm@10 --dir cloudflare test
   CI=1 npx --yes pnpm@10 --dir cloudflare exec wrangler deploy --dry-run --outdir /tmp/gw-dry && rm -rf /tmp/gw-dry
+  CI=1 npx --yes pnpm@10 --dir packages/gateway-core typecheck && CI=1 npx --yes pnpm@10 --dir packages/gateway-core test
   CI=1 npx --yes pnpm@10 --dir spec/conformance typecheck && CI=1 npx --yes pnpm@10 --dir spec/conformance build && CI=1 npx --yes pnpm@10 --dir spec/conformance test
   ```
-- **Publishing `@audren-xyz/gateway-conformance` & `@audren-xyz/gateway-screening-publisher` to npm:**
-  1. Bump `"version"` in `spec/conformance/package.json` and/or `tools/screening-publisher/package.json`.
+- **Publishing `@audren-xyz/gateway-core`, `@audren-xyz/gateway-conformance` & `@audren-xyz/gateway-screening-publisher` to npm:**
+  1. Bump `"version"` in `packages/gateway-core/package.json`, `spec/conformance/package.json`, and/or `tools/screening-publisher/package.json`.
   2. Run `typecheck`, `build`, `test`, and `npm pack --dry-run` inside the package directory to verify only `dist/`, `README.md`, `LICENSE`, and `package.json` are included.
   3. Publish publicly with your authenticated npm account (or pass `NPM_CONFIG_USERCONFIG=/path/to/your.npmrc` stored strictly outside git):
      ```bash
