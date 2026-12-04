@@ -58,9 +58,9 @@ Standalone open-source repository for the **Audren Gateway v1** specification (`
 - **Publishing `@audren-xyz/gateway-conformance` & `@audren-xyz/gateway-screening-publisher` to npm:**
   1. Bump `"version"` in `spec/conformance/package.json` and/or `tools/screening-publisher/package.json`.
   2. Run `typecheck`, `build`, `test`, and `npm pack --dry-run` inside the package directory to verify only `dist/`, `README.md`, `LICENSE`, and `package.json` are included.
-  3. Publish publicly with the gitignored `@audren-xyz` publish token config:
+  3. Publish publicly with your authenticated npm account (or pass `NPM_CONFIG_USERCONFIG=/path/to/your.npmrc` stored strictly outside git):
      ```bash
-     npm --userconfig /path/to/.credentials/npm-publish.npmrc publish --access public
+     npm publish --access public
      ```
   4. Verify live availability (`npm view @audren-xyz/gateway-conformance version` / `npx --yes @audren-xyz/gateway-conformance --help`).
 
