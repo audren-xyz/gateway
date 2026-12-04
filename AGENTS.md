@@ -22,7 +22,8 @@ Standalone open-source repository for the **Audren Gateway v1** specification (`
    - `onBeforeBroadcast` denials MUST ALWAYS be force-normalized by `cloudflare/src/router.ts` into opaque `403 POLICY_DENIED` (zero oracle leakage) or fail-closed `503 SCREENING_UNAVAILABLE` / `503 POLICY_ERROR`.
    - `POST /v1/relay/submit` MUST enforce a streaming `32,768 B` body cap (`413 PAYLOAD_TOO_LARGE`) before JSON parsing.
    - `GET /v1/info` MUST ALWAYS return `balanceSol: null`.
-   - `RelayGuard` SQLite (`cloudflare/src/guard-core.ts`) MUST keep `inflight_nullifiers` and `open_page_locks` free of any `ip_hash` column (while `pending_broadcasts` holds daily-salted `ip_hash`, `reservation_id`, and `signature` temporarily until confirmation/reconciliation cleanup) and keep the UTC-day CSPRNG IP salt strictly in RAM (never on disk).
+   - `RelayGuard` SQLite (`cloudflare/src/guard-core.ts`) MUST keep `inflight_nullifiers`, `open_page_locks`, and `pending_broadcasts` completely free of any `ip_hash` or `reservation_id` column on disk (ephemeral per-IP accounting metadata for in-flight broadcasts lives strictly in RAM alongside the UTC-day CSPRNG IP salt and is never persisted to SQLite). `inflight_nullifiers` stores only non-PII `(nf_hex, expires_at_ms, owner_token, payload_hash, last_valid_block_height, tx_signature, relayer_pubkey, tx_status)` for block-height-driven expiry and deterministic payload-matched idempotent retries (where `payload_hash` hashes ONLY client-supplied canonical inputs, excluding the server-selected fee payer key).
+   - Pre-broadcast durable WAL: `router.ts` MUST persist `pending_broadcasts` BEFORE `sendSignedTransaction` (rolling back via `cancelPendingBroadcast` ONLY on definite preflight rejections), enforce `maxValidBlockHeight` (`408 DEADLINE_EXCEEDED`), forward `SEND_RPC_HEADERS_JSON` strictly to `sendTransaction`, enforce `ALLOWED_ESCROW_SHARDS` (`0..=15`), and isolate read-only `STATS_TOKEN` (`GET /v1/stats` only) from privileged `ADMIN_TOKEN` (`POST /v1/admin/refill`).
 5. **Signed Screening Snapshot Parity (`audren-gateway-screen-v1`):**
    - `tools/screening-publisher/src/publish.ts` and `cloudflare/src/hooks/screen.ts` MUST stay byte-for-byte synchronized on the canonical `audren-gateway-screen-v1\n` Ed25519 signing preimage.
 
@@ -33,6 +34,7 @@ Standalone open-source repository for the **Audren Gateway v1** specification (`
 | Package | Purpose | Verification Commands |
 | :--- | :--- | :--- |
 | `cloudflare/` | Standalone Cloudflare Workers reference Gateway | `pnpm --dir cloudflare typecheck && pnpm --dir cloudflare test && pnpm --dir cloudflare exec wrangler deploy --dry-run` |
+| `packages/gateway-core/` | Runtime-agnostic `@audren-xyz/gateway-core` npm library (Node 22+, Bun, Deno, Fastify, Hono, Express; zero `cloudflare:workers` imports) | `pnpm --dir packages/gateway-core typecheck && pnpm --dir packages/gateway-core test && (cd packages/gateway-core && npm pack --dry-run)` |
 | `tools/screening-publisher/` | Official US Treasury OFAC SDN XML + multi-feed Ed25519 publisher | `pnpm --dir tools/screening-publisher typecheck && pnpm --dir tools/screening-publisher build && pnpm --dir tools/screening-publisher test` |
 | `spec/conformance/` | 24-check `@audren-xyz/gateway-conformance` CLI (integration test requires `pnpm --dir cloudflare install` first) | `pnpm --dir spec/conformance typecheck && pnpm --dir spec/conformance build && pnpm --dir spec/conformance test` |
 

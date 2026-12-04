@@ -34,6 +34,11 @@ export async function reconcilePendingBroadcasts(
     rpcCall<number>(cfg.rpcUrl, 'getBlockHeight', [{ commitment: 'confirmed' }]),
   ])
 
+  // Immediately evict any block-height-expired unconfirmed nullifiers (lastValidBlockHeight + 8 < currentHeight)
+  if (typeof currentHeight === 'number' && Number.isSafeInteger(currentHeight) && currentHeight > 0) {
+    await guard.pruneExpiredNullifiers(currentHeight).catch(() => {})
+  }
+
   const nowMs = Date.now()
   let confirmed = 0
   let failed = 0

@@ -1,6 +1,7 @@
 import { DurableObject } from 'cloudflare:workers'
 import {
   RelayGuardCore,
+  type CancelPendingBroadcastRequest,
   type GuardAuthorizeRequest,
   type GuardBeginRequest,
   type GuardCommitRequest,
@@ -11,6 +12,7 @@ import {
   type OpenPageLockAcquireResult,
   type OpenPageLockReleaseRequest,
   type PendingBroadcastRecord,
+  type RecordPendingBroadcastRequest,
 } from './guard-core'
 import type { GatewayEnv } from './types'
 
@@ -53,13 +55,12 @@ export class RelayGuard extends DurableObject<GatewayEnv> {
     this.core.release(req)
   }
 
-  async recordPendingBroadcast(
-    req: Omit<PendingBroadcastRecord, 'createdAtMs'> & {
-      nullifiers?: string[]
-      lockOwner?: string
-    },
-  ): Promise<void> {
+  async recordPendingBroadcast(req: RecordPendingBroadcastRequest): Promise<void> {
     this.core.recordPendingBroadcast(req)
+  }
+
+  async cancelPendingBroadcast(req: CancelPendingBroadcastRequest): Promise<void> {
+    this.core.cancelPendingBroadcast(req)
   }
 
   async listPendingBroadcasts(): Promise<PendingBroadcastRecord[]> {
@@ -71,6 +72,10 @@ export class RelayGuard extends DurableObject<GatewayEnv> {
     outcome: 'confirmed' | 'failed' | 'expired'
   }): Promise<boolean> {
     return this.core.settlePendingBroadcast(req)
+  }
+
+  async pruneExpiredNullifiers(currentBlockHeight: number): Promise<void> {
+    this.core.pruneExpiredNullifiers(currentBlockHeight)
   }
 
   async acquireOpenPageLock(req: OpenPageLockAcquireRequest): Promise<OpenPageLockAcquireResult> {

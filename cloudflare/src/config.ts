@@ -109,8 +109,11 @@ export interface GatewayConfig {
   programIdBytes: Uint8Array
   allowedPoolIds: ReadonlySet<number>
   allowedPoolIdList: number[]
+  allowedEscrowShards: ReadonlySet<number>
+  allowedEscrowShardList: number[]
   rpcUrl: string | null
   sendRpcUrl: string | null
+  sendRpcHeaders: Readonly<Record<string, string>>
   feeModel: FeeModel
   feeOwnerPubkey: string | null
   feeSchedule: ReadonlyMap<string, MintFeeScheduleEntry>
@@ -154,6 +157,7 @@ export interface GatewayConfig {
   enableRefillCron: boolean
   refillMinLamports: bigint
   adminToken: string | null
+  statsToken: string | null
   termsUrl: string | null
   policyUrl: string | null
   /** Non-empty when any security-critical env var failed validation (triggers fail-closed 503). */
@@ -687,6 +691,72 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
   const rpcUrl = env.RPC_URL?.trim() || null
   const sendRpcUrl = env.SEND_RPC_URL?.trim() || rpcUrl
 
+  // Optional custom HTTP headers forwarded STRICTLY to `sendTransaction` (`SEND_RPC_HEADERS_JSON`).
+  const FORBIDDEN_SEND_HEADERS = new Set([
+    'host',
+    'content-length',
+    'content-type',
+    'transfer-encoding',
+    'connection',
+    'keep-alive',
+    'upgrade',
+    'te',
+    'trailer',
+    'proxy-connection',
+    'origin',
+  ])
+  const sendRpcHeaders: Record<string, string> = {}
+  if (env.SEND_RPC_HEADERS_JSON?.trim()) {
+    try {
+      const parsed = JSON.parse(env.SEND_RPC_HEADERS_JSON)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        configErrors.push('SEND_RPC_HEADERS_JSON must be a JSON object of header strings')
+      } else {
+        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+          const name = k.trim()
+          if (
+            !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name) ||
+            FORBIDDEN_SEND_HEADERS.has(name.toLowerCase())
+          ) {
+            configErrors.push(`Invalid or forbidden header name in SEND_RPC_HEADERS_JSON`)
+            break
+          }
+          if (typeof v !== 'string' || /[\r\n\0\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(v)) {
+            configErrors.push(`Invalid header value in SEND_RPC_HEADERS_JSON`)
+            break
+          }
+          sendRpcHeaders[name] = v
+        }
+      }
+    } catch {
+      configErrors.push('Malformed SEND_RPC_HEADERS_JSON')
+    }
+  }
+
+  // Optional CSV of permitted ExecViaEscrow shard IDs (`0..=15`; defaults to all 16 shards).
+  const allowedEscrowShards = new Set<number>()
+  const rawEscrowShards = env.ALLOWED_ESCROW_SHARDS?.trim() ?? ''
+  if (!rawEscrowShards) {
+    for (let s = 0; s < 16; s++) allowedEscrowShards.add(s)
+  } else {
+    for (const tok of parseCsvList(rawEscrowShards)) {
+      if (!/^\d{1,2}$/.test(tok)) {
+        configErrors.push(`Invalid ALLOWED_ESCROW_SHARDS entry "${tok}" (expected integer 0..=15)`)
+        continue
+      }
+      const shard = Number(tok)
+      if (!Number.isInteger(shard) || shard < 0 || shard >= 16) {
+        configErrors.push(`Out-of-range ALLOWED_ESCROW_SHARDS entry "${tok}" (expected 0..=15)`)
+        continue
+      }
+      allowedEscrowShards.add(shard)
+    }
+    if (allowedEscrowShards.size === 0) {
+      configErrors.push('ALLOWED_ESCROW_SHARDS must include at least one shard ID in 0..=15')
+    }
+  }
+  const allowedEscrowShardList = Array.from(allowedEscrowShards).sort((a, b) => a - b)
+
   const rawJwtAllowedAlgs = env.JWT_ALLOWED_ALGS?.trim() ?? ''
   const jwtAllowedAlgs = new Set<SupportedJwtAlg>()
   if (!rawJwtAllowedAlgs) {
@@ -791,8 +861,11 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
     programIdBytes,
     allowedPoolIds,
     allowedPoolIdList,
+    allowedEscrowShards,
+    allowedEscrowShardList,
     rpcUrl,
     sendRpcUrl,
+    sendRpcHeaders,
     feeModel,
     feeOwnerPubkey,
     feeSchedule,
@@ -856,6 +929,7 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
     enableRefillCron: parseBool(env.ENABLE_REFILL_CRON, false),
     refillMinLamports: parseSolToLamports(env.REFILL_MIN_SOL, 0.08),
     adminToken: env.ADMIN_TOKEN?.trim() || null,
+    statsToken: env.STATS_TOKEN?.trim() || null,
     termsUrl: env.TERMS_URL?.trim() || null,
     policyUrl: env.POLICY_URL?.trim() || null,
     configErrors,

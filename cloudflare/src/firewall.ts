@@ -406,6 +406,11 @@ function validateSingleAudrenPayload(
     if (execMeta.vkId !== VK_ID_DEFAULT) {
       throw new FirewallError(`${labelPrefix}Unsupported vk_id ${execMeta.vkId} (expected 0)`)
     }
+    if (!cfg.allowedEscrowShards.has(execMeta.shardId)) {
+      throw new FirewallError(
+        `${labelPrefix}ExecViaEscrow escrow shard ${execMeta.shardId} is not permitted on this gateway`,
+      )
+    }
     if (execMeta.needsRootWrite) {
       if (!decodedAccounts[2]!.isWritable) {
         throw new FirewallError(

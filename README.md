@@ -1,6 +1,6 @@
 # Audren Gateway v1 (`audren-gateway/v1`)
 
-Standalone, open-source, non-opinionated reference implementation and HTTP specification for **Audren Gateways** — optional third-party Solana fee payers and sole transaction signers for [Audren Protocol `v1.6.0`](https://github.com/audren-xyz/audren).
+Standalone, open-source, non-opinionated reference implementation, embeddable core library (`@audren-xyz/gateway-core`), and HTTP specification for **Audren Gateways** — optional third-party Solana fee payers and sole transaction signers for [Audren Protocol (`v1.7.0`)](https://github.com/audren-xyz/audren).
 
 [![Deploy to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/audren-xyz/gateway/tree/main/cloudflare)
 
@@ -30,17 +30,20 @@ gateway/
 │   └── conformance/               # @audren-xyz/gateway-conformance 24-check CLI
 ├── tools/
 │   └── screening-publisher/       # Official US Treasury OFAC SDN XML -> Ed25519 signed snapshot CLI
+├── packages/
+│   └── gateway-core/              # @audren-xyz/gateway-core: runtime-agnostic npm library (Node 22+, Bun, Deno, Hono, Fastify)
 └── cloudflare/                    # 100% standalone Cloudflare Workers + SQLite Durable Object reference
     ├── wrangler.jsonc             # Mainnet-ready starter defaults (hybrid self-paying, all compliance hooks OFF)
     └── src/
-        ├── firewall.ts            # 15 non-overridable Core Firewall invariants
-        ├── guard-core.ts          # 8 SQLite tables keeping inflight_nullifiers & open_page_locks free of ip_hash + RAM-only UTC-day IP salt
+        ├── core.ts                # Pure runtime-agnostic library barrel (zero cloudflare:workers imports)
+        ├── firewall.ts            # 15 non-overridable Core Firewall invariants + ALLOWED_ESCROW_SHARDS
+        ├── guard-core.ts          # 8 SQLite tables with zero ip_hash/reservation_id on pending_broadcasts + RAM-only UTC-day IP salt + idempotent retries
         ├── guard-do.ts            # Cloudflare Durable Object wrapper
         ├── pricing.ts             # 4 commercial fee models (free, offchain, onchain, hybrid)
-        ├── router.ts              # Pure HTTP router (portable to Node.js / Bun / Workers)
+        ├── router.ts              # Pure HTTP router (pre-broadcast WAL, maxValidBlockHeight 408, SEND_RPC_HEADERS_JSON, STATS_TOKEN)
         ├── hooks/                 # Built-in opt-in middlewares: geo, auth, screen, audit
         │   └── examples/          # 6 recipes: tiered-toll, x402, kyc, realtime-risk, poi, holdings-threshold-gate
-        └── cron/                  # reconcile (0 RPC when idle), WSOL refill, OpenPage lookahead
+        └── cron/                  # reconcile (0 RPC when idle + block-height nullifier pruning), WSOL refill, OpenPage lookahead
 ```
 
 ---

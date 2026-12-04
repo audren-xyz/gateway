@@ -351,6 +351,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '408':
+          description: Fresh blockhash `lastValidBlockHeight` exceeds caller `maxValidBlockHeight` deadline; aborted before broadcast
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '409':
           description: Nullifier already in flight
           headers:
@@ -407,7 +413,7 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
   /v1/stats:
     get:
-      summary: Operator-private telemetry (returns 404 unless ADMIN_TOKEN is configured)
+      summary: Operator-private telemetry (returns 404 unless STATS_TOKEN or ADMIN_TOKEN is configured; read-only STATS_TOKEN cannot access /v1/admin/refill)
       operationId: getAdminStats
       security:
         - bearerAuth: []
@@ -620,6 +626,10 @@ components:
               pattern: '^\d{1,20}$'
             - type: integer
               minimum: 0
+        maxValidBlockHeight:
+          description: Optional caller deadline block height (positive safe integer). Solana getLatestBlockhash returns lastValidBlockHeight around currentBlockHeight + 150, so set maxValidBlockHeight >= currentBlockHeight + 150 + slack. If the fresh blockhash lastValidBlockHeight exceeds this value, the gateway aborts before broadcast with HTTP 408 DEADLINE_EXCEEDED.
+          type: integer
+          minimum: 1
         innocenceProof: { $ref: '#/components/schemas/InnocenceProof' }
     SubmitResponse:
       type: object
@@ -633,6 +643,9 @@ components:
         slot: { type: integer }
         openedPagesCount: { type: integer }
         feeMode: { type: string, enum: [self_paying, sponsored, exempt] }
+        idempotentReplay:
+          description: True when returned deterministically from an existing payload-matched broadcast/confirmed in-flight nullifier entry without re-broadcasting.
+          type: boolean
         warning: { type: string }
     InfoResponse:
       type: object
@@ -647,6 +660,10 @@ components:
         allowedPoolIds:
           type: array
           items: { type: integer, minimum: 0 }
+        escrowShards:
+          description: Permitted ExecViaEscrow shard IDs (0..=15; defaults to all 16 shards unless restricted via ALLOWED_ESCROW_SHARDS).
+          type: array
+          items: { type: integer, minimum: 0, maximum: 15 }
         rootsPda: { type: string }
         relayerPubkey: { type: [string, 'null'] }
         relayerPubkeys:
@@ -706,7 +723,7 @@ components:
           type: array
           items:
             type: string
-            enum: [auto-open-page, v1-tx, fee-quote, batch-private, shielded-cm2-fee, holdings-gate]
+            enum: [auto-open-page, v1-tx, fee-quote, batch-private, shielded-cm2-fee, holdings-gate, idempotent-retry, deadline-block-height]
         rentSchedule:
           type: [object, 'null']
           required: [nullifierRentLamports, nfPageRentPerNfLamports, noteRentPerLeafLamports, ataRentLamports, swapBaselineLamports]
@@ -770,6 +787,7 @@ components:
             - INVALID_HOLDINGS_PROOF
             - POLICY_DENIED
             - NOT_FOUND
+            - DEADLINE_EXCEEDED
             - NULLIFIER_IN_FLIGHT
             - PAYLOAD_TOO_LARGE
             - SIMULATION_FAILED

@@ -1,0 +1,59 @@
+{
+  "name": "@audren-xyz/gateway-core",
+  "version": "1.1.0",
+  "description": "Runtime-agnostic Audren Gateway v1 core library (15-invariant Firewall, Fee Engine, SQLite RelayGuardCore, Pre-Broadcast WAL, Idempotent Retries) for Node.js, Bun, Deno, Hono, Fastify, Express, and custom Cloudflare Workers",
+  "homepage": "https://audren.xyz/gateways/",
+  "bugs": {
+    "url": "https://github.com/audren-xyz/gateway/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/audren-xyz/gateway.git",
+    "directory": "packages/gateway-core"
+  },
+  "keywords": [
+    "solana",
+    "audren",
+    "gateway",
+    "privacy",
+    "relayer",
+    "zk"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/packages/gateway-core/src/index.js",
+  "types": "./dist/packages/gateway-core/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/packages/gateway-core/src/index.d.ts",
+      "import": "./dist/packages/gateway-core/src/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "prepack": "pnpm build",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "pnpm build && node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@audren-xyz/sdk": "^1.6.5",
+    "@noble/curves": "^2.4.0",
+    "@noble/hashes": "^2.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.9.3"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "license": "Apache-2.0"
+}

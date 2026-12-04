@@ -55,6 +55,7 @@ export interface RelaySubmitRequest {
   computeUnitLimit?: number
   heapSize?: number
   priorityFeeLamports?: string | number
+  maxValidBlockHeight?: number
   innocenceProof?: InnocenceProofPayload
 }
 
@@ -203,15 +204,21 @@ export interface R2BucketLike {
   put(key: string, value: string | ArrayBuffer | Uint8Array): Promise<unknown>
 }
 
+export interface DurableObjectNamespaceLike {
+  idFromName(name: string): unknown
+  get(id: unknown): unknown
+}
+
 export interface GatewayEnv {
-  // Bindings
-  RELAY_GUARD: DurableObjectNamespace
+  // Bindings (RELAY_GUARD is required on Cloudflare Workers unless opts.guard is injected)
+  RELAY_GUARD?: DurableObjectNamespaceLike
   SCREENING_BUCKET?: R2BucketLike
   AUDIT_BUCKET?: R2BucketLike
 
   // Secrets
   RPC_URL?: string
   SEND_RPC_URL?: string
+  SEND_RPC_HEADERS_JSON?: string
   RELAYER_SECRETS_JSON?: string
   RELAYER_FVK_JSON?: string
   API_KEYS_JSON?: string
@@ -219,12 +226,14 @@ export interface GatewayEnv {
   AUDIT_WEBHOOK_URL?: string
   AUDIT_WEBHOOK_AUTH?: string
   ADMIN_TOKEN?: string
+  STATS_TOKEN?: string
 
   // Non-secret config vars
   CLUSTER?: string
   ENVIRONMENT?: string
   PROGRAM_ID?: string
   ALLOWED_POOL_IDS?: string
+  ALLOWED_ESCROW_SHARDS?: string
   FEE_MODEL?: string
   FEE_OWNER_PUBKEY?: string
   FEE_SCHEDULE_JSON?: string

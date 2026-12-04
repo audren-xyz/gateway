@@ -1,4 +1,5 @@
 import { decodeAudrenProgramError } from '@audren-xyz/sdk'
+import { sha256 } from '@noble/hashes/sha2.js'
 import {
   GATEWAY_SPEC_VERSION,
   INFO_BALANCE_CACHE_TTL_MS,
@@ -80,6 +81,8 @@ import {
   isValidPubkey,
   readSplTokenAccountAmount,
   timingSafeEqualStr,
+  toHex,
+  utf8,
 } from './solana/codec'
 import {
   PROACTIVE_OPEN_PAGE_WIRE_BYTES,
@@ -146,9 +149,11 @@ export function clearGatewayRuntimeCaches(): void {
 export interface HandleGatewayOptions {
   extraHooks?: readonly GatewayHooks[]
   guardOverride?: RelayGuardRpc
+  /** Alias for `guardOverride` used by runtime-agnostic `@audren-xyz/gateway-core` embedders. */
+  guard?: RelayGuardRpc
 }
 
-interface ExecutionCtxLike {
+export interface ExecutionCtxLike {
   waitUntil(promise: Promise<unknown>): void
 }
 
@@ -224,7 +229,13 @@ function errorResponse(
 }
 
 function getGuardStub(env: GatewayEnv, opts?: HandleGatewayOptions): RelayGuardRpc {
-  if (opts?.guardOverride) return opts.guardOverride
+  const injected = opts?.guardOverride ?? opts?.guard
+  if (injected) return injected
+  if (!env.RELAY_GUARD) {
+    throw new Error(
+      'Gateway requires either env.RELAY_GUARD (Cloudflare DO) or opts.guard (RelayGuardRpc).',
+    )
+  }
   const id = env.RELAY_GUARD.idFromName('global')
   return env.RELAY_GUARD.get(id) as unknown as RelayGuardRpc
 }
@@ -655,12 +666,119 @@ function parseOptionalHeapSize(
   return raw > 32_768 ? { ok: true, heapSize: raw } : { ok: true }
 }
 
-function verifyAdminBearer(request: Request, cfg: GatewayConfig): boolean {
-  if (!cfg.adminToken) return false
+function parseOptionalMaxValidBlockHeight(
+  raw: unknown,
+): { ok: true; value?: number } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) return { ok: true }
+  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw <= 0) {
+    return {
+      ok: false,
+      error: 'maxValidBlockHeight must be a positive safe integer.',
+    }
+  }
+  return { ok: true, value: raw }
+}
+
+/**
+ * Compute a deterministic, prefix-free SHA-256 hex digest over ONLY client-supplied canonical
+ * submission inputs (explicitly excluding `accounts[0].pubkey` fee payer so multi-payer server
+ * selection or payer rotation on immediate client retry still produces an identical hash).
+ */
+export function computeSubmitPayloadHash(
+  verdict: FirewallVerdict,
+  opts: {
+    computeUnitLimit?: number
+    heapSize?: number
+    priorityFeeLamports?: bigint
+    maxValidBlockHeight?: number
+  },
+): string {
+  const chunks: Uint8Array[] = []
+  const pushBytes = (b: Uint8Array) => {
+    const len = new Uint8Array(4)
+    new DataView(len.buffer).setUint32(0, b.length, true)
+    chunks.push(len, b)
+  }
+  const pushU32 = (n: number) => {
+    const b = new Uint8Array(4)
+    new DataView(b.buffer).setUint32(0, n >>> 0, true)
+    chunks.push(b)
+  }
+  const pushI64 = (v: bigint) => {
+    const b = new Uint8Array(8)
+    new DataView(b.buffer).setBigInt64(0, v, true)
+    chunks.push(b)
+  }
+
+  pushBytes(utf8('audren-gateway/v1/submit-idem'))
+  pushU32(verdict.audrenInstructions.length)
+  for (const ix of verdict.audrenInstructions) {
+    pushBytes(ix.ixData)
+    pushU32(ix.decodedAccounts.length)
+    for (let i = 0; i < ix.decodedAccounts.length; i++) {
+      const a = ix.decodedAccounts[i]!
+      // Omit accounts[0].pubkey (server-side relayer fee payer) so retries across a multi-payer
+      // pool match deterministically; bind accounts[0] flags and all accounts[1..] pubkeys+flags.
+      if (i > 0) {
+        pushBytes(a.pubkey)
+      }
+      chunks.push(new Uint8Array([(a.isSigner ? 1 : 0) | (a.isWritable ? 2 : 0)]))
+    }
+  }
+
+  pushU32(verdict.setupAtas.length)
+  for (const s of verdict.setupAtas) {
+    pushBytes(s.ata)
+    pushBytes(s.owner)
+    pushBytes(s.mint)
+    pushBytes(s.tokenProgram)
+  }
+
+  pushU32(verdict.preInstructions.length)
+  for (const pre of verdict.preInstructions) {
+    pushBytes(pre.programId)
+    pushU32(pre.accounts.length)
+    for (const a of pre.accounts) {
+      pushBytes(a.pubkey)
+      chunks.push(new Uint8Array([(a.isSigner ? 1 : 0) | (a.isWritable ? 2 : 0)]))
+    }
+    pushBytes(pre.data)
+  }
+
+  pushI64(
+    typeof opts.computeUnitLimit === 'number' && Number.isSafeInteger(opts.computeUnitLimit)
+      ? BigInt(opts.computeUnitLimit)
+      : -1n,
+  )
+  pushI64(opts.heapSize !== undefined ? BigInt(opts.heapSize) : -1n)
+  pushI64(opts.priorityFeeLamports !== undefined ? opts.priorityFeeLamports : -1n)
+  pushI64(opts.maxValidBlockHeight !== undefined ? BigInt(opts.maxValidBlockHeight) : -1n)
+
+  let totalLen = 0
+  for (const c of chunks) totalLen += c.length
+  const buf = new Uint8Array(totalLen)
+  let off = 0
+  for (const c of chunks) {
+    buf.set(c, off)
+    off += c.length
+  }
+  return toHex(sha256(buf))
+}
+
+function verifyBearerSecret(request: Request, secret: string | null): boolean {
+  if (!secret) return false
   const raw = request.headers.get('authorization')?.trim() ?? ''
   const m = raw.match(/^Bearer\s+(.+)$/i)
   if (!m?.[1]) return false
-  return timingSafeEqualStr(m[1].trim(), cfg.adminToken)
+  return timingSafeEqualStr(m[1].trim(), secret)
+}
+
+function verifyAdminBearer(request: Request, cfg: GatewayConfig): boolean {
+  return verifyBearerSecret(request, cfg.adminToken)
+}
+
+function verifyStatsBearer(request: Request, cfg: GatewayConfig): boolean {
+  return verifyBearerSecret(request, cfg.statsToken) || verifyBearerSecret(request, cfg.adminToken)
 }
 
 async function handleHealth(
@@ -733,7 +851,14 @@ async function handleInfo(
   const feeOwner = cfg.feeOwnerPubkey ?? activePubkey
   const rootsPda = base58Encode(deriveRootsPda(cfg.allowedPoolIdList[0] ?? 0, cfg.programId).address)
   const holdingsGateInfo = hooks.find((h) => h.holdingsGateInfo !== undefined)?.holdingsGateInfo ?? null
-  const capabilities = ['fee-quote', 'batch-private', 'auto-open-page', 'v1-tx']
+  const capabilities = [
+    'fee-quote',
+    'batch-private',
+    'auto-open-page',
+    'v1-tx',
+    'idempotent-retry',
+    'deadline-block-height',
+  ]
   if (fvkBundle) capabilities.push('shielded-cm2-fee')
   if (holdingsGateInfo) capabilities.push('holdings-gate')
 
@@ -744,6 +869,7 @@ async function handleInfo(
     cluster: cfg.cluster,
     programId: cfg.programId,
     allowedPoolIds: cfg.allowedPoolIdList,
+    escrowShards: cfg.allowedEscrowShardList,
     rootsPda,
     relayerPubkey: activePubkey,
     relayerPubkeys: healthySigners.map((s) => s.pubkeyB58),
@@ -1317,6 +1443,12 @@ async function handleSubmit(
   }
   const requestedPriorityFeeLamports = parsedPriorityFee.value
 
+  const parsedMaxValidBlockHeight = parseOptionalMaxValidBlockHeight(body.maxValidBlockHeight)
+  if (!parsedMaxValidBlockHeight.ok) {
+    return errorResponse(request, cfg, 400, 'INVALID_REQUEST', parsedMaxValidBlockHeight.error)
+  }
+  const requestedMaxValidBlockHeight = parsedMaxValidBlockHeight.value
+
   const hookReqRes = await runOnRequestHooks(
     hooks,
     buildInitialRequestContext(request, env, cfg, 'submit'),
@@ -1404,6 +1536,13 @@ async function handleSubmit(
       )
     }
 
+    const payloadHash = computeSubmitPayloadHash(verdict, {
+      computeUnitLimit: body.computeUnitLimit,
+      heapSize: requestedHeapSize,
+      priorityFeeLamports: requestedPriorityFeeLamports,
+      maxValidBlockHeight: requestedMaxValidBlockHeight,
+    })
+
     const effectiveCallerRateLimit =
       reqCtx.rateLimitPerMin ?? (reqCtx.feeExempt ? cfg.jwtRateLimitPerMin : null)
     const beginRes = await guard.begin({
@@ -1411,6 +1550,7 @@ async function handleSubmit(
       callerId: reqCtx.rateLimitKey ?? reqCtx.callerId,
       callerRateLimitPerMin: effectiveCallerRateLimit,
       nullifiers: verdict.nullifiers,
+      payloadHash,
       hasUntrustedCpiTarget: verdict.hasUntrustedCpiTarget,
       limits: {
         ipCooldownSec: cfg.sponsoredCooldownSec,
@@ -1421,6 +1561,45 @@ async function handleSubmit(
       },
     })
     if (!beginRes.allowed) {
+      if (beginRes.idempotentReplay) {
+        const replay = beginRes.idempotentReplay
+        const httpStatus = replay.status === 'confirmed' ? 200 : 202
+        const replayFeeMode: SubmitOutcome['feeMode'] =
+          replay.feeMode ??
+          (reqCtx.feeExempt
+            ? 'exempt'
+            : cfg.feeModel === 'free'
+              ? 'sponsored'
+              : 'self_paying')
+        emitSubmitOutcome({
+          op: verdict.opKind,
+          status: replay.status,
+          httpStatus,
+          signature: replay.signature,
+          relayerPubkey: replay.relayerPubkey,
+          feeMode: replayFeeMode,
+          feeMint: null,
+          feePaidUnits: null,
+          simulatedCostLamports: null,
+          openedPagesCount: 0,
+          errorCode: null,
+        })
+        return jsonResponse(
+          request,
+          cfg,
+          {
+            ok: true,
+            status: replay.status,
+            signature: replay.signature,
+            cluster: cfg.cluster,
+            relayerPubkey: replay.relayerPubkey,
+            openedPagesCount: 0,
+            feeMode: replayFeeMode,
+            idempotentReplay: true,
+          },
+          httpStatus,
+        )
+      }
       const status = beginRes.status ?? 429
       const code = beginRes.code ?? 'RATE_LIMITED'
       emitRejectedOutcome(status, code)
@@ -2013,6 +2192,21 @@ async function handleSubmit(
       }
       finalBlockhash = bh.blockhash
       finalLastValidBlockHeight = bh.lastValidBlockHeight
+
+      if (
+        requestedMaxValidBlockHeight !== undefined &&
+        finalLastValidBlockHeight > requestedMaxValidBlockHeight
+      ) {
+        await releaseAll(false)
+        emitRejectedOutcome(408, 'DEADLINE_EXCEEDED')
+        return errorResponse(
+          request,
+          cfg,
+          408,
+          'DEADLINE_EXCEEDED',
+          `Fresh blockhash lastValidBlockHeight (${finalLastValidBlockHeight}) exceeds caller maxValidBlockHeight (${requestedMaxValidBlockHeight}); transaction aborted before broadcast.`,
+        )
+      }
 
       const signed = buildAndSignV1Transaction(
         signer.secret32,
@@ -2840,7 +3034,7 @@ async function handleSubmit(
       )
     }
 
-    // Final sign (with tightened max_payer_deficit and converged setupAtas) and broadcast
+    // Final sign (with tightened max_payer_deficit and converged setupAtas) and pre-broadcast WAL
     const finalTx = buildAndSignV1Transaction(
       signer.secret32,
       finalBlockhash,
@@ -2849,12 +3043,73 @@ async function handleSubmit(
     )
     const openedPagesCount = activeExactOpenIxs.length + activeProactiveIxs.length
 
-    let signature: string
+    // Durable pre-broadcast WAL: persist pending_broadcasts + attach tx_signature to
+    // inflight_nullifiers BEFORE calling sendTransaction so even a mid-dispatch isolate crash
+    // reconciles safely and allows deterministic payload-matched idempotent client retries.
     try {
-      signature = await sendSignedTransaction(cfg.sendRpcUrl, finalTx.wireBytes)
+      await guard.recordPendingBroadcast({
+        signature: finalTx.signature,
+        payerPubkey: signer.pubkeyB58,
+        ipHash,
+        opKind: verdict.opKind,
+        selfPaying: isSelfPaying,
+        feeExempt: feeMode === 'exempt',
+        sponsoredLamports,
+        exemptLamports,
+        burnedFeeLamports: maxRevertBurnLamports,
+        lastValidBlockHeight: finalLastValidBlockHeight,
+        reservationId,
+        nullifiers: verdict.nullifiers,
+        lockOwner,
+        payloadHash,
+      })
+    } catch {
+      await releaseAll(false)
+      emitRejectedOutcome(503, 'RPC_UNAVAILABLE', feeMode)
+      return errorResponse(
+        request,
+        cfg,
+        503,
+        'RPC_UNAVAILABLE',
+        'Gateway guard state temporarily unavailable before broadcast; retry.',
+      )
+    }
+
+    // Durable WAL is now committed: `finally` MUST NEVER delete `inflight_nullifiers`
+    // (only definite preflight rejection cancels the WAL explicitly below).
+    guardSettled = true
+
+    const signature = finalTx.signature
+    try {
+      await sendSignedTransaction(
+        cfg.sendRpcUrl,
+        finalTx.wireBytes,
+        cfg.sendRpcHeaders,
+      )
     } catch (err) {
       if (isDefiniteSendPreflightRejection(err)) {
-        await releaseAll(true)
+        await guard
+          .cancelPendingBroadcast({
+            signature,
+            reservationId,
+            lockOwner,
+            ipHash,
+            nullifiers: verdict.nullifiers,
+            recordFailure: true,
+          })
+          .catch(() => {})
+        const heldAfterReject = getAllHeldOpenPageLanes()
+        if (heldAfterReject.length > 0) {
+          await guard
+            .releaseOpenPageLock({
+              poolId: verdict.poolId,
+              laneIds: heldAfterReject,
+              leaseId: openPageLeaseId,
+            })
+            .catch(() => {})
+          heldExactOpenPageLanes = []
+          heldProactiveOpenPageLanes = []
+        }
         emitRejectedOutcome(422, 'SIMULATION_FAILED', feeMode)
         return errorResponse(
           request,
@@ -2864,26 +3119,8 @@ async function handleSubmit(
           'Solana RPC rejected transaction before broadcast.',
         )
       }
-      // Ambiguous RPC/transport error after dispatch: treat as sent_unconfirmed so cron reconciles safely
-      signature = finalTx.signature
-      guardSettled = true
-      await guard
-        .recordPendingBroadcast({
-          signature,
-          payerPubkey: signer.pubkeyB58,
-          ipHash,
-          opKind: verdict.opKind,
-          selfPaying: isSelfPaying,
-          feeExempt: feeMode === 'exempt',
-          sponsoredLamports,
-          exemptLamports,
-          burnedFeeLamports: maxRevertBurnLamports,
-          lastValidBlockHeight: finalLastValidBlockHeight,
-          reservationId,
-          nullifiers: verdict.nullifiers,
-          lockOwner,
-        })
-        .catch(() => {})
+      // Ambiguous RPC/transport error after dispatch: pre-broadcast WAL is already durably
+      // persisted so cron reconciles safely and client retries receive idempotent 202 replay.
       const heldForGrace = getAllHeldOpenPageLanes()
       if (heldForGrace.length > 0) {
         await guard
@@ -2927,8 +3164,11 @@ async function handleSubmit(
       )
     }
 
-    // Confirm on-chain within CONFIRM_TIMEOUT_MS
-    const confirm = await confirmSignature(cfg.rpcUrl, signature)
+    // Confirm on-chain within CONFIRM_TIMEOUT_MS. Never let an unexpected RPC polling exception
+    // abort after broadcast: treat it as ambiguous (`timeout` -> HTTP 202) while WAL reconciles.
+    const confirm = await confirmSignature(cfg.rpcUrl, signature).catch(
+      () => ({ status: 'timeout' }) as const,
+    )
     if (confirm.status === 'confirmed') {
       guardSettled = true
       await guard
@@ -2938,6 +3178,9 @@ async function handleSubmit(
           ipHash,
           opKind: verdict.opKind,
           nullifiers: verdict.nullifiers,
+          signature: finalTx.signature,
+          relayerPubkey: signer.pubkeyB58,
+          lastValidBlockHeight: finalLastValidBlockHeight,
           sponsoredLamports,
           exemptLamports,
           selfPaying: isSelfPaying,
@@ -2995,6 +3238,9 @@ async function handleSubmit(
           ipHash,
           opKind: verdict.opKind,
           nullifiers: verdict.nullifiers,
+          signature: finalTx.signature,
+          relayerPubkey: signer.pubkeyB58,
+          lastValidBlockHeight: finalLastValidBlockHeight,
           sponsoredLamports: maxRevertBurnLamports,
           selfPaying: false,
           recordFailure: true,
@@ -3045,25 +3291,9 @@ async function handleSubmit(
       )
     }
 
-    // Timeout (ambiguous confirmation): persist pending_broadcasts + 12s open_page_locks grace -> HTTP 202
+    // Timeout (ambiguous confirmation): pre-broadcast WAL is already durably persisted;
+    // release open_page_locks with 12s grace -> HTTP 202
     guardSettled = true
-    await guard
-      .recordPendingBroadcast({
-        signature,
-        payerPubkey: signer.pubkeyB58,
-        ipHash,
-        opKind: verdict.opKind,
-        selfPaying: isSelfPaying,
-        feeExempt: feeMode === 'exempt',
-        sponsoredLamports,
-        exemptLamports,
-        burnedFeeLamports: maxRevertBurnLamports,
-        lastValidBlockHeight: finalLastValidBlockHeight,
-        reservationId,
-        nullifiers: verdict.nullifiers,
-        lockOwner,
-      })
-      .catch(() => {})
     const heldAfterTimeout = getAllHeldOpenPageLanes()
     if (heldAfterTimeout.length > 0) {
       await guard
@@ -3198,14 +3428,14 @@ export async function handleGatewayRequest(
       return await handleSubmit(request, env, cfg, signers, fvkBundle, hooks, guard, execCtx)
     }
 
-    // Operator-private endpoints (404 by default unless ADMIN_TOKEN is configured)
+    // Operator-private endpoints (404 by default unless STATS_TOKEN / ADMIN_TOKEN is configured)
     if (request.method === 'GET' && pathname === '/v1/stats') {
-      if (!cfg.adminToken) {
+      if (!cfg.statsToken && !cfg.adminToken) {
         return errorResponse(request, cfg, 404, 'NOT_FOUND', 'Not found.')
       }
-      if (!verifyAdminBearer(request, cfg)) {
-        return errorResponse(request, cfg, 401, 'AUTH_REQUIRED', 'Valid admin Bearer token required.', {
-          headers: { 'www-authenticate': 'Bearer realm="audren-gateway-admin"' },
+      if (!verifyStatsBearer(request, cfg)) {
+        return errorResponse(request, cfg, 401, 'AUTH_REQUIRED', 'Valid stats or admin Bearer token required.', {
+          headers: { 'www-authenticate': 'Bearer realm="audren-gateway-stats"' },
         })
       }
       const guard = getGuardStub(env, opts)
@@ -3213,6 +3443,7 @@ export async function handleGatewayRequest(
       return jsonResponse(request, cfg, { ok: true, cluster: cfg.cluster, stats })
     }
 
+    // Privileged operational action: strictly requires ADMIN_TOKEN (STATS_TOKEN is NEVER accepted)
     if (request.method === 'POST' && pathname === '/v1/admin/refill') {
       if (!cfg.adminToken) {
         return errorResponse(request, cfg, 404, 'NOT_FOUND', 'Not found.')

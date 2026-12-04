@@ -55,6 +55,7 @@
     // "ENVIRONMENT": "production",
     // "PROGRAM_ID": "AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3",
     // "ALLOWED_POOL_IDS": "0",
+    // "ALLOWED_ESCROW_SHARDS": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15",
     // "FEE_OWNER_PUBKEY": "",
     // "FEE_SCHEDULE_JSON": "{}",
     // "PRICE_FEED_URL": "",
@@ -95,5 +96,8 @@
     // "REFILL_MIN_SOL": "0.08",
     // "TERMS_URL": "",
     // "POLICY_URL": ""
+    // Optional Cloudflare Worker Secrets (set via `wrangler secret put <NAME> --config wrangler.prod.jsonc`):
+    //   SEND_RPC_URL, SEND_RPC_HEADERS_JSON, ADMIN_TOKEN, STATS_TOKEN, RELAYER_FVK_JSON,
+    //   API_KEYS_JSON, PRICE_FEED_API_KEY, AUDIT_WEBHOOK_URL, AUDIT_WEBHOOK_AUTH
   }
 }

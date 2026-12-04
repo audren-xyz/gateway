@@ -447,6 +447,11 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     }
     const expectedRoots = programId ? deriveRootsPdaSync(poolId, programId).address : ''
     const validFeeModels = new Set(['free', 'offchain', 'onchain', 'hybrid'])
+    const escrowShardsOk =
+      json.escrowShards === undefined ||
+      (Array.isArray(json.escrowShards) &&
+        json.escrowShards.length > 0 &&
+        json.escrowShards.every((s) => typeof s === 'number' && Number.isInteger(s) && s >= 0 && s < 16))
     const ok =
       res.status === 200 &&
       res.headers.get('x-content-type-options') === 'nosniff' &&
@@ -461,6 +466,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       (!expectedRoots || json.rootsPda === expectedRoots) &&
       Array.isArray(json.allowedPoolIds) &&
       json.allowedPoolIds.length > 0 &&
+      escrowShardsOk &&
       validFeeModels.has(feeModel) &&
       relayerPubkey.length >= 32 &&
       feeOwner.length >= 32 &&

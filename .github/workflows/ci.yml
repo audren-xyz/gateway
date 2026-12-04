@@ -129,3 +129,8 @@ jobs:
       - run: pnpm --dir spec/conformance test
       - name: Verify @audren-xyz/gateway-conformance npm tarball
         run: (cd spec/conformance && npm pack --dry-run)
+      - run: pnpm --dir packages/gateway-core install --frozen-lockfile
+      - run: pnpm --dir packages/gateway-core typecheck
+      - run: pnpm --dir packages/gateway-core test
+      - name: Verify @audren-xyz/gateway-core npm tarball
+        run: (cd packages/gateway-core && npm pack --dry-run)

@@ -74,14 +74,18 @@ export async function rpcCall<T>(
   method: string,
   params: unknown[],
   timeoutMs = 15_000,
+  extraHeaders?: Readonly<Record<string, string>>,
 ): Promise<T> {
   const clampedTimeout = Math.max(1_000, Math.min(15_000, Math.trunc(timeoutMs)))
   const payload = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })
+  const headers: Record<string, string> = extraHeaders
+    ? { ...extraHeaders, 'content-type': 'application/json' }
+    : { 'content-type': 'application/json' }
   let res: Response | null = null
   for (let attempt = 0; attempt < 2; attempt++) {
     res = await fetch(rpcUrl, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers,
       body: payload,
       redirect: 'manual',
       signal: AbortSignal.timeout(clampedTimeout),
@@ -611,11 +615,15 @@ export async function simulateV1Transaction(
 export async function sendSignedTransaction(
   sendRpcUrl: string,
   wireBytes: Uint8Array,
+  extraHeaders?: Readonly<Record<string, string>>,
 ): Promise<string> {
-  return rpcCall<string>(sendRpcUrl, 'sendTransaction', [
-    toBase64(wireBytes),
-    { encoding: 'base64', skipPreflight: true, maxRetries: 3 },
-  ])
+  return rpcCall<string>(
+    sendRpcUrl,
+    'sendTransaction',
+    [toBase64(wireBytes), { encoding: 'base64', skipPreflight: true, maxRetries: 3 }],
+    15_000,
+    extraHeaders,
+  )
 }
 
 export type ConfirmOutcome =

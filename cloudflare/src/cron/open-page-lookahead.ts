@@ -238,7 +238,7 @@ export async function runOpenPageLookahead(params: {
         if (sim.err) continue
         let sig: string
         try {
-          sig = await sendSignedTransaction(cfg.sendRpcUrl, tx.wireBytes)
+          sig = await sendSignedTransaction(cfg.sendRpcUrl, tx.wireBytes, cfg.sendRpcHeaders)
         } catch (sendErr) {
           if (!isDefiniteSendPreflightRejection(sendErr)) keepGrace = true
           throw sendErr

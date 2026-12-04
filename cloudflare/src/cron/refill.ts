@@ -165,7 +165,7 @@ export async function runWsolRefill(params: {
 
       let sig: string
       try {
-        sig = await sendSignedTransaction(cfg.sendRpcUrl, finalTx.wireBytes)
+        sig = await sendSignedTransaction(cfg.sendRpcUrl, finalTx.wireBytes, cfg.sendRpcHeaders)
       } catch (sendErr) {
         // Non-definite send errors (network timeout, HTTP 5xx, ambiguous JSON-RPC errors) may have
         // dispatched the tx: hold the refill lock grace TTL so a concurrent tick does not double-submit.

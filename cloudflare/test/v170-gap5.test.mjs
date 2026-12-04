@@ -1,0 +1,764 @@
+import assert from 'node:assert/strict'
+import { DatabaseSync } from 'node:sqlite'
+import test from 'node:test'
+import { loadGatewayConfig } from '../src/config.ts'
+import { validateGatewaySubmission } from '../src/firewall.ts'
+import { RelayGuardCore } from '../src/guard-core.ts'
+import {
+  clearGatewayRuntimeCaches,
+  computeSubmitPayloadHash,
+  handleGatewayRequest,
+} from '../src/router.ts'
+import {
+  DEFAULT_AUDREN_PROGRAM_ID_STR,
+  deriveLanePda,
+  deriveLaneRentVaultPda,
+  deriveMemoPda,
+  deriveNfPagePda,
+  derivePoolPda,
+  deriveSubrootPda,
+  deriveSubtreePda,
+} from '../src/solana/audren.ts'
+import {
+  CLASSIC_TOKEN_PROGRAM_ID_STR,
+  SYSTEM_PROGRAM_ID_STR,
+  WSOL_MINT_STR,
+  base58Encode,
+  toBase64,
+} from '../src/solana/codec.ts'
+import {
+  createSqliteGuard,
+  makeMockExecCtx,
+  makePubkey,
+  makeSigner,
+  makeValidExecEscrowPayload,
+  makeValidTransactPayload,
+} from './helpers.mjs'
+
+function makePoolStateBytes() {
+  const b = new Uint8Array(128)
+  b.set(new TextEncoder().encode('AUD1PL01'), 0)
+  b[8] = 1 // PROTOCOL_VERSION
+  b[9] = 255 // bump
+  b[10] = 0 // PAUSE_OPEN
+  b[11] = 4 // active_lanes
+  const dv = new DataView(b.buffer)
+  dv.setUint32(12, 0, true) // pool_id
+  dv.setBigUint64(16, 32n, true) // root_epoch_interval
+  dv.setBigUint64(72, 1_000_000n, true) // note_rent_fee
+  dv.setBigUint64(80, 120_000n, true) // nf_rent_fee
+  return b
+}
+
+function makeLaneStateBytes() {
+  const b = new Uint8Array(64)
+  b.set(new TextEncoder().encode('AUD1LN01'), 0)
+  return b
+}
+
+function makeEmptyAccountBytes(len = 64) {
+  return new Uint8Array(len)
+}
+
+function makeMockRpc({
+  signerPubkeyB58,
+  lastValidBlockHeight = 5000,
+  sendError = null,
+  confirmStatus = 'confirmed',
+  onSend = null,
+  observedHeaders = [],
+  sendObservedHeaders = [],
+}) {
+  const poolPda = base58Encode(derivePoolPda(0, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const lanePda = base58Encode(deriveLanePda(0, 0, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const rentVault = base58Encode(deriveLaneRentVaultPda(0, 0, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const subPda = base58Encode(deriveSubtreePda(0, 0, 0n, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const srPda = base58Encode(deriveSubrootPda(0, 0, 0n, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const memoPda = base58Encode(deriveMemoPda(0, 0, 0n, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const nfPda = base58Encode(deriveNfPagePda(0, 0, 0n, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+
+  const accountMap = new Map([
+    [signerPubkeyB58, { lamports: 5_000_000_000, owner: SYSTEM_PROGRAM_ID_STR, data: ['', 'base64'] }],
+    [poolPda, { lamports: 1_000_000, owner: DEFAULT_AUDREN_PROGRAM_ID_STR, data: [toBase64(makePoolStateBytes()), 'base64'] }],
+    [lanePda, { lamports: 1_000_000, owner: DEFAULT_AUDREN_PROGRAM_ID_STR, data: [toBase64(makeLaneStateBytes()), 'base64'] }],
+    [rentVault, { lamports: 500_000_000, owner: SYSTEM_PROGRAM_ID_STR, data: ['', 'base64'] }],
+    [subPda, { lamports: 10_000_000, owner: DEFAULT_AUDREN_PROGRAM_ID_STR, data: [toBase64(makeEmptyAccountBytes()), 'base64'] }],
+    [srPda, { lamports: 10_000_000, owner: DEFAULT_AUDREN_PROGRAM_ID_STR, data: [toBase64(makeEmptyAccountBytes()), 'base64'] }],
+    [memoPda, { lamports: 10_000_000, owner: DEFAULT_AUDREN_PROGRAM_ID_STR, data: [toBase64(makeEmptyAccountBytes()), 'base64'] }],
+    [nfPda, { lamports: 10_000_000, owner: DEFAULT_AUDREN_PROGRAM_ID_STR, data: [toBase64(makeEmptyAccountBytes()), 'base64'] }],
+    [
+      'SysvarRent111111111111111111111111111111111',
+      {
+        lamports: 1,
+        owner: 'Sysvar1111111111111111111111111111111111111',
+        data: [
+          toBase64(
+            (() => {
+              const r = new Uint8Array(17)
+              const dv = new DataView(r.buffer)
+              dv.setBigUint64(0, 3480n, true)
+              dv.setFloat64(8, 2.0, true)
+              r[16] = 50
+              return r
+            })(),
+          ),
+          'base64',
+        ],
+      },
+    ],
+  ])
+
+  let sendCount = 0
+  const fetchMock = async (url, init) => {
+    const req = JSON.parse(String(init?.body ?? '{}'))
+    const hdrs = Object.fromEntries(
+      Object.entries(init?.headers ?? {}).map(([k, v]) => [k.toLowerCase(), String(v)]),
+    )
+    if (req.method === 'sendTransaction') {
+      sendCount++
+      sendObservedHeaders.push(hdrs)
+      if (onSend) await onSend(req)
+      if (sendError) {
+        if (sendError.httpStatus) {
+          return new Response('upstream error', { status: sendError.httpStatus })
+        }
+        return new Response(
+          JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: sendError.code, message: sendError.message } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: 'MockSig11111111111111111111111111111111111111' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+
+    observedHeaders.push({ method: req.method, headers: hdrs })
+
+    if (req.method === 'getMinimumBalanceForRentExemption') {
+      const len = req.params[0] ?? 0
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: 1, result: Math.max(890_880, (len + 128) * 6_960) }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    if (req.method === 'getMultipleAccounts') {
+      const keys = req.params[0]
+      const value = keys.map((k) => accountMap.get(k) ?? null)
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: 1, result: { context: { slot: 12345 }, value } }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    if (req.method === 'getEpochInfo') {
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { epoch: 800 } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    if (req.method === 'getLatestBlockhash') {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            value: {
+              blockhash: '11111111111111111111111111111111',
+              lastValidBlockHeight,
+            },
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    if (req.method === 'simulateTransaction') {
+      const watch = req.params[1]?.accounts?.addresses ?? []
+      const accounts = watch.map((k) => {
+        if (k === signerPubkeyB58) {
+          return { lamports: 4_999_995_000, owner: SYSTEM_PROGRAM_ID_STR, data: ['', 'base64'] }
+        }
+        return accountMap.get(k) ?? null
+      })
+      return new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            context: { slot: 12345 },
+            value: { err: null, logs: [], unitsConsumed: 180_000, accounts },
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    if (req.method === 'getSignatureStatuses') {
+      const value =
+        confirmStatus === 'confirmed'
+          ? [{ confirmationStatus: 'confirmed', err: null, slot: 12346 }]
+          : [null]
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { value } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    throw new Error(`Unexpected mock RPC method: ${req.method} at ${url}`)
+  }
+
+  return { fetchMock, getSendCount: () => sendCount }
+}
+
+test('pending_broadcasts has zero ip_hash/reservation_id on disk and auto-migrates legacy schemas', () => {
+  // 1. Fresh DB has zero ip_hash or reservation_id columns
+  const { db } = createSqliteGuard()
+  const cols = db.prepare('PRAGMA table_info(pending_broadcasts)').all().map((r) => r.name)
+  assert.equal(cols.includes('ip_hash'), false, 'pending_broadcasts must NEVER persist ip_hash')
+  assert.equal(
+    cols.includes('reservation_id'),
+    false,
+    'pending_broadcasts must NEVER persist reservation_id',
+  )
+
+  // 2. Legacy DO SQLite table containing ip_hash + reservation_id is migrated cleanly preserving rows
+  const legacyDb = new DatabaseSync(':memory:')
+  legacyDb.exec(`
+    CREATE TABLE pending_broadcasts (
+      signature TEXT PRIMARY KEY,
+      payer_pubkey TEXT NOT NULL,
+      ip_hash TEXT NOT NULL,
+      op_kind TEXT NOT NULL,
+      self_paying INTEGER NOT NULL,
+      fee_exempt INTEGER NOT NULL DEFAULT 0,
+      sponsored_lamports INTEGER NOT NULL,
+      exempt_lamports INTEGER NOT NULL DEFAULT 0,
+      burned_fee_lamports INTEGER NOT NULL,
+      last_valid_block_height INTEGER NOT NULL,
+      reservation_id TEXT,
+      created_at_ms INTEGER NOT NULL
+    );
+    INSERT INTO pending_broadcasts VALUES
+      ('sigLegacy1', 'payerA', 'leakedIpHash', 'transfer', 0, 0, 10000, 0, 5000, 9999, 'res-1', 1760000000000);
+  `)
+  const sql = {
+    exec(query, ...bindings) {
+      const trimmed = query.trim()
+      if (/^(SELECT|PRAGMA)\b/i.test(trimmed)) {
+        const rows = legacyDb.prepare(query).all(...bindings)
+        return { toArray: () => rows, one: () => rows[0] ?? {} }
+      }
+      if (bindings.length === 0) {
+        legacyDb.exec(query)
+        return { toArray: () => [], one: () => ({}) }
+      }
+      legacyDb.prepare(query).run(...bindings)
+      return { toArray: () => [], one: () => ({}) }
+    },
+  }
+  const migratedCore = new RelayGuardCore(sql)
+  const migratedCols = legacyDb
+    .prepare('PRAGMA table_info(pending_broadcasts)')
+    .all()
+    .map((r) => r.name)
+  assert.equal(migratedCols.includes('ip_hash'), false)
+  assert.equal(migratedCols.includes('reservation_id'), false)
+  const pending = migratedCore.listPendingBroadcasts()
+  assert.equal(pending.length, 1)
+  assert.equal(pending[0].signature, 'sigLegacy1')
+  assert.equal(pending[0].sponsoredLamports, 10000)
+})
+
+test('Block-height-driven nullifier expiry evicts expired broadcast locks immediately while keeping confirmed replay grace', () => {
+  const { core } = createSqliteGuard()
+  const now = 1_760_000_000_000
+  const hashA = 'a'.repeat(64)
+  const hashB = 'b'.repeat(64)
+
+  // Broadcast lock with lastValidBlockHeight = 1000
+  const b1 = core.begin({ clientIp: '198.51.100.1', nullifiers: ['nfBh1'], payloadHash: hashA }, now)
+  assert.equal(b1.allowed, true)
+  core.recordPendingBroadcast(
+    {
+      signature: 'sigBh1',
+      payerPubkey: 'payer1',
+      opKind: 'transfer',
+      selfPaying: false,
+      sponsoredLamports: 10_000,
+      burnedFeeLamports: 5_000,
+      lastValidBlockHeight: 1000,
+      nullifiers: ['nfBh1'],
+      lockOwner: b1.lockOwner,
+      payloadHash: hashA,
+    },
+    now + 100,
+  )
+
+  // Confirmed lock with lastValidBlockHeight = 1000
+  const b2 = core.begin({ clientIp: '198.51.100.2', nullifiers: ['nfBh2'], payloadHash: hashB }, now)
+  assert.equal(b2.allowed, true)
+  core.commit(
+    {
+      ipHash: b2.ipHash,
+      lockOwner: b2.lockOwner,
+      opKind: 'transfer',
+      nullifiers: ['nfBh2'],
+      signature: 'sigBh2',
+      relayerPubkey: 'payer1',
+      lastValidBlockHeight: 1000,
+      sponsoredLamports: 10_000,
+      selfPaying: false,
+    },
+    now + 200,
+  )
+
+  // At block height 1008 (within +8 grace), nfBh1 is STILL locked
+  const at1008 = core.begin(
+    { clientIp: '198.51.100.3', nullifiers: ['nfBh1'], payloadHash: 'c'.repeat(64), currentBlockHeight: 1008 },
+    now + 1_000,
+  )
+  assert.equal(at1008.allowed, false)
+  assert.equal(at1008.status, 409)
+
+  // At block height 1009 (> 1000 + 8), unconfirmed nfBh1 is EVICTED immediately -> fresh attempt succeeds
+  const at1009 = core.begin(
+    { clientIp: '198.51.100.3', nullifiers: ['nfBh1'], payloadHash: 'c'.repeat(64), currentBlockHeight: 1009 },
+    now + 2_000,
+  )
+  assert.equal(at1009.allowed, true)
+
+  // Confirmed nfBh2 STILL returns deterministic 200 idempotent replay within 60s grace even at height 1009!
+  const replayConfirmed = core.begin(
+    { clientIp: '198.51.100.2', nullifiers: ['nfBh2'], payloadHash: hashB, currentBlockHeight: 1009 },
+    now + 2_000,
+  )
+  assert.equal(replayConfirmed.allowed, false)
+  assert.equal(replayConfirmed.status, 200)
+  assert.equal(replayConfirmed.idempotentReplay?.signature, 'sigBh2')
+  assert.equal(replayConfirmed.idempotentReplay?.status, 'confirmed')
+})
+
+test('User Note #1: payloadHash ignores server-selected payer key; matching retries replay deterministically while mismatches fail closed 409', () => {
+  const signerA = makeSigner(10)
+  const signerB = makeSigner(11)
+  const cfg = loadGatewayConfig({
+    CLUSTER: 'devnet',
+    FEE_MODEL: 'free',
+    RPC_URL: 'https://rpc.example.com',
+  })
+
+  const payloadA = makeValidTransactPayload({ payerB58: signerA.pubkeyB58, nf0Byte: 71 })
+  const payloadB = makeValidTransactPayload({ payerB58: signerB.pubkeyB58, nf0Byte: 71 })
+  const payloadDifferent = makeValidTransactPayload({ payerB58: signerA.pubkeyB58, nf0Byte: 71, outLaneId: 1 })
+
+  const vA = validateGatewaySubmission(payloadA, signerA.pubkey, cfg, null, {
+    relayerPoolPubkeys: [signerA.pubkey, signerB.pubkey],
+  })
+  const vB = validateGatewaySubmission(payloadB, signerB.pubkey, cfg, null, {
+    relayerPoolPubkeys: [signerA.pubkey, signerB.pubkey],
+  })
+  const vDiff = validateGatewaySubmission(payloadDifferent, signerA.pubkey, cfg, null, {
+    relayerPoolPubkeys: [signerA.pubkey, signerB.pubkey],
+  })
+
+  const hA = computeSubmitPayloadHash(vA, { maxValidBlockHeight: 9000 })
+  const hB = computeSubmitPayloadHash(vB, { maxValidBlockHeight: 9000 })
+  const hDiff = computeSubmitPayloadHash(vDiff, { maxValidBlockHeight: 9000 })
+  const hDiffDeadline = computeSubmitPayloadHash(vA, { maxValidBlockHeight: 9001 })
+
+  assert.equal(hA.length, 64)
+  assert.equal(hA, hB, 'payloadHash must be invariant to server-selected payer key across multi-payer pools')
+  assert.notEqual(hA, hDiff, 'payloadHash must change when client instruction payload changes')
+  assert.notEqual(hA, hDiffDeadline, 'payloadHash must bind maxValidBlockHeight')
+
+  // Guard replay semantics: pre-broadcast inflight returns 409, post-broadcast matching hash replays 202,
+  // mismatched hash ALWAYS returns 409 and never leaks signature.
+  const { core } = createSqliteGuard()
+  const now = 1_760_000_000_000
+  const b1 = core.begin({ clientIp: '198.51.100.10', nullifiers: ['nfIdem1', 'nfIdem2'], payloadHash: hA }, now)
+  assert.equal(b1.allowed, true)
+
+  // Pre-broadcast race (tx_status = 'inflight'): even identical payloadHash returns 409
+  const preRace = core.begin(
+    { clientIp: '198.51.100.10', nullifiers: ['nfIdem1', 'nfIdem2'], payloadHash: hB },
+    now + 50,
+  )
+  assert.equal(preRace.allowed, false)
+  assert.equal(preRace.status, 409)
+  assert.equal(preRace.idempotentReplay, undefined)
+
+  // Authorize spend MUST preserve payload_hash (no INSERT OR REPLACE clobber)
+  const auth = core.authorizeSpend(
+    {
+      ipHash: b1.ipHash,
+      opKind: 'transfer',
+      nullifiers: ['nfIdem1', 'nfIdem2'],
+      lockOwner: b1.lockOwner,
+      sponsoredLamports: 10_000,
+      selfPaying: false,
+      limits: {
+        maxDailySponsoredLamports: 10_000_000,
+        ipMaxSponsoredPerHour: 10,
+        ipMaxSponsoredPerDay: 20,
+        ipCooldownSec: 0,
+        selfPayPerIpPer10m: 40,
+      },
+    },
+    now + 100,
+  )
+  assert.equal(auth.allowed, true)
+
+  // Record pre-broadcast WAL -> tx_status = 'broadcast'
+  core.recordPendingBroadcast(
+    {
+      signature: 'sigIdemMultiPayer',
+      payerPubkey: signerA.pubkeyB58,
+      ipHash: b1.ipHash,
+      reservationId: auth.reservationId,
+      opKind: 'transfer',
+      selfPaying: false,
+      sponsoredLamports: 10_000,
+      burnedFeeLamports: 5_000,
+      lastValidBlockHeight: 9000,
+      nullifiers: ['nfIdem1', 'nfIdem2'],
+      lockOwner: b1.lockOwner,
+      payloadHash: hA,
+    },
+    now + 200,
+  )
+
+  // Matching retry (with hash computed from signerB!) replays 202 with signerA's broadcast signature!
+  const replay = core.begin(
+    { clientIp: '198.51.100.10', nullifiers: ['nfIdem1', 'nfIdem2'], payloadHash: hB },
+    now + 300,
+  )
+  assert.equal(replay.allowed, false)
+  assert.equal(replay.status, 202)
+  assert.deepEqual(replay.idempotentReplay, {
+    status: 'sent_unconfirmed',
+    signature: 'sigIdemMultiPayer',
+    relayerPubkey: signerA.pubkeyB58,
+    feeMode: 'sponsored',
+  })
+
+  // Confirm commit preserves exact feeMode on confirmed idempotent replay (e.g. exempt vs self_paying vs sponsored)
+  core.commit(
+    {
+      reservationId: auth.reservationId,
+      lockOwner: b1.lockOwner,
+      ipHash: b1.ipHash,
+      opKind: 'transfer',
+      nullifiers: ['nfIdem1', 'nfIdem2'],
+      signature: 'sigIdemMultiPayer',
+      relayerPubkey: signerA.pubkeyB58,
+      lastValidBlockHeight: 9000,
+      sponsoredLamports: 0,
+      exemptLamports: 10_000,
+      selfPaying: false,
+      feeExempt: true,
+    },
+    now + 310,
+  )
+  const confirmedReplay = core.begin(
+    { clientIp: '198.51.100.10', nullifiers: ['nfIdem1', 'nfIdem2'], payloadHash: hB },
+    now + 320,
+  )
+  assert.equal(confirmedReplay.allowed, false)
+  assert.equal(confirmedReplay.status, 200)
+  assert.deepEqual(confirmedReplay.idempotentReplay, {
+    status: 'confirmed',
+    signature: 'sigIdemMultiPayer',
+    relayerPubkey: signerA.pubkeyB58,
+    feeMode: 'exempt',
+  })
+
+  // Tampered payloadHash with same nullifiers -> fail-closed 409, NO signature leaked!
+  const tampered = core.begin(
+    { clientIp: '198.51.100.10', nullifiers: ['nfIdem1', 'nfIdem2'], payloadHash: hDiff },
+    now + 350,
+  )
+  assert.equal(tampered.allowed, false)
+  assert.equal(tampered.status, 409)
+  assert.equal(tampered.idempotentReplay, undefined)
+
+  // Partial nullifier overlap -> fail-closed 409!
+  const partial = core.begin(
+    { clientIp: '198.51.100.10', nullifiers: ['nfIdem1', 'nfOther'], payloadHash: hA },
+    now + 360,
+  )
+  assert.equal(partial.allowed, false)
+  assert.equal(partial.status, 409)
+  assert.equal(partial.idempotentReplay, undefined)
+})
+
+test('E2E submit: Pre-broadcast WAL, SEND_RPC_HEADERS_JSON isolation, 408 DEADLINE_EXCEEDED, and idempotent retry', async () => {
+  const signer = makeSigner(33)
+  const origFetch = globalThis.fetch
+
+  try {
+    // 1. Pre-broadcast WAL + SEND_RPC_HEADERS_JSON forwarded STRICTLY to sendTransaction + idempotent 200 retry
+    {
+      clearGatewayRuntimeCaches()
+      const { db, rpc: guard } = createSqliteGuard()
+      let walRowsObservedDuringSend = 0
+      const observedHeaders = []
+      const sendObservedHeaders = []
+      const { fetchMock, getSendCount } = makeMockRpc({
+        signerPubkeyB58: signer.pubkeyB58,
+        lastValidBlockHeight: 5000,
+        confirmStatus: 'confirmed',
+        observedHeaders,
+        sendObservedHeaders,
+        onSend: () => {
+          walRowsObservedDuringSend = db
+            .prepare('SELECT COUNT(*) AS cnt FROM pending_broadcasts')
+            .get().cnt
+        },
+      })
+      globalThis.fetch = fetchMock
+
+      const env = {
+        CLUSTER: 'devnet',
+        FEE_MODEL: 'free',
+        RPC_URL: 'https://read-rpc.example.com',
+        SEND_RPC_URL: 'https://send-swqos.example.com',
+        SEND_RPC_HEADERS_JSON: JSON.stringify({
+          'X-Swqos-Auth': 'secret-swqos-token',
+          'X-Priority-Lane': 'ultra',
+        }),
+        RELAYER_SECRETS_JSON: signer.secretB64,
+      }
+      const payload = {
+        ...makeValidTransactPayload({ payerB58: signer.pubkeyB58, nf0Byte: 91 }),
+        maxValidBlockHeight: 5500,
+      }
+      const res1 = await handleGatewayRequest(
+        new Request('https://gw.example.com/v1/relay/submit', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.50' },
+          body: JSON.stringify(payload),
+        }),
+        env,
+        makeMockExecCtx(),
+        { guard },
+      )
+      assert.equal(res1.status, 200)
+      const json1 = await res1.json()
+      assert.equal(json1.ok, true)
+      assert.equal(json1.status, 'confirmed')
+      assert.equal(walRowsObservedDuringSend, 1, 'WAL row MUST exist in SQLite BEFORE sendTransaction runs')
+      assert.equal(
+        db.prepare('SELECT COUNT(*) AS cnt FROM pending_broadcasts').get().cnt,
+        0,
+        'WAL row must be deleted after synchronous confirmation',
+      )
+      assert.equal(sendObservedHeaders.length, 1)
+      assert.equal(sendObservedHeaders[0]['x-swqos-auth'], 'secret-swqos-token')
+      assert.equal(sendObservedHeaders[0]['x-priority-lane'], 'ultra')
+      assert.ok(observedHeaders.length > 0)
+      for (const h of observedHeaders) {
+        assert.equal(
+          h.headers['x-swqos-auth'],
+          undefined,
+          `SEND_RPC_HEADERS_JSON must NEVER leak to read RPC method ${h.method}`,
+        )
+      }
+
+      // Immediate identical retry after confirmation -> deterministic 200 idempotentReplay without re-broadcast!
+      const res2 = await handleGatewayRequest(
+        new Request('https://gw.example.com/v1/relay/submit', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.50' },
+          body: JSON.stringify(payload),
+        }),
+        env,
+        makeMockExecCtx(),
+        { guard },
+      )
+      assert.equal(res2.status, 200)
+      const json2 = await res2.json()
+      assert.equal(json2.ok, true)
+      assert.equal(json2.status, 'confirmed')
+      assert.equal(json2.idempotentReplay, true)
+      assert.equal(json2.signature, json1.signature)
+      assert.equal(getSendCount(), 1, 'Idempotent replay must NOT call sendTransaction again')
+    }
+
+    // 2. Definite preflight rejection (-32002) rolls back pre-broadcast WAL cleanly!
+    {
+      clearGatewayRuntimeCaches()
+      const { db, rpc: guard } = createSqliteGuard()
+      const { fetchMock } = makeMockRpc({
+        signerPubkeyB58: signer.pubkeyB58,
+        sendError: { code: -32002, message: 'Transaction simulation failed' },
+      })
+      globalThis.fetch = fetchMock
+      const env = {
+        CLUSTER: 'devnet',
+        FEE_MODEL: 'free',
+        RPC_URL: 'https://read-rpc.example.com',
+        RELAYER_SECRETS_JSON: signer.secretB64,
+      }
+      const res = await handleGatewayRequest(
+        new Request('https://gw.example.com/v1/relay/submit', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.51' },
+          body: JSON.stringify(makeValidTransactPayload({ payerB58: signer.pubkeyB58, nf0Byte: 92 })),
+        }),
+        env,
+        makeMockExecCtx(),
+        { guard },
+      )
+      assert.equal(res.status, 422)
+      assert.equal(db.prepare('SELECT COUNT(*) AS cnt FROM pending_broadcasts').get().cnt, 0)
+      assert.equal(db.prepare('SELECT COUNT(*) AS cnt FROM inflight_nullifiers').get().cnt, 0)
+    }
+
+    // 3. maxValidBlockHeight deadline exceeded -> 408 DEADLINE_EXCEEDED BEFORE broadcast!
+    {
+      clearGatewayRuntimeCaches()
+      const { db, rpc: guard } = createSqliteGuard()
+      const { fetchMock, getSendCount } = makeMockRpc({
+        signerPubkeyB58: signer.pubkeyB58,
+        lastValidBlockHeight: 5000,
+      })
+      globalThis.fetch = fetchMock
+      const env = {
+        CLUSTER: 'devnet',
+        FEE_MODEL: 'free',
+        RPC_URL: 'https://read-rpc.example.com',
+        RELAYER_SECRETS_JSON: signer.secretB64,
+      }
+      const res = await handleGatewayRequest(
+        new Request('https://gw.example.com/v1/relay/submit', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.52' },
+          body: JSON.stringify({
+            ...makeValidTransactPayload({ payerB58: signer.pubkeyB58, nf0Byte: 93 }),
+            maxValidBlockHeight: 4999,
+          }),
+        }),
+        env,
+        makeMockExecCtx(),
+        { guard },
+      )
+      assert.equal(res.status, 408)
+      const json = await res.json()
+      assert.equal(json.code, 'DEADLINE_EXCEEDED')
+      assert.equal(getSendCount(), 0, '408 DEADLINE_EXCEEDED must abort BEFORE broadcast')
+      assert.equal(db.prepare('SELECT COUNT(*) AS cnt FROM inflight_nullifiers').get().cnt, 0)
+    }
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test('STATS_TOKEN vs ADMIN_TOKEN separation, ALLOWED_ESCROW_SHARDS enforcement & discovery, and fail-closed config validation', async () => {
+  const signer = makeSigner(41)
+  const { rpc: guard } = createSqliteGuard()
+  const execCtx = makeMockExecCtx()
+
+  // 1. STATS_TOKEN allows GET /v1/stats (200) and is strictly rejected on POST /v1/admin/refill (401/404)
+  const envStatsOnly = {
+    CLUSTER: 'devnet',
+    FEE_MODEL: 'free',
+    RPC_URL: 'https://read-rpc.example.com',
+    RELAYER_SECRETS_JSON: signer.secretB64,
+    STATS_TOKEN: 'read-only-stats-secret',
+  }
+  const stOk = await handleGatewayRequest(
+    new Request('https://gw.example.com/v1/stats', {
+      headers: { authorization: 'Bearer read-only-stats-secret' },
+    }),
+    envStatsOnly,
+    execCtx,
+    { guard },
+  )
+  assert.equal(stOk.status, 200)
+
+  const refillNoAdmin = await handleGatewayRequest(
+    new Request('https://gw.example.com/v1/admin/refill', {
+      method: 'POST',
+      headers: { authorization: 'Bearer read-only-stats-secret' },
+    }),
+    envStatsOnly,
+    execCtx,
+    { guard },
+  )
+  assert.equal(refillNoAdmin.status, 404, 'Refill must return 404 when ADMIN_TOKEN is unset')
+
+  const envBoth = { ...envStatsOnly, ADMIN_TOKEN: 'privileged-admin-secret' }
+  const refillWithStats = await handleGatewayRequest(
+    new Request('https://gw.example.com/v1/admin/refill', {
+      method: 'POST',
+      headers: { authorization: 'Bearer read-only-stats-secret' },
+    }),
+    envBoth,
+    execCtx,
+    { guard },
+  )
+  assert.equal(refillWithStats.status, 401, 'STATS_TOKEN must NEVER authorize /v1/admin/refill')
+
+  const statsWithAdmin = await handleGatewayRequest(
+    new Request('https://gw.example.com/v1/stats', {
+      headers: { authorization: 'Bearer privileged-admin-secret' },
+    }),
+    envBoth,
+    execCtx,
+    { guard },
+  )
+  assert.equal(statsWithAdmin.status, 200)
+
+  // 2. ALLOWED_ESCROW_SHARDS advertised on /v1/info & enforced in firewall
+  const origFetch = globalThis.fetch
+  try {
+    const { fetchMock } = makeMockRpc({ signerPubkeyB58: signer.pubkeyB58 })
+    globalThis.fetch = fetchMock
+    clearGatewayRuntimeCaches()
+
+    const envShards = {
+      CLUSTER: 'devnet',
+      FEE_MODEL: 'free',
+      RPC_URL: 'https://read-rpc.example.com',
+      RELAYER_SECRETS_JSON: signer.secretB64,
+      ALLOWED_ESCROW_SHARDS: '0,2,5',
+    }
+    const infoRes = await handleGatewayRequest(
+      new Request('https://gw.example.com/v1/info'),
+      envShards,
+      execCtx,
+      { guard },
+    )
+    assert.equal(infoRes.status, 200)
+    const infoJson = await infoRes.json()
+    assert.deepEqual(infoJson.escrowShards, [0, 2, 5])
+    assert.ok(infoJson.capabilities.includes('idempotent-retry'))
+    assert.ok(infoJson.capabilities.includes('deadline-block-height'))
+
+    const cfgShards = loadGatewayConfig(envShards)
+    const allowedExec = makeValidExecEscrowPayload({ payerB58: signer.pubkeyB58, shardId: 2 })
+    assert.doesNotThrow(() => validateGatewaySubmission(allowedExec, signer.pubkey, cfgShards, null))
+
+    const blockedExec = makeValidExecEscrowPayload({ payerB58: signer.pubkeyB58, shardId: 3 })
+    assert.throws(
+      () => validateGatewaySubmission(blockedExec, signer.pubkey, cfgShards, null),
+      /escrow shard 3 is not permitted/i,
+    )
+  } finally {
+    globalThis.fetch = origFetch
+  }
+
+  // 3. Fail-closed configErrors on malformed SEND_RPC_HEADERS_JSON or out-of-range ALLOWED_ESCROW_SHARDS
+  assert.ok(
+    loadGatewayConfig({ SEND_RPC_HEADERS_JSON: '{"Host":"evil.com"}' }).configErrors.length > 0,
+  )
+  assert.ok(
+    loadGatewayConfig({ SEND_RPC_HEADERS_JSON: '{"X-Test":"bad\\r\\nInject: 1"}' }).configErrors.length > 0,
+  )
+  assert.ok(
+    loadGatewayConfig({ SEND_RPC_HEADERS_JSON: 'not-json' }).configErrors.length > 0,
+  )
+  assert.ok(
+    loadGatewayConfig({ ALLOWED_ESCROW_SHARDS: '0,16' }).configErrors.length > 0,
+  )
+  assert.ok(
+    loadGatewayConfig({ ALLOWED_ESCROW_SHARDS: 'abc' }).configErrors.length > 0,
+  )
+})
