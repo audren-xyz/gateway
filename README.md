@@ -16,7 +16,7 @@ An **Audren Gateway** simply acts as that optional fee payer (`accounts[0]`). Us
 2. **One-Time Burner Wallet:** Fund a fresh disposable wallet or `DefiSessionKeypair` via `Tag 5 WITHDRAW_FLAG_UNWRAP_WSOL` (or an external SOL source; note the initial funding withdrawal requires an initial fee payer such as a one-time Direct Self-Pay or Gateway), then sign and submit all subsequent transactions directly over Solana RPC with zero gateway involvement.
 3. **Any Audren Gateway:** Submit to any operator's Gateway (hosted reference, RPC provider, wallet, institution, or self-hosted) implementing [`spec/gateway-v1.md`](spec/gateway-v1.md).
 
-Because Audren `v1.6.0` updates `GlobalRootHistory` (`AUD1RT01`) inline on every note-appending write and any caller can prepend idempotent `Tag 2 OpenPage` instructions, **zero background protocol cranks** are required for liveness.
+Because Audren `v1.7.0` updates `GlobalRootHistory` (`AUD1RT01`) inline on every note-appending write and any caller can prepend idempotent `Tag 2 OpenPage` instructions, **zero background protocol cranks** are required for liveness.
 
 ---
 
