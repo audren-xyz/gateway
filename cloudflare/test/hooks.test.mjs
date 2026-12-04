@@ -642,10 +642,11 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
     maxSimulatedCostLamports: 10_000_000n,
     expectedChallenge: () => CHALLENGE_HEX,
     nowUnix: () => 1_750_000_000,
-    fetchMultipleAccounts: async (addrs) => {
+    fetchMultipleAccounts: async (addrs, commit) => {
       rpcCalls += 1
-      assert.equal(addrs.length, 3) // [GlobalRootHistory, nf0 PDA, nf1 PDA]
-      return [rootHistoryBytes, ...nullifierState]
+      assert.equal(commit, 'finalized', 'default commitment must be finalized')
+      assert.equal(addrs.length, 4) // [GlobalRootHistory, RootCheckpoint PDA, nf0 PDA, nf1 PDA]
+      return [rootHistoryBytes, null, ...nullifierState]
     },
   })
 
@@ -729,7 +730,7 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
     maxVerifyAttemptsPerIpPerMin: 1,
     expectedChallenge: () => CHALLENGE_HEX,
     nowUnix: () => 1_750_000_000,
-    fetchMultipleAccounts: async () => [rootHistoryBytes, null, null],
+    fetchMultipleAccounts: async () => [rootHistoryBytes, null, null, null],
   })
   const firstAttempt = await tightThrottleHook.onRequest(
     makeCtx({
@@ -815,14 +816,18 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
   const rhB64 = Buffer.from(rootHistoryBytes).toString('base64')
   const origFetch = globalThis.fetch
   try {
-    globalThis.fetch = async () =>
-      new Response(
+    globalThis.fetch = async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      assert.equal(body.params?.[1]?.commitment, 'finalized', 'default JSON-RPC commitment must be finalized')
+      return new Response(
         JSON.stringify({
           jsonrpc: '2.0',
           id: 1,
           result: {
+            context: { slot: 779 },
             value: [
               { owner: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', data: [rhB64, 'base64'] },
+              null,
               { owner: '11111111111111111111111111111111', data: ['', 'base64'] },
               null,
             ],
@@ -830,6 +835,7 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
         }),
         { status: 200 },
       )
+    }
     const rpcHook = createHoldingsThresholdGateHook({
       mint: WSOL_MINT,
       minThreshold: 1_000_000n,
@@ -856,8 +862,10 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
           jsonrpc: '2.0',
           id: 1,
           result: {
+            context: { slot: 779 },
             value: [
               { owner: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', data: [rhB64, 'base64'] },
+              null,
               { owner: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', data: ['', 'base64'] },
               null,
             ],
@@ -905,7 +913,7 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
     nowUnix: () => 2_000_000_001,
     fetchMultipleAccounts: async () => {
       rpcCalls += 1
-      return [rootHistoryBytes, null, null]
+      return [rootHistoryBytes, null, null, null]
     },
   })
   const expRes = await expiredHook.onRequest(
@@ -927,7 +935,7 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
     verifierDomain: 'audren.xyz',
     mode: 'require_proof',
     nowUnix: () => 1_750_000_000,
-    fetchMultipleAccounts: async () => [rootHistoryBytes, null, null],
+    fetchMultipleAccounts: async () => [rootHistoryBytes, null, null, null],
   })
   const missingStrict = await strictHook.onRequest(makeCtx())
   assert.equal(missingStrict.allow, false)
@@ -1003,6 +1011,7 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
     nowUnix: () => 1_750_000_000,
     fetchMultipleAccountsWithOwner: async () => [
       { owner: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', data: rootHistoryBytes },
+      null,
       { owner: '11111111111111111111111111111111', data: new Uint8Array(0) },
       null,
     ],
@@ -1016,6 +1025,69 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
     }),
   )
   assert.equal(ownerDustOk.allow, true)
+
+  // 11b. fetchMultipleAccountsWithContext passes live contextSlot into maxRootAgeSlots checks
+  let observedCtxCommit = null
+  const ctxFreshHook = createHoldingsThresholdGateHook({
+    mint: WSOL_MINT,
+    minThreshold: 1_000_000n,
+    verifierDomain: 'audren.xyz',
+    expectedChallenge: () => CHALLENGE_HEX,
+    nowUnix: () => 1_750_000_000,
+    maxRootAgeSlots: 100n,
+    fetchMultipleAccountsWithContext: async (addrs, commit) => {
+      observedCtxCommit = commit
+      assert.equal(addrs.length, 4)
+      return {
+        contextSlot: 800n,
+        accounts: [
+          { owner: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', data: rootHistoryBytes },
+          null,
+          null,
+          null,
+        ],
+      }
+    },
+  })
+  const ctxFreshOk = await ctxFreshHook.onRequest(
+    makeCtx({
+      request: new Request('https://gateway.example/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'x-audren-holdings-proof': HEADER_B64URL },
+      }),
+    }),
+  )
+  assert.equal(ctxFreshOk.allow, true)
+  assert.equal(observedCtxCommit, 'finalized')
+
+  const ctxStaleHook = createHoldingsThresholdGateHook({
+    mint: WSOL_MINT,
+    minThreshold: 1_000_000n,
+    verifierDomain: 'audren.xyz',
+    expectedChallenge: () => CHALLENGE_HEX,
+    nowUnix: () => 1_750_000_000,
+    maxRootAgeSlots: 100n,
+    fetchMultipleAccountsWithContext: async () => ({
+      contextSlot: 50_000n,
+      accounts: [
+        { owner: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', data: rootHistoryBytes },
+        null,
+        null,
+        null,
+      ],
+    }),
+  })
+  const ctxStaleRej = await ctxStaleHook.onRequest(
+    makeCtx({
+      request: new Request('https://gateway.example/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'x-audren-holdings-proof': HEADER_B64URL },
+      }),
+    }),
+  )
+  assert.equal(ctxStaleRej.allow, false)
+  assert.equal(ctxStaleRej.status, 403)
+  assert.equal(ctxStaleRej.code, 'INVALID_HOLDINGS_PROOF')
 
   // 12. ENVIRONMENT=local permits loopback http://127.0.0.1 RPC_URL (blocked in production)
   const localRpcHook = createHoldingsThresholdGateHook({
@@ -1034,8 +1106,10 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
           jsonrpc: '2.0',
           id: 1,
           result: {
+            context: { slot: 779 },
             value: [
               { owner: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', data: rhB64 ? [rhB64, 'base64'] : ['', 'base64'] },
+              null,
               null,
               null,
             ],

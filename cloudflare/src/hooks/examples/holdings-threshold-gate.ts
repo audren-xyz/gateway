@@ -145,15 +145,20 @@ export interface HoldingsThresholdGateOptions {
   poolId?: number
   /** Expected Audren program ID (defaults to `ctx.env.PROGRAM_ID ?? AUDREN_PROGRAM_ID`). */
   programId?: string
-  /** RPC commitment used for `GlobalRootHistory` & `NullifierPDA` live checks (default `'confirmed'`). */
+  /** RPC commitment used for `GlobalRootHistory`, `RootCheckpoint`, & `NullifierPDA` live checks (default `'finalized'` to protect against short-fork confirmation rollbacks). */
   commitment?: 'confirmed' | 'finalized'
-  /** Optional maximum `GlobalRootHistory` snapshot age in slots. */
+  /** Optional maximum root age in slots (evaluated against live Solana `context.slot` when using `rpcUrl` or `fetchMultipleAccountsWithContext`). */
   maxRootAgeSlots?: bigint | number
   /** Routes evaluated by this hook (defaults to `['fee-quote', 'submit']` when pricing benefits apply, or `['submit']` otherwise). */
   protectedRoutes?: readonly GatewayRequestContext['route'][]
   /** Optional Solana RPC URL override (defaults to `ctx.env.RPC_URL`). */
   rpcUrl?: string
-  /** Recommended custom `getMultipleAccounts` fetcher returning `{ owner, data } | null` per address. */
+  /** Recommended custom `getMultipleAccounts` fetcher returning `{ contextSlot, accounts }` with strict `owner` metadata so `maxRootAgeSlots` uses live Solana chain head (`context.slot`). */
+  fetchMultipleAccountsWithContext?: (
+    addresses: readonly string[],
+    commitment: 'confirmed' | 'finalized',
+  ) => Promise<{ contextSlot: bigint | number; accounts: Array<OwnedRpcAccountEntry | null> }>
+  /** Custom `getMultipleAccounts` fetcher returning `{ owner, data } | null` per address. */
   fetchMultipleAccountsWithOwner?: (
     addresses: readonly string[],
     commitment: 'confirmed' | 'finalized',
@@ -255,7 +260,7 @@ export function createHoldingsThresholdGateHook(
       )
     }
   }
-  const commitment = options.commitment ?? 'confirmed'
+  const commitment = options.commitment ?? 'finalized'
   if (commitment !== 'confirmed' && commitment !== 'finalized') {
     throw new RangeError(
       `HoldingsThresholdGateOptions.commitment must be "confirmed" or "finalized", got "${String(commitment)}"`,
@@ -498,7 +503,9 @@ export function createHoldingsThresholdGateHook(
       // followed by 1 batched `getMultipleAccounts` call for GlobalRootHistory + NullifierPDAs.
       const rpcUrl = options.rpcUrl?.trim() || ctx.env.RPC_URL?.trim() || ''
       const hasCustomFetcher = Boolean(
-        options.fetchMultipleAccountsWithOwner || options.fetchMultipleAccounts,
+        options.fetchMultipleAccountsWithContext ||
+          options.fetchMultipleAccountsWithOwner ||
+          options.fetchMultipleAccounts,
       )
       let rpcConfigError = false
       const wrappedFetchImpl: typeof fetch | undefined = !hasCustomFetcher
@@ -532,6 +539,7 @@ export function createHoldingsThresholdGateHook(
           },
           {
             rpcUrl: hasCustomFetcher ? undefined : rpcUrl || 'https://unconfigured.invalid',
+            fetchMultipleAccountsWithContext: options.fetchMultipleAccountsWithContext,
             fetchMultipleAccountsWithOwner: options.fetchMultipleAccountsWithOwner,
             fetchMultipleAccounts: options.fetchMultipleAccounts,
             fetchImpl: wrappedFetchImpl,

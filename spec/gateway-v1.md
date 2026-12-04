@@ -1,6 +1,6 @@
 # Audren Gateway v1 Specification (`audren-gateway/v1`)
 
-**Status:** Normative (`v1.1.0`) · **Target Protocol:** Audren `v1.6.0` deployed / `v1.7.0` source (`PROTOCOL_VERSION = 1`) · **License:** Apache-2.0
+**Status:** Normative (`v1.1.0`) · **Target Protocol:** Audren `v1.7.0` (`PROTOCOL_VERSION = 1`) · **License:** Apache-2.0
 
 ---
 
@@ -176,7 +176,7 @@ When `SCREENING_ENABLED="true"`, Gateways MUST fail closed (`503 SCREENING_UNAVA
 
 Cloudflare Workers (`cloudflare/`) is the zero-ops reference implementation, not a platform requirement:
 
-- **Node.js / Bun / Deno / Fastify / Hono / Express:** Import **`@audren-xyz/gateway-core`** from source in `packages/gateway-core/` (pending npm publish; zero `cloudflare:workers` dependencies) with `createNodeSqliteRelayGuard` or `createRelayGuardRpc` to run the exact reference 15-invariant firewall, pricing engine, pre-broadcast WAL, deterministic idempotent retries, `maxValidBlockHeight` deadline guard, and hook pipeline natively.
+- **Node.js / Bun / Deno / Fastify / Hono / Express:** Install **`@audren-xyz/gateway-core`** from npm (`packages/gateway-core/`; zero `cloudflare:workers` dependencies) with `createNodeSqliteRelayGuard` or `createRelayGuardRpc` to run the exact reference 15-invariant firewall, pricing engine, pre-broadcast WAL, deterministic idempotent retries, `maxValidBlockHeight` deadline guard, and hook pipeline natively.
 - **Rust:** Import `audren-core` (wire layouts, PDA seed prefixes, `CU_LIMIT_*`, error codes) and `audren-client` (PDA derivation, `FullViewingKey`, `plan_auto_open_pages`) directly from `audren-xyz/audren`. For private-transfer `cm2` fee verification, perform X25519-only static AEAD decryption using `(fvk.spend_pk, fvk.view_sk)` without touching `fvk.nk`/`self_memo_key`, reject dynamic (`AUD1DYN1`/`AUD1RFD1`) memos, verify decrypted `plain[40] == MEMO_VERSION_V1`, and verify `compute_note_commitment == cm2` (mirroring `@audren-xyz/sdk`'s `tryDecryptAndVerifyX25519StaticMemo` rather than calling the wallet dual-branch `try_decrypt_and_verify_memo_entry` with the gateway's real `fvk.nk`). Back `RelayGuard` with Redis Lua atomic scripts or PostgreSQL enforcing the same 8 unjoined tables (keeping `inflight_nullifiers`, `open_page_locks`, and `pending_broadcasts` free of `ip_hash` / `reservation_id` on disk) and RAM-only UTC-day IP salt.
 - **Go:** Verify wire and PDA derivation against `audren-xyz/audren/spec/test-vectors.json` and `spec/openapi.yaml`, implement the 3 required endpoints + 15 invariants, and run `npx @audren-xyz/gateway-conformance` (passing `--api-key`, `--bearer`, and/or `--holdings-proof` as required by your policy).
 

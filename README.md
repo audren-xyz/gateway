@@ -1,6 +1,6 @@
 # Audren Gateway v1 (`audren-gateway/v1`)
 
-Standalone, open-source, non-opinionated reference implementation, embeddable core library (`packages/gateway-core/`, `@audren-xyz/gateway-core` available from source pending npm publish), and HTTP specification for **Audren Gateways** — optional third-party Solana fee payers and sole transaction signers for [Audren Protocol (`v1.6.0` deployed on Mainnet · `v1.7.0` source)](https://github.com/audren-xyz/audren).
+Standalone, open-source, non-opinionated reference implementation, embeddable core library ([`@audren-xyz/gateway-core`](packages/gateway-core/) on npm), and HTTP specification for **Audren Gateways** — optional third-party Solana fee payers and sole transaction signers for [Audren Protocol (`v1.7.0` live on Mainnet & Devnet)](https://github.com/audren-xyz/audren).
 
 [![Deploy to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/audren-xyz/gateway/tree/main/cloudflare)
 
@@ -31,7 +31,7 @@ gateway/
 ├── tools/
 │   └── screening-publisher/       # Official US Treasury OFAC SDN XML -> Ed25519 signed snapshot CLI
 ├── packages/
-│   └── gateway-core/              # @audren-xyz/gateway-core: runtime-agnostic library (source, pending npm publish; Node 22+, Bun, Deno, Hono, Fastify)
+│   └── gateway-core/              # @audren-xyz/gateway-core: runtime-agnostic npm library (Node 22+, Bun, Deno, Hono, Fastify)
 └── cloudflare/                    # 100% standalone Cloudflare Workers + SQLite Durable Object reference
     ├── wrangler.jsonc             # Mainnet-ready starter defaults (hybrid self-paying, all compliance hooks OFF)
     └── src/
@@ -163,7 +163,7 @@ Schedule snapshot refreshes well within `SCREENING_MAX_AGE_SEC` (e.g. `.github/w
   - [`kyc-attestation.ts`](cloudflare/src/hooks/examples/kyc-attestation.ts) — KYC tier gating & withdrawal amount caps (`onBeforeBroadcast`).
   - [`realtime-risk-api.ts`](cloudflare/src/hooks/examples/realtime-risk-api.ts) — Fail-closed external risk API screening (`onBeforeBroadcast`).
   - [`poi-verifier.ts`](cloudflare/src/hooks/examples/poi-verifier.ts) — Layer 2 Privacy Pools Proof-of-Innocence gate consuming `tx.innocenceProof` (`onBeforeBroadcast`).
-  - [`holdings-threshold-gate.ts`](cloudflare/src/hooks/examples/holdings-threshold-gate.ts) — **Mode 3 Live ZK Proof of Holdings & Threshold Gate** (`onRequest` + `onBeforeBroadcast`). Verifies a single-asset `X-Audren-Holdings-Proof` (`audren-balance-proof/v1`) header in pure JS (`@noble/curves/bn254`, zero WASM, pre-pairing IP throttle, 1 batched `getMultipleAccounts` RPC call checking `GlobalRootHistory` + unspent 0-byte `NullifierPDA`s) to grant fee-exempt / VIP relay to holders of hidden asset `mint` (`>= 1`) or `>= X` shielded balance (e.g., `>= 20 SOL`, `>= 300 USDC`) without revealing exact balances or addresses. Exposes `policy.holdingsGate` on `/v1/info` for 1-call SDK `proveHoldingsForGateway` auto-discovery (with `isGatewayVerifierDomainAllowed` cross-domain harvesting protection), enforces cross-isolate proof-bound rate limiting (zero IP PII), and automatically adds `"x-audren-holdings-proof"` to CORS `Access-Control-Allow-Headers`. Privacy boundary: live unspentness shares backing note nullifier(s) with the Gateway (who can observe when that note is later spent on-chain); users can rotate the note via a private `Transact` self-transfer to isolate future spends.
+  - [`holdings-threshold-gate.ts`](cloudflare/src/hooks/examples/holdings-threshold-gate.ts) — **Mode 3 Live ZK Proof of Holdings & Threshold Gate** (`onRequest` + `onBeforeBroadcast`). Verifies a single-asset `X-Audren-Holdings-Proof` (`audren-balance-proof/v1`) header in pure JS (`@noble/curves/bn254`, zero WASM, pre-pairing IP throttle, 1 batched `getMultipleAccounts` RPC call defaulting to `commitment: "finalized"` checking `GlobalRootHistory` + optional `RootCheckpoint` + unspent 0-byte `NullifierPDA`s, plus optional `fetchMultipleAccountsWithContext` for `maxRootAgeSlots` freshness checks) to grant fee-exempt / VIP relay to holders of hidden asset `mint` (`>= 1`) or `>= X` shielded balance (e.g., `>= 20 SOL`, `>= 300 USDC`) without revealing exact balances or addresses. Exposes `policy.holdingsGate` on `/v1/info` for 1-call SDK `proveHoldingsForGateway` auto-discovery (with `isGatewayVerifierDomainAllowed` cross-domain harvesting protection), enforces cross-isolate proof-bound rate limiting (zero IP PII), and automatically adds `"x-audren-holdings-proof"` to CORS `Access-Control-Allow-Headers`. Privacy boundary: live unspentness shares backing note nullifier(s) with the Gateway (who can observe when that note is later spent on-chain); users can rotate the note via a private `Transact` self-transfer to isolate future spends.
 
 ---
 

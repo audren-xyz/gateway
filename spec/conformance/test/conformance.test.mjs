@@ -324,7 +324,7 @@ test('All 24 conformance checks pass 24/24 against a mode=require_proof Mode 3 H
     rateLimitPerMin: 200,
     expectedChallenge: () => 'c3'.repeat(32),
     nowUnix: () => 1_750_000_000,
-    fetchMultipleAccounts: async () => [rhBuf, null, null],
+    fetchMultipleAccounts: async () => [rhBuf, null, null, null],
   })
 
   let lastObserved = null
