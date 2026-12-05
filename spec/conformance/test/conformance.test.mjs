@@ -234,10 +234,22 @@ test('All 24 @audren-xyz/gateway-conformance checks pass 24/24 against real Clou
     },
   }
 
+  const observedSubmitTags = new Set()
   const server = http.createServer(async (req, res) => {
     const chunks = []
     for await (const c of req) chunks.push(c)
     const bodyBuf = Buffer.concat(chunks)
+    if (req.method === 'POST' && req.url === '/v1/relay/submit') {
+      try {
+        const parsed = JSON.parse(bodyBuf.toString('utf8'))
+        if (typeof parsed?.instructionDataB64 === 'string') {
+          const ixBytes = Buffer.from(parsed.instructionDataB64, 'base64')
+          if (ixBytes.length > 0) observedSubmitTags.add(ixBytes[0])
+        }
+      } catch {
+        // non-JSON test payloads (e.g. Check 4 oversized payload)
+      }
+    }
     const url = `http://127.0.0.1:${server.address().port}${req.url}`
     const headers = new Headers()
     for (const [k, v] of Object.entries(req.headers)) {
@@ -276,6 +288,8 @@ test('All 24 @audren-xyz/gateway-conformance checks pass 24/24 against real Clou
       24,
       `Expected 24/24 conformance checks, failed: ${JSON.stringify(failures, null, 2)}`,
     )
+    assert.equal(observedSubmitTags.has(10), true, 'Check 5 MUST empirically test TAG_ARCHIVE_ROOT (10)')
+    assert.equal(observedSubmitTags.has(255), true, 'Check 5 MUST empirically test unknown tag 255')
   } finally {
     globalThis.fetch = origFetch
     await new Promise((resolve) => server.close(resolve))

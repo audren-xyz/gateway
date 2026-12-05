@@ -38,6 +38,7 @@ import {
 
 export function createSqliteGuard() {
   const db = new DatabaseSync(':memory:')
+  let txDepth = 0
   const sql = {
     exec(query, ...bindings) {
       const trimmed = query.trim()
@@ -56,6 +57,32 @@ export function createSqliteGuard() {
       const stmt = db.prepare(query)
       stmt.run(...bindings)
       return { toArray: () => [], one: () => ({}) }
+    },
+    transaction(fn) {
+      if (txDepth > 0) {
+        txDepth += 1
+        try {
+          return fn()
+        } finally {
+          txDepth -= 1
+        }
+      }
+      txDepth = 1
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        const result = fn()
+        db.exec('COMMIT')
+        return result
+      } catch (err) {
+        try {
+          db.exec('ROLLBACK')
+        } catch {
+          // ignore secondary rollback error
+        }
+        throw err
+      } finally {
+        txDepth = 0
+      }
     },
   }
   const core = new RelayGuardCore(sql)

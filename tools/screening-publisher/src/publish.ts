@@ -10,6 +10,170 @@ export const SCREENING_SIGNING_DOMAIN = `${SCREENING_SCHEMA}\n`
 export const OFAC_SDN_PRIMARY_URL =
   'https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/SDN.XML'
 export const OFAC_SDN_FALLBACK_URL = 'https://www.treasury.gov/ofac/downloads/sdn.xml'
+export const PUBLISHER_USER_AGENT = 'audren-gateway-screening-publisher/1.0.6'
+export const MAX_REMOTE_FEED_BYTES = 50 * 1024 * 1024
+
+function isPrivateOrReservedIpv4Octets(a: number, b: number, c: number, d: number): boolean {
+  if (a === 0 || a === 10 || a === 127) return true
+  if (a === 100 && b >= 64 && b <= 127) return true
+  if (a === 169 && b === 254) return true
+  if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 192 && b === 168) return true
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true
+  if (a === 198 && (b === 18 || b === 19)) return true
+  if (a === 198 && b === 51 && c === 100) return true
+  if (a === 203 && b === 0 && c === 113) return true
+  if (a >= 224) return true
+  if (a === 255 && b === 255 && c === 255 && d === 255) return true
+  return false
+}
+
+function parseIpv6Hextets(raw: string): number[] | null {
+  const host = raw.split('%', 1)[0]!.toLowerCase()
+  const parts = host.split('::')
+  if (parts.length > 2) return null
+  const parseSide = (side: string): number[] | null => {
+    if (!side) return []
+    const tokens = side.split(':')
+    const out: number[] = []
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i]!
+      if (tok.includes('.')) {
+        if (i !== tokens.length - 1) return null
+        const v4 = tok.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/)
+        if (!v4) return null
+        const oct = [Number(v4[1]), Number(v4[2]), Number(v4[3]), Number(v4[4])]
+        if (oct.some((n) => n < 0 || n > 255)) return null
+        out.push((oct[0]! << 8) | oct[1]!, (oct[2]! << 8) | oct[3]!)
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(tok)) return null
+        out.push(Number.parseInt(tok, 16))
+      }
+    }
+    return out
+  }
+  const left = parseSide(parts[0]!)
+  const right = parts.length === 2 ? parseSide(parts[1]!) : []
+  if (!left || !right) return null
+  if (parts.length === 1) return left.length === 8 ? left : null
+  const missing = 8 - (left.length + right.length)
+  if (missing < 1) return null
+  return [...left, ...new Array<number>(missing).fill(0), ...right]
+}
+
+export function isSafePublicHttpsUrl(raw: string): boolean {
+  let u: URL
+  try {
+    u = new URL(raw)
+  } catch {
+    return false
+  }
+  if (u.protocol !== 'https:') return false
+  if (u.username || u.password) return false
+  const host = u.hostname.toLowerCase().replace(/\.$/, '')
+  if (!host) return false
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host === 'metadata.google.internal'
+  ) {
+    return false
+  }
+  if (host.startsWith('[') && host.endsWith(']')) {
+    const inner = host.slice(1, -1)
+    const words = parseIpv6Hextets(inner)
+    if (!words) return false
+    const allZero = words.every((w) => w === 0)
+    const isLoopback = words.slice(0, 7).every((w) => w === 0) && words[7] === 1
+    if (allZero || isLoopback) return false
+    const w0 = words[0]!
+    if ((w0 & 0xfe00) === 0xfc00) return false
+    if ((w0 & 0xffc0) === 0xfe80) return false
+    if ((w0 & 0xff00) === 0xff00) return false
+    if ((w0 & 0xffc0) === 0xfec0) return false
+    const isMappedV4 = words.slice(0, 5).every((w) => w === 0) && words[5] === 0xffff
+    const isCompatV4 = words.slice(0, 6).every((w) => w === 0)
+    const isNat64 =
+      words[0] === 0x0064 &&
+      words[1] === 0xff9b &&
+      words.slice(2, 6).every((w) => w === 0)
+    if (isMappedV4 || isCompatV4 || isNat64) {
+      const a = (words[6]! >> 8) & 0xff
+      const b = words[6]! & 0xff
+      const c = (words[7]! >> 8) & 0xff
+      const d = words[7]! & 0xff
+      if (isPrivateOrReservedIpv4Octets(a, b, c, d)) return false
+    }
+    if (words[0] === 0x2002) {
+      const a = (words[1]! >> 8) & 0xff
+      const b = words[1]! & 0xff
+      const c = (words[2]! >> 8) & 0xff
+      const d = words[2]! & 0xff
+      if (isPrivateOrReservedIpv4Octets(a, b, c, d)) return false
+    }
+    if (words[0] === 0x2001 && words[1] === 0x0000) return false
+    if (words[0] === 0x2001 && words[1] === 0x0db8) return false
+    return true
+  }
+  const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/)
+  if (v4) {
+    const a = Number(v4[1])
+    const b = Number(v4[2])
+    const c = Number(v4[3])
+    const d = Number(v4[4])
+    if (a > 255 || b > 255 || c > 255 || d > 255) return false
+    return !isPrivateOrReservedIpv4Octets(a, b, c, d)
+  }
+  if (/^(?:0x[0-9a-f]+|0[0-7]+|\d+)$/i.test(host)) return false
+  if (!host.includes('.')) return false
+  return true
+}
+
+export async function readResponseTextWithLimit(
+  res: Response,
+  maxBytes: number,
+  label: string,
+): Promise<string> {
+  const clHeader = res.headers.get('content-length')
+  if (clHeader !== null && /^\d+$/.test(clHeader.trim())) {
+    const declared = Number(clHeader.trim())
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await res.body?.cancel?.().catch(() => {})
+      throw new Error(`${label} response exceeds maximum allowed size (${maxBytes} bytes)`)
+    }
+  }
+  if (!res.body) {
+    const buf = new Uint8Array(await res.arrayBuffer())
+    if (buf.byteLength > maxBytes) {
+      throw new Error(`${label} response exceeds maximum allowed size (${maxBytes} bytes)`)
+    }
+    return new TextDecoder().decode(buf)
+  }
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let totalBytes = 0
+  let out = ''
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value) {
+        totalBytes += value.byteLength
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {})
+          throw new Error(`${label} response exceeds maximum allowed size (${maxBytes} bytes)`)
+        }
+        out += decoder.decode(value, { stream: true })
+      }
+    }
+    out += decoder.decode()
+    return out
+  } finally {
+    reader.releaseLock()
+  }
+}
 
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
 const BASE58_MAP = new Uint8Array(128).fill(255)
@@ -290,19 +454,33 @@ function parsePublishDateToUnixSec(publishDate: string | null, fallbackSec: numb
   return Number.isFinite(parsed) ? Math.floor(parsed / 1000) : fallbackSec
 }
 
-async function fetchOfacSdnXml(urls: string[]): Promise<string> {
+export async function fetchOfacSdnXml(
+  urls: string[],
+  maxBytes = MAX_REMOTE_FEED_BYTES,
+): Promise<string> {
   let lastErr: unknown
   for (const url of urls) {
+    if (!isSafePublicHttpsUrl(url)) {
+      lastErr = new Error(`Refusing non-public or non-HTTPS OFAC URL: ${url}`)
+      continue
+    }
     try {
       const res = await fetch(url, {
-        headers: { 'user-agent': 'audren-gateway-screening-publisher/1.0.5' },
+        headers: { 'user-agent': PUBLISHER_USER_AGENT },
+        redirect: 'manual',
         signal: AbortSignal.timeout(60_000),
       })
+      if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+        await res.body?.cancel?.().catch(() => {})
+        lastErr = new Error(`OFAC fetch refused HTTP redirect (${res.status}) from ${url}`)
+        continue
+      }
       if (!res.ok) {
+        await res.body?.cancel?.().catch(() => {})
         lastErr = new Error(`OFAC fetch HTTP ${res.status} from ${url}`)
         continue
       }
-      const text = await res.text()
+      const text = await readResponseTextWithLimit(res, maxBytes, `OFAC feed ${url}`)
       if (text.includes('<sdnList') || text.includes('<sdnEntry')) {
         return text
       }
@@ -314,14 +492,30 @@ async function fetchOfacSdnXml(urls: string[]): Promise<string> {
   throw lastErr ?? new Error('Failed to fetch OFAC SDN XML')
 }
 
-async function loadExtraFeed(spec: string): Promise<{ name: string; addresses: string[] }> {
-  if (/^http:\/\//i.test(spec)) {
-    throw new Error(`Extra feed URL must use https:// (refusing plaintext http://): ${spec}`)
-  }
-  if (/^https:\/\//i.test(spec)) {
-    const res = await fetch(spec, { signal: AbortSignal.timeout(15_000) })
-    if (!res.ok) throw new Error(`Extra feed HTTP ${res.status}: ${spec}`)
-    const text = await res.text()
+export async function loadExtraFeed(
+  spec: string,
+  maxBytes = MAX_REMOTE_FEED_BYTES,
+): Promise<{ name: string; addresses: string[] }> {
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(spec)) {
+    if (!isSafePublicHttpsUrl(spec)) {
+      throw new Error(
+        `Extra feed URL must be a safe public https:// URL (refusing non-HTTPS or private/loopback/metadata host): ${spec}`,
+      )
+    }
+    const res = await fetch(spec, {
+      headers: { 'user-agent': PUBLISHER_USER_AGENT },
+      redirect: 'manual',
+      signal: AbortSignal.timeout(15_000),
+    })
+    if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+      await res.body?.cancel?.().catch(() => {})
+      throw new Error(`Extra feed refused HTTP redirect (${res.status}): ${spec}`)
+    }
+    if (!res.ok) {
+      await res.body?.cancel?.().catch(() => {})
+      throw new Error(`Extra feed HTTP ${res.status}: ${spec}`)
+    }
+    const text = await readResponseTextWithLimit(res, maxBytes, `Extra feed ${spec}`)
     const host = new URL(spec).hostname
     return { name: `extra:${host}`, addresses: parseExtraFeedText(text) }
   }

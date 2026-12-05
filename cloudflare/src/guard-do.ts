@@ -13,6 +13,7 @@ import {
   type OpenPageLockReleaseRequest,
   type PendingBroadcastRecord,
   type RecordPendingBroadcastRequest,
+  type SqlStorageLike,
 } from './guard-core'
 import type { GatewayEnv } from './types'
 
@@ -24,7 +25,11 @@ export class RelayGuard extends DurableObject<GatewayEnv> {
   constructor(ctx: DurableObjectState, env: GatewayEnv) {
     super(ctx, env)
     ctx.blockConcurrencyWhile(async () => {
-      this.core = new RelayGuardCore(ctx.storage.sql, async (tsMs) => {
+      const sqlAdapter: SqlStorageLike = {
+        exec: (query: string, ...bindings: unknown[]) => ctx.storage.sql.exec(query, ...bindings),
+        transaction: <T>(fn: () => T): T => ctx.storage.transactionSync(fn),
+      }
+      this.core = new RelayGuardCore(sqlAdapter, async (tsMs) => {
         await ctx.storage.setAlarm(tsMs).catch(() => {})
       })
       this.core.runUtcRolloverMaintenance(Date.now())

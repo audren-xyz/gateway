@@ -13,6 +13,7 @@ import {
   type V1TransactionConfig,
 } from '@audren-xyz/sdk'
 import { ed25519 } from '@noble/curves/ed25519.js'
+import { sha256 } from '@noble/hashes/sha2.js'
 import type { SolanaInstruction } from '../types'
 
 export {
@@ -64,12 +65,12 @@ export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 export function timingSafeEqualStr(a: string, b: string): boolean {
-  const ab = utf8(a)
-  const bb = utf8(b)
-  const maxLen = Math.max(ab.byteLength, bb.byteLength)
-  let diff = ab.byteLength ^ bb.byteLength
-  for (let i = 0; i < maxLen; i++) {
-    diff |= (ab[i] ?? 0) ^ (bb[i] ?? 0)
+  // Compare fixed 32-byte SHA-256 digests so string-length differences never create a timing knee.
+  const da = sha256(utf8(a))
+  const db = sha256(utf8(b))
+  let diff = 0
+  for (let i = 0; i < 32; i++) {
+    diff |= da[i]! ^ db[i]!
   }
   return diff === 0
 }

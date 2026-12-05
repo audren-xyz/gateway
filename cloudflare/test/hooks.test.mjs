@@ -800,15 +800,26 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
     innocenceProof: null,
   }
   assert.equal(
-    hook.onBeforeBroadcast(makeCtx({ metadata: { holdingsVerified: 'true' } }), txBase).allow,
+    hook.onBeforeBroadcast(
+      makeCtx({ metadata: { holdingsVerified: 'true', holdingsGrantedFeeExempt: 'true' } }),
+      txBase,
+    ).allow,
     true,
   )
   assert.equal(
     hook.onBeforeBroadcast(
-      makeCtx({ metadata: { holdingsVerified: 'true' } }),
+      makeCtx({ metadata: { holdingsVerified: 'true', holdingsGrantedFeeExempt: 'true' } }),
       { ...txBase, simulatedCostLamports: 25_000_000n },
     ).allow,
     false,
+  )
+  // Pre-existing feeExempt caller (e.g., API key / JWT) is NOT downgraded by holdings-gate cap!
+  assert.equal(
+    hook.onBeforeBroadcast(
+      makeCtx({ feeExempt: true, metadata: { holdingsVerified: 'true' } }),
+      { ...txBase, simulatedCostLamports: 25_000_000n },
+    ).allow,
+    true,
   )
 
   // 4. Real Solana JSON-RPC owner filtering: 1-lamport SystemProgram dust passes while
@@ -1039,7 +1050,7 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
       observedCtxCommit = commit
       assert.equal(addrs.length, 4)
       return {
-        contextSlot: 800n,
+        contextSlot: 1_050n,
         accounts: [
           { owner: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', data: rootHistoryBytes },
           null,
@@ -1088,6 +1099,43 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
   assert.equal(ctxStaleRej.allow, false)
   assert.equal(ctxStaleRej.status, 403)
   assert.equal(ctxStaleRej.code, 'INVALID_HOLDINGS_PROOF')
+  assert.equal(ctxStaleRej.error.includes('’'), false, 'Error message must use ASCII apostrophe')
+
+  // Missing root hint mentions RootCheckpoint / ArchiveRoot (Tag 10)
+  const missingRootHook = createHoldingsThresholdGateHook({
+    mint: WSOL_MINT,
+    minThreshold: 1_000_000n,
+    verifierDomain: 'audren.xyz',
+    expectedChallenge: () => CHALLENGE_HEX,
+    nowUnix: () => 1_750_000_000,
+    fetchMultipleAccountsWithOwner: async () => [null, null, null, null],
+  })
+  const missingRootRej = await missingRootHook.onRequest(
+    makeCtx({
+      request: new Request('https://gateway.example/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'x-audren-holdings-proof': HEADER_B64URL },
+      }),
+    }),
+  )
+  assert.equal(missingRootRej.allow, false)
+  assert.equal(missingRootRej.status, 403)
+  assert.match(missingRootRej.error ?? '', /RootCheckpoint.*ArchiveRoot/i)
+
+  // Already-feeExempt caller (e.g. API key / JWT) does NOT receive holdingsGrantedFeeExempt='true'
+  const preExemptOk = await hook.onRequest(
+    makeCtx({
+      feeExempt: true,
+      request: new Request('https://gateway.example/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'x-audren-holdings-proof': HEADER_B64URL },
+      }),
+    }),
+  )
+  assert.equal(preExemptOk.allow, true)
+  assert.equal(preExemptOk.feeExempt, true)
+  assert.equal(preExemptOk.metadata?.holdingsVerified, 'true')
+  assert.equal(preExemptOk.metadata?.holdingsGrantedFeeExempt, undefined)
 
   // 12. ENVIRONMENT=local permits loopback http://127.0.0.1 RPC_URL (blocked in production)
   const localRpcHook = createHoldingsThresholdGateHook({
@@ -1474,4 +1522,244 @@ test('x402 inFlightPaymentSigs is released immediately on later onRequest reject
   } finally {
     globalThis.fetch = origFetch
   }
+})
+
+test('Wave 4: Config SSRF validation for RPC_URL/SEND_RPC_URL, SEND_RPC_HEADERS_JSON requires SEND_RPC_URL, strict numeric parsers, and RFC 7230 CORS headers', () => {
+  // 1. RPC_URL & SEND_RPC_URL SSRF checks
+  const prodLoopbackRpc = loadGatewayConfig({
+    ENVIRONMENT: 'production',
+    RPC_URL: 'http://127.0.0.1:8899',
+  })
+  assert.ok(prodLoopbackRpc.configErrors.some((e) => e.includes('RPC_URL')))
+
+  const prodPrivateSend = loadGatewayConfig({
+    ENVIRONMENT: 'production',
+    RPC_URL: 'https://rpc.example.com',
+    SEND_RPC_URL: 'https://169.254.169.254/latest/meta-data',
+  })
+  assert.ok(prodPrivateSend.configErrors.some((e) => e.includes('SEND_RPC_URL')))
+
+  const localLoopbackOk = loadGatewayConfig({
+    ENVIRONMENT: 'local',
+    RPC_URL: 'http://127.0.0.1:8899',
+    SEND_RPC_URL: 'http://[::1]:8899',
+  })
+  assert.equal(localLoopbackOk.configErrors.length, 0)
+
+  const localNonLoopbackPrivate = loadGatewayConfig({
+    ENVIRONMENT: 'local',
+    RPC_URL: 'http://10.0.0.5:8899',
+  })
+  assert.ok(localNonLoopbackPrivate.configErrors.some((e) => e.includes('RPC_URL')))
+
+  // 2. SEND_RPC_HEADERS_JSON without explicit SEND_RPC_URL fails closed
+  const headersNoSendUrl = loadGatewayConfig({
+    RPC_URL: 'https://rpc.example.com',
+    SEND_RPC_HEADERS_JSON: '{"x-api-key":"secret"}',
+  })
+  assert.ok(
+    headersNoSendUrl.configErrors.some((e) => e.includes('SEND_RPC_HEADERS_JSON') && e.includes('SEND_RPC_URL')),
+  )
+  const headersWithSendUrl = loadGatewayConfig({
+    RPC_URL: 'https://rpc.example.com',
+    SEND_RPC_URL: 'https://sender.example.com',
+    SEND_RPC_HEADERS_JSON: '{"x-api-key":"secret"}',
+  })
+  assert.equal(headersWithSendUrl.configErrors.length, 0)
+
+  // 3. Strict integer / SOL / boolean parsers reject NaN, negative, float, and trailing garbage
+  const badNums = loadGatewayConfig({
+    RPC_URL: 'https://rpc.example.com',
+    MAX_DAILY_SPONSORED_SOL: '0.5abc',
+    MAX_DAILY_EXEMPT_SOL: '-1',
+    MAX_DAILY_REVERT_BURN_SOL: '1e2',
+    SPONSORED_PER_IP_PER_HOUR: '10px',
+    SPONSORED_PER_IP_PER_DAY: '3.5',
+    SPONSORED_COOLDOWN_SEC: '-5',
+    JWT_RATE_LIMIT_PER_MIN: '0',
+    SCREENING_MAX_AGE_SEC: 'abc',
+    REFILL_MIN_SOL: '0.0000000001',
+    ENABLE_REFILL_CRON: 'maybe',
+    ENABLE_OPEN_PAGE_LOOKAHEAD_CRON: 'yep',
+  })
+  for (const key of [
+    'MAX_DAILY_SPONSORED_SOL',
+    'MAX_DAILY_EXEMPT_SOL',
+    'MAX_DAILY_REVERT_BURN_SOL',
+    'SPONSORED_PER_IP_PER_HOUR',
+    'SPONSORED_PER_IP_PER_DAY',
+    'SPONSORED_COOLDOWN_SEC',
+    'JWT_RATE_LIMIT_PER_MIN',
+    'SCREENING_MAX_AGE_SEC',
+    'REFILL_MIN_SOL',
+    'ENABLE_REFILL_CRON',
+    'ENABLE_OPEN_PAGE_LOOKAHEAD_CRON',
+  ]) {
+    assert.ok(
+      badNums.configErrors.some((e) => e.includes(key)),
+      `Expected configErrors entry for invalid ${key}, got ${JSON.stringify(badNums.configErrors)}`,
+    )
+  }
+
+  // 4. CORS_EXTRA_ALLOW_HEADERS enforces RFC 7230 token syntax
+  const badCors = loadGatewayConfig({
+    RPC_URL: 'https://rpc.example.com',
+    CORS_EXTRA_ALLOW_HEADERS: 'x-good-header, bad header, x-evil\r\ninject',
+  })
+  assert.ok(badCors.configErrors.some((e) => e.includes('CORS_EXTRA_ALLOW_HEADERS')))
+  const goodCors = loadGatewayConfig({
+    RPC_URL: 'https://rpc.example.com',
+    CORS_EXTRA_ALLOW_HEADERS: 'Payment-Signature, X-Custom-Token',
+  })
+  assert.equal(goodCors.configErrors.length, 0)
+  assert.deepEqual(goodCors.corsExtraAllowHeaders, ['payment-signature', 'x-custom-token'])
+})
+
+test('Wave 4: HoldingsThresholdGate IPv6 /64 throttle, factory guards, upfront RPC validation, non-downgrade feeExempt, extended holdingsGateInfo & corsAllowHeaders', async () => {
+  const { encodeBalanceProofHeader } = await import('@audren-xyz/sdk')
+  const WSOL_MINT = 'So11111111111111111111111111111111111111112'
+  const CHALLENGE_HEX = '77'.repeat(32)
+
+  // 1. Factory rejects maxRootAgeSlots with non-context custom fetchers and invalid challengeBucketSec
+  assert.throws(
+    () =>
+      createHoldingsThresholdGateHook({
+        mint: WSOL_MINT,
+        minThreshold: 1n,
+        verifierDomain: 'audren.xyz',
+        maxRootAgeSlots: 100n,
+        fetchMultipleAccounts: async () => [],
+      }),
+    RangeError,
+  )
+  assert.throws(
+    () =>
+      createHoldingsThresholdGateHook({
+        mint: WSOL_MINT,
+        minThreshold: 1n,
+        verifierDomain: 'audren.xyz',
+        maxRootAgeSlots: 100n,
+        fetchMultipleAccountsWithOwner: async () => [],
+      }),
+    RangeError,
+  )
+  for (const badBucket of [0, -60, 12.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(
+      () =>
+        createHoldingsThresholdGateHook({
+          mint: WSOL_MINT,
+          minThreshold: 1n,
+          verifierDomain: 'audren.xyz',
+          challengeBucketSec: badBucket,
+        }),
+      RangeError,
+    )
+  }
+
+  // 2. holdingsGateInfo exposes maxSubProofs, maxProofAgeSec, maxRootAgeSlots, commitment; corsAllowHeaders registered
+  const infoHook = createHoldingsThresholdGateHook({
+    mint: WSOL_MINT,
+    minThreshold: 500n,
+    verifierDomain: 'audren.xyz',
+    maxSubProofs: 3,
+    maxProofAgeSec: 600,
+    maxRootAgeSlots: 250n,
+    commitment: 'confirmed',
+    fetchMultipleAccountsWithContext: async () => ({ contextSlot: 100n, accounts: [] }),
+  })
+  assert.deepEqual(infoHook.corsAllowHeaders, ['x-audren-holdings-proof'])
+  assert.equal(infoHook.holdingsGateInfo?.maxSubProofs, 3)
+  assert.equal(infoHook.holdingsGateInfo?.maxProofAgeSec, 600)
+  assert.equal(infoHook.holdingsGateInfo?.maxRootAgeSlots, '250')
+  assert.equal(infoHook.holdingsGateInfo?.commitment, 'confirmed')
+
+  const x402 = createX402MicropaymentHook({
+    facilitatorVerifyUrl: 'https://facilitator.example/verify',
+    network: 'solana:mainnet',
+    assetMint: WSOL_MINT,
+    amountBaseUnits: '1000',
+    payToAddress: '11111111111111111111111111111111',
+  })
+  assert.deepEqual(x402.corsAllowHeaders, ['payment-signature'])
+
+  // Construct a synthetic header that passes challenge & structure checks (corrupted proof bytes)
+  const bogusHeader = encodeBalanceProofHeader({
+    schema: 'audren-balance-proof/v1',
+    programId: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3',
+    poolId: 0,
+    vkId: 0,
+    mint: WSOL_MINT,
+    verifierDomain: 'audren.xyz',
+    challengeHex: CHALLENGE_HEX,
+    expiresAtUnix: 1_900_000_000,
+    minThreshold: '1',
+    proofs: [
+      {
+        subThreshold: '1',
+        superRootHex: '11'.repeat(32),
+        rootRingKind: 1,
+        rootRingIdx: 0,
+        nullifiersHex: ['22'.repeat(32), '00'.repeat(32)],
+        outCommitmentsHex: ['33'.repeat(32), '44'.repeat(32), '55'.repeat(32)],
+        proofHex: 'aa'.repeat(192),
+      },
+    ],
+  })
+
+  // 3. Upfront RPC URL check returns 503 BEFORE invoking Groth16 pairings (even on invalid proof bytes!)
+  const badRpcHook = createHoldingsThresholdGateHook({
+    mint: WSOL_MINT,
+    minThreshold: 1n,
+    verifierDomain: 'audren.xyz',
+    expectedChallenge: () => CHALLENGE_HEX,
+    nowUnix: () => 1_750_000_000,
+    rpcUrl: 'http://169.254.169.254/latest',
+  })
+  const badRpcRes = await badRpcHook.onRequest(
+    makeCtx({
+      env: { ENVIRONMENT: 'production' },
+      request: new Request('https://gateway.example/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'x-audren-holdings-proof': bogusHeader },
+      }),
+    }),
+  )
+  assert.equal(badRpcRes.allow, false)
+  assert.equal(badRpcRes.status, 503)
+  assert.equal(badRpcRes.code, 'HOLDINGS_VERIFICATION_UNAVAILABLE')
+
+  // 4. IPv6 /64 rotation shares the SAME pre-pairing throttle bucket!
+  const throttleHook = createHoldingsThresholdGateHook({
+    mint: WSOL_MINT,
+    minThreshold: 1n,
+    verifierDomain: 'audren.xyz',
+    expectedChallenge: () => CHALLENGE_HEX,
+    nowUnix: () => 1_750_000_000,
+    maxVerifyAttemptsPerIpPerMin: 2,
+    fetchMultipleAccounts: async () => [],
+  })
+  for (let i = 1; i <= 2; i++) {
+    const r = await throttleHook.onRequest(
+      makeCtx({
+        clientIp: `2001:db8:feed:face::${i.toString(16)}`,
+        request: new Request('https://gateway.example/v1/relay/submit', {
+          method: 'POST',
+          headers: { 'x-audren-holdings-proof': bogusHeader },
+        }),
+      }),
+    )
+    assert.equal(r.status, 403)
+  }
+  const thirdRotatedIpv6 = await throttleHook.onRequest(
+    makeCtx({
+      clientIp: '2001:db8:feed:face::dead:beef',
+      request: new Request('https://gateway.example/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'x-audren-holdings-proof': bogusHeader },
+      }),
+    }),
+  )
+  assert.equal(thirdRotatedIpv6.allow, false)
+  assert.equal(thirdRotatedIpv6.status, 429)
+  assert.equal(thirdRotatedIpv6.code, 'RATE_LIMITED')
 })

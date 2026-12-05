@@ -186,19 +186,55 @@ function parseBoolStrict(
   return fallback
 }
 
-function parseIntClamped(raw: string | undefined, fallback: number, min: number, max: number): number {
+function parseIntStrict(
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+  name: string,
+  configErrors: string[],
+): number {
   if (raw === undefined || raw.trim() === '') return fallback
-  const n = Number(raw.trim())
-  if (!Number.isFinite(n)) return fallback
-  return Math.min(max, Math.max(min, Math.trunc(n)))
+  const trimmed = raw.trim()
+  if (!/^\d+$/.test(trimmed)) {
+    configErrors.push(`Invalid ${name} "${trimmed}" (expected integer in ${min}..=${max})`)
+    return fallback
+  }
+  const n = Number(trimmed)
+  if (!Number.isSafeInteger(n) || n < min || n > max) {
+    configErrors.push(`Invalid ${name} "${trimmed}" (expected integer in ${min}..=${max})`)
+    return fallback
+  }
+  return n
 }
 
-function parseSolToLamports(raw: string | undefined, fallbackSol: number): bigint {
-  const n = raw !== undefined && raw.trim() !== '' ? Number(raw.trim()) : fallbackSol
-  if (!Number.isFinite(n) || n < 0) return BigInt(Math.round(fallbackSol * 1e9))
-  const lamports = Math.round(n * 1e9)
-  if (!Number.isSafeInteger(lamports) || lamports < 0) return BigInt(Math.round(fallbackSol * 1e9))
-  return BigInt(lamports)
+const MAX_CONFIG_SOL_LAMPORTS = 1_000_000_000_000_000n // 1,000,000 SOL (strictly <= Number.MAX_SAFE_INTEGER)
+
+function parseSolToLamportsStrict(
+  raw: string | undefined,
+  fallbackSol: number,
+  name: string,
+  configErrors: string[],
+): bigint {
+  const fallbackLamports = BigInt(Math.round(fallbackSol * 1e9))
+  if (raw === undefined || raw.trim() === '') return fallbackLamports
+  const trimmed = raw.trim()
+  if (!/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    configErrors.push(`Invalid ${name} "${trimmed}" (expected non-negative decimal SOL amount)`)
+    return fallbackLamports
+  }
+  const [whole, fracRaw = ''] = trimmed.split('.')
+  const fracTrimmed = fracRaw.replace(/0+$/, '')
+  if (fracTrimmed.length > 9) {
+    configErrors.push(`Invalid ${name} "${trimmed}" (exceeds 9 decimal places / 1 lamport precision)`)
+    return fallbackLamports
+  }
+  const lamports = BigInt(whole!) * 1_000_000_000n + BigInt(fracTrimmed.padEnd(9, '0'))
+  if (lamports < 0n || lamports > MAX_CONFIG_SOL_LAMPORTS) {
+    configErrors.push(`Out-of-range ${name} "${trimmed}" (must be <= 1000000 SOL)`)
+    return fallbackLamports
+  }
+  return lamports
 }
 
 function parseCsvList(raw: string | undefined): string[] {
@@ -475,6 +511,8 @@ function parsePreIxRules(raw: string | undefined, configErrors: string[]): PreIx
   return rules
 }
 
+export const RFC7230_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
+
 export function isSafePublicHttpsUrl(raw: string): boolean {
   let parsed: URL
   try {
@@ -504,6 +542,24 @@ export function isSafePublicHttpsUrl(raw: string): boolean {
     return false
   }
   return true
+}
+
+export function isAllowedRpcUrl(
+  raw: string,
+  environment: string | undefined = 'production',
+): boolean {
+  if (isSafePublicHttpsUrl(raw)) return true
+  if (environment?.trim().toLowerCase() === 'local') {
+    try {
+      const parsed = new URL(raw)
+      if (parsed.protocol !== 'http:' || parsed.username || parsed.password) return false
+      const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+      return host === '127.0.0.1' || host === 'localhost' || host === '::1'
+    } catch {
+      return false
+    }
+  }
+  return false
 }
 
 export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
@@ -604,16 +660,31 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
   }
 
   const defaultDailySponsored = cluster === 'devnet' ? 1.0 : 0.05
-  const maxDailySponsoredLamports = parseSolToLamports(env.MAX_DAILY_SPONSORED_SOL, defaultDailySponsored)
+  const maxDailySponsoredLamports = parseSolToLamportsStrict(
+    env.MAX_DAILY_SPONSORED_SOL,
+    defaultDailySponsored,
+    'MAX_DAILY_SPONSORED_SOL',
+    configErrors,
+  )
   const defaultDailyExempt = cluster === 'devnet' ? 2.0 : 0.5
   const maxDailyExemptLamports =
     env.MAX_DAILY_EXEMPT_SOL !== undefined && env.MAX_DAILY_EXEMPT_SOL.trim() !== ''
-      ? parseSolToLamports(env.MAX_DAILY_EXEMPT_SOL, defaultDailyExempt)
+      ? parseSolToLamportsStrict(
+          env.MAX_DAILY_EXEMPT_SOL,
+          defaultDailyExempt,
+          'MAX_DAILY_EXEMPT_SOL',
+          configErrors,
+        )
       : BigInt(Math.round(defaultDailyExempt * 1e9))
   const defaultRevertFloor = cluster === 'devnet' ? 250_000_000n : 50_000_000n
   const parsedRevertCap =
     env.MAX_DAILY_REVERT_BURN_SOL !== undefined && env.MAX_DAILY_REVERT_BURN_SOL.trim() !== ''
-      ? parseSolToLamports(env.MAX_DAILY_REVERT_BURN_SOL, defaultDailySponsored)
+      ? parseSolToLamportsStrict(
+          env.MAX_DAILY_REVERT_BURN_SOL,
+          defaultDailySponsored,
+          'MAX_DAILY_REVERT_BURN_SOL',
+          configErrors,
+        )
       : maxDailySponsoredLamports > defaultRevertFloor
         ? maxDailySponsoredLamports
         : defaultRevertFloor
@@ -688,8 +759,33 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
     }
   }
 
-  const rpcUrl = env.RPC_URL?.trim() || null
-  const sendRpcUrl = env.SEND_RPC_URL?.trim() || rpcUrl
+  const rawRpcUrl = env.RPC_URL?.trim() || ''
+  let rpcUrl: string | null = null
+  if (rawRpcUrl) {
+    if (isAllowedRpcUrl(rawRpcUrl, environment)) {
+      rpcUrl = rawRpcUrl
+    } else {
+      configErrors.push(
+        environment === 'local'
+          ? 'Invalid RPC_URL (must be a safe public https:// URL or local http://127.0.0.1 / localhost / [::1])'
+          : 'Invalid RPC_URL (must be a safe public https:// URL)',
+      )
+    }
+  }
+  const rawSendRpcUrl = env.SEND_RPC_URL?.trim() || ''
+  let sendRpcUrl: string | null = rpcUrl
+  if (rawSendRpcUrl) {
+    if (isAllowedRpcUrl(rawSendRpcUrl, environment)) {
+      sendRpcUrl = rawSendRpcUrl
+    } else {
+      sendRpcUrl = null
+      configErrors.push(
+        environment === 'local'
+          ? 'Invalid SEND_RPC_URL (must be a safe public https:// URL or local http://127.0.0.1 / localhost / [::1])'
+          : 'Invalid SEND_RPC_URL (must be a safe public https:// URL)',
+      )
+    }
+  }
 
   // Optional custom HTTP headers forwarded STRICTLY to `sendTransaction` (`SEND_RPC_HEADERS_JSON`).
   const FORBIDDEN_SEND_HEADERS = new Set([
@@ -715,7 +811,7 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
         for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
           const name = k.trim()
           if (
-            !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name) ||
+            !RFC7230_TOKEN_RE.test(name) ||
             FORBIDDEN_SEND_HEADERS.has(name.toLowerCase())
           ) {
             configErrors.push(`Invalid or forbidden header name in SEND_RPC_HEADERS_JSON`)
@@ -726,6 +822,12 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
             break
           }
           sendRpcHeaders[name] = v
+        }
+        if (Object.keys(sendRpcHeaders).length > 0 && !rawSendRpcUrl) {
+          for (const k of Object.keys(sendRpcHeaders)) delete sendRpcHeaders[k]
+          configErrors.push(
+            'SEND_RPC_HEADERS_JSON requires an explicit SEND_RPC_URL (refusing to forward send-only headers to general RPC_URL)',
+          )
         }
       }
     } catch {
@@ -854,6 +956,18 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
     parseApiKeysStrict(env.API_KEYS_JSON, configErrors)
   }
 
+  const corsExtraAllowHeaders: string[] = []
+  for (const h of parseCsvList(env.CORS_EXTRA_ALLOW_HEADERS)) {
+    const lower = h.toLowerCase()
+    if (!RFC7230_TOKEN_RE.test(lower)) {
+      configErrors.push(
+        `Invalid CORS_EXTRA_ALLOW_HEADERS entry "${h}" (expected RFC 7230 HTTP header token)`,
+      )
+      continue
+    }
+    corsExtraAllowHeaders.push(lower)
+  }
+
   return {
     cluster,
     environment,
@@ -872,36 +986,56 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
     acceptedFeeMints,
     priceFeedUrl,
     priceFeedApiKey: env.PRICE_FEED_API_KEY?.trim() || null,
-    selfPayMarginBps: parseIntClamped(env.SELF_PAY_MARGIN_BPS, 11_000, 10_000, 50_000),
+    selfPayMarginBps: parseIntStrict(
+      env.SELF_PAY_MARGIN_BPS,
+      11_000,
+      10_000,
+      50_000,
+      'SELF_PAY_MARGIN_BPS',
+      configErrors,
+    ),
     allowPublicOnboardingSubsidy: parseBool(env.ALLOW_PUBLIC_ONBOARDING_SUBSIDY, false),
     allowMicroSubsidy: parseBool(env.ALLOW_MICRO_SUBSIDY, false),
     maxDailySponsoredLamports,
     maxDailyExemptLamports,
     maxDailyRevertBurnLamports: parsedRevertCap,
-    sponsoredPerIpPerHour: parseIntClamped(
+    sponsoredPerIpPerHour: parseIntStrict(
       env.SPONSORED_PER_IP_PER_HOUR,
       cluster === 'devnet' ? 40 : 6,
       0,
       10_000,
+      'SPONSORED_PER_IP_PER_HOUR',
+      configErrors,
     ),
-    sponsoredPerIpPerDay: parseIntClamped(
+    sponsoredPerIpPerDay: parseIntStrict(
       env.SPONSORED_PER_IP_PER_DAY,
       cluster === 'devnet' ? 150 : 12,
       0,
       100_000,
+      'SPONSORED_PER_IP_PER_DAY',
+      configErrors,
     ),
-    sponsoredCooldownSec: parseIntClamped(
+    sponsoredCooldownSec: parseIntStrict(
       env.SPONSORED_COOLDOWN_SEC,
       cluster === 'devnet' ? 2 : 15,
       0,
       3_600,
+      'SPONSORED_COOLDOWN_SEC',
+      configErrors,
     ),
-    selfPayPerIpPer10m: parseIntClamped(env.SELF_PAY_PER_IP_PER_10M, 40, 1, 10_000),
+    selfPayPerIpPer10m: parseIntStrict(
+      env.SELF_PAY_PER_IP_PER_10M,
+      40,
+      1,
+      10_000,
+      'SELF_PAY_PER_IP_PER_10M',
+      configErrors,
+    ),
     auditedSwapRouters,
     allowedPreIxRules,
     allowedTargetPrograms,
     corsOrigins,
-    corsExtraAllowHeaders: parseCsvList(env.CORS_EXTRA_ALLOW_HEADERS).map((h) => h.toLowerCase()),
+    corsExtraAllowHeaders,
     blockedCountries,
     blockedUsStates,
     geoFailClosed: parseBoolStrict(env.GEO_FAIL_CLOSED, true, 'GEO_FAIL_CLOSED', configErrors),
@@ -920,14 +1054,43 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
     jwtAudience: env.JWT_AUDIENCE?.trim() || null,
     jwtRequiredClaims,
     jwtAllowedAlgs,
-    jwtRateLimitPerMin: parseIntClamped(env.JWT_RATE_LIMIT_PER_MIN, 60, 1, 10_000),
+    jwtRateLimitPerMin: parseIntStrict(
+      env.JWT_RATE_LIMIT_PER_MIN,
+      60,
+      1,
+      10_000,
+      'JWT_RATE_LIMIT_PER_MIN',
+      configErrors,
+    ),
     screeningEnabled,
     screeningListUrl: rawScreeningListUrl,
     screeningSigningPubkeyHex: rawScreeningPubkeyHex,
-    screeningMaxAgeSec: parseIntClamped(env.SCREENING_MAX_AGE_SEC, 86_400, 60, 7 * 86_400),
-    enableOpenPageLookaheadCron: parseBool(env.ENABLE_OPEN_PAGE_LOOKAHEAD_CRON, false),
-    enableRefillCron: parseBool(env.ENABLE_REFILL_CRON, false),
-    refillMinLamports: parseSolToLamports(env.REFILL_MIN_SOL, 0.08),
+    screeningMaxAgeSec: parseIntStrict(
+      env.SCREENING_MAX_AGE_SEC,
+      86_400,
+      60,
+      7 * 86_400,
+      'SCREENING_MAX_AGE_SEC',
+      configErrors,
+    ),
+    enableOpenPageLookaheadCron: parseBoolStrict(
+      env.ENABLE_OPEN_PAGE_LOOKAHEAD_CRON,
+      false,
+      'ENABLE_OPEN_PAGE_LOOKAHEAD_CRON',
+      configErrors,
+    ),
+    enableRefillCron: parseBoolStrict(
+      env.ENABLE_REFILL_CRON,
+      false,
+      'ENABLE_REFILL_CRON',
+      configErrors,
+    ),
+    refillMinLamports: parseSolToLamportsStrict(
+      env.REFILL_MIN_SOL,
+      0.08,
+      'REFILL_MIN_SOL',
+      configErrors,
+    ),
     adminToken: env.ADMIN_TOKEN?.trim() || null,
     statsToken: env.STATS_TOKEN?.trim() || null,
     termsUrl: env.TERMS_URL?.trim() || null,

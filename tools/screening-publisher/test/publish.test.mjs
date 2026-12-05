@@ -4,11 +4,17 @@ import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import {
+  MAX_REMOTE_FEED_BYTES,
   OFAC_SDN_FALLBACK_URL,
   OFAC_SDN_PRIMARY_URL,
+  PUBLISHER_USER_AGENT,
   SCREENING_SCHEMA,
+  fetchOfacSdnXml,
+  isSafePublicHttpsUrl,
+  loadExtraFeed,
   parseExtraFeedText,
   parseOfacSdnSolanaXml,
+  readResponseTextWithLimit,
   runCli,
   signScreeningSnapshot,
   verifyScreeningSnapshot,
@@ -155,5 +161,85 @@ test('CLI merges OFAC XML + extra feed, enforces --min-addresses guard, and writ
     )
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Wave 4: screening-publisher blocks SSRF URLs, enforces redirect:manual, caps streaming response bytes, and sends User-Agent 1.0.6', async () => {
+  assert.equal(PUBLISHER_USER_AGENT, 'audren-gateway-screening-publisher/1.0.6')
+  assert.equal(MAX_REMOTE_FEED_BYTES, 50 * 1024 * 1024)
+
+  // 1. SSRF URL checks
+  assert.equal(isSafePublicHttpsUrl('https://feeds.example.com/solana.json'), true)
+  for (const unsafeUrl of [
+    'http://feeds.example.com/solana.json',
+    'https://user:pass@feeds.example.com/solana.json',
+    'https://localhost/feed.json',
+    'https://127.0.0.1/feed.json',
+    'https://[::1]/feed.json',
+    'https://10.0.0.1/feed.json',
+    'https://172.16.0.1/feed.json',
+    'https://192.168.1.1/feed.json',
+    'https://169.254.169.254/latest/meta-data',
+    'https://metadata.google.internal/computeMetadata/v1/',
+    'https://internal.local/feed.json',
+    'https://[::ffff:127.0.0.1]/feed.json',
+    'https://[fc00::1]/feed.json',
+    'file:///etc/passwd',
+  ]) {
+    assert.equal(isSafePublicHttpsUrl(unsafeUrl), false, `Expected unsafe URL rejected: ${unsafeUrl}`)
+    await assert.rejects(() => loadExtraFeed(unsafeUrl), /safe public https:\/\/ URL/i)
+  }
+
+  // 2. redirect: 'manual' + 3xx rejection + User-Agent 1.0.6
+  const origFetch = globalThis.fetch
+  const observedInits = []
+  try {
+    globalThis.fetch = async (url, init) => {
+      observedInits.push({ url: String(url), init })
+      return new Response(null, { status: 302, headers: { location: 'https://169.254.169.254/' } })
+    }
+    await assert.rejects(
+      () => loadExtraFeed('https://feeds.example.com/redirect.json'),
+      /refused HTTP redirect \(302\)/i,
+    )
+    await assert.rejects(
+      () => fetchOfacSdnXml(['https://feeds.example.com/sdn.xml']),
+      /refused HTTP redirect \(302\)/i,
+    )
+    assert.equal(observedInits.length, 2)
+    for (const obs of observedInits) {
+      assert.equal(obs.init?.redirect, 'manual')
+      assert.equal(obs.init?.headers?.['user-agent'], 'audren-gateway-screening-publisher/1.0.6')
+    }
+
+    // 3. Bounded streaming response body byte cap (both content-length and chunked stream without content-length)
+    const overClRes = new Response('short', {
+      status: 200,
+      headers: { 'content-length': '2048' },
+    })
+    await assert.rejects(
+      () => readResponseTextWithLimit(overClRes, 1024, 'test-cl'),
+      /exceeds maximum allowed size \(1024 bytes\)/i,
+    )
+
+    const streamedChunks = [new Uint8Array(600).fill(65), new Uint8Array(600).fill(66)]
+    const stream = new ReadableStream({
+      start(controller) {
+        for (const chunk of streamedChunks) controller.enqueue(chunk)
+        controller.close()
+      },
+    })
+    const overStreamRes = new Response(stream, { status: 200 })
+    await assert.rejects(
+      () => readResponseTextWithLimit(overStreamRes, 1024, 'test-stream'),
+      /exceeds maximum allowed size \(1024 bytes\)/i,
+    )
+
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify([ADDR_A]), { status: 200 })
+    const okFeed = await loadExtraFeed('https://feeds.example.com/good.json', 1024)
+    assert.deepEqual(okFeed.addresses, [ADDR_A])
+  } finally {
+    globalThis.fetch = origFetch
   }
 })

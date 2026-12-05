@@ -24,6 +24,9 @@ export {
   DEVNET_TRUSTED_FREEZE_AUTHORITY_MINTS,
   ELGAMAL_REGISTRY_PROGRAM_ID,
   DEFAULT_JWT_ALLOWED_ALGS,
+  RFC7230_TOKEN_RE,
+  isSafePublicHttpsUrl,
+  isAllowedRpcUrl,
   getTrustedFreezeAuthorityMints,
   loadGatewayConfig,
   loadRelayerSigners,
@@ -59,6 +62,7 @@ export {
   OPEN_PAGE_LOCK_TTL_MS,
   FAILED_SIM_PER_IP_PER_HOUR,
   POLICY_THROTTLE_PER_IP_PER_MIN,
+  REPLAY_PER_IP_PER_MIN,
   MAX_CONCURRENT_SELF_PAY_PER_IP,
   RelayGuardCore,
   nextUtcMidnightMs,
@@ -87,11 +91,16 @@ export {
   handleGatewayRequest,
   handleGatewayScheduled,
   type ExecutionCtxLike,
+  type GatewayGeoInfo,
   type HandleGatewayOptions,
 } from './router'
 
 export { CUSTOM_HOOKS, resolveGatewayHooks } from './hooks'
-export { reconcilePendingBroadcasts, type ReconcileSummary } from './cron/reconcile'
+export {
+  RECONCILE_MIN_AGE_MS,
+  reconcilePendingBroadcasts,
+  type ReconcileSummary,
+} from './cron/reconcile'
 export { runWsolRefill } from './cron/refill'
 export { runOpenPageLookahead } from './cron/open-page-lookahead'
 

@@ -317,7 +317,16 @@ test('Block-height-driven nullifier expiry evicts expired broadcast locks immedi
   assert.equal(at1008.allowed, false)
   assert.equal(at1008.status, 409)
 
-  // At block height 1009 (> 1000 + 8), unconfirmed nfBh1 is EVICTED immediately -> fresh attempt succeeds
+  // At block height 1009 (> 1000 + 8), nfBh1 is STILL protected while sigBh1 remains unsettled in pending_broadcasts!
+  const protectedAt1009 = core.begin(
+    { clientIp: '198.51.100.3', nullifiers: ['nfBh1'], payloadHash: 'c'.repeat(64), currentBlockHeight: 1009 },
+    now + 1_500,
+  )
+  assert.equal(protectedAt1009.allowed, false)
+  assert.equal(protectedAt1009.status, 409)
+
+  // Once sigBh1 is settled (removed from pending_broadcasts) or expired, block height 1009 evicts nfBh1 immediately!
+  assert.equal(core.settlePendingBroadcast({ signature: 'sigBh1', outcome: 'expired' }, now + 1_800), true)
   const at1009 = core.begin(
     { clientIp: '198.51.100.3', nullifiers: ['nfBh1'], payloadHash: 'c'.repeat(64), currentBlockHeight: 1009 },
     now + 2_000,

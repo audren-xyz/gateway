@@ -40,12 +40,24 @@ export function createRelayGuardRpc(
  * Create a self-contained `RelayGuardRpc` backed by Node.js 22+ built-in `node:sqlite`
  * (`:memory:` or an on-disk SQLite file path), suitable for single-process Node servers,
  * Fastify/Hono/Express gateways, and local integration harnesses.
+ *
+ * File-backed databases automatically configure WAL mode (`journal_mode = WAL`,
+ * `synchronous = NORMAL`, `busy_timeout = 5000`), wrap multi-statement guard mutations in
+ * atomic `BEGIN IMMEDIATE` transactions, and arm an `unref()`'d UTC-midnight salt-purge timer
+ * cleaned up by `close()`.
  */
 export async function createNodeSqliteRelayGuard(
   dbPath = ':memory:',
 ): Promise<{ core: RelayGuardCore; guard: RelayGuardRpc; close: () => void }> {
   const { DatabaseSync } = await import('node:sqlite')
   const db = new DatabaseSync(dbPath)
+  const isMemoryDb =
+    dbPath === ':memory:' || dbPath === '' || dbPath.startsWith('file::memory:')
+  if (!isMemoryDb) {
+    db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;')
+  }
+
+  let txDepth = 0
   const sql: SqlStorageLike = {
     exec(query: string, ...bindings: unknown[]) {
       const trimmed = query.trim()
@@ -65,11 +77,75 @@ export async function createNodeSqliteRelayGuard(
       stmt.run(...(bindings as never[]))
       return { toArray: () => [], one: () => ({}) }
     },
+    transaction<T>(fn: () => T): T {
+      if (txDepth > 0) {
+        txDepth += 1
+        try {
+          return fn()
+        } finally {
+          txDepth -= 1
+        }
+      }
+      txDepth = 1
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        const result = fn()
+        db.exec('COMMIT')
+        return result
+      } catch (err) {
+        try {
+          db.exec('ROLLBACK')
+        } catch {
+          // Ignore secondary rollback error if SQLite already aborted the transaction.
+        }
+        throw err
+      } finally {
+        txDepth = 0
+      }
+    },
   }
-  const { core, guard } = createRelayGuardRpc(sql)
+
+  let closed = false
+  let rolloverTimer: ReturnType<typeof setTimeout> | null = null
+  const clearRolloverTimer = () => {
+    if (rolloverTimer !== null) {
+      clearTimeout(rolloverTimer)
+      rolloverTimer = null
+    }
+  }
+  const MAX_TIMEOUT_MS = 2_147_483_647
+  let coreRef: RelayGuardCore | null = null
+  const scheduleAlarm = (tsMs: number) => {
+    if (closed) return
+    clearRolloverTimer()
+    const delayMs = Math.min(MAX_TIMEOUT_MS, Math.max(1_000, Math.ceil(tsMs - Date.now())))
+    const timer = setTimeout(() => {
+      rolloverTimer = null
+      if (closed || !coreRef) return
+      try {
+        coreRef.runUtcRolloverMaintenance(Date.now())
+      } catch {
+        if (!closed) scheduleAlarm(Date.now() + 60_000)
+      }
+    }, delayMs)
+    if (typeof timer.unref === 'function') {
+      timer.unref()
+    }
+    rolloverTimer = timer
+  }
+
+  const { core, guard } = createRelayGuardRpc(sql, scheduleAlarm)
+  coreRef = core
+  core.runUtcRolloverMaintenance(Date.now())
+
   return {
     core,
     guard,
-    close: () => db.close(),
+    close: () => {
+      if (closed) return
+      closed = true
+      clearRolloverTimer()
+      db.close()
+    },
   }
 }

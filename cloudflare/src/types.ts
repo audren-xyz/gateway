@@ -178,11 +178,21 @@ export interface HoldingsGateDiscoveryInfo {
   readonly challengeBucketSec: number | null
   readonly grantFeeExempt: boolean
   readonly tierLabel: string
+  readonly maxSubProofs: number
+  readonly maxProofAgeSec: number | null
+  readonly maxRootAgeSlots: string | null
+  readonly commitment: 'confirmed' | 'finalized'
 }
 
 export interface GatewayHooks {
   /** Optional public non-sensitive Mode 3 holdings-gate discovery metadata exposed on `/v1/info`. */
   readonly holdingsGateInfo?: HoldingsGateDiscoveryInfo
+  /**
+   * Optional extra HTTP request headers consumed by this hook (e.g. `['payment-signature']`
+   * or `['x-audren-holdings-proof']`), automatically validated against RFC 7230 token syntax
+   * and merged into CORS `Access-Control-Allow-Headers`.
+   */
+  readonly corsAllowHeaders?: readonly string[]
   onRequest?(ctx: GatewayRequestContext): Promise<HookDecision> | HookDecision
   onQuoteFee?(
     ctx: GatewayFeeQuoteContext,

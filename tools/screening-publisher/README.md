@@ -23,7 +23,7 @@ SCREENING_SIGNING_KEY_HEX=<64-or-128-hex-key> npx --yes @audren-xyz/gateway-scre
 - `--signing-key-hex <64-or-128-hex>` (or env `SCREENING_SIGNING_KEY_HEX`) — 32-byte seed (`64` hex chars) or 64-byte Ed25519 keypair (`128` hex chars).
 - `--out <path>` — Output file path (omit to write the signed JSON to `stdout`).
 - `--min-addresses <n>` — Minimum extracted address guard (default `1`).
-- `--extra-feed <https-url-or-file>` — Repeatable supplementary feed (HTTPS URL or local file path; accepts JSON `{ addresses: string[] }`, JSON `string[]`, or newline-separated Base58 addresses with optional `#` comments).
+- `--extra-feed <https-url-or-file>` — Repeatable supplementary feed (public `https://` URL — refusing non-HTTPS, redirects, private/loopback/metadata hosts, and responses exceeding `50 MiB` — or local file path; accepts JSON `{ addresses: string[] }`, JSON `string[]`, or newline-separated Base58 addresses with optional `#` comments).
 - `--ofac-file <path>` — Parse a local OFAC SDN XML file instead of fetching from US Treasury.
 - `--skip-ofac` — Skip OFAC SDN XML and publish from `--extra-feed` sources only.
 - `--help` / `-h` — Show usage and exit `0`.

@@ -1,4 +1,4 @@
-import { decodeAudrenProgramError } from '@audren-xyz/sdk'
+import { MAX_VAULT_GUARD_WINDOW_SLOTS, decodeAudrenProgramError } from '@audren-xyz/sdk'
 import { sha256 } from '@noble/hashes/sha2.js'
 import {
   GATEWAY_SPEC_VERSION,
@@ -10,6 +10,7 @@ import {
   MAX_TX_OUTFLOW_LAMPORTS,
   MAX_UNTRUSTED_CPI_PRIORITY_FEE_LAMPORTS,
   OPEN_PAGE_GRACE_TTL_MS,
+  RFC7230_TOKEN_RE,
   loadGatewayConfig,
   loadRelayerFvk,
   loadRelayerSigners,
@@ -146,11 +147,26 @@ export function clearGatewayRuntimeCaches(): void {
   clearRentCache()
 }
 
+export interface GatewayGeoInfo {
+  country: string | null
+  regionCode: string | null
+}
+
 export interface HandleGatewayOptions {
   extraHooks?: readonly GatewayHooks[]
   guardOverride?: RelayGuardRpc
   /** Alias for `guardOverride` used by runtime-agnostic `@audren-xyz/gateway-core` embedders. */
   guard?: RelayGuardRpc
+  /**
+   * Optional client IP extractor for non-Cloudflare runtimes (Node.js, Bun, Deno, reverse proxies).
+   * Defaults to `request.headers.get('cf-connecting-ip')?.trim() || 'unknown'`.
+   */
+  getClientIp?: (request: Request) => string
+  /**
+   * Optional GeoIP extractor for non-Cloudflare runtimes (Node.js, Bun, Deno, reverse proxies).
+   * Defaults to Cloudflare's `request.cf?.country` and `request.cf?.regionCode`.
+   */
+  getGeo?: (request: Request) => GatewayGeoInfo
 }
 
 export interface ExecutionCtxLike {
@@ -245,17 +261,30 @@ function buildInitialRequestContext(
   env: GatewayEnv,
   cfg: GatewayConfig,
   route: GatewayRoute,
+  opts?: HandleGatewayOptions,
 ): GatewayRequestContext {
   const cf = (request as Request & { cf?: { country?: string; regionCode?: string } }).cf
+  let country: string | null = typeof cf?.country === 'string' ? cf.country : null
+  let regionCode: string | null = typeof cf?.regionCode === 'string' ? cf.regionCode : null
+  if (opts?.getGeo) {
+    const geo = opts.getGeo(request)
+    country = typeof geo?.country === 'string' && geo.country.trim() ? geo.country.trim() : null
+    regionCode =
+      typeof geo?.regionCode === 'string' && geo.regionCode.trim() ? geo.regionCode.trim() : null
+  }
+  const rawIp = opts?.getClientIp
+    ? opts.getClientIp(request)
+    : request.headers.get('cf-connecting-ip')
+  const clientIp = typeof rawIp === 'string' && rawIp.trim() ? rawIp.trim() : 'unknown'
   return {
     requestId: crypto.randomUUID(),
     route,
     cluster: cfg.cluster,
     request,
     env,
-    country: typeof cf?.country === 'string' ? cf.country : null,
-    regionCode: typeof cf?.regionCode === 'string' ? cf.regionCode : null,
-    clientIp: request.headers.get('cf-connecting-ip')?.trim() || 'unknown',
+    country,
+    regionCode,
+    clientIp,
     callerId: null,
     rateLimitKey: null,
     anonymousIdentity: false,
@@ -679,6 +708,19 @@ function parseOptionalMaxValidBlockHeight(
   return { ok: true, value: raw }
 }
 
+function parseOptionalComputeUnitLimit(
+  raw: unknown,
+): { ok: true; value?: number } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) return { ok: true }
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 1 || raw > MAX_CU_TX_CEILING) {
+    return {
+      ok: false,
+      error: `computeUnitLimit must be an integer in 1..=${MAX_CU_TX_CEILING}.`,
+    }
+  }
+  return { ok: true, value: raw }
+}
+
 /**
  * Compute a deterministic, prefix-free SHA-256 hex digest over ONLY client-supplied canonical
  * submission inputs (explicitly excluding `accounts[0].pubkey` fee payer so multi-payer server
@@ -766,11 +808,13 @@ export function computeSubmitPayloadHash(
 }
 
 function verifyBearerSecret(request: Request, secret: string | null): boolean {
-  if (!secret) return false
   const raw = request.headers.get('authorization')?.trim() ?? ''
   const m = raw.match(/^Bearer\s+(.+)$/i)
-  if (!m?.[1]) return false
-  return timingSafeEqualStr(m[1].trim(), secret)
+  const presented = m?.[1]?.trim() ?? ''
+  // Evaluate fixed-length digest comparison unconditionally so callers cannot distinguish
+  // whether a secret is configured or matched via early-return timing.
+  const eq = timingSafeEqualStr(presented, secret ?? '')
+  return Boolean(secret && presented && eq)
 }
 
 function verifyAdminBearer(request: Request, cfg: GatewayConfig): boolean {
@@ -778,7 +822,9 @@ function verifyAdminBearer(request: Request, cfg: GatewayConfig): boolean {
 }
 
 function verifyStatsBearer(request: Request, cfg: GatewayConfig): boolean {
-  return verifyBearerSecret(request, cfg.statsToken) || verifyBearerSecret(request, cfg.adminToken)
+  const statsMatch = verifyBearerSecret(request, cfg.statsToken)
+  const adminMatch = verifyBearerSecret(request, cfg.adminToken)
+  return (Number(statsMatch) | Number(adminMatch)) === 1
 }
 
 async function handleHealth(
@@ -802,6 +848,7 @@ async function handleInfo(
   signers: readonly RelayerSigner[],
   fvkBundle: RelayerFvkBundle | null,
   hooks: readonly GatewayHooks[],
+  opts?: HandleGatewayOptions,
 ): Promise<Response> {
   const url = new URL(request.url)
   const reqCluster = url.searchParams.get('cluster')?.trim().toLowerCase()
@@ -817,7 +864,7 @@ async function handleInfo(
 
   const hookRes = await runOnRequestHooks(
     hooks,
-    buildInitialRequestContext(request, env, cfg, 'info'),
+    buildInitialRequestContext(request, env, cfg, 'info', opts),
   )
   if (!hookRes.ok) {
     return errorResponse(
@@ -925,6 +972,7 @@ async function handleFeeQuote(
   signers: readonly RelayerSigner[],
   fvkBundle: RelayerFvkBundle | null,
   hooks: readonly GatewayHooks[],
+  opts?: HandleGatewayOptions,
 ): Promise<Response> {
   const url = new URL(request.url)
   const reqCluster = url.searchParams.get('cluster')?.trim().toLowerCase()
@@ -940,7 +988,7 @@ async function handleFeeQuote(
 
   const hookRes = await runOnRequestHooks(
     hooks,
-    buildInitialRequestContext(request, env, cfg, 'fee-quote'),
+    buildInitialRequestContext(request, env, cfg, 'fee-quote', opts),
   )
   if (!hookRes.ok) {
     return errorResponse(
@@ -974,11 +1022,20 @@ async function handleFeeQuote(
   // Enforce private transfer amount privacy: ignore `amount` on `transfer`
   const rawAmount = url.searchParams.get('amount')?.trim()
   let basisAmount: bigint | null = null
-  if (op !== 'transfer' && rawAmount) {
+  if (op !== 'transfer' && rawAmount !== undefined && rawAmount !== '') {
     if (!/^\d{1,20}$/.test(rawAmount)) {
       return errorResponse(request, cfg, 400, 'INVALID_REQUEST', 'Invalid integer amount.')
     }
     const parsedAmt = BigInt(rawAmount)
+    if (parsedAmt <= 0n) {
+      return errorResponse(
+        request,
+        cfg,
+        400,
+        'INVALID_REQUEST',
+        'Amount must be a positive integer (> 0) for withdraw and exec_escrow fee quotes.',
+      )
+    }
     if (parsedAmt > 0xffff_ffff_ffff_ffffn) {
       return errorResponse(request, cfg, 400, 'INVALID_REQUEST', 'Amount exceeds u64::MAX.')
     }
@@ -1411,6 +1468,7 @@ async function handleSubmit(
   hooks: readonly GatewayHooks[],
   guard: RelayGuardRpc,
   execCtx: ExecutionCtxLike,
+  opts?: HandleGatewayOptions,
 ): Promise<Response> {
   const parsedBody = await readLimitedJsonBody(request)
   if (!parsedBody.ok) {
@@ -1430,6 +1488,12 @@ async function handleSubmit(
       `This gateway serves cluster "${cfg.cluster}", not "${String(body.cluster)}".`,
     )
   }
+
+  const parsedCu = parseOptionalComputeUnitLimit(body.computeUnitLimit)
+  if (!parsedCu.ok) {
+    return errorResponse(request, cfg, 400, 'INVALID_REQUEST', parsedCu.error)
+  }
+  const requestedComputeUnitLimit = parsedCu.value
 
   const parsedHeap = parseOptionalHeapSize(body.heapSize)
   if (!parsedHeap.ok) {
@@ -1451,7 +1515,7 @@ async function handleSubmit(
 
   const hookReqRes = await runOnRequestHooks(
     hooks,
-    buildInitialRequestContext(request, env, cfg, 'submit'),
+    buildInitialRequestContext(request, env, cfg, 'submit', opts),
     execCtx,
   )
   if (!hookReqRes.ok) {
@@ -1537,7 +1601,7 @@ async function handleSubmit(
     }
 
     const payloadHash = computeSubmitPayloadHash(verdict, {
-      computeUnitLimit: body.computeUnitLimit,
+      computeUnitLimit: requestedComputeUnitLimit,
       heapSize: requestedHeapSize,
       priorityFeeLamports: requestedPriorityFeeLamports,
       maxValidBlockHeight: requestedMaxValidBlockHeight,
@@ -1571,19 +1635,9 @@ async function handleSubmit(
             : cfg.feeModel === 'free'
               ? 'sponsored'
               : 'self_paying')
-        emitSubmitOutcome({
-          op: verdict.opKind,
-          status: replay.status,
-          httpStatus,
-          signature: replay.signature,
-          relayerPubkey: replay.relayerPubkey,
-          feeMode: replayFeeMode,
-          feeMint: null,
-          feePaidUnits: null,
-          simulatedCostLamports: null,
-          openedPagesCount: 0,
-          errorCode: null,
-        })
+        // Suppress duplicate AUDIT_BUCKET / AUDIT_WEBHOOK_URL / billing hook emissions on
+        // idempotent replays so replaying an Idempotency-Key can never spam webhooks or double-bill.
+        outcomeEmitted = true
         return jsonResponse(
           request,
           cfg,
@@ -1879,8 +1933,14 @@ async function handleSubmit(
               `Requested outflow (${requestedPreOutflow.toString()}) exceeds this mint's per-transaction VaultGuard cap (maxSingleTx=${decodedPreVg.maxSingleTx.toString()}); split into smaller transactions.`,
             )
           }
-          // Static window-ceiling violation: a single tx larger than maxOutflow can never fit by waiting.
-          if (decodedPreVg.maxOutflow === 0n || requestedPreOutflow > decodedPreVg.maxOutflow) {
+          // Static window-ceiling violation (or invalid on-chain windowSlots == 0 / > MAX_VAULT_GUARD_WINDOW_SLOTS):
+          // waiting can never resolve this, so omit Retry-After.
+          if (
+            decodedPreVg.maxOutflow === 0n ||
+            decodedPreVg.windowSlots === 0n ||
+            decodedPreVg.windowSlots > MAX_VAULT_GUARD_WINDOW_SLOTS ||
+            requestedPreOutflow > decodedPreVg.maxOutflow
+          ) {
             await releaseAll(false, true)
             emitRejectedOutcome(429, 'OUTFLOW_CAP_EXCEEDED')
             return errorResponse(
@@ -1888,7 +1948,10 @@ async function handleSubmit(
               cfg,
               429,
               'OUTFLOW_CAP_EXCEEDED',
-              `Requested outflow (${requestedPreOutflow.toString()}) exceeds this mint's VaultGuard rolling window cap (maxOutflow=${decodedPreVg.maxOutflow.toString()}); split into smaller transactions.`,
+              decodedPreVg.windowSlots === 0n ||
+                decodedPreVg.windowSlots > MAX_VAULT_GUARD_WINDOW_SLOTS
+                ? `VaultGuard windowSlots (${decodedPreVg.windowSlots.toString()}) is outside valid protocol bounds (1..=${MAX_VAULT_GUARD_WINDOW_SLOTS.toString()}).`
+                : `Requested outflow (${requestedPreOutflow.toString()}) exceeds this mint's VaultGuard rolling window cap (maxOutflow=${decodedPreVg.maxOutflow.toString()}); split into smaller transactions.`,
             )
           }
           if (
@@ -1949,7 +2012,7 @@ async function handleSubmit(
       nfPageRentFloor: rentSchedule.nfPageRentLamports,
     }
 
-    const { baseCu } = computeCalibratedAudrenCu(verdict, body.computeUnitLimit)
+    const { baseCu } = computeCalibratedAudrenCu(verdict, requestedComputeUnitLimit)
     const setupAtaCu = verdict.setupAtas.reduce(
       (sum, s) =>
         sum +
@@ -2176,9 +2239,20 @@ async function handleSubmit(
       let bh: { blockhash: string; lastValidBlockHeight: number }
       try {
         const bhRes = await rpcCall<{
-          value: { blockhash: string; lastValidBlockHeight: number }
+          value?: { blockhash?: unknown; lastValidBlockHeight?: unknown }
         }>(cfg.rpcUrl, 'getLatestBlockhash', [{ commitment: 'confirmed' }])
-        bh = bhRes.value
+        const rawBlockhash = bhRes?.value?.blockhash
+        const rawHeight = bhRes?.value?.lastValidBlockHeight
+        if (
+          typeof rawBlockhash !== 'string' ||
+          !isValidPubkey(rawBlockhash) ||
+          typeof rawHeight !== 'number' ||
+          !Number.isSafeInteger(rawHeight) ||
+          rawHeight <= 0
+        ) {
+          throw new Error('Malformed getLatestBlockhash RPC response')
+        }
+        bh = { blockhash: rawBlockhash, lastValidBlockHeight: rawHeight }
       } catch {
         await releaseAll(false)
         emitRejectedOutcome(503, 'RPC_UNAVAILABLE')
@@ -2274,7 +2348,10 @@ async function handleSubmit(
             requestedPreOutflow > decodedPreVg.maxSingleTx
           const isStaticWindowCap =
             decodedPreVg?.enabled === true &&
-            (decodedPreVg.maxOutflow === 0n || requestedPreOutflow > decodedPreVg.maxOutflow)
+            (decodedPreVg.maxOutflow === 0n ||
+              decodedPreVg.windowSlots === 0n ||
+              decodedPreVg.windowSlots > MAX_VAULT_GUARD_WINDOW_SLOTS ||
+              requestedPreOutflow > decodedPreVg.maxOutflow)
           if (isStaticSingleTxCap || isStaticWindowCap) {
             return errorResponse(
               request,
@@ -2283,7 +2360,10 @@ async function handleSubmit(
               'OUTFLOW_CAP_EXCEEDED',
               isStaticSingleTxCap
                 ? `Requested outflow (${requestedPreOutflow.toString()}) exceeds this mint's per-transaction VaultGuard cap (maxSingleTx=${decodedPreVg!.maxSingleTx.toString()}); split into smaller transactions.`
-                : `Requested outflow (${requestedPreOutflow.toString()}) exceeds this mint's VaultGuard rolling window cap (maxOutflow=${decodedPreVg!.maxOutflow.toString()}); split into smaller transactions.`,
+                : decodedPreVg!.windowSlots === 0n ||
+                    decodedPreVg!.windowSlots > MAX_VAULT_GUARD_WINDOW_SLOTS
+                  ? `VaultGuard windowSlots (${decodedPreVg!.windowSlots.toString()}) is outside valid protocol bounds (1..=${MAX_VAULT_GUARD_WINDOW_SLOTS.toString()}).`
+                  : `Requested outflow (${requestedPreOutflow.toString()}) exceeds this mint's VaultGuard rolling window cap (maxOutflow=${decodedPreVg!.maxOutflow.toString()}); split into smaller transactions.`,
             )
           }
           return errorResponse(
@@ -3353,12 +3433,28 @@ export async function handleGatewayRequest(
 ): Promise<Response> {
   const baseCfg = loadGatewayConfig(env)
   const hooks = resolveGatewayHooks(baseCfg, opts?.extraHooks)
-  const hasHoldingsGate = hooks.some((h) => h.holdingsGateInfo !== undefined)
+  const hookCorsAllowHeaders: string[] = []
+  for (const h of hooks) {
+    if (Array.isArray(h.corsAllowHeaders)) {
+      for (const rawHeader of h.corsAllowHeaders) {
+        const normalized = typeof rawHeader === 'string' ? rawHeader.trim().toLowerCase() : ''
+        if (normalized && RFC7230_TOKEN_RE.test(normalized)) {
+          hookCorsAllowHeaders.push(normalized)
+        }
+      }
+    }
+    if (h.holdingsGateInfo !== undefined) {
+      hookCorsAllowHeaders.push('x-audren-holdings-proof')
+    }
+  }
+  const mergedCorsAllowHeaders = Array.from(
+    new Set([...baseCfg.corsExtraAllowHeaders, ...hookCorsAllowHeaders]),
+  )
   const cfg: GatewayConfig =
-    hasHoldingsGate && !baseCfg.corsExtraAllowHeaders.includes('x-audren-holdings-proof')
+    mergedCorsAllowHeaders.length !== baseCfg.corsExtraAllowHeaders.length
       ? {
           ...baseCfg,
-          corsExtraAllowHeaders: [...baseCfg.corsExtraAllowHeaders, 'x-audren-holdings-proof'],
+          corsExtraAllowHeaders: mergedCorsAllowHeaders,
         }
       : baseCfg
   try {
@@ -3416,16 +3512,16 @@ export async function handleGatewayRequest(
     const fvkBundle = loadRelayerFvk(env)
 
     if (request.method === 'GET' && pathname === '/v1/info') {
-      return await handleInfo(request, env, cfg, signers, fvkBundle, hooks)
+      return await handleInfo(request, env, cfg, signers, fvkBundle, hooks, opts)
     }
 
     if (request.method === 'GET' && pathname === '/v1/fee-quote') {
-      return await handleFeeQuote(request, env, cfg, signers, fvkBundle, hooks)
+      return await handleFeeQuote(request, env, cfg, signers, fvkBundle, hooks, opts)
     }
 
     if (request.method === 'POST' && pathname === '/v1/relay/submit') {
       const guard = getGuardStub(env, opts)
-      return await handleSubmit(request, env, cfg, signers, fvkBundle, hooks, guard, execCtx)
+      return await handleSubmit(request, env, cfg, signers, fvkBundle, hooks, guard, execCtx, opts)
     }
 
     // Operator-private endpoints (404 by default unless STATS_TOKEN / ADMIN_TOKEN is configured)

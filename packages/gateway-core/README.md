@@ -18,7 +18,9 @@ import {
   handleGatewayRequest,
 } from '@audren-xyz/gateway-core'
 
-const { guard } = await createNodeSqliteRelayGuard('./gateway-guard.sqlite')
+const { guard, close } = await createNodeSqliteRelayGuard('./gateway-guard.sqlite')
+// File-backed databases enable WAL + busy_timeout=5000, atomic BEGIN IMMEDIATE transactions,
+// and an unref()'d UTC-midnight salt-purge timer (cleared cleanly by close()).
 
 export async function fetch(request: Request): Promise<Response> {
   return handleGatewayRequest(
@@ -34,7 +36,15 @@ export async function fetch(request: Request): Promise<Response> {
       ADMIN_TOKEN: process.env.ADMIN_TOKEN,
     },
     { waitUntil: (p) => void p.catch(() => {}) },
-    { guard },
+    {
+      guard,
+      // Optional extractors for Node/Bun/Deno behind a trusted reverse proxy:
+      getClientIp: (req) => req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'unknown',
+      getGeo: (req) => ({
+        country: req.headers.get('x-geo-country'),
+        regionCode: req.headers.get('x-geo-region'),
+      }),
+    },
   )
 }
 ```

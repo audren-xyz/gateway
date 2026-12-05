@@ -27,8 +27,8 @@ export interface X402MicropaymentOptions {
  *
  * When a request lacks a valid `PAYMENT-SIGNATURE` header on a protected route:
  *   - Returns HTTP `402` with `code: "PAYMENT_REQUIRED"` and a base64 JSON `PAYMENT-REQUIRED` header.
- *   - Operators MUST add `"payment-signature"` to `CORS_EXTRA_ALLOW_HEADERS` so browser wallets can
- *     send the header cross-origin.
+ *   - Automatically registers `"payment-signature"` in `corsAllowHeaders` so browser wallets can
+ *     send the header cross-origin without extra `CORS_EXTRA_ALLOW_HEADERS` configuration.
  * When a `PAYMENT-SIGNATURE` header is present:
  *   - Verifies it against the configured x402 facilitator and marks the caller `feeExempt: true`
  *     so the Gateway covers Solana transaction fees, priority fees, and rent without extra on-chain fees.
@@ -133,6 +133,8 @@ export function createX402MicropaymentHook(options: X402MicropaymentOptions): Ga
   )
 
   return {
+    corsAllowHeaders: ['payment-signature'],
+
     async onRequest(ctx: GatewayRequestContext): Promise<HookDecision> {
       if (!routes.has(ctx.route)) return { allow: true }
       if (ctx.feeExempt) return { allow: true }

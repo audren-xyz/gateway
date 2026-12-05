@@ -13,6 +13,7 @@ import {
   EXEC_FLAG_ZERO_OUTPUT,
   MEMO_ENTRY_WIRE_LEN,
   SYSTEM_PROGRAM_ID,
+  TAG_ARCHIVE_ROOT,
   TAG_DEPOSIT,
   TAG_EXEC_VIA_ESCROW,
   TAG_INIT_LANE,
@@ -443,7 +444,24 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
         (hgBucket === null || (typeof hgBucket === 'number' && Number.isInteger(hgBucket) && hgBucket >= 60)) &&
         typeof holdingsGate.grantFeeExempt === 'boolean' &&
         typeof holdingsGate.tierLabel === 'string' &&
-        holdingsGate.tierLabel.length > 0
+        holdingsGate.tierLabel.length > 0 &&
+        (holdingsGate.maxSubProofs === undefined ||
+          (typeof holdingsGate.maxSubProofs === 'number' &&
+            Number.isInteger(holdingsGate.maxSubProofs) &&
+            holdingsGate.maxSubProofs >= 1 &&
+            holdingsGate.maxSubProofs <= 8)) &&
+        (holdingsGate.maxProofAgeSec === undefined ||
+          holdingsGate.maxProofAgeSec === null ||
+          (typeof holdingsGate.maxProofAgeSec === 'number' &&
+            Number.isInteger(holdingsGate.maxProofAgeSec) &&
+            holdingsGate.maxProofAgeSec >= 1)) &&
+        (holdingsGate.maxRootAgeSlots === undefined ||
+          holdingsGate.maxRootAgeSlots === null ||
+          (typeof holdingsGate.maxRootAgeSlots === 'string' &&
+            /^\d+$/.test(holdingsGate.maxRootAgeSlots))) &&
+        (holdingsGate.commitment === undefined ||
+          holdingsGate.commitment === 'confirmed' ||
+          holdingsGate.commitment === 'finalized')
     }
     const expectedRoots = programId ? deriveRootsPdaSync(poolId, programId).address : ''
     const validFeeModels = new Set(['free', 'offchain', 'onchain', 'hybrid'])
@@ -530,7 +548,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     record(4, 'Body > 32,768 B returns 413 PAYLOAD_TOO_LARGE', ok, `status=${r.status} code=${r.json.code}`)
   }
 
-  // Check 5: Non-{5,6} tags rejected
+  // Check 5: Non-{5,6} tags rejected (including ArchiveRoot Tag 10 and unknown tag 255)
   {
     const forbiddenTags = [
       TAG_INIT_POOL,
@@ -541,6 +559,8 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       TAG_SET_PAUSED,
       TAG_UPDATE_POOL,
       TAG_TRIP_SOUNDNESS_CANARY,
+      TAG_ARCHIVE_ROOT,
+      255,
     ]
     const base = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId })
     let allRejected = true
@@ -643,7 +663,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     )
   }
 
-  // Check 8: Mismatched nf0_pda / nf1_pda and invalid / read-only VaultGuard PDAs (v1.6.0)
+  // Check 8: Mismatched nf0_pda / nf1_pda and invalid / read-only VaultGuard PDAs (v1.6.0+)
   {
     const base = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, nf0Fill: 15, nf1Fill: 16 })
     const badNf0 = { ...base, accounts: base.accounts.map((a, i) => (i === 3 ? { ...a, pubkey: makeDummyPubkey(93) } : a)) }

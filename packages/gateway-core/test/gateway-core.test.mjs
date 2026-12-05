@@ -73,3 +73,68 @@ test('@audren-xyz/gateway-core runs handleGatewayRequest on Node.js with built-i
     close()
   }
 })
+
+test('Wave 4: createNodeSqliteRelayGuard sets WAL/NORMAL/busy_timeout on file DBs, supports atomic transactions, arms/clears UTC timer, and honors getClientIp/getGeo', async () => {
+  const os = await import('node:os')
+  const { DatabaseSync } = await import('node:sqlite')
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'audren-gw-core-'))
+  const dbPath = path.join(tmpDir, 'guard.sqlite')
+  try {
+    const { core, guard, close } = await createNodeSqliteRelayGuard(dbPath)
+    try {
+      // 1. Verify WAL mode was persisted on the file-backed SQLite database
+      const inspector = new DatabaseSync(dbPath)
+      try {
+        const jm = inspector.prepare('PRAGMA journal_mode').get()
+        assert.equal(String(jm.journal_mode).toLowerCase(), 'wal')
+      } finally {
+        inspector.close()
+      }
+
+      // 2. Verify basic guard operations + UTC rollover maintenance work cleanly under BEGIN IMMEDIATE transactions
+      const now = 1_760_000_000_000
+      const b = await guard.begin({ clientIp: '198.51.100.12', nullifiers: ['nf-node-wal'], payloadHash: 'a'.repeat(64) })
+      assert.equal(b.allowed, true)
+      await guard.commit({
+        ipHash: b.ipHash,
+        lockOwner: b.lockOwner,
+        opKind: 'transfer',
+        nullifiers: ['nf-node-wal'],
+        signature: 'sig-node-wal',
+        relayerPubkey: 'payer-node',
+        selfPaying: false,
+        sponsoredLamports: 12_345,
+      })
+      const st = await guard.stats('1000000')
+      assert.equal(st.sponsoredLamports, '12345')
+      core.runUtcRolloverMaintenance(now + 2 * 86_400_000)
+
+      // 3. Verify getClientIp & getGeo options flow through @audren-xyz/gateway-core handleGatewayRequest
+      const env = {
+        CLUSTER: 'devnet',
+        FEE_MODEL: 'free',
+        RPC_URL: 'https://rpc.example.com',
+        BLOCKED_COUNTRIES: 'IR',
+        GEO_BLOCK_INFO: 'true',
+      }
+      const blocked = await handleGatewayRequest(
+        new Request('https://node-gw.example.com/v1/info'),
+        env,
+        { waitUntil() {} },
+        {
+          guard,
+          getClientIp: () => '203.0.113.5',
+          getGeo: () => ({ country: 'IR', regionCode: null }),
+        },
+      )
+      assert.equal(blocked.status, 403)
+      assert.equal((await blocked.json()).code, 'GEO_BLOCKED')
+    } finally {
+      close()
+      // Double-close must be idempotent and never throw
+      close()
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})

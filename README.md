@@ -75,7 +75,7 @@ npx --yes pnpm@10 exec wrangler login
 # 1. Deploy first so Cloudflare registers the Worker service (Mainnet starter via wrangler.jsonc).
 #    For a Devnet sandbox instead:
 #      cp wrangler.jsonc wrangler.prod.jsonc
-#      # edit wrangler.prod.jsonc: CLUSTER="devnet", RPC_URL="https://api.devnet.solana.com", FEE_MODEL="free"
+#      # edit wrangler.prod.jsonc: CLUSTER="devnet", RPC_URL="https://your-devnet-rpc.example.com", FEE_MODEL="free"
 #      npx --yes pnpm@10 run deploy:prod
 npx --yes pnpm@10 run deploy
 
@@ -179,7 +179,7 @@ Schedule snapshot refreshes well within `SCREENING_MAX_AGE_SEC` (e.g. `.github/w
 ## Post-Quantum & Cryptographic Hardening
 
 - **Edge transport (`TLS 1.3 + X25519MLKEM768`):** Enforce **Minimum TLS Version = `1.3`** on Cloudflare custom domains (disabling TLS 1.2 `kRSA`) and verify hybrid post-quantum `X25519MLKEM768` key exchange negotiates (live on `gateway.audren.xyz` and `devnet-gateway.audren.xyz`).
-- **`v1.6.0` `VaultGuard` pre-flight & `Tag 9` / `Tag 10` isolation:** Core Firewall enforces canonical writable `VaultGuard` PDAs on every `Tag 5` public withdrawal and `Tag 6 ExecViaEscrow`, pre-flights rolling outflow caps before simulation (`429 OUTFLOW_CAP_EXCEEDED`, zero abuse strike), and rejects `PoolGuardian`, `VaultGuard`, permissionless `Tag 9 TripSoundnessCanary`, and `Tag 10 ArchiveRoot` from relayed traffic.
+- **`v1.6.0+` `VaultGuard` pre-flight & `Tag 9` / `Tag 10` isolation:** Core Firewall enforces canonical writable `VaultGuard` PDAs on every `Tag 5` public withdrawal and `Tag 6 ExecViaEscrow`, pre-flights rolling outflow caps (including `windowSlots` protocol bounds) before simulation (`429 OUTFLOW_CAP_EXCEEDED`, zero abuse strike), and rejects `PoolGuardian`, `VaultGuard`, permissionless `Tag 9 TripSoundnessCanary`, and `Tag 10 ArchiveRoot` from relayed traffic.
 - **Inbound auth (`T1` vs. `T3` guardrail):** Pin `JWT_ALLOWED_ALGS="EdDSA,ES256"` only when removing RSA-2048 (`T1`). Under a 256-bit ECC / CNSA 2.0 advisory (`T3`), switch to **`AUTH_MODE="apikey"`** (constant-time SHA-256, zero ECC) or RSA-3072+ `RS256` rather than pinning `EdDSA`/`ES256`.
 - **Cold custody & zero-downtime key rotation:** Route accumulated revenue to a cold hardware/multisig `FEE_OWNER_PUBKEY`, rotate `RELAYER_SECRETS_JSON` via dual-key overlap (`["<NEW>","<OLD>"]` -> wait 60s -> `["<NEW>"]` -> wait 120s for `refill_locks` expiry), roll `SCREENING_SIGNING_PUBKEY_HEX` via versioned R2 object keys, and plan Solana PQ Recovery Keys registration (targeted Q1 2027) on `FEE_OWNER_PUBKEY`. Full `T1`–`T5` incident playbooks & OpenSSL 3 verification commands: [`audren-xyz/audren/docs/CRYPTOGRAPHIC_RESPONSE.md`](https://github.com/audren-xyz/audren/blob/main/docs/CRYPTOGRAPHIC_RESPONSE.md).
 

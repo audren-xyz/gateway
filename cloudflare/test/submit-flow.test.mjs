@@ -2822,3 +2822,383 @@ test('Cron hardening: open-page-lookahead rotates across funded signers, and ref
     refillMock.restore()
   }
 })
+
+test('Wave 4: reconcilePendingBroadcasts skips <30s rows, prunes nullifiers strictly after settlement, and protects unsettled WAL rows', async () => {
+  const { RECONCILE_MIN_AGE_MS, reconcilePendingBroadcasts } = await import('../src/cron/reconcile.ts')
+  const { db, core, rpc } = createSqliteGuard()
+  const baseNow = Date.now()
+  const cfg = loadGatewayConfig({ CLUSTER: 'devnet', RPC_URL, SEND_RPC_URL: RPC_URL })
+
+  // 1. Fresh row (< 30s old) is skipped with ZERO RPC calls!
+  const bYoung = core.begin({ clientIp: '198.51.100.1', nullifiers: ['nf-young'], payloadHash: '1'.repeat(64) }, baseNow)
+  core.recordPendingBroadcast(
+    {
+      signature: 'sig-young',
+      payerPubkey: signer.pubkeyB58,
+      opKind: 'transfer',
+      selfPaying: false,
+      sponsoredLamports: 10_000,
+      burnedFeeLamports: 5_000,
+      lastValidBlockHeight: 1000,
+      nullifiers: ['nf-young'],
+      lockOwner: bYoung.lockOwner,
+      payloadHash: '1'.repeat(64),
+    },
+    baseNow,
+  )
+  let rpcCalls = 0
+  const youngMock = installMockRpc(() => {
+    rpcCalls += 1
+    return null
+  })
+  try {
+    const summaryYoung = await reconcilePendingBroadcasts(cfg, rpc, baseNow + RECONCILE_MIN_AGE_MS - 1_000)
+    assert.equal(summaryYoung.checked, 0)
+    assert.equal(summaryYoung.stillPending, 1)
+    assert.equal(rpcCalls, 0, 'Rows younger than 30s MUST be skipped with 0 RPC calls')
+  } finally {
+    youngMock.restore()
+  }
+
+  // 2. Mature row (>= 30s) + second young row: pruneExpiredNullifiers runs AFTER settlement AND preserves young WAL nullifier
+  const matureNow = baseNow + RECONCILE_MIN_AGE_MS + 5_000
+  const bFresh2 = core.begin({ clientIp: '198.51.100.2', nullifiers: ['nf-young-2'], payloadHash: '2'.repeat(64) }, matureNow - 5_000)
+  core.recordPendingBroadcast(
+    {
+      signature: 'sig-young-2',
+      payerPubkey: signer.pubkeyB58,
+      opKind: 'transfer',
+      selfPaying: false,
+      sponsoredLamports: 10_000,
+      burnedFeeLamports: 5_000,
+      lastValidBlockHeight: 1000,
+      nullifiers: ['nf-young-2'],
+      lockOwner: bFresh2.lockOwner,
+      payloadHash: '2'.repeat(64),
+    },
+    matureNow - 5_000,
+  )
+
+  const callOrder = []
+  const trackedRpc = {
+    ...rpc,
+    settlePendingBroadcast: async (req) => {
+      callOrder.push(`settle:${req.signature}:${req.outcome}`)
+      return rpc.settlePendingBroadcast(req)
+    },
+    pruneExpiredNullifiers: async (h) => {
+      callOrder.push(`prune:${h}`)
+      return rpc.pruneExpiredNullifiers(h)
+    },
+  }
+  const matureMock = installMockRpc((method) => {
+    if (method === 'getBlockHeight') return 2000 // > 1000 + 8!
+    if (method === 'getSignatureStatuses') {
+      return { value: [null] } // sig-young expired on-chain
+    }
+    return buildStandardRpcHandler({ slot: 500 })(method, [])
+  })
+  try {
+    const summaryMature = await reconcilePendingBroadcasts(cfg, trackedRpc, matureNow)
+    assert.equal(summaryMature.expired, 1)
+    assert.equal(summaryMature.stillPending, 1)
+    assert.deepEqual(callOrder, ['settle:sig-young:expired', 'prune:2000'])
+    // sig-young's nullifier was evicted after settlement, while sig-young-2 (still in pending_broadcasts) is PROTECTED!
+    assert.equal(
+      db.prepare('SELECT COUNT(*) AS cnt FROM inflight_nullifiers WHERE nf_hex = ?').get('nf-young').cnt,
+      0,
+    )
+    assert.equal(
+      db.prepare('SELECT COUNT(*) AS cnt FROM inflight_nullifiers WHERE nf_hex = ?').get('nf-young-2').cnt,
+      1,
+    )
+  } finally {
+    matureMock.restore()
+  }
+})
+
+test('Wave 4: router hardening — idempotent replay suppresses audit hooks, getClientIp/getGeo, malformed blockhash 503, invalid CU 400, fee-quote amount=0 400, VaultGuard windowSlots bounds, verifyStatsBearer, and hook corsAllowHeaders', async () => {
+  clearGatewayRuntimeCaches()
+  const { MAX_VAULT_GUARD_WINDOW_SLOTS } = await import('@audren-xyz/sdk')
+  const {
+    ASSET_MODE_PUBLIC,
+    DEFAULT_AUDREN_PROGRAM_ID_STR,
+    WITHDRAW_FLAG_UNWRAP_WSOL,
+    deriveVaultGuardPda,
+  } = await import('../src/solana/audren.ts')
+  const { createX402MicropaymentHook } = await import('../src/hooks/examples/x402-micropayment.ts')
+
+  const env = {
+    CLUSTER: 'mainnet',
+    RPC_URL,
+    SEND_RPC_URL: RPC_URL,
+    FEE_MODEL: 'free',
+    CORS_ORIGINS: '*',
+    STATS_TOKEN: 'stats-only-secret',
+    ADMIN_TOKEN: 'admin-super-secret',
+    RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+  }
+
+  // 1. Hook corsAllowHeaders auto-registration (x402 + custom valid + rejects malformed non-RFC7230 token)
+  const x402 = createX402MicropaymentHook({
+    facilitatorVerifyUrl: 'https://facilitator.example/verify',
+    network: 'solana:mainnet',
+    assetMint: WSOL_MINT_STR,
+    amountBaseUnits: '1000',
+    payToAddress: signer.pubkeyB58,
+  })
+  const customCorsHook = {
+    corsAllowHeaders: ['X-Custom-Partner', 'bad header\r\ninject', 'also,invalid'],
+  }
+  const optRes = await handleGatewayRequest(
+    new Request('https://gw.test/v1/relay/submit', { method: 'OPTIONS' }),
+    env,
+    makeMockExecCtx(),
+    { extraHooks: [x402, customCorsHook] },
+  )
+  assert.equal(optRes.status, 204)
+  const allowHeaders = (optRes.headers.get('access-control-allow-headers') ?? '')
+    .split(',')
+    .map((s) => s.trim())
+  assert.ok(allowHeaders.includes('payment-signature'))
+  assert.ok(allowHeaders.includes('x-custom-partner'))
+  assert.equal(allowHeaders.some((h) => h.includes('bad') || h.includes('also')), false)
+
+  // 2. getClientIp & getGeo work on non-Cloudflare runtimes (e.g. GeoIP blocking via getGeo)
+  const geoEnv = { ...env, BLOCKED_COUNTRIES: 'KP', GEO_BLOCK_INFO: 'true' }
+  const blockedGeoRes = await handleGatewayRequest(
+    new Request('https://gw.test/v1/info'),
+    geoEnv,
+    makeMockExecCtx(),
+    {
+      getClientIp: () => '203.0.113.42',
+      getGeo: () => ({ country: 'KP', regionCode: null }),
+    },
+  )
+  assert.equal(blockedGeoRes.status, 403)
+  assert.equal((await blockedGeoRes.json()).code, 'GEO_BLOCKED')
+
+  // 3. GET /v1/fee-quote rejects amount=0 for withdraw and exec_escrow (still ignored on transfer)
+  const { rpc } = createSqliteGuard()
+  const stdMock = installMockRpc(buildStandardRpcHandler({ slot: 500 }))
+  try {
+    const qWithdrawZero = await handleGatewayRequest(
+      new Request(`https://gw.test/v1/fee-quote?op=withdraw&mint=${WSOL_MINT_STR}&amount=0`),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(qWithdrawZero.status, 400)
+    assert.equal((await qWithdrawZero.json()).code, 'INVALID_REQUEST')
+
+    const qExecZero = await handleGatewayRequest(
+      new Request(`https://gw.test/v1/fee-quote?op=exec_escrow&mint=${WSOL_MINT_STR}&amount=0`),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(qExecZero.status, 400)
+    assert.equal((await qExecZero.json()).code, 'INVALID_REQUEST')
+
+    const qTransferZero = await handleGatewayRequest(
+      new Request(`https://gw.test/v1/fee-quote?op=transfer&mint=${WSOL_MINT_STR}&amount=0`),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(qTransferZero.status, 200)
+
+    // 4. Invalid body.computeUnitLimit rejected 400 BEFORE guard.begin()
+    let beginCalls = 0
+    const spyGuard = {
+      ...rpc,
+      begin: async (req) => {
+        beginCalls += 1
+        return rpc.begin(req)
+      },
+    }
+    const basePayload = makeValidTransactPayload({ payerB58: signer.pubkeyB58, nf0Byte: 230 })
+    for (const badCu of [0, -100, 1.5, 1_400_001, '200000']) {
+      const rBadCu = await handleGatewayRequest(
+        new Request('https://gw.test/v1/relay/submit', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ ...basePayload, computeUnitLimit: badCu }),
+        }),
+        env,
+        makeMockExecCtx(),
+        { guardOverride: spyGuard },
+      )
+      assert.equal(rBadCu.status, 400)
+      assert.equal((await rBadCu.json()).code, 'INVALID_REQUEST')
+    }
+    assert.equal(beginCalls, 0, 'Invalid computeUnitLimit MUST fail before guard.begin / payloadHash')
+
+    // 5. Idempotent replay suppresses duplicate onAfterSubmit / audit webhook emissions!
+    let afterSubmitCount = 0
+    const auditHook = {
+      onAfterSubmit() {
+        afterSubmitCount += 1
+      },
+    }
+    const replayPayload = makeValidTransactPayload({ payerB58: signer.pubkeyB58, nf0Byte: 231 })
+    const exec1 = makeMockExecCtx()
+    const firstSubmit = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(replayPayload),
+      }),
+      env,
+      exec1,
+      {
+        guardOverride: rpc,
+        extraHooks: [auditHook],
+        getClientIp: () => '203.0.113.99',
+      },
+    )
+    await exec1.flush()
+    assert.equal(firstSubmit.status, 200)
+    assert.equal(afterSubmitCount, 1)
+
+    const exec2 = makeMockExecCtx()
+    const replaySubmit = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(replayPayload),
+      }),
+      env,
+      exec2,
+      {
+        guardOverride: rpc,
+        extraHooks: [auditHook],
+        getClientIp: () => '203.0.113.99',
+      },
+    )
+    await exec2.flush()
+    assert.equal(replaySubmit.status, 200)
+    const replayBody = await replaySubmit.json()
+    assert.equal(replayBody.idempotentReplay, true)
+    assert.equal(afterSubmitCount, 1, 'Idempotent replay MUST NOT re-fire onAfterSubmit / audit webhooks')
+
+    // 6. verifyStatsBearer accepts both statsToken and adminToken unconditionally and rejects invalid tokens
+    const sStats = await handleGatewayRequest(
+      new Request('https://gw.test/v1/stats', { headers: { authorization: 'Bearer stats-only-secret' } }),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(sStats.status, 200)
+    const sAdmin = await handleGatewayRequest(
+      new Request('https://gw.test/v1/stats', { headers: { authorization: 'Bearer admin-super-secret' } }),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(sAdmin.status, 200)
+    const sWrong = await handleGatewayRequest(
+      new Request('https://gw.test/v1/stats', { headers: { authorization: 'Bearer wrong-token' } }),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(sWrong.status, 401)
+  } finally {
+    stdMock.restore()
+  }
+
+  // 7. Malformed getLatestBlockhash lastValidBlockHeight (0 / non-integer) fails closed 503 RPC_UNAVAILABLE
+  const badBhMock = installMockRpc((method, params) => {
+    if (method === 'getLatestBlockhash') {
+      return { value: { blockhash: makePubkey(88).b58, lastValidBlockHeight: 0 } }
+    }
+    return buildStandardRpcHandler({ slot: 500 })(method, params)
+  })
+  try {
+    const { rpc: bhGuard } = createSqliteGuard()
+    const rBadBh = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(makeValidTransactPayload({ payerB58: signer.pubkeyB58, nf0Byte: 232 })),
+      }),
+      env,
+      makeMockExecCtx(),
+      { guardOverride: bhGuard },
+    )
+    assert.equal(rBadBh.status, 503)
+    assert.equal((await rBadBh.json()).code, 'RPC_UNAVAILABLE')
+  } finally {
+    badBhMock.restore()
+  }
+
+  // 8. Static VaultGuard pre-flight rejects windowSlots === 0n and windowSlots > MAX_VAULT_GUARD_WINDOW_SLOTS (no Retry-After, 0 simulations)
+  const wsolVgB58 = base58Encode(deriveVaultGuardPda(0, WSOL_MINT_STR, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const makeVgAccount = (windowSlots) => {
+    const buf = new Uint8Array(96)
+    buf.set(new TextEncoder().encode('AUD1VG01'), 0)
+    buf[8] = 1
+    buf[9] = 255
+    buf[10] = 1 // enabled
+    const dv = new DataView(buf.buffer)
+    dv.setUint32(12, 0, true) // poolId
+    buf.set(base58Decode(WSOL_MINT_STR), 16)
+    dv.setBigUint64(48, 1_000_000_000n, true) // maxOutflow
+    dv.setBigUint64(56, windowSlots, true) // windowSlots
+    dv.setBigUint64(64, 0n, true) // usedOutflow
+    dv.setBigUint64(72, 500n, true) // lastSlot
+    dv.setBigUint64(80, 0n, true) // maxSingleTx
+    return {
+      lamports: 2_000_000,
+      owner: DEFAULT_AUDREN_PROGRAM_ID_STR,
+      data: [Buffer.from(buf).toString('base64'), 'base64'],
+    }
+  }
+  for (const [idx, badWindow] of [
+    [233, 0n],
+    [234, MAX_VAULT_GUARD_WINDOW_SLOTS + 1n],
+  ]) {
+    let simCalls = 0
+    const vgMock = installMockRpc((method, params) => {
+      if (method === 'simulateTransaction') simCalls += 1
+      if (method === 'getMultipleAccounts') {
+        const base = buildStandardRpcHandler({ slot: 500 })(method, params)
+        const addrs = params[0]
+        return {
+          ...base,
+          value: addrs.map((a, i) => (a === wsolVgB58 ? makeVgAccount(badWindow) : base.value[i])),
+        }
+      }
+      return buildStandardRpcHandler({ slot: 500 })(method, params)
+    })
+    try {
+      const { rpc: vgGuard } = createSqliteGuard()
+      const rVg = await handleGatewayRequest(
+        new Request('https://gw.test/v1/relay/submit', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(
+            makeValidTransactPayload({
+              payerB58: signer.pubkeyB58,
+              assetMode: ASSET_MODE_PUBLIC,
+              outputMask: 0,
+              flags: WITHDRAW_FLAG_UNWRAP_WSOL,
+              publicAmountOut: 1_000_000n,
+              nf0Byte: idx,
+            }),
+          ),
+        }),
+        env,
+        makeMockExecCtx(),
+        { guardOverride: vgGuard },
+      )
+      assert.equal(rVg.status, 429)
+      assert.equal((await rVg.json()).code, 'OUTFLOW_CAP_EXCEEDED')
+      assert.equal(rVg.headers.get('retry-after'), null, 'Static invalid windowSlots must omit Retry-After')
+      assert.equal(simCalls, 0, 'Static VaultGuard rejection must happen pre-simulation')
+    } finally {
+      vgMock.restore()
+    }
+  }
+})

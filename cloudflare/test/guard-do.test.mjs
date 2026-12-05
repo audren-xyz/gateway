@@ -456,3 +456,308 @@ test('Duplicate/in-flight/revert-breaker-blocked begin() calls do not burn legit
   assert.equal(r3.status, 429)
   assert.equal(r3.code, 'RATE_LIMITED')
 })
+
+test('Wave 4: WAL vs inline commit settlement is atomically idempotent in both orderings and never double-charges budgets', () => {
+  const { db, core } = createSqliteGuard()
+  const now = 1_760_000_000_000
+  const limits = {
+    ipCooldownSec: 0,
+    ipMaxSponsoredPerHour: 50,
+    ipMaxSponsoredPerDay: 50,
+    maxDailySponsoredLamports: 10_000_000,
+    maxDailyRevertBurnLamports: 10_000_000,
+  }
+
+  // Case A: Inline commit runs FIRST, then cron settlePendingBroadcast races for the same signature
+  const b1 = core.begin({ clientIp: '198.51.100.10', nullifiers: ['nf-race-a'], payloadHash: 'a'.repeat(64), limits }, now)
+  assert.equal(b1.allowed, true)
+  const a1 = core.authorizeSpend(
+    {
+      ipHash: b1.ipHash,
+      opKind: 'transfer',
+      nullifiers: ['nf-race-a'],
+      lockOwner: b1.lockOwner,
+      selfPaying: false,
+      sponsoredLamports: 40_000,
+      hasUntrustedCpiTarget: false,
+      maxRevertBurnLamports: 5_000,
+      limits,
+    },
+    now + 10,
+  )
+  assert.equal(a1.allowed, true)
+  core.recordPendingBroadcast(
+    {
+      signature: 'sig-race-a',
+      payerPubkey: 'payer-1',
+      opKind: 'transfer',
+      ipHash: b1.ipHash,
+      reservationId: a1.reservationId,
+      selfPaying: false,
+      sponsoredLamports: 40_000,
+      burnedFeeLamports: 5_000,
+      lastValidBlockHeight: 5000,
+      nullifiers: ['nf-race-a'],
+      lockOwner: b1.lockOwner,
+      payloadHash: 'a'.repeat(64),
+    },
+    now + 20,
+  )
+
+  // Inline confirmSignature commits first
+  core.commit(
+    {
+      reservationId: a1.reservationId,
+      opKind: 'transfer',
+      ipHash: b1.ipHash,
+      nullifiers: ['nf-race-a'],
+      lockOwner: b1.lockOwner,
+      signature: 'sig-race-a',
+      relayerPubkey: 'payer-1',
+      selfPaying: false,
+      sponsoredLamports: 40_000,
+      recordFailure: false,
+    },
+    now + 30,
+  )
+  // Cron settlePendingBroadcast races after inline commit -> returns false, zero double-charge
+  assert.equal(core.settlePendingBroadcast({ signature: 'sig-race-a', outcome: 'confirmed' }, now + 40), false)
+  // Duplicate inline commit call -> ALSO idempotent, zero double-charge
+  core.commit(
+    {
+      reservationId: a1.reservationId,
+      opKind: 'transfer',
+      ipHash: b1.ipHash,
+      nullifiers: ['nf-race-a'],
+      lockOwner: b1.lockOwner,
+      signature: 'sig-race-a',
+      relayerPubkey: 'payer-1',
+      selfPaying: false,
+      sponsoredLamports: 40_000,
+      recordFailure: false,
+    },
+    now + 50,
+  )
+
+  let st = core.stats(10_000_000n, now + 60)
+  assert.equal(st.sponsoredLamports, '40000')
+  assert.equal(st.sponsoredTxs, 1)
+  assert.equal(st.totalTxs, 1)
+  const bucketRowA = db
+    .prepare('SELECT count FROM rate_buckets WHERE bucket_key = ?')
+    .get(`ip:${b1.ipHash}:subsidy_1h`)
+  assert.equal(bucketRowA.count, 1)
+
+  // Case B: Cron settlePendingBroadcast runs FIRST (failed revert), then inline confirmSignature races
+  const b2 = core.begin({ clientIp: '198.51.100.11', nullifiers: ['nf-race-b'], payloadHash: 'b'.repeat(64), limits }, now + 100)
+  assert.equal(b2.allowed, true)
+  const a2 = core.authorizeSpend(
+    {
+      ipHash: b2.ipHash,
+      opKind: 'withdraw',
+      nullifiers: ['nf-race-b'],
+      lockOwner: b2.lockOwner,
+      selfPaying: true,
+      sponsoredLamports: 0,
+      hasUntrustedCpiTarget: false,
+      maxRevertBurnLamports: 12_000,
+      limits,
+    },
+    now + 110,
+  )
+  assert.equal(a2.allowed, true)
+  core.recordPendingBroadcast(
+    {
+      signature: 'sig-race-b',
+      payerPubkey: 'payer-1',
+      opKind: 'withdraw',
+      ipHash: b2.ipHash,
+      reservationId: a2.reservationId,
+      selfPaying: true,
+      sponsoredLamports: 0,
+      burnedFeeLamports: 12_000,
+      lastValidBlockHeight: 5000,
+      nullifiers: ['nf-race-b'],
+      lockOwner: b2.lockOwner,
+      payloadHash: 'b'.repeat(64),
+    },
+    now + 120,
+  )
+
+  assert.equal(core.settlePendingBroadcast({ signature: 'sig-race-b', outcome: 'failed' }, now + 130), true)
+  // Inline confirmSignature finishes late and calls commit() -> must NOT double-charge revert burn or fail_1h
+  core.commit(
+    {
+      reservationId: a2.reservationId,
+      opKind: 'withdraw',
+      ipHash: b2.ipHash,
+      nullifiers: ['nf-race-b'],
+      lockOwner: b2.lockOwner,
+      signature: 'sig-race-b',
+      relayerPubkey: 'payer-1',
+      selfPaying: true,
+      sponsoredLamports: 12_000,
+      recordFailure: true,
+    },
+    now + 140,
+  )
+
+  st = core.stats(10_000_000n, now + 150)
+  assert.equal(st.burnedRevertLamports, '12000')
+  assert.equal(st.revertCount, 1)
+  const revertBucketB = db
+    .prepare('SELECT count FROM rate_buckets WHERE bucket_key = ?')
+    .get(`ip:${b2.ipHash}:revert_1h`)
+  assert.equal(revertBucketB.count, 1)
+
+  // Non-WAL commit without signature still records normally
+  core.commit(
+    {
+      opKind: 'transfer',
+      ipHash: b2.ipHash,
+      nullifiers: [],
+      selfPaying: false,
+      sponsoredLamports: 5_000,
+      recordFailure: false,
+    },
+    now + 160,
+  )
+  st = core.stats(10_000_000n, now + 170)
+  assert.equal(st.sponsoredLamports, '45000')
+  assert.equal(st.sponsoredTxs, 2)
+
+  // settled_signatures rows older than 24h are pruned alongside pending_broadcasts
+  assert.equal(db.prepare('SELECT COUNT(*) AS cnt FROM settled_signatures').get().cnt, 2)
+  core.prune(now + 25 * 60 * 60 * 1000)
+  assert.equal(db.prepare('SELECT COUNT(*) AS cnt FROM settled_signatures').get().cnt, 0)
+})
+
+test('Wave 4: Per-IP replay_1m throttle caps repeated idempotent replay hammering at 429 RATE_LIMITED', async () => {
+  const { REPLAY_PER_IP_PER_MIN } = await import('../src/guard-core.ts')
+  const { core } = createSqliteGuard()
+  const now = 1_760_000_000_000
+  const hash = 'd'.repeat(64)
+
+  const b1 = core.begin({ clientIp: '2001:db8:abcd:1::1', nullifiers: ['nf-replay-rl'], payloadHash: hash }, now)
+  assert.equal(b1.allowed, true)
+  core.commit(
+    {
+      ipHash: b1.ipHash,
+      lockOwner: b1.lockOwner,
+      opKind: 'transfer',
+      nullifiers: ['nf-replay-rl'],
+      signature: 'sig-replay-rl',
+      relayerPubkey: 'payer-1',
+      selfPaying: false,
+      sponsoredLamports: 10_000,
+    },
+    now + 10,
+  )
+
+  // Rotate low 64 bits within same IPv6 /64: all count against the same replay_1m bucket
+  for (let i = 1; i <= REPLAY_PER_IP_PER_MIN; i++) {
+    const r = core.begin(
+      { clientIp: `2001:db8:abcd:1::${i.toString(16)}`, nullifiers: ['nf-replay-rl'], payloadHash: hash },
+      now + 100 + i,
+    )
+    assert.equal(r.allowed, false)
+    assert.equal(r.status, 200)
+    assert.equal(r.idempotentReplay?.signature, 'sig-replay-rl')
+  }
+
+  const throttled = core.begin(
+    { clientIp: '2001:db8:abcd:1::ffff', nullifiers: ['nf-replay-rl'], payloadHash: hash },
+    now + 1_000,
+  )
+  assert.equal(throttled.allowed, false)
+  assert.equal(throttled.status, 429)
+  assert.equal(throttled.code, 'RATE_LIMITED')
+  assert.equal(throttled.idempotentReplay, undefined)
+})
+
+test('Wave 4: RelayGuardCore atomic transaction rolls back partial writes on error & timingSafeEqualStr compares SHA-256 digests', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const { RelayGuardCore } = await import('../src/guard-core.ts')
+  const { timingSafeEqualStr } = await import('../src/solana/codec.ts')
+
+  assert.equal(timingSafeEqualStr('secret-token', 'secret-token'), true)
+  assert.equal(timingSafeEqualStr('secret-token', 'secret-tokeN'), false)
+  assert.equal(timingSafeEqualStr('short', 'much-longer-secret-value'), false)
+  assert.equal(timingSafeEqualStr('', ''), true)
+  assert.equal(timingSafeEqualStr('', 'non-empty'), false)
+
+  // Inject a fault mid-commit (after daily_spend update, when updating rate_buckets) to prove full rollback
+  const db = new DatabaseSync(':memory:')
+  let failOnBucketWrite = false
+  let txDepth = 0
+  const sql = {
+    exec(query, ...bindings) {
+      if (failOnBucketWrite && /INSERT INTO rate_buckets/i.test(query)) {
+        throw new Error('injected storage failure')
+      }
+      const trimmed = query.trim()
+      if (/^(SELECT|PRAGMA)\b/i.test(trimmed)) {
+        const rows = db.prepare(query).all(...bindings)
+        return { toArray: () => rows, one: () => rows[0] ?? {} }
+      }
+      if (bindings.length === 0) {
+        db.exec(query)
+        return { toArray: () => [], one: () => ({}) }
+      }
+      db.prepare(query).run(...bindings)
+      return { toArray: () => [], one: () => ({}) }
+    },
+    transaction(fn) {
+      if (txDepth > 0) {
+        txDepth += 1
+        try {
+          return fn()
+        } finally {
+          txDepth -= 1
+        }
+      }
+      txDepth = 1
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        const res = fn()
+        db.exec('COMMIT')
+        return res
+      } catch (err) {
+        try {
+          db.exec('ROLLBACK')
+        } catch {}
+        throw err
+      } finally {
+        txDepth = 0
+      }
+    },
+  }
+  const core = new RelayGuardCore(sql)
+  const now = 1_760_000_000_000
+  const b = core.begin({ clientIp: '198.51.100.77', nullifiers: ['nf-tx-rb'] }, now)
+  assert.equal(b.allowed, true)
+  failOnBucketWrite = true
+  assert.throws(
+    () =>
+      core.commit(
+        {
+          ipHash: b.ipHash,
+          lockOwner: b.lockOwner,
+          opKind: 'transfer',
+          nullifiers: ['nf-tx-rb'],
+          signature: 'sig-tx-rb',
+          relayerPubkey: 'payer-1',
+          selfPaying: false,
+          sponsoredLamports: 99_000,
+        },
+        now + 50,
+      ),
+    /injected storage failure/,
+  )
+  failOnBucketWrite = false
+  // Verify daily_spend, settled_signatures, and inflight_nullifiers were ALL rolled back cleanly
+  assert.equal(core.stats(1_000_000n, now + 60).sponsoredLamports, '0')
+  assert.equal(db.prepare('SELECT COUNT(*) AS cnt FROM settled_signatures').get().cnt, 0)
+  const nfRow = db.prepare('SELECT tx_status FROM inflight_nullifiers WHERE nf_hex = ?').get('nf-tx-rb')
+  assert.equal(nfRow.tx_status, 'inflight')
+})

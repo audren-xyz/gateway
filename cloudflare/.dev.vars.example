@@ -10,12 +10,13 @@
 RELAYER_SECRETS_JSON=
 # Optional local overrides (uncomment for local dev or dedicated RPC endpoints;
 # remove RPC_URL from wrangler.prod.jsonc "vars" before setting RPC_URL as a Wrangler secret).
-# NOTE: If you uncomment CLUSTER=devnet, also override RPC_URL to a Devnet RPC (e.g. https://api.devnet.solana.com)
+# NOTE: If you uncomment CLUSTER=devnet, also override RPC_URL to a Devnet RPC (e.g. https://your-devnet-rpc.example.com)
 # so local dev does not query wrangler.jsonc's Mainnet starter RPC.
 # ENVIRONMENT=local
 # CLUSTER=devnet
-# RPC_URL=https://api.devnet.solana.com
+# RPC_URL=https://your-devnet-rpc.example.com
 # Optional dedicated SWQoS / Jito / Sender broadcast endpoint & send-only custom headers JSON
+# (SEND_RPC_HEADERS_JSON requires an explicit SEND_RPC_URL)
 # SEND_RPC_URL=https://your-staked-sender.example
 # SEND_RPC_HEADERS_JSON={"x-api-key":"your-sender-key"}
 # Optional comma-separated ExecViaEscrow shard allowlist (0..15; omit to allow all 16 shards)
