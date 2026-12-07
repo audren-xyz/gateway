@@ -10,7 +10,7 @@ importers:
     dependencies:
       '@audren-xyz/sdk':
         specifier: ^1.7.1
-        version: 1.7.1
+        version: 1.7.2
     devDependencies:
       '@types/node':
         specifier: ^22.15.0
@@ -24,8 +24,8 @@ importers:
 
 packages:
 
-  '@audren-xyz/sdk@1.7.1':
-    resolution: {integrity: sha512-QVuzy1lnr2uhlMsu8dPncWBigFOp73Qdw5DojetwgfR4/JKukTudnQZrSM84gqLOLcViEYpY1XsZy66WxdorFA==}
+  '@audren-xyz/sdk@1.7.2':
+    resolution: {integrity: sha512-EZEblZdaKrRlzT2SmnbuU3VhubfjbMDogXfYpxx8yzj9stI2iebM1DIM3+94eoZfPcPYcv2tiKpp0tdJbaHJKg==}
     engines: {node: '>=22'}
 
   '@esbuild/aix-ppc64@0.28.2':
@@ -184,12 +184,12 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@noble/curves@2.4.0':
-    resolution: {integrity: sha512-P4/62zrgfH33CneE3Dn4WhJVA22YUU0eR51wKIan4NVRvwsA0YnPTwWGpNbpuacSujmSFLvyzpyuR30+fbq2Ew==}
+  '@noble/curves@2.5.0':
+    resolution: {integrity: sha512-5PmvPl+TYtKIANX9oGbLxmwjRI2LDwO4jtu5KdHZxm+jVKpRcs8BGlBj3kZjIPkYnVMyEzEzdSXHtsuhcMuidQ==}
     engines: {node: '>= 20.19.0'}
 
-  '@noble/hashes@2.4.0':
-    resolution: {integrity: sha512-X5XaVWZIBCT7HHZGm5I7ZQXDwLG+bGXuSrMQAW+7Zvl87h1kmc1ZB1VSRJcpUfoUrGQp4Fkoxm5kZ+Ms+aW+eA==}
+  '@noble/hashes@2.5.0':
+    resolution: {integrity: sha512-SJV8dKyHXdSX3YveupF9LGoP5fzCZVsB0uC9m30zc0b3/K6yElQq4VKAaCnw06yr2/sznoE7FrBBFRVtiUi7nA==}
     engines: {node: '>= 20.19.0'}
 
   '@types/node@22.20.7':
@@ -220,10 +220,10 @@ packages:
 
 snapshots:
 
-  '@audren-xyz/sdk@1.7.1':
+  '@audren-xyz/sdk@1.7.2':
     dependencies:
-      '@noble/curves': 2.4.0
-      '@noble/hashes': 2.4.0
+      '@noble/curves': 2.5.0
+      '@noble/hashes': 2.5.0
 
   '@esbuild/aix-ppc64@0.28.2':
     optional: true
@@ -303,11 +303,11 @@ snapshots:
   '@esbuild/win32-x64@0.28.2':
     optional: true
 
-  '@noble/curves@2.4.0':
+  '@noble/curves@2.5.0':
     dependencies:
-      '@noble/hashes': 2.4.0
+      '@noble/hashes': 2.5.0
 
-  '@noble/hashes@2.4.0': {}
+  '@noble/hashes@2.5.0': {}
 
   '@types/node@22.20.7':
     dependencies:

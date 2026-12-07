@@ -9,7 +9,7 @@ Standalone open-source repository for the **Audren Gateway v1** specification (`
 1. **Strict Standalone Boundary (`cloudflare/`):**
    - `cloudflare/` MUST remain 100% self-contained so the Cloudflare one-click Deploy button (`https://deploy.workers.cloudflare.com/?url=https://github.com/audren-xyz/gateway/tree/main/cloudflare`) works on a fresh subdirectory clone.
    - NEVER add `workspace:*`, `file:..`, or any relative import escaping `cloudflare/` (no `../` pointing above `cloudflare/`).
-   - `cloudflare/package.json`, `packages/gateway-core/package.json`, and `spec/conformance/package.json` depend on published `"@audren-xyz/sdk": "^1.7.1"` from npm.
+   - `cloudflare/package.json` depends on published `"@audren-xyz/sdk": "^1.7.2"` from npm; published `packages/gateway-core/package.json` (`1.1.1`) and `spec/conformance/package.json` (`1.0.6`) retain `"@audren-xyz/sdk": "^1.7.1"` (matching their published npm manifests while lockfiles resolve `1.7.2`).
    - Keep `wrangler deploy --dry-run` gzipped Worker bundle strictly **`< 150 KiB`**.
 2. **Strict Solana Terminology:**
    - Never use EVM fee terminology anywhere in code, config keys, tests, error messages, or docs.
@@ -82,4 +82,4 @@ Standalone open-source repository for the **Audren Gateway v1** specification (`
 
 - **NEVER consider a push, SDK upgrade, or Cloudflare deployment complete until GitHub Actions CI/CD is verified 100% green** on the exact pushed commit SHA (`gh run list --repo audren-xyz/gateway --limit 5` + `gh run view <run-id> --repo audren-xyz/gateway --json status,conclusion,jobs`).
 - **Inspect every individual job conclusion** (`Spec, OpenAPI & Hygiene Audit`, `Screening Publisher CLI`, `Cloudflare Reference & 24-Check Conformance`, and any `Deploy Cloudflare Gateway` run): never mistake a `skipped` deployment job for a live deployment.
-- **After deploying `gateway.audren.xyz`**, verify live `/health`, `/v1/info`, and run the 24-check `@audren-xyz/gateway-conformance` suite against the live endpoint.
+- **After deploying `gateway.audren.xyz` and `devnet-gateway.audren.xyz`**, verify live `/health`, `/v1/info`, and run the 24-check `@audren-xyz/gateway-conformance` suite against both live endpoints.

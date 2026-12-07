@@ -14,6 +14,19 @@ updates:
         update-types:
           - version-update:semver-major
   - package-ecosystem: npm
+    directory: /packages/gateway-core
+    schedule:
+      interval: weekly
+    groups:
+      gateway-core-minor-patch:
+        update-types:
+          - minor
+          - patch
+    ignore:
+      - dependency-name: '*'
+        update-types:
+          - version-update:semver-major
+  - package-ecosystem: npm
     directory: /spec/conformance
     schedule:
       interval: weekly

@@ -37,7 +37,7 @@ gateway/
     └── src/
         ├── core.ts                # Pure runtime-agnostic library barrel (zero cloudflare:workers imports)
         ├── firewall.ts            # 15 non-overridable Core Firewall invariants + ALLOWED_ESCROW_SHARDS
-        ├── guard-core.ts          # 8 SQLite tables with zero ip_hash/reservation_id on pending_broadcasts + RAM-only UTC-day IP salt + idempotent retries
+        ├── guard-core.ts          # 9 SQLite tables with zero ip_hash/reservation_id on pending_broadcasts + RAM-only UTC-day IP salt + idempotent retries
         ├── guard-do.ts            # Cloudflare Durable Object wrapper
         ├── pricing.ts             # 4 commercial fee models (free, offchain, onchain, hybrid)
         ├── router.ts              # Pure HTTP router (pre-broadcast WAL, maxValidBlockHeight 408, SEND_RPC_HEADERS_JSON, STATS_TOKEN)
@@ -178,7 +178,7 @@ Schedule snapshot refreshes well within `SCREENING_MAX_AGE_SEC` (e.g. `.github/w
 
 ## Post-Quantum & Cryptographic Hardening
 
-- **Edge transport (`TLS 1.3 + X25519MLKEM768`):** Enforce **Minimum TLS Version = `1.3`** on Cloudflare custom domains (disabling TLS 1.2 `kRSA`) and verify hybrid post-quantum `X25519MLKEM768` key exchange negotiates (live on `gateway.audren.xyz` and `devnet-gateway.audren.xyz`).
+- **Edge transport (`TLS 1.3 + X25519MLKEM768`) & non-P-256 CA chain:** Enforce **Minimum TLS Version = `1.3`** and **Always Use HTTPS** (disabling TLS 1.2 `kRSA`), verify hybrid post-quantum `X25519MLKEM768` (IETF RFC 10024) key exchange negotiates for supporting clients, and avoid Workers Custom Domains that auto-provision Google `WE1` `P-256` intermediates ahead of Chrome's March 15, 2027 `P-256` CA distrust deadline (routing via **Workers Routes (`<host>/*` + proxied `AAAA 100::`)** currently serves the observed Let's Encrypt `YE2` `P-384` CA chain on `gateway.audren.xyz` and `devnet-gateway.audren.xyz`; because Cloudflare manages Universal SSL issuer selection, use Cloudflare Advanced Certificate Manager if you require pinning a specific CA issuer).
 - **`v1.6.0+` `VaultGuard` pre-flight & `Tag 9` / `Tag 10` isolation:** Core Firewall enforces canonical writable `VaultGuard` PDAs on every `Tag 5` public withdrawal and `Tag 6 ExecViaEscrow`, pre-flights rolling outflow caps (including `windowSlots` protocol bounds) before simulation (`429 OUTFLOW_CAP_EXCEEDED`, zero abuse strike), and rejects `PoolGuardian`, `VaultGuard`, permissionless `Tag 9 TripSoundnessCanary`, and `Tag 10 ArchiveRoot` from relayed traffic.
 - **Inbound auth (`T1` vs. `T3` guardrail):** Pin `JWT_ALLOWED_ALGS="EdDSA,ES256"` only when removing RSA-2048 (`T1`). Under a 256-bit ECC / CNSA 2.0 advisory (`T3`), switch to **`AUTH_MODE="apikey"`** (constant-time SHA-256, zero ECC) or RSA-3072+ `RS256` rather than pinning `EdDSA`/`ES256`.
 - **Cold custody & zero-downtime key rotation:** Route accumulated revenue to a cold hardware/multisig `FEE_OWNER_PUBKEY`, rotate `RELAYER_SECRETS_JSON` via dual-key overlap (`["<NEW>","<OLD>"]` -> wait 60s -> `["<NEW>"]` -> wait 120s for `refill_locks` expiry), roll `SCREENING_SIGNING_PUBKEY_HEX` via versioned R2 object keys, and plan Solana PQ Recovery Keys registration (targeted Q1 2027) on `FEE_OWNER_PUBKEY`. Full `T1`–`T5` incident playbooks & OpenSSL 3 verification commands: [`audren-xyz/audren/docs/CRYPTOGRAPHIC_RESPONSE.md`](https://github.com/audren-xyz/audren/blob/main/docs/CRYPTOGRAPHIC_RESPONSE.md).
