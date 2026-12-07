@@ -164,8 +164,8 @@ test('CLI merges OFAC XML + extra feed, enforces --min-addresses guard, and writ
   }
 })
 
-test('Wave 4: screening-publisher blocks SSRF URLs, enforces redirect:manual, caps streaming response bytes, and sends User-Agent 1.0.6', async () => {
-  assert.equal(PUBLISHER_USER_AGENT, 'audren-gateway-screening-publisher/1.0.6')
+test('Wave 4: screening-publisher blocks SSRF URLs, enforces redirect:manual, caps streaming response bytes, and sends User-Agent 1.0.7', async () => {
+  assert.equal(PUBLISHER_USER_AGENT, 'audren-gateway-screening-publisher/1.0.7')
   assert.equal(MAX_REMOTE_FEED_BYTES, 50 * 1024 * 1024)
 
   // 1. SSRF URL checks
@@ -209,7 +209,7 @@ test('Wave 4: screening-publisher blocks SSRF URLs, enforces redirect:manual, ca
     assert.equal(observedInits.length, 2)
     for (const obs of observedInits) {
       assert.equal(obs.init?.redirect, 'manual')
-      assert.equal(obs.init?.headers?.['user-agent'], 'audren-gateway-screening-publisher/1.0.6')
+      assert.equal(obs.init?.headers?.['user-agent'], 'audren-gateway-screening-publisher/1.0.7')
     }
 
     // 3. Bounded streaming response body byte cap (both content-length and chunked stream without content-length)
@@ -239,6 +239,58 @@ test('Wave 4: screening-publisher blocks SSRF URLs, enforces redirect:manual, ca
       new Response(JSON.stringify([ADDR_A]), { status: 200 })
     const okFeed = await loadExtraFeed('https://feeds.example.com/good.json', 1024)
     assert.deepEqual(okFeed.addresses, [ADDR_A])
+
+    // 4. OFAC feed follows allowlisted Treasury -> GovCloud S3 redirects while blocking untrusted hosts
+    let step = 0
+    globalThis.fetch = async (url) => {
+      step += 1
+      if (step === 1) {
+        assert.equal(String(url), OFAC_SDN_PRIMARY_URL)
+        return new Response(null, {
+          status: 302,
+          headers: {
+            location:
+              'https://wc2h-sls-prod-public-published.s3.us-gov-west-1.amazonaws.com/Published/SDN.XML',
+          },
+        })
+      }
+      assert.match(
+        String(url),
+        /^https:\/\/wc2h-sls-prod-public-published\.s3\.us-gov-west-1\.amazonaws\.com\/Published\/SDN\.XML$/,
+      )
+      return new Response(SAMPLE_OFAC_XML, { status: 200 })
+    }
+    const xml = await fetchOfacSdnXml([OFAC_SDN_PRIMARY_URL])
+    assert.equal(parseOfacSdnSolanaXml(xml).addresses.length, 2)
+
+    for (const disallowedTarget of [
+      'https://evil.example.com/SDN.XML?token=secret-should-not-log',
+      'https://other-tenant.s3.us-gov-west-1.amazonaws.com/Published/SDN.XML',
+      'https://wc2h-sls-prod-public-published.s3.us-gov-west-1.amazonaws.com:8443/Published/SDN.XML',
+    ]) {
+      let calls = 0
+      globalThis.fetch = async () => {
+        calls += 1
+        return new Response(null, { status: 302, headers: { location: disallowedTarget } })
+      }
+      await assert.rejects(
+        () => fetchOfacSdnXml([OFAC_SDN_PRIMARY_URL]),
+        (err) => {
+          assert.match(err.message, /refused HTTP redirect \(302\) to disallowed origin/i)
+          assert.equal(err.message.includes('secret-should-not-log'), false)
+          return true
+        },
+      )
+      assert.equal(calls, 1, `Expected immediate hop-1 rejection for ${disallowedTarget}`)
+    }
+
+    // 5. Truncated XML without closing </sdnList> is rejected fail-closed
+    globalThis.fetch = async () =>
+      new Response(SAMPLE_OFAC_XML.replace('</sdnList>', ''), { status: 200 })
+    await assert.rejects(
+      () => fetchOfacSdnXml([OFAC_SDN_PRIMARY_URL]),
+      /Incomplete or unexpected XML document/i,
+    )
   } finally {
     globalThis.fetch = origFetch
   }

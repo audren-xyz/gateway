@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: publish-screening
+  cancel-in-progress: false
+
 jobs:
   publish:
     name: Fetch OFAC SDN XML, Sign & Upload to R2
@@ -46,7 +50,7 @@ jobs:
         env:
           SCREENING_SIGNING_KEY_HEX: ${{ secrets.SCREENING_SIGNING_KEY_HEX }}
         run: |
-          pnpm --dir tools/screening-publisher publish:snapshot -- \
+          pnpm --dir tools/screening-publisher publish:snapshot \
             --out /tmp/ofac-solana.json \
             --min-addresses 1
       - if: steps.creds.outputs.ready == 'true'

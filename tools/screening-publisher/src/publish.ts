@@ -10,7 +10,7 @@ export const SCREENING_SIGNING_DOMAIN = `${SCREENING_SCHEMA}\n`
 export const OFAC_SDN_PRIMARY_URL =
   'https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/SDN.XML'
 export const OFAC_SDN_FALLBACK_URL = 'https://www.treasury.gov/ofac/downloads/sdn.xml'
-export const PUBLISHER_USER_AGENT = 'audren-gateway-screening-publisher/1.0.6'
+export const PUBLISHER_USER_AGENT = 'audren-gateway-screening-publisher/1.0.7'
 export const MAX_REMOTE_FEED_BYTES = 50 * 1024 * 1024
 
 function isPrivateOrReservedIpv4Octets(a: number, b: number, c: number, d: number): boolean {
@@ -454,37 +454,101 @@ function parsePublishDateToUnixSec(publishDate: string | null, fallbackSec: numb
   return Number.isFinite(parsed) ? Math.floor(parsed / 1000) : fallbackSec
 }
 
+const MAX_OFAC_REDIRECT_HOPS = 3
+
+const ALLOWED_OFAC_REDIRECT_HOSTS = new Set([
+  'sanctionslistservice.ofac.treas.gov',
+  'www.treasury.gov',
+  'wc2h-sls-prod-public-published.s3.us-gov-west-1.amazonaws.com',
+])
+
+function isAllowedOfacRedirectOrigin(url: string): boolean {
+  let u: URL
+  try {
+    u = new URL(url)
+  } catch {
+    return false
+  }
+  if (u.protocol !== 'https:') return false
+  if (u.port !== '' && u.port !== '443') return false
+  const host = u.hostname.toLowerCase().replace(/\.$/, '')
+  return ALLOWED_OFAC_REDIRECT_HOSTS.has(host)
+}
+
+function sanitizeUrlForLog(raw: string): string {
+  try {
+    const u = new URL(raw)
+    return `${u.origin}${u.pathname}`
+  } catch {
+    return '<invalid-url>'
+  }
+}
+
 export async function fetchOfacSdnXml(
   urls: string[],
   maxBytes = MAX_REMOTE_FEED_BYTES,
 ): Promise<string> {
   let lastErr: unknown
-  for (const url of urls) {
-    if (!isSafePublicHttpsUrl(url)) {
-      lastErr = new Error(`Refusing non-public or non-HTTPS OFAC URL: ${url}`)
+  for (const startUrl of urls) {
+    if (!isSafePublicHttpsUrl(startUrl)) {
+      lastErr = new Error(`Refusing non-public or non-HTTPS OFAC URL: ${sanitizeUrlForLog(startUrl)}`)
       continue
     }
     try {
-      const res = await fetch(url, {
-        headers: { 'user-agent': PUBLISHER_USER_AGENT },
-        redirect: 'manual',
-        signal: AbortSignal.timeout(60_000),
-      })
-      if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
-        await res.body?.cancel?.().catch(() => {})
-        lastErr = new Error(`OFAC fetch refused HTTP redirect (${res.status}) from ${url}`)
-        continue
+      let currentUrl = startUrl
+      let hops = 0
+      while (true) {
+        const res = await fetch(currentUrl, {
+          headers: { 'user-agent': PUBLISHER_USER_AGENT },
+          redirect: 'manual',
+          signal: AbortSignal.timeout(60_000),
+        })
+        if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+          const location = res.headers.get('location')
+          await res.body?.cancel?.().catch(() => {})
+          if (!location || hops >= MAX_OFAC_REDIRECT_HOPS) {
+            lastErr = new Error(
+              `OFAC fetch refused HTTP redirect (${res.status}) from ${sanitizeUrlForLog(currentUrl)}`,
+            )
+            break
+          }
+          let resolved: string
+          try {
+            resolved = new URL(location, currentUrl).toString()
+          } catch {
+            lastErr = new Error(
+              `OFAC fetch refused HTTP redirect (${res.status}) from ${sanitizeUrlForLog(currentUrl)}`,
+            )
+            break
+          }
+          if (!isSafePublicHttpsUrl(resolved) || !isAllowedOfacRedirectOrigin(resolved)) {
+            lastErr = new Error(
+              `OFAC fetch refused HTTP redirect (${res.status}) to disallowed origin ${sanitizeUrlForLog(resolved)}`,
+            )
+            break
+          }
+          currentUrl = resolved
+          hops += 1
+          continue
+        }
+        if (!res.ok) {
+          await res.body?.cancel?.().catch(() => {})
+          lastErr = new Error(`OFAC fetch HTTP ${res.status} from ${sanitizeUrlForLog(currentUrl)}`)
+          break
+        }
+        const text = await readResponseTextWithLimit(
+          res,
+          maxBytes,
+          `OFAC feed ${sanitizeUrlForLog(currentUrl)}`,
+        )
+        if ((text.includes('<sdnList') || text.includes('<sdnEntry')) && text.includes('</sdnList>')) {
+          return text
+        }
+        lastErr = new Error(
+          `Incomplete or unexpected XML document from ${sanitizeUrlForLog(currentUrl)}`,
+        )
+        break
       }
-      if (!res.ok) {
-        await res.body?.cancel?.().catch(() => {})
-        lastErr = new Error(`OFAC fetch HTTP ${res.status} from ${url}`)
-        continue
-      }
-      const text = await readResponseTextWithLimit(res, maxBytes, `OFAC feed ${url}`)
-      if (text.includes('<sdnList') || text.includes('<sdnEntry')) {
-        return text
-      }
-      lastErr = new Error(`Unexpected XML root from ${url}`)
     } catch (err) {
       lastErr = err
     }
@@ -499,7 +563,7 @@ export async function loadExtraFeed(
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(spec)) {
     if (!isSafePublicHttpsUrl(spec)) {
       throw new Error(
-        `Extra feed URL must be a safe public https:// URL (refusing non-HTTPS or private/loopback/metadata host): ${spec}`,
+        `Extra feed URL must be a safe public https:// URL (refusing non-HTTPS or private/loopback/metadata host): ${sanitizeUrlForLog(spec)}`,
       )
     }
     const res = await fetch(spec, {
@@ -509,13 +573,17 @@ export async function loadExtraFeed(
     })
     if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
       await res.body?.cancel?.().catch(() => {})
-      throw new Error(`Extra feed refused HTTP redirect (${res.status}): ${spec}`)
+      throw new Error(`Extra feed refused HTTP redirect (${res.status}): ${sanitizeUrlForLog(spec)}`)
     }
     if (!res.ok) {
       await res.body?.cancel?.().catch(() => {})
-      throw new Error(`Extra feed HTTP ${res.status}: ${spec}`)
+      throw new Error(`Extra feed HTTP ${res.status}: ${sanitizeUrlForLog(spec)}`)
     }
-    const text = await readResponseTextWithLimit(res, maxBytes, `Extra feed ${spec}`)
+    const text = await readResponseTextWithLimit(
+      res,
+      maxBytes,
+      `Extra feed ${sanitizeUrlForLog(spec)}`,
+    )
     const host = new URL(spec).hostname
     return { name: `extra:${host}`, addresses: parseExtraFeedText(text) }
   }
@@ -558,6 +626,7 @@ export async function runCli(argv: string[]): Promise<void> {
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!
+    if (arg === '--') continue
     if (arg === '--help' || arg === '-h') {
       console.log(
         'Usage: audren-gateway-screening-publisher [--generate-key] [--out <path>] [--min-addresses <n>] [--extra-feed <url-or-file>] [--ofac-file <path>] [--skip-ofac] [--signing-key-hex <64-or-128-hex>]',
@@ -625,6 +694,9 @@ export async function runCli(argv: string[]): Promise<void> {
     const xml = ofacFile
       ? await readFile(ofacFile, 'utf8')
       : await fetchOfacSdnXml([OFAC_SDN_PRIMARY_URL, OFAC_SDN_FALLBACK_URL])
+    if (!xml.includes('<sdnList') || !xml.includes('</sdnList>')) {
+      throw new Error('Incomplete or unexpected OFAC SDN XML document (missing <sdnList>...</sdnList>)')
+    }
     const parsed = parseOfacSdnSolanaXml(xml)
     sources.push('ofac-sdn')
     updatedAt = parsePublishDateToUnixSec(parsed.publishDate, nowSec)
