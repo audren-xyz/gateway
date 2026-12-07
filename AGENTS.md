@@ -9,7 +9,7 @@ Standalone open-source repository for the **Audren Gateway v1** specification (`
 1. **Strict Standalone Boundary (`cloudflare/`):**
    - `cloudflare/` MUST remain 100% self-contained so the Cloudflare one-click Deploy button (`https://deploy.workers.cloudflare.com/?url=https://github.com/audren-xyz/gateway/tree/main/cloudflare`) works on a fresh subdirectory clone.
    - NEVER add `workspace:*`, `file:..`, or any relative import escaping `cloudflare/` (no `../` pointing above `cloudflare/`).
-   - `cloudflare/package.json` depends on published `"@audren-xyz/sdk": "^1.7.3"` from npm; published `packages/gateway-core/package.json` (`1.1.1`) and `spec/conformance/package.json` (`1.0.6`) retain `"@audren-xyz/sdk": "^1.7.1"` (matching their published npm manifests while lockfiles resolve `1.7.3`).
+   - `cloudflare/package.json`, `packages/gateway-core/package.json`, and `spec/conformance/package.json` all depend on published `"@audren-xyz/sdk": "^1.7.3"` from npm (lockfiles resolved to `1.7.3`).
    - Keep `wrangler deploy --dry-run` gzipped Worker bundle strictly **`< 150 KiB`**.
 2. **Strict Solana Terminology:**
    - Never use EVM fee terminology anywhere in code, config keys, tests, error messages, or docs.
