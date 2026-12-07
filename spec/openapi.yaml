@@ -618,7 +618,7 @@ components:
           type: array
           maxItems: 2
           items: { $ref: '#/components/schemas/PreInstruction' }
-        computeUnitLimit: { type: integer, minimum: 1, maximum: 1400000 }
+        computeUnitLimit: { type: [integer, 'null'], minimum: 1, maximum: 1400000 }
         heapSize: { type: [integer, 'null'], minimum: 32768, maximum: 262144, multipleOf: 1024 }
         priorityFeeLamports:
           description: Optional priority fee in lamports (non-negative u64 integer or unsigned decimal integer string; defaults to 1000 and clamped to gateway cap)

@@ -76,6 +76,7 @@ import {
   base58Decode,
   base58Encode,
   buildAndSignV1Transaction,
+  buildUnsignedV1TransactionForSimulation,
   buildCreateAtaIdempotentIx,
   deriveAta,
   estimateV1TxWireLen,
@@ -746,9 +747,14 @@ export function computeSubmitPayloadHash(
     new DataView(b.buffer).setUint32(0, n >>> 0, true)
     chunks.push(b)
   }
-  const pushI64 = (v: bigint) => {
-    const b = new Uint8Array(8)
-    new DataView(b.buffer).setBigInt64(0, v, true)
+  const pushOptU64 = (v: bigint | undefined) => {
+    if (v === undefined) {
+      chunks.push(new Uint8Array([0]))
+      return
+    }
+    const b = new Uint8Array(9)
+    b[0] = 1
+    new DataView(b.buffer).setBigUint64(1, v, true)
     chunks.push(b)
   }
 
@@ -787,14 +793,14 @@ export function computeSubmitPayloadHash(
     pushBytes(pre.data)
   }
 
-  pushI64(
+  pushOptU64(
     typeof opts.computeUnitLimit === 'number' && Number.isSafeInteger(opts.computeUnitLimit)
       ? BigInt(opts.computeUnitLimit)
-      : -1n,
+      : undefined,
   )
-  pushI64(opts.heapSize !== undefined ? BigInt(opts.heapSize) : -1n)
-  pushI64(opts.priorityFeeLamports !== undefined ? opts.priorityFeeLamports : -1n)
-  pushI64(opts.maxValidBlockHeight !== undefined ? BigInt(opts.maxValidBlockHeight) : -1n)
+  pushOptU64(opts.heapSize !== undefined ? BigInt(opts.heapSize) : undefined)
+  pushOptU64(opts.priorityFeeLamports)
+  pushOptU64(opts.maxValidBlockHeight !== undefined ? BigInt(opts.maxValidBlockHeight) : undefined)
 
   let totalLen = 0
   for (const c of chunks) totalLen += c.length
@@ -1636,7 +1642,15 @@ async function handleSubmit(
               ? 'sponsored'
               : 'self_paying')
         // Suppress duplicate AUDIT_BUCKET / AUDIT_WEBHOOK_URL / billing hook emissions on
-        // idempotent replays so replaying an Idempotency-Key can never spam webhooks or double-bill.
+        // idempotent replays so replaying an Idempotency-Key can never spam webhooks or double-bill,
+        // while notifying hooks that hold per-request in-flight state (e.g. x402 reservations) to release it.
+        for (const h of hooks) {
+          try {
+            h.onIdempotentReplay?.(reqCtx)
+          } catch {
+            // Cleanup hooks must never break an idempotent replay response.
+          }
+        }
         outcomeEmitted = true
         return jsonResponse(
           request,
@@ -2282,8 +2296,11 @@ async function handleSubmit(
         )
       }
 
-      const signed = buildAndSignV1Transaction(
-        signer.secret32,
+      // Simulate with an unsigned all-zero placeholder signature (`sigVerify: false`) so the
+      // read RPC never receives a valid fee-payer signature before cost-ceiling, budget, and
+      // `onBeforeBroadcast` screening hooks all pass.
+      const simCandidate = buildUnsignedV1TransactionForSimulation(
+        signer.pubkey,
         finalBlockhash,
         candidateIxs,
         finalTxConfig,
@@ -2310,7 +2327,7 @@ async function handleSubmit(
           fetchMultipleAccountsWithContext(cfg.rpcUrl, watchAddresses, {
             dataSlice: { offset: 0, length: 165 },
           }),
-          simulateV1Transaction(cfg.rpcUrl, signed.wireBytes, watchAddresses),
+          simulateV1Transaction(cfg.rpcUrl, simCandidate.wireBytes, watchAddresses),
         ])
       } catch (err) {
         if (err instanceof SolanaRpcJsonError) {

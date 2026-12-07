@@ -337,5 +337,15 @@ export function createX402MicropaymentHook(options: X402MicropaymentOptions): Ga
         inFlightPaymentSigs.delete(paymentSig)
       }
     },
+
+    onIdempotentReplay(ctx): void {
+      if (ctx.metadata.paymentRail !== 'x402') return
+      const paymentSig = ctx.metadata.paymentSig ?? ''
+      if (!paymentSig) return
+      const cur = inFlightPaymentSigs.get(paymentSig)
+      if (cur?.requestId === ctx.requestId) {
+        inFlightPaymentSigs.delete(paymentSig)
+      }
+    },
   }
 }

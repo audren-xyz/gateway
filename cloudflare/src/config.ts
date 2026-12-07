@@ -164,14 +164,6 @@ export interface GatewayConfig {
   configErrors: readonly string[]
 }
 
-function parseBool(raw: string | undefined, fallback: boolean): boolean {
-  if (raw === undefined || raw.trim() === '') return fallback
-  const v = raw.trim().toLowerCase()
-  if (v === 'true' || v === '1' || v === 'yes') return true
-  if (v === 'false' || v === '0' || v === 'no') return false
-  return fallback
-}
-
 function parseBoolStrict(
   raw: string | undefined,
   fallback: boolean,
@@ -994,8 +986,18 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
       'SELF_PAY_MARGIN_BPS',
       configErrors,
     ),
-    allowPublicOnboardingSubsidy: parseBool(env.ALLOW_PUBLIC_ONBOARDING_SUBSIDY, false),
-    allowMicroSubsidy: parseBool(env.ALLOW_MICRO_SUBSIDY, false),
+    allowPublicOnboardingSubsidy: parseBoolStrict(
+      env.ALLOW_PUBLIC_ONBOARDING_SUBSIDY,
+      false,
+      'ALLOW_PUBLIC_ONBOARDING_SUBSIDY',
+      configErrors,
+    ),
+    allowMicroSubsidy: parseBoolStrict(
+      env.ALLOW_MICRO_SUBSIDY,
+      false,
+      'ALLOW_MICRO_SUBSIDY',
+      configErrors,
+    ),
     maxDailySponsoredLamports,
     maxDailyExemptLamports,
     maxDailyRevertBurnLamports: parsedRevertCap,

@@ -203,6 +203,13 @@ export interface GatewayHooks {
     tx: PreBroadcastTxSummary,
   ): Promise<HookDecision> | HookDecision
   onAfterSubmit?(ctx: GatewayRequestContext, outcome: SubmitOutcome): Promise<void> | void
+  /**
+   * Optional synchronous cleanup callback invoked when `/v1/relay/submit` short-circuits on a
+   * cached idempotent replay (where `onAfterSubmit` is intentionally suppressed to prevent
+   * duplicate audit/billing emissions). Useful for hooks such as `x402-micropayment` that reserve
+   * per-request state in `onRequest`.
+   */
+  onIdempotentReplay?(ctx: GatewayRequestContext): void
 }
 
 export interface R2ObjectLike {

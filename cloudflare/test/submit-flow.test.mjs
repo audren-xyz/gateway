@@ -3202,3 +3202,126 @@ test('Wave 4: router hardening — idempotent replay suppresses audit hooks, get
     }
   }
 })
+
+test('Fresh-eyes security regressions: unsigned simulation tx, strict subsidy booleans, u64::MAX payloadHash, and x402 replay cleanup', async () => {
+  clearGatewayRuntimeCaches()
+  const baseEnv = {
+    CLUSTER: 'devnet',
+    FEE_MODEL: 'free',
+    RPC_URL,
+    SEND_RPC_URL: RPC_URL,
+    RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+  }
+
+  // 1. Strict boolean validation for ALLOW_PUBLIC_ONBOARDING_SUBSIDY & ALLOW_MICRO_SUBSIDY
+  for (const [k, v] of [
+    ['ALLOW_PUBLIC_ONBOARDING_SUBSIDY', 'tru'],
+    ['ALLOW_MICRO_SUBSIDY', 'nope'],
+  ]) {
+    const rBadBool = await handleGatewayRequest(
+      new Request('https://gw.test/v1/info'),
+      { ...baseEnv, [k]: v },
+      makeMockExecCtx(),
+    )
+    assert.equal(rBadBool.status, 503, `${k}="${v}" must fail closed 503`)
+    assert.equal((await rBadBool.json()).code, 'POLICY_ERROR')
+  }
+
+  // 2. Simulation wire bytes MUST carry an all-zero 64-byte dummy signature (never a live fee-payer signature)
+  const simSigs = []
+  const sentSigs = []
+  const stdHandler = buildStandardRpcHandler({ slot: 700 })
+  const rpcMock = installMockRpc(async (method, params) => {
+    if (method === 'simulateTransaction') {
+      const wire = Buffer.from(params[0], 'base64')
+      // Solana Transaction v1 (SIMD-0385): [messageBytes..., sig0(64 bytes)]
+      simSigs.push(wire.subarray(wire.length - 64))
+    } else if (method === 'sendTransaction') {
+      const wire = Buffer.from(params[0], 'base64')
+      sentSigs.push(wire.subarray(wire.length - 64))
+    }
+    return stdHandler(method, params)
+  })
+  try {
+    const { rpc } = createSqliteGuard()
+    // 2a. Denied in onBeforeBroadcast -> simulate got 64 zero bytes; sendTransaction never called
+    const deniedPayload = makeValidTransactPayload({ payerB58: signer.pubkeyB58, nf0Byte: 241 })
+    const rDenied = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(deniedPayload),
+      }),
+      baseEnv,
+      makeMockExecCtx(),
+      {
+        guardOverride: rpc,
+        extraHooks: [{ onBeforeBroadcast: () => ({ allow: false, status: 403, code: 'POLICY_DENIED' }) }],
+      },
+    )
+    assert.equal(rDenied.status, 403)
+    assert.equal(simSigs.length, 1)
+    assert.ok(simSigs[0].every((b) => b === 0), 'simulateTransaction MUST receive 64-byte all-zero placeholder signature')
+    assert.equal(sentSigs.length, 0, 'Denied submit MUST NOT broadcast')
+
+    // 2b. Approved -> simulate got 64 zero bytes; sendTransaction got non-zero real Ed25519 signature
+    const okPayload = makeValidTransactPayload({ payerB58: signer.pubkeyB58, nf0Byte: 242 })
+    const rOk = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(okPayload),
+      }),
+      baseEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(rOk.status, 200)
+    assert.equal(simSigs.length, 2)
+    assert.ok(simSigs[1].every((b) => b === 0), 'Approved submit simulation MUST still use all-zero signature')
+    assert.equal(sentSigs.length, 1)
+    assert.ok(sentSigs[0].some((b) => b !== 0), 'Broadcast tx MUST carry real non-zero Ed25519 signature')
+
+    // 3. computeSubmitPayloadHash MUST NOT collide priorityFeeLamports: undefined vs u64::MAX
+    const rCollision = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ...okPayload, priorityFeeLamports: '18446744073709551615' }),
+      }),
+      baseEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(rCollision.status, 409, 'u64::MAX priorityFeeLamports MUST NOT collide with omitted priorityFeeLamports')
+    assert.equal((await rCollision.json()).code, 'NULLIFIER_IN_FLIGHT')
+
+    // 4. Idempotent replay invokes onIdempotentReplay (releasing stateful hook reservations) without firing onAfterSubmit
+    let replayCleanups = 0
+    let afterSubmits = 0
+    const replayHook = {
+      onIdempotentReplay() {
+        replayCleanups += 1
+      },
+      onAfterSubmit() {
+        afterSubmits += 1
+      },
+    }
+    const rReplay = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(okPayload),
+      }),
+      baseEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc, extraHooks: [replayHook] },
+    )
+    assert.equal(rReplay.status, 200)
+    assert.equal((await rReplay.json()).idempotentReplay, true)
+    assert.equal(replayCleanups, 1, 'onIdempotentReplay MUST run on cached replay')
+    assert.equal(afterSubmits, 0, 'onAfterSubmit MUST remain suppressed on cached replay')
+  } finally {
+    rpcMock.restore()
+  }
+})

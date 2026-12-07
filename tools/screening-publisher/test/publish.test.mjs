@@ -77,6 +77,12 @@ test('parseExtraFeedText supports JSON objects, arrays, and newline comment list
     parseExtraFeedText(`# exploit feed\n${ADDR_C} # comment\n\ninvalid\n${ADDR_A}\n`),
     [ADDR_A, ADDR_C].sort(),
   )
+  // Unexpected JSON object shapes (e.g. an error payload) must fail closed rather than silently yielding [].
+  assert.throws(
+    () => parseExtraFeedText('{"error":"rate limited"}'),
+    /Unexpected JSON extra-feed shape/,
+  )
+  assert.throws(() => parseExtraFeedText('{}'), /Unexpected JSON extra-feed shape/)
 })
 
 test('signScreeningSnapshot and verifyScreeningSnapshot round-trip and reject tamper/stale', () => {
@@ -164,8 +170,8 @@ test('CLI merges OFAC XML + extra feed, enforces --min-addresses guard, and writ
   }
 })
 
-test('Wave 4: screening-publisher blocks SSRF URLs, enforces redirect:manual, caps streaming response bytes, and sends User-Agent 1.0.7', async () => {
-  assert.equal(PUBLISHER_USER_AGENT, 'audren-gateway-screening-publisher/1.0.7')
+test('Wave 4: screening-publisher blocks SSRF URLs, enforces redirect:manual, caps streaming response bytes, and sends User-Agent 1.0.8', async () => {
+  assert.equal(PUBLISHER_USER_AGENT, 'audren-gateway-screening-publisher/1.0.8')
   assert.equal(MAX_REMOTE_FEED_BYTES, 50 * 1024 * 1024)
 
   // 1. SSRF URL checks
@@ -190,7 +196,7 @@ test('Wave 4: screening-publisher blocks SSRF URLs, enforces redirect:manual, ca
     await assert.rejects(() => loadExtraFeed(unsafeUrl), /safe public https:\/\/ URL/i)
   }
 
-  // 2. redirect: 'manual' + 3xx rejection + User-Agent 1.0.6
+  // 2. redirect: 'manual' + 3xx rejection + User-Agent 1.0.8
   const origFetch = globalThis.fetch
   const observedInits = []
   try {
@@ -209,7 +215,7 @@ test('Wave 4: screening-publisher blocks SSRF URLs, enforces redirect:manual, ca
     assert.equal(observedInits.length, 2)
     for (const obs of observedInits) {
       assert.equal(obs.init?.redirect, 'manual')
-      assert.equal(obs.init?.headers?.['user-agent'], 'audren-gateway-screening-publisher/1.0.7')
+      assert.equal(obs.init?.headers?.['user-agent'], 'audren-gateway-screening-publisher/1.0.8')
     }
 
     // 3. Bounded streaming response body byte cap (both content-length and chunked stream without content-length)

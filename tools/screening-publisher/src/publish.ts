@@ -10,7 +10,7 @@ export const SCREENING_SIGNING_DOMAIN = `${SCREENING_SCHEMA}\n`
 export const OFAC_SDN_PRIMARY_URL =
   'https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/SDN.XML'
 export const OFAC_SDN_FALLBACK_URL = 'https://www.treasury.gov/ofac/downloads/sdn.xml'
-export const PUBLISHER_USER_AGENT = 'audren-gateway-screening-publisher/1.0.7'
+export const PUBLISHER_USER_AGENT = 'audren-gateway-screening-publisher/1.0.8'
 export const MAX_REMOTE_FEED_BYTES = 50 * 1024 * 1024
 
 function isPrivateOrReservedIpv4Octets(a: number, b: number, c: number, d: number): boolean {
@@ -291,11 +291,20 @@ export function parseExtraFeedText(raw: string): string[] {
   const found = new Set<string>()
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
     const parsed = JSON.parse(trimmed) as unknown
-    const list = Array.isArray(parsed)
-      ? parsed
-      : parsed && typeof parsed === 'object' && Array.isArray((parsed as { addresses?: unknown }).addresses)
-        ? (parsed as { addresses: unknown[] }).addresses
-        : []
+    let list: unknown[]
+    if (Array.isArray(parsed)) {
+      list = parsed
+    } else if (
+      parsed &&
+      typeof parsed === 'object' &&
+      Array.isArray((parsed as { addresses?: unknown }).addresses)
+    ) {
+      list = (parsed as { addresses: unknown[] }).addresses
+    } else {
+      throw new Error(
+        'Unexpected JSON extra-feed shape: expected string[] or { addresses: string[] }.',
+      )
+    }
     for (const item of list) {
       if (typeof item === 'string' && isValidSolanaPubkey(item.trim())) {
         found.add(item.trim())

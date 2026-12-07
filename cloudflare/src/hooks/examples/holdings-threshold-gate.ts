@@ -73,7 +73,7 @@ export interface HoldingsThresholdGateOptions {
   mint: string
   /**
    * Required minimum unspent shielded holdings in atomic base units:
-   *   - `1n` -> hidden-asset ownership (*"holds non-zero balance of `mint`, amount hidden"*)
+   *   - `1n` -> disclosed-mint ownership (*"holds non-zero balance of disclosed `mint`, exact balance hidden"*)
    *   - `20_000_000_000n` -> `>= 20 SOL`
    *   - `300_000_000n` -> `>= 300 USDC`
    */
@@ -162,8 +162,8 @@ export interface HoldingsThresholdGateOptions {
  *
  * Verifies an Audren `audren-balance-proof/v1` proof sent in the `X-Audren-Holdings-Proof` HTTP header
  * using pure-JS `@noble/curves/bn254` pairing verification (ZERO WASM, ZERO 3.93 MB proving key)
- * plus a single batched `getMultipleAccounts` RPC call confirming both `GlobalRootHistory` membership
- * and live `NullifierPDA` unspentness.
+ * plus a single batched `getMultipleAccounts` RPC call confirming both `GlobalRootHistory`
+ * (or optional `RootCheckpoint` / `Tag 10 ArchiveRoot`) membership and live `NullifierPDA` unspentness.
  *
  * Gateways registering this hook automatically include `"x-audren-holdings-proof"` in CORS
  * `Access-Control-Allow-Headers` on `OPTIONS` preflight and HTTP responses (and operators may also

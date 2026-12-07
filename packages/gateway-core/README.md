@@ -16,25 +16,35 @@ npm install @audren-xyz/gateway-core
 import {
   createNodeSqliteRelayGuard,
   handleGatewayRequest,
+  handleGatewayScheduled,
 } from '@audren-xyz/gateway-core'
 
 const { guard, close } = await createNodeSqliteRelayGuard('./gateway-guard.sqlite')
 // File-backed databases enable WAL + busy_timeout=5000, atomic BEGIN IMMEDIATE transactions,
 // and an unref()'d UTC-midnight salt-purge timer (cleared cleanly by close()).
 
+const gatewayEnv = {
+  CLUSTER: 'mainnet',
+  FEE_MODEL: 'hybrid',
+  RPC_URL: process.env.RPC_URL!,
+  SEND_RPC_URL: process.env.SEND_RPC_URL,
+  SEND_RPC_HEADERS_JSON: process.env.SEND_RPC_HEADERS_JSON,
+  RELAYER_SECRETS_JSON: process.env.RELAYER_SECRETS_JSON!,
+  STATS_TOKEN: process.env.STATS_TOKEN,
+  ADMIN_TOKEN: process.env.ADMIN_TOKEN,
+}
+
+// Reconcile pending `202 sent_unconfirmed` WAL broadcasts (and optional lookahead/refill crons)
+// every 2 minutes, matching the Cloudflare Workers scheduled trigger:
+const reconcileTimer = setInterval(() => {
+  void handleGatewayScheduled(gatewayEnv, { guard }).catch(() => {})
+}, 120_000)
+reconcileTimer.unref?.()
+
 export async function fetch(request: Request): Promise<Response> {
   return handleGatewayRequest(
     request,
-    {
-      CLUSTER: 'mainnet',
-      FEE_MODEL: 'hybrid',
-      RPC_URL: process.env.RPC_URL!,
-      SEND_RPC_URL: process.env.SEND_RPC_URL,
-      SEND_RPC_HEADERS_JSON: process.env.SEND_RPC_HEADERS_JSON,
-      RELAYER_SECRETS_JSON: process.env.RELAYER_SECRETS_JSON!,
-      STATS_TOKEN: process.env.STATS_TOKEN,
-      ADMIN_TOKEN: process.env.ADMIN_TOKEN,
-    },
+    gatewayEnv,
     { waitUntil: (p) => void p.catch(() => {}) },
     {
       guard,

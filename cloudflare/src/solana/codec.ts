@@ -208,6 +208,53 @@ export function estimateV1TxWireLen(
   }
 }
 
+/**
+ * Build an unsigned Solana Transaction v1 wire buffer with an all-zero 64-byte placeholder
+ * signature for `simulateTransaction(..., { sigVerify: false })`.
+ *
+ * Keeps the fee-payer Ed25519 signing key strictly gated behind simulation, SOL cost-ceiling,
+ * budget authorization, and `onBeforeBroadcast` screening hooks so the read RPC never receives
+ * a valid signed transaction prior to full policy approval.
+ */
+export function buildUnsignedV1TransactionForSimulation(
+  feePayerPubkey: Uint8Array,
+  recentBlockhashB58: string,
+  instructions: SolanaInstruction[],
+  config: V1TransactionConfig,
+): { wireBytes: Uint8Array; messageBytes: Uint8Array; uniqueAccountCount: number } {
+  if (instructions.length === 0 || instructions.length > 64) {
+    throw new Error(`Solana Transaction v1 instruction count must be 1..=64 (got ${instructions.length})`)
+  }
+  if (feePayerPubkey.byteLength !== 32) {
+    throw new Error('Invalid feePayerPubkey length')
+  }
+  const blockhashBytes = sdkBase58Decode(recentBlockhashB58)
+  if (blockhashBytes.byteLength !== 32) {
+    throw new Error('Invalid recentBlockhash length')
+  }
+  const compiled = compileV1Message({
+    feePayer: feePayerPubkey,
+    recentBlockhash: blockhashBytes,
+    instructions,
+    config,
+  })
+  const uniqueAccountCount = compiled.messageBytes[41] ?? 0
+  if (uniqueAccountCount > SOLANA_TX_V1_MAX_ACCOUNTS) {
+    throw new Error(`Solana Transaction v1 exceeds ${SOLANA_TX_V1_MAX_ACCOUNTS} accounts`)
+  }
+  const wireBytes = serializeV1Transaction(compiled, [new Uint8Array(64)])
+  if (wireBytes.byteLength > SOLANA_TX_V1_MAX_SIZE) {
+    throw new Error(
+      `Solana Transaction v1 exceeds ${SOLANA_TX_V1_MAX_SIZE} B (${wireBytes.byteLength} B)`,
+    )
+  }
+  return {
+    wireBytes,
+    messageBytes: compiled.messageBytes,
+    uniqueAccountCount,
+  }
+}
+
 export function buildAndSignV1Transaction(
   secret32: Uint8Array,
   recentBlockhashB58: string,

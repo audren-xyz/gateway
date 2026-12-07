@@ -62,6 +62,7 @@ jobs:
           SCREENING_R2_KEY: ${{ vars.SCREENING_R2_KEY || 'screening/ofac-solana.json' }}
         run: |
           IFS=',' read -ra BUCKETS <<< "$SCREENING_R2_BUCKET"
+          uploaded=0
           for raw_bucket in "${BUCKETS[@]}"; do
             bucket="$(echo "$raw_bucket" | xargs)"
             [ -z "$bucket" ] && continue
@@ -70,4 +71,9 @@ jobs:
               --file /tmp/ofac-solana.json \
               --content-type application/json \
               --remote
+            uploaded=$((uploaded + 1))
           done
+          if [ "$uploaded" -eq 0 ]; then
+            echo "SCREENING_R2_BUCKET resolved to 0 non-empty bucket names." >&2
+            exit 1
+          fi
