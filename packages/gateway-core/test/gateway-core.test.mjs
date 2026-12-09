@@ -74,7 +74,7 @@ test('@audren-xyz/gateway-core runs handleGatewayRequest on Node.js with built-i
   }
 })
 
-test('Wave 4: createNodeSqliteRelayGuard sets WAL/NORMAL/busy_timeout on file DBs, supports atomic transactions, arms/clears UTC timer, and honors getClientIp/getGeo', async () => {
+test('createNodeSqliteRelayGuard sets WAL/NORMAL/busy_timeout on file DBs, supports atomic transactions, arms/clears UTC timer, and honors getClientIp/getGeo', async () => {
   const os = await import('node:os')
   const { DatabaseSync } = await import('node:sqlite')
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'audren-gw-core-'))

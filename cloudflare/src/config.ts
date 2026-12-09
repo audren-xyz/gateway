@@ -1258,7 +1258,7 @@ export function loadRelayerSigners(env: GatewayEnv): RelayerSigner[] {
   return parsed.invalid ? [] : parsed.signers
 }
 
-/** Load optional read-only Audren v2 `FullViewingKey` (zero spend authority) for shielded X-Wing `cm2` transfer fee verification. */
+/** Load optional read-only Audren `FullViewingKey` (zero spend authority) for shielded X-Wing `cm2` transfer fee verification. */
 export function loadRelayerFvk(env: GatewayEnv): RelayerFvkBundle | null {
   const raw = env.RELAYER_FVK_JSON?.trim()
   if (!raw) return null

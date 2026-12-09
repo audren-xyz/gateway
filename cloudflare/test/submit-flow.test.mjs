@@ -1590,7 +1590,7 @@ test('submit validates optional heapSize, encodes v1 heapSize config, and recogn
   }
 })
 
-test('v1.6.0 PoolState.paused (PAUSE_SOFT vs PAUSE_HARD_FREEZE) and 429 OUTFLOW_CAP_EXCEEDED / 503 POOL_PAUSED without strike', async () => {
+test('PoolState.paused (PAUSE_SOFT vs PAUSE_HARD_FREEZE) and 429 OUTFLOW_CAP_EXCEEDED / 503 POOL_PAUSED without strike', async () => {
   clearGatewayRuntimeCaches()
   const {
     ASSET_MODE_PRIVATE,
@@ -2866,7 +2866,7 @@ test('Cron hardening: open-page-lookahead rotates across funded signers, and ref
   }
 })
 
-test('Wave 4: reconcilePendingBroadcasts skips <30s rows, prunes nullifiers strictly after settlement, and protects unsettled WAL rows', async () => {
+test('reconcilePendingBroadcasts skips <30s rows, prunes nullifiers strictly after settlement, and protects unsettled WAL rows', async () => {
   const { RECONCILE_MIN_AGE_MS, reconcilePendingBroadcasts } = await import('../src/cron/reconcile.ts')
   const { db, core, rpc } = createSqliteGuard()
   const baseNow = Date.now()
@@ -2961,7 +2961,7 @@ test('Wave 4: reconcilePendingBroadcasts skips <30s rows, prunes nullifiers stri
   }
 })
 
-test('Wave 4: router hardening — idempotent replay suppresses audit hooks, getClientIp/getGeo, malformed blockhash 503, invalid CU 400, fee-quote amount=0 400, VaultGuard windowSlots bounds, verifyStatsBearer, and hook corsAllowHeaders', async () => {
+test('router hardening — idempotent replay suppresses audit hooks, getClientIp/getGeo, malformed blockhash 503, invalid CU 400, fee-quote amount=0 400, VaultGuard windowSlots bounds, verifyStatsBearer, and hook corsAllowHeaders', async () => {
   clearGatewayRuntimeCaches()
   const { MAX_VAULT_GUARD_WINDOW_SLOTS } = await import('@audren-xyz/sdk')
   const {
@@ -3282,7 +3282,7 @@ test('Fresh-eyes security regressions: unsigned simulation tx, strict subsidy bo
   const rpcMock = installMockRpc(async (method, params) => {
     if (method === 'simulateTransaction') {
       const wire = Buffer.from(params[0], 'base64')
-      // Solana Transaction v1 (SIMD-0385): [messageBytes..., sig0(64 bytes)]
+      // Solana Transaction v1 (0x81): [messageBytes..., sig0(64 bytes)]
       simSigs.push(wire.subarray(wire.length - 64))
     } else if (method === 'sendTransaction') {
       const wire = Buffer.from(params[0], 'base64')
@@ -3374,7 +3374,7 @@ test('Fresh-eyes security regressions: unsigned simulation tx, strict subsidy bo
   }
 })
 
-test('Round 4: fetchLiveRentSchedule surfaces vkId=null without caching synthetic 0 during PoolState RPC degradation', async () => {
+test('fetchLiveRentSchedule surfaces vkId=null without caching synthetic 0 during PoolState RPC degradation', async () => {
   const { clearRentCache, fetchLiveRentSchedule } = await import('../src/solana/rpc.ts')
   clearRentCache()
   const rotatedPool = makePoolStateMockAccount(0, 0, 1)
@@ -3404,7 +3404,7 @@ test('Round 4: fetchLiveRentSchedule surfaces vkId=null without caching syntheti
   }
 })
 
-test('Round 5: wrong-cluster genesis 503 RPC_CLUSTER_MISMATCH, idempotent replay survives LOW_BALANCE, accurate reverted/unconfirmed outcome fees, and partial-RPC reconcile', async () => {
+test('wrong-cluster genesis 503 RPC_CLUSTER_MISMATCH, idempotent replay survives LOW_BALANCE, accurate reverted/unconfirmed outcome fees, and partial-RPC reconcile', async () => {
   clearGatewayRuntimeCaches()
   const { reconcilePendingBroadcasts } = await import('../src/cron/reconcile.ts')
   const { loadGatewayConfig } = await import('../src/config.ts')
@@ -3616,7 +3616,7 @@ test('Round 5: wrong-cluster genesis 503 RPC_CLUSTER_MISMATCH, idempotent replay
     truncMock.restore()
   }
 
-  // 4a-bis (Round 10 regression): lagging statusContextSlot (< epochInfo.absoluteSlot) OR missing context.slot
+  // 4a-bis (regression): lagging statusContextSlot (< epochInfo.absoluteSlot) OR missing context.slot
   // MUST suppress block-height expiry even when statusContextSlot >> blockHeight (slot vs height mismatch guard).
   for (const laggingStatusResp of [
     { context: { slot: 1_049_990 }, value: [null, null] }, // 10 slots behind epoch absoluteSlot 1_050_000 (> blockHeight 999_999!)

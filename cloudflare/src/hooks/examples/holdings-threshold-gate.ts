@@ -169,7 +169,7 @@ export interface HoldingsThresholdGateOptions {
  * Example `onRequest` + `onBeforeBroadcast` recipe: Mode 3 Live ZK Proof of Holdings & Threshold Gate.
  *
  * Verifies an Audren `audren-balance-proof/v2` proof sent in the `X-Audren-Holdings-Proof` HTTP header
- * using pure-JS `@noble/curves/bls12-381` pairing verification (ZERO WASM, ZERO proving key, ZERO BN254)
+ * using pure-JS `@noble/curves/bls12-381` pairing verification (ZERO WASM, ZERO proving key)
  * plus a single batched `getMultipleAccounts` RPC call confirming both `GlobalRootHistory`
  * (or optional `RootCheckpoint` / `ArchiveRoot 0x19`) membership and live `NullifierPDA` unspentness.
  *

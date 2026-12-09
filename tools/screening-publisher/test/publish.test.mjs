@@ -170,7 +170,7 @@ test('CLI merges OFAC XML + extra feed, enforces --min-addresses guard, and writ
   }
 })
 
-test('Wave 4: screening-publisher blocks SSRF URLs, enforces redirect:manual, caps streaming response bytes, and sends User-Agent 1.0.8', async () => {
+test('screening-publisher blocks SSRF URLs, enforces redirect:manual, caps streaming response bytes, and sends User-Agent 1.0.8', async () => {
   assert.equal(PUBLISHER_USER_AGENT, 'audren-gateway-screening-publisher/1.0.8')
   assert.equal(MAX_REMOTE_FEED_BYTES, 50 * 1024 * 1024)
 

@@ -182,7 +182,7 @@ export function estimateV1TxWireLen(
   instructions: SolanaInstruction[],
   config?: V1TransactionConfig,
 ): { wireLen: number; uniqueAccountCount: number } {
-  // Compute exact SIMD-0385 Transaction v1 wire length directly without calling compileV1Message
+  // Compute exact Transaction v1 wire length directly without calling compileV1Message
   // so >64 accounts or >4,096 B return gracefully for proactive OpenPage drop fallback / 400 TX_TOO_LARGE.
   const unique = new Set<string>([base58Encode(feePayer)])
   let ixBytes = 0
@@ -193,7 +193,7 @@ export function estimateV1TxWireLen(
     }
     ixBytes += 4 + ix.accounts.length + ix.data.byteLength
   }
-  // Exact SIMD-0385 TransactionConfig byte length: priorityFee(8) + cuLimit(4) + loadedDataSize(4, always encoded) + heapSize(4)
+  // Exact TransactionConfig byte length: priorityFee(8) + cuLimit(4) + loadedDataSize(4, always encoded) + heapSize(4)
   const configBytes = config
     ? (config.priorityFeeLamports !== undefined ? 8 : 0) +
       (config.computeUnitLimit !== undefined ? 4 : 0) +

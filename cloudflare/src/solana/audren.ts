@@ -639,7 +639,7 @@ export interface ParsedTransactMeta extends ParsedPageAccounts {
 }
 
 /**
- * Parse Audren v2 `Transact` (`0x14`) wire payload (`412 + popcount(output_mask)*106 + popcount(kem_mask)*1120 B`)
+ * Parse Audren `Transact` (`0x14`) wire payload (`412 + popcount(output_mask)*106 + popcount(kem_mask)*1120 B`)
  * and account layout (13 fixed head + optional 7/8 outflow + optional kemPage + optional rollovers + hooks).
  */
 export function parseTransactMeta(
@@ -855,7 +855,7 @@ export function parseTransactMeta(
 }
 
 /**
- * Audren v2 Shielded `cm2` Relayer Fee Verification (1- or 2-capsule X-Wing):
+ * Shielded `cm2` Relayer Fee Verification (1- or 2-capsule X-Wing):
  * Uses ONLY the Gateway's read-only v2 `FullViewingKey` (`spendPk`, `nk`, `xwingSeed`)
  * to decapsulate the `1,120 B` X-Wing capsule + decrypt `memo[2]` AND strictly verify
  * `computeNoteCommitment(stealthOwner, deriveAssetId(mint), amount, computeTransactEffBlinding(nf0, 2, blinding)) == cm2`.

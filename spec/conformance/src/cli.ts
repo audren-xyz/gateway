@@ -595,7 +595,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     record(4, 'Body > 32,768 B returns 413 PAYLOAD_TOO_LARGE', ok, `status=${r.status} code=${r.json.code}`)
   }
 
-  // Check 5: Non-{0x14,0x15} tags rejected (including ArchiveRoot 0x19, legacy v1 tags 0x05/0x06, and unknown tag 255)
+  // Check 5: Non-{0x14,0x15} tags rejected (including ArchiveRoot 0x19, unrecognized tags 0x05/0x06, and unknown tag 255)
   {
     const forbiddenTags = [
       TAG_INIT_POOL,
@@ -719,7 +719,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     )
   }
 
-  // Check 8: Mismatched nf0_pda / nf1_pda and invalid / read-only VaultGuard PDAs (v1.6.0+)
+  // Check 8: Mismatched nf0_pda / nf1_pda and invalid / read-only VaultGuard PDAs
   {
     const base = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, vkId: activeVkId, nf0Fill: 15, nf1Fill: 16 })
     const badNf0 = { ...base, accounts: base.accounts.map((a, i) => (i === 3 ? { ...a, pubkey: makeDummyPubkey(93) } : a)) }

@@ -1567,7 +1567,7 @@ test('x402 inFlightPaymentSigs is released immediately on later onRequest reject
   }
 })
 
-test('Wave 4: Config SSRF validation for RPC_URL/SEND_RPC_URL, SEND_RPC_HEADERS_JSON requires SEND_RPC_URL, strict numeric parsers, and RFC 7230 CORS headers', () => {
+test('Config SSRF validation for RPC_URL/SEND_RPC_URL, SEND_RPC_HEADERS_JSON requires SEND_RPC_URL, strict numeric parsers, and RFC 7230 CORS headers', () => {
   // 1. RPC_URL & SEND_RPC_URL SSRF checks
   const prodLoopbackRpc = loadGatewayConfig({
     ENVIRONMENT: 'production',
@@ -1658,7 +1658,7 @@ test('Wave 4: Config SSRF validation for RPC_URL/SEND_RPC_URL, SEND_RPC_HEADERS_
   assert.deepEqual(goodCors.corsExtraAllowHeaders, ['payment-signature', 'x-custom-token'])
 })
 
-test('Wave 4: HoldingsThresholdGate IPv6 /64 throttle, factory guards, upfront RPC validation, non-downgrade feeExempt, extended holdingsGateInfo & corsAllowHeaders', async () => {
+test('HoldingsThresholdGate IPv6 /64 throttle, factory guards, upfront RPC validation, non-downgrade feeExempt, extended holdingsGateInfo & corsAllowHeaders', async () => {
   const { encodeBalanceProofHeader } = await import('@audren-xyz/sdk')
   const WSOL_MINT = 'So11111111111111111111111111111111111111112'
   const CHALLENGE_HEX = '77'.repeat(32)
@@ -1830,7 +1830,7 @@ test('Wave 4: HoldingsThresholdGate IPv6 /64 throttle, factory guards, upfront R
   assert.equal(thirdRotatedIpv6.code, 'RATE_LIMITED')
 })
 
-test('Round 8: WAL prepared state returns 409 (not 202) until broadcast, x402 settles after veto hooks, and 422 grants one-shot credit', async () => {
+test('WAL prepared state returns 409 (not 202) until broadcast, x402 settles after veto hooks, and 422 grants one-shot credit', async () => {
   const { createSqliteGuard } = await import('./helpers.mjs')
   const { core } = createSqliteGuard()
   const now = 1_750_000_000_000

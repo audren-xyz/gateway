@@ -457,7 +457,7 @@ test('Duplicate/in-flight/revert-breaker-blocked begin() calls do not burn legit
   assert.equal(r3.code, 'RATE_LIMITED')
 })
 
-test('Wave 4: WAL vs inline commit settlement is atomically idempotent in both orderings and never double-charges budgets', () => {
+test('WAL vs inline commit settlement is atomically idempotent in both orderings and never double-charges budgets', () => {
   const { db, core } = createSqliteGuard()
   const now = 1_760_000_000_000
   const limits = {
@@ -654,7 +654,7 @@ test('Wave 4: WAL vs inline commit settlement is atomically idempotent in both o
   )
 })
 
-test('Wave 4: Per-IP replay_1m throttle caps repeated idempotent replay hammering at 429 RATE_LIMITED', async () => {
+test('Per-IP replay_1m throttle caps repeated idempotent replay hammering at 429 RATE_LIMITED', async () => {
   const { REPLAY_PER_IP_PER_MIN } = await import('../src/guard-core.ts')
   const { core } = createSqliteGuard()
   const now = 1_760_000_000_000
@@ -697,7 +697,7 @@ test('Wave 4: Per-IP replay_1m throttle caps repeated idempotent replay hammerin
   assert.equal(throttled.idempotentReplay, undefined)
 })
 
-test('Wave 4: RelayGuardCore atomic transaction rolls back partial writes on error & timingSafeEqualStr compares SHA-256 digests', async () => {
+test('RelayGuardCore atomic transaction rolls back partial writes on error & timingSafeEqualStr compares SHA-256 digests', async () => {
   const { DatabaseSync } = await import('node:sqlite')
   const { RelayGuardCore } = await import('../src/guard-core.ts')
   const { timingSafeEqualStr } = await import('../src/solana/codec.ts')
@@ -896,7 +896,7 @@ test('Unsettled pending_broadcasts keep daily sponsored/exempt/revert-burn budge
   assert.equal(a3.allowed, true)
 })
 
-test('Round 4: UTC midnight rollover debits authorization day consistently without breaking next-day or previous-day caps', () => {
+test('UTC midnight rollover debits authorization day consistently without breaking next-day or previous-day caps', () => {
   const { core } = createSqliteGuard()
   const day1Late = Date.UTC(2026, 11, 9, 23, 59, 50) // 2026-12-09T23:59:50Z
   const day2Early = Date.UTC(2026, 11, 10, 0, 0, 10) // 2026-12-10T00:00:10Z

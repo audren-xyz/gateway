@@ -56,7 +56,7 @@ test('Firewall accepts valid private Transact and clamps tight CU ceiling', () =
   assert.equal(cu.baseCu, MAX_CU_SINGLE_PRIVATE)
 })
 
-test('Firewall rejects Deposit (0x12), RegisterKemKey (0x13), ArchiveRoot (0x19), legacy v1 tags, and extra signers', () => {
+test('Firewall rejects Deposit (0x12), RegisterKemKey (0x13), ArchiveRoot (0x19), unrecognized tags, and extra signers', () => {
   const cfg = baseCfg()
   const base = makeValidTransactPayload({ payerB58: signer.pubkeyB58 })
 
@@ -373,7 +373,7 @@ test('Firewall permits writable intermediate-hop escrow setupAtas (<=2) and bloc
   )
 })
 
-test('v1.5.1 Gateway Hardening: protocol-neutral ExecViaEscrow flags, S-5 custody/target rejection, and E-1 decoupling', async () => {
+test('Gateway Hardening: protocol-neutral ExecViaEscrow flags, S-5 custody/target rejection, and E-1 decoupling', async () => {
   const {
     EXEC_EXT_FLAG_NATIVE_SOL_OUT,
     EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS,

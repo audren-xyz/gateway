@@ -4,9 +4,9 @@ info:
   version: 2.0.0
   description: >
     Language-agnostic HTTP specification for Audren Gateways (optional third-party
-    Solana fee payers and Transaction v1 0x81 signers for Audren Protocol v2.0.0 —
-    Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality
-    for supported recipient memos, and classical BLS12-381 spend soundness).
+    Solana fee payers and Transaction v1 0x81 signers for Audren Protocol —
+    hash-based note ownership, hybrid post-quantum confidentiality for supported
+    recipient memos, and classical BLS12-381 spend soundness).
   license:
     name: Apache-2.0
     url: https://www.apache.org/licenses/LICENSE-2.0.html

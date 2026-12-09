@@ -41,7 +41,7 @@ import { createSqliteGuard, makeMockExecCtx, makePubkey, makeSigner } from '../.
 import { runConformanceSuite } from '../src/cli.ts'
 
 function parseV1TxHeader(wireBytes) {
-  // SIMD-0385 v1 wireBytes = messageBytes || signatures:
+  // Transaction v1 wireBytes = messageBytes || signatures:
   // [0]=0x81, [1..4]=header, [4..8]=configMask(u32 LE), [8..40]=blockhash, [40]=numIx, [41]=numAddresses,
   // [42..42+numAddresses*32]=accountKeys, followed by configValues:
   //   priorityFeeLamports = bits 0..1 (0x03, u64 = 8 B)
@@ -55,7 +55,7 @@ function parseV1TxHeader(wireBytes) {
   let priorityFeeLamports = 0n
   let computeUnitLimit = 0
   const prioBits = mask & 0x03
-  assert.ok(prioBits === 0x00 || prioBits === 0x03, `invalid SIMD-0385 priorityFee mask bits: ${prioBits}`)
+  assert.ok(prioBits === 0x00 || prioBits === 0x03, `invalid Transaction v1 priorityFee mask bits: ${prioBits}`)
   if (prioBits === 0x03) {
     priorityFeeLamports = dv.getBigUint64(off, true)
     off += 8
