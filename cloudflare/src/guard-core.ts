@@ -217,8 +217,26 @@ export interface GuardStatsResponse {
   pendingBroadcasts: number
 }
 
+export interface GuardSponsorCheckRequest {
+  clientIp?: string
+  ipHash?: string
+  sponsoredLamports: number
+  limits: {
+    maxDailySponsoredLamports: number
+    ipMaxSponsoredPerHour: number
+    ipMaxSponsoredPerDay: number
+    ipCooldownSec: number
+  }
+}
+
+export interface GuardSponsorEligibility {
+  eligible: boolean
+  reason?: string
+}
+
 export interface RelayGuardRpc {
   hashClientIp(clientIp: string): Promise<string>
+  checkSponsorEligibility?(req: GuardSponsorCheckRequest): Promise<GuardSponsorEligibility>
   begin(req: GuardBeginRequest): Promise<GuardDecision>
   authorizeSpend(req: GuardAuthorizeRequest): Promise<GuardDecision>
   commit(req: GuardCommitRequest): Promise<void>
@@ -1398,6 +1416,103 @@ export class RelayGuardCore {
     refreshAuthorizedNullifiers()
     return { allowed: true, reservationId }
     })
+  }
+
+  /**
+   * Read-only pre-flight check used by hybrid `/v1/fee-quote` to detect whether the daily
+   * sponsored budget or per-IP sponsorship caps currently have headroom before quoting a
+   * zero-fee micro-subsidy. Never mutates SQLite state.
+   */
+  checkSponsorEligibility(req: GuardSponsorCheckRequest, nowMs = Date.now()): GuardSponsorEligibility {
+    const day = utcDayKey(nowMs)
+    const ipHash = req.ipHash || this.hashClientIp(req.clientIp || 'unknown', nowMs)
+    const spentToday = Number(this.getDailySponsoredLamports(day))
+    const [dayStartMs, dayEndMs] = utcDayBoundsMs(day)
+    const pendingResToday = Number(
+      this.sql
+        .exec(
+          'SELECT COALESCE(SUM(sponsored_lamports), 0) AS lamports FROM pending_reservations WHERE utc_day = ? AND expires_at_ms > ?',
+          day,
+          nowMs,
+        )
+        .one().lamports ?? 0,
+    )
+    const pendingBroadcastToday = Number(
+      this.sql
+        .exec(
+          "SELECT COALESCE(SUM(sponsored_lamports), 0) AS lamports FROM pending_broadcasts WHERE self_paying = 0 AND fee_exempt = 0 AND (utc_day = ? OR (utc_day = '' AND created_at_ms >= ? AND created_at_ms < ?))",
+          day,
+          dayStartMs,
+          dayEndMs,
+        )
+        .one().lamports ?? 0,
+    )
+    const pendingToday = pendingResToday + pendingBroadcastToday
+    if (spentToday + pendingToday + req.sponsoredLamports > req.limits.maxDailySponsoredLamports) {
+      return {
+        eligible: false,
+        reason: 'Daily sponsored gateway budget reached; self-paying fee quoted.',
+      }
+    }
+
+    const sub1h = this.readBucket(`ip:${ipHash}:subsidy_1h`, HOUR_MS, nowMs)
+    const sub24h = this.readBucket(`ip:${ipHash}:subsidy_24h`, DAY_MS, nowMs)
+
+    if (req.limits.ipCooldownSec > 0) {
+      const pendingLastTs = Number(
+        this.sql
+          .exec(
+            'SELECT MAX(created_at_ms) AS ts FROM pending_reservations WHERE ip_hash = ? AND (self_paying = 0 OR untrusted_risk = 1) AND expires_at_ms > ?',
+            ipHash,
+            nowMs,
+          )
+          .toArray()[0]?.ts ?? 0,
+      )
+      const lastTs = Math.max(sub24h.lastAtMs, pendingLastTs)
+      const cooldownMs = req.limits.ipCooldownSec * 1000
+      if (lastTs > 0 && nowMs - lastTs < cooldownMs) {
+        return {
+          eligible: false,
+          reason: 'Sponsored cooldown active; self-paying fee quoted.',
+        }
+      }
+    }
+
+    const pendingHour = Number(
+      this.sql
+        .exec(
+          'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND (self_paying = 0 OR untrusted_risk = 1) AND created_at_ms >= ? AND expires_at_ms > ?',
+          ipHash,
+          nowMs - HOUR_MS,
+          nowMs,
+        )
+        .one().cnt ?? 0,
+    )
+    if (sub1h.count + pendingHour >= req.limits.ipMaxSponsoredPerHour) {
+      return {
+        eligible: false,
+        reason: 'Hourly sponsored IP cap reached; self-paying fee quoted.',
+      }
+    }
+
+    const pendingDay = Number(
+      this.sql
+        .exec(
+          'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND (self_paying = 0 OR untrusted_risk = 1) AND created_at_ms >= ? AND expires_at_ms > ?',
+          ipHash,
+          nowMs - DAY_MS,
+          nowMs,
+        )
+        .one().cnt ?? 0,
+    )
+    if (sub24h.count + pendingDay >= req.limits.ipMaxSponsoredPerDay) {
+      return {
+        eligible: false,
+        reason: 'Daily sponsored IP cap reached; self-paying fee quoted.',
+      }
+    }
+
+    return { eligible: true }
   }
 
   commit(req: GuardCommitRequest, nowMs = Date.now()): void {

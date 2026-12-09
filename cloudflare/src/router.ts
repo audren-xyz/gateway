@@ -1414,13 +1414,15 @@ async function handleFeeQuote(
   const finalDraft = hookDraftRes.draft
 
   let effectiveBillingMode = finalDraft.billingMode
+  let effectiveMaxFeeBps: number | null = finalDraft.maxFeeBps
   let effectiveFeeBps =
     finalDraft.maxFeeBps !== null
       ? Math.min(Math.max(0, Math.trunc(finalDraft.feeBps)), finalDraft.maxFeeBps)
       : Math.max(0, Math.trunc(finalDraft.feeBps))
   let effectiveReason = finalDraft.reason
   let relayerFee = effectiveBillingMode === 'sponsored' ? 0n : finalDraft.requiredNetUnits
-  let minFlatFeeUnits = finalDraft.minFlatFeeUnits
+  const rawMinFlatFeeUnits = finalDraft.minFlatFeeUnits
+  let minFlatFeeUnits = rawMinFlatFeeUnits
   if (
     effectiveBillingMode === 'self_paying' &&
     feeTokenProg === TOKEN_2022_PROGRAM_ID_STR &&
@@ -1469,6 +1471,62 @@ async function handleFeeQuote(
     }
   }
 
+  // Hybrid fail-open to self-paying: if a small micro-subsidy tx would be quoted as sponsored
+  // (`fee = 0`) while the daily sponsored budget or caller IP sponsorship quota is already
+  // exhausted, seamlessly quote the self-paying flat floor instead of letting the caller build
+  // a zero-fee Groth16 proof that will be rejected with HTTP 429 RATE_LIMITED on submit.
+  if (
+    cfg.feeModel === 'hybrid' &&
+    effectiveBillingMode === 'sponsored' &&
+    !reqCtx.feeExempt &&
+    minFlatFeeUnits > 0n &&
+    mintSafeForSelfPay &&
+    cfg.acceptedFeeMints.has(rawMint)
+  ) {
+    let grossFlatFloor = rawMinFlatFeeUnits
+    if (feeTokenProg === TOKEN_2022_PROGRAM_ID_STR && feeMintEntry?.rawBytes) {
+      const activeFee = parseWorstCaseToken2022TransferFee(feeMintEntry.rawBytes, currentEpoch)
+      if (activeFee && activeFee.bps > 0n) {
+        grossFlatFloor = grossUpToken2022Amount(grossFlatFloor, activeFee, 2)
+      }
+    }
+    const canCoverFlatFloor =
+      op === 'transfer'
+        ? Boolean(fvkBundle)
+        : basisAmount === null || basisAmount <= 0n || grossFlatFloor < basisAmount
+    if (canCoverFlatFloor) {
+      let guardStub: RelayGuardRpc | null = null
+      try {
+        guardStub = getGuardStub(env, opts)
+      } catch {
+        guardStub = null
+      }
+      if (guardStub?.checkSponsorEligibility) {
+        const sponsorCheck = await guardStub
+          .checkSponsorEligibility({
+            clientIp: reqCtx.clientIp,
+            sponsoredLamports: Number(estimatedCostLamports),
+            limits: {
+              maxDailySponsoredLamports: Number(cfg.maxDailySponsoredLamports),
+              ipMaxSponsoredPerHour: cfg.sponsoredPerIpPerHour,
+              ipMaxSponsoredPerDay: cfg.sponsoredPerIpPerDay,
+              ipCooldownSec: cfg.sponsoredCooldownSec,
+            },
+          })
+          .catch(() => ({ eligible: true }))
+        if (!sponsorCheck.eligible) {
+          effectiveBillingMode = 'self_paying'
+          relayerFee = grossFlatFloor
+          minFlatFeeUnits = grossFlatFloor
+          effectiveFeeBps = 0
+          effectiveMaxFeeBps = null
+          effectiveReason =
+            'Sponsored quota reached; self-paying flat fee covers Solana transaction fees, priority fees, and rent.'
+        }
+      }
+    }
+  }
+
   const solUsd = pricesUsd[WSOL_MINT_STR] ?? null
   const estimatedRelayCostUsd =
     solUsd !== null ? Number(((Number(estimatedCostLamports) / 1e9) * solUsd).toFixed(6)) : null
@@ -1491,7 +1549,7 @@ async function handleFeeQuote(
     relayerFee: relayerFee.toString(),
     minFlatFeeUnits: minFlatFeeUnits.toString(),
     feeBps: effectiveFeeBps,
-    maxFeeBps: finalDraft.maxFeeBps,
+    maxFeeBps: effectiveMaxFeeBps,
     estimatedRelayCostLamports: estimatedCostLamports.toString(),
     estimatedRelayCostUsd,
     validUntilUnix: Math.floor(Date.now() / 1000) + QUOTE_TTL_SEC,

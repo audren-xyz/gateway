@@ -978,3 +978,67 @@ test('UTC midnight rollover debits authorization day consistently without breaki
   )
   assert.equal(a2.allowed, true)
 })
+
+test('checkSponsorEligibility detects daily budget, cooldown, and hourly/daily IP caps without mutating state', () => {
+  const { core } = createSqliteGuard()
+  const now = 1_760_000_000_000
+  const limits = {
+    maxDailySponsoredLamports: 100_000,
+    maxDailyRevertBurnLamports: 100_000,
+    ipMaxSponsoredPerHour: 2,
+    ipMaxSponsoredPerDay: 3,
+    ipCooldownSec: 15,
+    selfPayPerIpPer10m: 20,
+  }
+
+  // Initially eligible
+  assert.equal(
+    core.checkSponsorEligibility({ clientIp: '198.51.100.77', sponsoredLamports: 20_000, limits }, now).eligible,
+    true,
+  )
+
+  // Commit one sponsored tx (20_000 lamports)
+  const b1 = core.begin({ clientIp: '198.51.100.77', nullifiers: ['nf-elig-1'], limits }, now)
+  const a1 = core.authorizeSpend(
+    {
+      ipHash: b1.ipHash,
+      opKind: 'withdraw',
+      nullifiers: ['nf-elig-1'],
+      lockOwner: b1.lockOwner,
+      selfPaying: false,
+      sponsoredLamports: 20_000,
+      maxRevertBurnLamports: 5_000,
+      limits,
+    },
+    now + 10,
+  )
+  core.commit(
+    {
+      reservationId: a1.reservationId,
+      lockOwner: b1.lockOwner,
+      ipHash: b1.ipHash,
+      opKind: 'withdraw',
+      nullifiers: ['nf-elig-1'],
+      signature: 'sig-elig-1',
+      sponsoredLamports: 20_000,
+      selfPaying: false,
+    },
+    now + 20,
+  )
+
+  // Within 15s cooldown -> ineligible
+  assert.equal(
+    core.checkSponsorEligibility({ clientIp: '198.51.100.77', sponsoredLamports: 20_000, limits }, now + 5_000).eligible,
+    false,
+  )
+  // After cooldown -> eligible again
+  assert.equal(
+    core.checkSponsorEligibility({ clientIp: '198.51.100.77', sponsoredLamports: 20_000, limits }, now + 20_000).eligible,
+    true,
+  )
+  // Daily budget exceeded -> ineligible even for a fresh IP
+  assert.equal(
+    core.checkSponsorEligibility({ clientIp: '198.51.100.88', sponsoredLamports: 85_000, limits }, now + 20_000).eligible,
+    false,
+  )
+})

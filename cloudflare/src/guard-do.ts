@@ -7,6 +7,8 @@ import {
   type GuardCommitRequest,
   type GuardDecision,
   type GuardReleaseRequest,
+  type GuardSponsorCheckRequest,
+  type GuardSponsorEligibility,
   type GuardStatsResponse,
   type MarkPendingBroadcastSentRequest,
   type OpenPageLockAcquireRequest,
@@ -43,6 +45,10 @@ export class RelayGuard extends DurableObject<GatewayEnv> {
 
   async hashClientIp(clientIp: string): Promise<string> {
     return this.core.hashClientIp(clientIp)
+  }
+
+  async checkSponsorEligibility(req: GuardSponsorCheckRequest): Promise<GuardSponsorEligibility> {
+    return this.core.checkSponsorEligibility(req)
   }
 
   async begin(req: GuardBeginRequest): Promise<GuardDecision> {
