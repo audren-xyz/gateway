@@ -415,7 +415,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '503':
-          description: Pool paused (`POOL_PAUSED`), pool cryptographically hard-frozen (`POOL_HARD_FROZEN`), lane rollover busy, upstream Solana RPC unavailable or cluster genesis mismatch (`RPC_CLUSTER_MISMATCH`), holdings verification RPC unavailable (`HOLDINGS_VERIFICATION_UNAVAILABLE`), slot skew, low payer balance, price feed unavailable, screening unavailable, or policy/configuration error
+          description: Pool paused (`POOL_PAUSED`), pool cryptographically hard-frozen (`POOL_HARD_FROZEN`), pool page rollover busy (`LANE_ROLLOVER_BUSY`), upstream Solana RPC unavailable or cluster genesis mismatch (`RPC_CLUSTER_MISMATCH`), holdings verification RPC unavailable (`HOLDINGS_VERIFICATION_UNAVAILABLE`), slot skew, low payer balance, price feed unavailable, screening unavailable, or policy/configuration error
           headers:
             Retry-After:
               description: Dynamic retry delay (1..15s) returned on LANE_ROLLOVER_BUSY

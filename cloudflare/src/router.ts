@@ -2298,7 +2298,7 @@ async function handleSubmit(
           cfg,
           503,
           'LANE_ROLLOVER_BUSY',
-          'Another transaction is currently opening the rollover page on this lane; retry shortly.',
+          'Another transaction is currently opening the rollover page on this pool; retry shortly.',
           { retryAfterSec: lock.retryAfterSec ?? 2 },
         )
       }

@@ -799,7 +799,7 @@ export function validateGatewaySubmission(
       }
       if (fixedProtocolPdas.some((p) => bytesEqual(pk, p))) {
         throw new FirewallError(
-          `Transact trailingHookAccounts[${i - transactMeta.trailingHookAccountsStartIdx}] cannot reference Audren program, custody, or pool/lane/page PDAs`,
+          `Transact trailingHookAccounts[${i - transactMeta.trailingHookAccountsStartIdx}] cannot reference Audren program, custody, or pool/page PDAs`,
         )
       }
       if (

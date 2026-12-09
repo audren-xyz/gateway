@@ -230,7 +230,7 @@ Cloudflare Workers (`cloudflare/`) is the zero-ops reference implementation, not
 | 502 | `SIMULATION_INCOMPLETE` | Pre-flight simulation RPC omitted payer or watched fee-recipient account state (fail-closed) |
 | 503 | `POOL_PAUSED` | Pool is soft-paused (`PAUSE_SOFT = 1`); only whole-note full exits (`output_mask == 0`) remain enabled (zero abuse strike) |
 | 503 | `POOL_HARD_FROZEN` | Pool is cryptographically hard-frozen (`PAUSE_HARD_FREEZE = 2`); all spends and withdrawals are halted (zero abuse strike) |
-| 503 | `LANE_ROLLOVER_BUSY` | Concurrent `OpenPage` rollover in progress on lane (dynamic `Retry-After` `1..15`s) |
+| 503 | `LANE_ROLLOVER_BUSY` | Concurrent `OpenPage` rollover in progress on the unified pool (dynamic `Retry-After` `1..15`s) |
 | 503 | `RPC_UNAVAILABLE` | Upstream Solana RPC transport or timeout failure |
 | 503 | `SLOT_SKEW` | Pre-simulation account state slot did not match simulation slot |
 | 503 | `SCREENING_UNAVAILABLE` | Screening enabled but signed snapshot missing, stale, or invalid |
