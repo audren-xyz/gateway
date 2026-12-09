@@ -4,25 +4,30 @@ import http from 'node:http'
 import test from 'node:test'
 import {
   AUDREN_PROGRAM_ID,
-  LANE_MAGIC,
   PROTOCOL_VERSION,
-  ROOT_ENTRY_LEN,
+  ROOTS_MAGIC,
   ROOT_HISTORY_LEN,
   RT_OFF_BUMP,
   RT_OFF_EPOCH_COUNT,
   RT_OFF_EPOCH_CURSOR,
   RT_OFF_EPOCH_INTERVAL,
   RT_OFF_EPOCH_RING,
+  RT_OFF_LATEST_SHA256_ROOT,
   RT_OFF_LATEST_SLOT,
   RT_OFF_POOL_ID,
   RT_OFF_SLOT_COUNT,
   RT_OFF_SLOT_CURSOR,
+  RT_OFF_SLOT_RING,
   RT_OFF_VERSION,
+  RT_OFF_VK_ID,
+  TAG_ARCHIVE_ROOT,
+  TREE_MAGIC,
+  TREE_STATE_LEN,
   WSOL_MINT,
   base58Encode,
-  deriveLanePdaSync,
+  deriveBundlePdaSync,
   derivePoolPdaSync,
-  deriveSubtreePdaSync,
+  deriveTreePdaSync,
   deriveVaultGuardPdaSync,
 } from '@audren-xyz/sdk'
 import { createHoldingsThresholdGateHook } from '../../../cloudflare/src/hooks/examples/holdings-threshold-gate.ts'
@@ -63,29 +68,29 @@ function parseV1TxHeader(wireBytes) {
 }
 
 function makeFreshPoolStateBytes(poolId = 0) {
-  const b = new Uint8Array(128)
-  b.set(new TextEncoder().encode('AUD1PL01'), 0)
+  const b = new Uint8Array(256)
+  b.set(new TextEncoder().encode('AUDQPL01'), 0)
   b[8] = PROTOCOL_VERSION
   b[9] = 255
   b[10] = 0 // PAUSE_OPEN
-  b[11] = 4 // activeLanes
   const dv = new DataView(b.buffer)
   dv.setUint32(12, poolId, true)
   dv.setBigUint64(16, 32n, true)
-  dv.setBigUint64(72, 1_000_000n, true)
-  dv.setBigUint64(80, 120_000n, true)
+  b[24] = 0 // vk_id
+  dv.setBigUint64(96, 1_000_000n, true)
+  dv.setBigUint64(104, 120_000n, true)
+  dv.setBigUint64(112, 6_000_000n, true)
   return b
 }
 
-function makeFreshLaneHeaderBytes(poolId = 0, laneId = 0) {
-  const b = new Uint8Array(96)
-  b.set(new TextEncoder().encode(LANE_MAGIC), 0)
+function makeFreshTreeStateBytes(poolId = 0) {
+  const b = new Uint8Array(TREE_STATE_LEN)
+  b.set(new TextEncoder().encode(TREE_MAGIC), 0)
   b[8] = PROTOCOL_VERSION
   b[9] = 255 // bump
-  b[10] = laneId
+  b[10] = 254 // rent_bump
   const dv = new DataView(b.buffer)
   dv.setUint32(12, poolId, true)
-  // nextLeaf = 0n, nfCount = 0n (non-full fresh lane)
   return b
 }
 
@@ -124,9 +129,9 @@ test('All 24 @audren-xyz/gateway-conformance checks pass 24/24 against real Clou
   const pool0Pda = derivePoolPdaSync(0, AUDREN_PROGRAM_ID).address
   const wsolVgPda = deriveVaultGuardPdaSync(0, WSOL_MINT, AUDREN_PROGRAM_ID).address
   const pool0Bytes = makeFreshPoolStateBytes(0)
-  const lane0Pda = deriveLanePdaSync(0, 0, AUDREN_PROGRAM_ID).address
-  const nextSub1Pda = deriveSubtreePdaSync(0, 0, 999_999n, AUDREN_PROGRAM_ID).address
-  const lane0Bytes = makeFreshLaneHeaderBytes(0, 0)
+  const tree0Pda = deriveTreePdaSync(0, AUDREN_PROGRAM_ID).address
+  const nextBundlePda = deriveBundlePdaSync(0, 999_999n, AUDREN_PROGRAM_ID).address
+  const tree0Bytes = makeFreshTreeStateBytes(0)
   let lastObserved = null
 
   const origFetch = globalThis.fetch
@@ -143,6 +148,7 @@ test('All 24 @audren-xyz/gateway-conformance checks pass 24/24 against real Clou
         const len = params[0] ?? 0
         return ok(Math.max(890_880, (len + 128) * 6_960))
       }
+      if (method === 'getGenesisHash') return ok('EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG')
       if (method === 'getEpochInfo') return ok({ epoch: 800 })
       if (method === 'getLatestBlockhash') {
         return ok({ value: { blockhash: base58Encode(new Uint8Array(32).fill(44)), lastValidBlockHeight: 50_000 } })
@@ -159,11 +165,11 @@ test('All 24 @audren-xyz/gateway-conformance checks pass 24/24 against real Clou
               return { lamports: 2_000_000, owner: AUDREN_PROGRAM_ID, data: [Buffer.from(pool0Bytes).toString('base64'), 'base64'] }
             }
             if (a === wsolVgPda) return null
-            if (a === lane0Pda) {
-              return { lamports: 5_000_000, owner: AUDREN_PROGRAM_ID, data: [Buffer.from(lane0Bytes).toString('base64'), 'base64'] }
+            if (a === tree0Pda) {
+              return { lamports: 5_000_000, owner: AUDREN_PROGRAM_ID, data: [Buffer.from(tree0Bytes).toString('base64'), 'base64'] }
             }
-            if (a === nextSub1Pda) {
-              // Uninitialized next subtree page so premature rollover triggers 400 INVALID_PAGE_PDA
+            if (a === nextBundlePda) {
+              // Uninitialized next bundle page so premature rollover triggers 400 INVALID_PAGE_PDA
               return null
             }
             return {
@@ -288,7 +294,9 @@ test('All 24 @audren-xyz/gateway-conformance checks pass 24/24 against real Clou
       24,
       `Expected 24/24 conformance checks, failed: ${JSON.stringify(failures, null, 2)}`,
     )
-    assert.equal(observedSubmitTags.has(10), true, 'Check 5 MUST empirically test TAG_ARCHIVE_ROOT (10)')
+    const check24 = report.results.find((r) => r.id === 24)
+    assert.ok(check24?.detail.includes('screen=verified('), `Check 24 MUST prove screen=verified, got: ${check24?.detail}`)
+    assert.equal(observedSubmitTags.has(TAG_ARCHIVE_ROOT), true, 'Check 5 MUST empirically test TAG_ARCHIVE_ROOT (0x19)')
     assert.equal(observedSubmitTags.has(255), true, 'Check 5 MUST empirically test unknown tag 255')
   } finally {
     globalThis.fetch = origFetch
@@ -304,41 +312,47 @@ test('All 24 conformance checks pass 24/24 against a mode=require_proof Mode 3 H
   const pool0Pda = derivePoolPdaSync(0, AUDREN_PROGRAM_ID).address
   const wsolVgPda = deriveVaultGuardPdaSync(0, WSOL_MINT, AUDREN_PROGRAM_ID).address
   const pool0Bytes = makeFreshPoolStateBytes(0)
-  const lane0Pda = deriveLanePdaSync(0, 0, AUDREN_PROGRAM_ID).address
-  const nextSub1Pda = deriveSubtreePdaSync(0, 0, 999_999n, AUDREN_PROGRAM_ID).address
-  const lane0Bytes = makeFreshLaneHeaderBytes(0, 0)
+  const tree0Pda = deriveTreePdaSync(0, AUDREN_PROGRAM_ID).address
+  const nextBundlePda = deriveBundlePdaSync(0, 999_999n, AUDREN_PROGRAM_ID).address
+  const tree0Bytes = makeFreshTreeStateBytes(0)
 
-  // Canonical Mode 3 Groth16 proof vector from spec/test-vectors.json
+  // Canonical Mode 3 BLS12-381 Groth16 proof vector from spec/test-vectors.json
   const HEADER_B64URL =
-    'eyJzY2hlbWEiOiJhdWRyZW4tYmFsYW5jZS1wcm9vZi92MSIsInByb2dyYW1JZCI6IkFVRFJCSzZrVmtRb0VHbTNFQjdzd2QzNFNVUHFySFplTkVrQjV2WldWU3YzIiwicG9vbElkIjowLCJ2a0lkIjowLCJtaW50IjoiU28xMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMiIsIm1pblRocmVzaG9sZCI6IjEwMDAwMDAiLCJ2ZXJpZmllckRvbWFpbiI6ImF1ZHJlbi54eXoiLCJjaGFsbGVuZ2VIZXgiOiJjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzIiwiZXhwaXJlc0F0VW5peCI6MjAwMDAwMDAwMCwicHJvb2ZzIjpbeyJzdWJUaHJlc2hvbGQiOiIxMDAwMDAwIiwic3VwZXJSb290SGV4IjoiMDVlMDkzNjZiMWI5NjYxOGRjNjEwNzMzNzdmYzQ0NDUzZmZlMWRhZjRhYTA3MTJkYWZlNjAwMzhhNGQ5NTNlZCIsInJvb3RSaW5nS2luZCI6MSwicm9vdFJpbmdJZHgiOjAsIm51bGxpZmllcnNIZXgiOlsiMmVmNWYzNmZhYmViYmU3YTY3ZGVhMGEwZDhiOWZkM2Y3ZGVmM2QzZDUxNmI3MDlmMzM1ZWExMDA5ODMyZmVkOSIsIjEzZGU4ZGUwOGE2MzJiMjk3YjJjYmNkNzk5MTE5OWZkNzJiM2UyNzliNGEwYTAwZDU5ZGZlZDA0Mjc2YzhhYzIiXSwib3V0Q29tbWl0bWVudHNIZXgiOlsiMGJmYzFhMWJjMDliYmZiZDkxMzIxMjczZmE4NjMyZTMzZDRhNjlmZDFhNmZiYjM5ZTc2OWRkN2RiZDMwODliOSIsIjFhODMyMTM1OGM5MGIwY2QwNGEwNzNjODA5MWRhNGEyY2ZmZGY3ODVlN2YzNThiZTg0NDk0ZDdmMmQxNGY5NDciLCIxOTU2YTkyZmNmZmRhYzNmZmY2MmFlNmZhZGY4Y2FiZGY2Y2MyNDMxZDNkMDA5MDY4NzJlNWQwOTA4MzE0ZDMyIl0sInByb29mSGV4IjoiOWE2M2NlZjZhMDViZGJiYzgzOTc4NDc1NWJiM2RkMDZjNDAxYWI5NmU1MTYwNjM1NWE0NTQxMDA5ZTdmZGY3NzBjMTliMzliYzRmOWU3YTlhODIzYjk2NzUzMjY5Njc3YzVhZWQ1NGVhNjAzZmI3M2RmYjE1YmU3ZDQxOWE1YmYwYzZlZmFjNDY3NzBhNDgxYTY5ZmM5MTg4OTBjOGY1YjllY2M0ZGFjZGIwZjBmYmIxNDY2OTM4YmYwOWNkMTYxMDAyYjFiYWY0N2FjZjE2OTE5NzE5ODAxOGM5N2YxMjJlMGZmYzEwMGQxMzMwYWFhODUwNGQ5NjhmNTM2MTY1YzI1MDFjOTkxZmU3Mzc4NzUwNzY3ZGJmMWY1OTIzNDA0NzJhZDEzMzkyZjU2ODZlOTczNzU4N2MxYjFlZTcwZTkwNDZlZGQ4YzA0M2Q0ZjAxN2ExYzFlNjI0MjM4NWRmZmQ5YWEyNTY3YmM3YWZhMTE0MDYwNzU2YWZhMmY1YjMyIn1dfQ'
-  const SUPER_ROOT_HEX = '05e09366b1b96618dc61073377fc44453ffe1daf4aa0712dafe60038a4d953ed'
+    'eyJzY2hlbWEiOiJhdWRyZW4tYmFsYW5jZS1wcm9vZi92MiIsInByb2dyYW1JZCI6IkFVRFJCSzZrVmtRb0VHbTNFQjdzd2QzNFNVUHFySFplTkVrQjV2WldWU3YzIiwicG9vbElkIjowLCJ2a0lkIjowLCJtaW50IjoiU28xMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMiIsIm1pblRocmVzaG9sZCI6IjEwMDAwMDAwIiwidmVyaWZpZXJEb21haW4iOiJnYXRld2F5LmF1ZHJlbi54eXoiLCJjaGFsbGVuZ2VIZXgiOiI2NWVjZmJlMzM2MzE1ZjZhYjMxOGM2OWQ2NzEzM2RiYjFlZTAyOGMwZjlkMmZjODBkZjJlMjExOTA4NDI2MDFlIiwiZXhwaXJlc0F0VW5peCI6MTkwMDAwMDAwMCwicHJvb2ZzIjpbeyJzdWJUaHJlc2hvbGQiOiIxMDAwMDAwMCIsImFHbG9iYWxIZXgiOiI5NGU1YjIyNTQzYWQzY2M4NDM2M2U1ODlmYThkOTQ0OTM1MGNhNWU2ZTVlNzBlMTM0YTFhNTk4MTEwOTJjZWJlNWY2N2FlMjhhNzE0ODU0OTI1YmVhMmIwOTllNmNlNGIiLCJzaGEyNTZSb290SGV4IjoiY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjYyIsInJvb3RSaW5nS2luZCI6MCwicm9vdFJpbmdJZHgiOjAsIm51bGxpZmllcnNIZXgiOlsiMzY4YTBjNDAzODNhYWRlMzg0MGFhOWE5NmJkZGY4ZTVkMjRmYjM5MDgwNjQ4M2UzNGU5YjFiMTViN2RlYWJkYSIsIjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwib3V0Q29tbWl0bWVudHNIZXgiOlsiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCIsIjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiLCIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwIl0sImJJbm5lckhleCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiLCJwcm9vZkhleCI6ImE3YTlhY2MwNzYwOTI3YjFlYmQyY2E5MGIyY2JmOTk5ZjA1NTlmNDk5MDgyOTc4YmEyMWU3MjZhZDMwOTI3NDA3ODRjOWRjYmY2YTFlZThiN2VmM2RmYTgwZmFhNzJkZDgwMTNjYjMzMWI4ZjQ5MmEwNTI0OTcyZWFlYTRmNmQxYzE0YmQ5NzAzZDI3YTU3ZmRmYWE1NjZiMjg5YWRhMDkzMTJlNTRmNDVlYTU2ODRmZmQ3NzhjM2NkMGE1NzFmZDE0NGI4MGEzODU0OTNhNmUzNWYwZjlmZjNiY2RjYWNmZjMwYjNjYjkzOGQ2YzIzOTQ4YzFhMDcyNzNhMmY3MWQyNmQwODYxN2IyZjQwN2Y1MmU3MTYxYjVlYjEwMzI5NTk5ZTE3MjM4MjVkNzhlODQ1YjhkMmViYmUyMDViNzVjMWRjZGVhODU1ZGU0MzU1MGRiZTU4MWE3MjBkZjVjZjU4NzY3NDc4MmZmZDIyNjY2MDAzMTU2ODNhNThjMTEzYSJ9XX0'
+  const A_GLOBAL_HEX = '94e5b22543ad3cc84363e589fa8d9449350ca5e6e5e70e134a1a59811092cebe5f67ae28a714854925bea2b099e6ce4b'
+  const SHA256_ROOT_HEX = 'cc'.repeat(32)
   const rhBuf = new Uint8Array(ROOT_HISTORY_LEN)
   const rhDv = new DataView(rhBuf.buffer)
-  rhBuf.set([65, 85, 68, 49, 82, 84, 48, 49], 0)
-  rhBuf[RT_OFF_VERSION] = 1
+  rhBuf.set(new TextEncoder().encode(ROOTS_MAGIC), 0)
+  rhBuf[RT_OFF_VERSION] = PROTOCOL_VERSION
   rhBuf[RT_OFF_BUMP] = 254
-  rhDv.setUint16(RT_OFF_SLOT_CURSOR, 0, true)
+  rhBuf[RT_OFF_VK_ID] = 0
   rhDv.setUint32(RT_OFF_POOL_ID, 0, true)
+  rhDv.setUint16(RT_OFF_SLOT_CURSOR, 0, true)
   rhDv.setUint16(RT_OFF_EPOCH_CURSOR, 0, true)
   rhDv.setUint16(RT_OFF_SLOT_COUNT, 1, true)
   rhDv.setUint16(RT_OFF_EPOCH_COUNT, 1, true)
   rhDv.setBigUint64(RT_OFF_LATEST_SLOT, 1_000n, true)
   rhDv.setBigUint64(RT_OFF_EPOCH_INTERVAL, 32n, true)
   for (let i = 0; i < 32; i++) {
-    rhBuf[RT_OFF_EPOCH_RING + i] = parseInt(SUPER_ROOT_HEX.slice(i * 2, i * 2 + 2), 16)
+    rhBuf[RT_OFF_LATEST_SHA256_ROOT + i] = parseInt(SHA256_ROOT_HEX.slice(i * 2, i * 2 + 2), 16)
   }
-  rhDv.setBigUint64(RT_OFF_EPOCH_RING + 32, 1_000n, true)
+  rhBuf[RT_OFF_EPOCH_RING] = 0xc0
+  for (let i = 0; i < 48; i++) {
+    rhBuf[RT_OFF_SLOT_RING + i] = parseInt(A_GLOBAL_HEX.slice(i * 2, i * 2 + 2), 16)
+  }
+  rhDv.setBigUint64(RT_OFF_SLOT_RING + 48, 1_000n, true)
 
   const holdingsHook = createHoldingsThresholdGateHook({
     mint: WSOL_MINT,
-    minThreshold: 1_000_000n,
-    verifierDomain: 'audren.xyz',
+    minThreshold: 10_000_000n,
+    verifierDomain: 'gateway.audren.xyz',
     mode: 'require_proof',
     grantFeeExempt: true,
     rateLimitPerMin: 200,
-    expectedChallenge: () => 'c3'.repeat(32),
+    expectedChallenge: () => '65ecfbe336315f6ab318c69d67133dbb1ee028c0f9d2fc80df2e21190842601e',
     nowUnix: () => 1_750_000_000,
-    fetchMultipleAccounts: async () => [rhBuf, null, null, null],
+    fetchMultipleAccounts: async () => [rhBuf, null, null],
   })
 
   let lastObserved = null
@@ -356,6 +370,7 @@ test('All 24 conformance checks pass 24/24 against a mode=require_proof Mode 3 H
         const len = params[0] ?? 0
         return ok(Math.max(890_880, (len + 128) * 6_960))
       }
+      if (method === 'getGenesisHash') return ok('EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG')
       if (method === 'getEpochInfo') return ok({ epoch: 800 })
       if (method === 'getLatestBlockhash') {
         return ok({ value: { blockhash: base58Encode(new Uint8Array(32).fill(45)), lastValidBlockHeight: 50_000 } })
@@ -372,10 +387,10 @@ test('All 24 conformance checks pass 24/24 against a mode=require_proof Mode 3 H
               return { lamports: 2_000_000, owner: AUDREN_PROGRAM_ID, data: [Buffer.from(pool0Bytes).toString('base64'), 'base64'] }
             }
             if (a === wsolVgPda) return null
-            if (a === lane0Pda) {
-              return { lamports: 5_000_000, owner: AUDREN_PROGRAM_ID, data: [Buffer.from(lane0Bytes).toString('base64'), 'base64'] }
+            if (a === tree0Pda) {
+              return { lamports: 5_000_000, owner: AUDREN_PROGRAM_ID, data: [Buffer.from(tree0Bytes).toString('base64'), 'base64'] }
             }
-            if (a === nextSub1Pda) return null
+            if (a === nextBundlePda) return null
             return { lamports: 10_000_000, owner: AUDREN_PROGRAM_ID, data: [Buffer.from(new Uint8Array(64).fill(1)).toString('base64'), 'base64'] }
           }),
         })

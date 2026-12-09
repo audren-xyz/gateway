@@ -48,12 +48,18 @@ export async function fetch(request: Request): Promise<Response> {
     { waitUntil: (p) => void p.catch(() => {}) },
     {
       guard,
-      // Optional extractors for Node/Bun/Deno behind a trusted reverse proxy:
-      getClientIp: (req) => req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'unknown',
-      getGeo: (req) => ({
-        country: req.headers.get('x-geo-country'),
-        regionCode: req.headers.get('x-geo-region'),
-      }),
+      // Optional extractors for Node/Bun/Deno behind a trusted reverse proxy.
+      // NEVER trust the leftmost X-Forwarded-For entry (client-spoofable) or
+      // unauthenticated client-supplied `x-geo-*` headers; read only the peer
+      // socket IP or the single proxy-overwritten header emitted by your edge:
+      getClientIp: (req) => {
+        const forwarded = req.headers.get('x-forwarded-for')
+        const hops = forwarded ? forwarded.split(',').map((s) => s.trim()).filter(Boolean) : []
+        return hops.length > 0 ? hops[hops.length - 1]! : 'unknown'
+      },
+      // Populate `getGeo` ONLY from a local GeoIP database lookup on the trusted client IP
+      // or headers overwritten (stripped from untrusted clients) by your edge reverse proxy:
+      getGeo: () => ({ country: null, regionCode: null }),
     },
   )
 }

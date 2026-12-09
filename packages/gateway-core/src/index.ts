@@ -9,6 +9,9 @@ import {
  * Wrap any synchronous `SqlStorageLike` engine (Node `node:sqlite`, `better-sqlite3`, Bun SQLite,
  * Turso/libSQL, or custom Durable Object SQLite) into an async `RelayGuardRpc` compatible with
  * `handleGatewayRequest(request, env, execCtx, { guard })` and `handleGatewayScheduled`.
+ *
+ * Custom storage adapters MUST implement `SqlStorageLike.transaction()` so multi-statement
+ * budget, nullifier, and WAL transitions commit or roll back atomically (enforced fail-closed).
  */
 export function createRelayGuardRpc(
   sql: SqlStorageLike,
@@ -22,6 +25,7 @@ export function createRelayGuardRpc(
     commit: async (req) => core.commit(req),
     release: async (req) => core.release(req),
     recordPendingBroadcast: async (req) => core.recordPendingBroadcast(req),
+    markPendingBroadcastSent: async (req) => core.markPendingBroadcastSent(req),
     cancelPendingBroadcast: async (req) => core.cancelPendingBroadcast(req),
     listPendingBroadcasts: async () => core.listPendingBroadcasts(),
     settlePendingBroadcast: async (req) => core.settlePendingBroadcast(req),
@@ -86,8 +90,8 @@ export async function createNodeSqliteRelayGuard(
           txDepth -= 1
         }
       }
-      txDepth = 1
       db.exec('BEGIN IMMEDIATE')
+      txDepth = 1
       try {
         const result = fn()
         db.exec('COMMIT')

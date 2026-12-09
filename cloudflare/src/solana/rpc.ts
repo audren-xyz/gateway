@@ -17,20 +17,24 @@ import {
   toBase64,
 } from './codec'
 import {
+  BUNDLES_PER_PAGE,
+  BUNDLE_PAGE_LEN,
   CLASSIC_SPL_ATA_LEN,
+  KEMS_PER_PAGE,
+  KEM_PAGE_LEN,
   MEMO_NOTES_PER_PAGE,
   MEMO_PAGE_LEN,
   NF_PAGE_LEN,
   NF_PER_PAGE,
   PAUSE_OPEN,
+  SIBLINGS_PER_PAGE,
+  SIBLING_PAGE_LEN,
   SUBROOTS_PER_PAGE,
+  SUBROOT_CHUNK_BUNDLES,
   SUBROOT_PAGE_LEN,
-  SUBTREE_LEAVES,
-  SUBTREE_PAGE_LEN,
   TOKEN_2022_BASE_ATA_LEN,
   decodePoolState,
   derivePoolPda,
-  deterministicNoteRentFee,
   parseMintSafetyInfo,
   type MintSafetyInfo,
 } from './audren'
@@ -47,15 +51,30 @@ export class SolanaRpcJsonError extends Error {
   }
 }
 
+function isAlreadyProcessedData(data: unknown): boolean {
+  if (!data) return false
+  if (typeof data === 'string') return /already\s*been\s*processed|alreadyprocessed/i.test(data)
+  if (typeof data !== 'object') return false
+  const rec = data as { err?: unknown }
+  if (typeof rec.err === 'string') {
+    return /already\s*been\s*processed|alreadyprocessed/i.test(rec.err)
+  }
+  if (rec.err && typeof rec.err === 'object' && 'AlreadyProcessed' in (rec.err as Record<string, unknown>)) {
+    return true
+  }
+  return false
+}
+
 /**
  * Returns `true` ONLY when `sendTransaction` returned a definite JSON-RPC preflight/format rejection
  * meaning the transaction was definitely NOT accepted into the validator/RPC broadcast pipeline.
- * All transport errors, HTTP 5xx responses, and ambiguous JSON-RPC codes (e.g. `-32005` node
- * unhealthy / rate limited) return `false` so callers preserve lock grace / pending reconciliation.
+ * All transport errors, HTTP 5xx responses, `AlreadyProcessed` responses (string or structured `data.err`),
+ * and ambiguous JSON-RPC codes (e.g. `-32005` node unhealthy / rate limited) return `false` so callers
+ * preserve lock grace / pending reconciliation.
  */
 export function isDefiniteSendPreflightRejection(err: unknown): boolean {
   if (!(err instanceof SolanaRpcJsonError)) return false
-  if (/already been processed/i.test(err.message)) {
+  if (/already been processed|alreadyprocessed/i.test(err.message) || isAlreadyProcessedData(err.data)) {
     return false
   }
   if (err.code === -32002 || err.code === -32003 || err.code === -32600 || err.code === -32602) {
@@ -114,6 +133,68 @@ export async function rpcCall<T>(
     throw new SolanaRpcJsonError(baseMsg, body.error.code, body.error.data)
   }
   return body.result as T
+}
+
+export const MAINNET_GENESIS_HASH = '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d'
+export const DEVNET_GENESIS_HASH = 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG'
+const GENESIS_HASH_CACHE_TTL_MS = 15 * 60_000
+const genesisHashCache = new Map<string, number>()
+
+export class RpcClusterMismatchError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'RpcClusterMismatchError'
+  }
+}
+
+export function clearGenesisHashCacheForTests(): void {
+  genesisHashCache.clear()
+}
+
+export async function verifyRpcGenesisHash(
+  rpcUrl: string,
+  cluster: Cluster,
+  opts?: {
+    extraHeaders?: Readonly<Record<string, string>>
+    allowMethodNotFound?: boolean
+    timeoutMs?: number
+  },
+): Promise<void> {
+  const expected = cluster === 'mainnet' ? MAINNET_GENESIS_HASH : DEVNET_GENESIS_HASH
+  const cacheKey = `${cluster}|${rpcUrl}|${opts?.allowMethodNotFound ? 'send' : 'read'}`
+  const now = Date.now()
+  const cachedAt = genesisHashCache.get(cacheKey)
+  if (cachedAt !== undefined && now - cachedAt < GENESIS_HASH_CACHE_TTL_MS) {
+    return
+  }
+  let actual: string
+  try {
+    actual = await rpcCall<string>(
+      rpcUrl,
+      'getGenesisHash',
+      [],
+      opts?.timeoutMs ?? 8_000,
+      opts?.extraHeaders,
+    )
+  } catch (err) {
+    // Dedicated send-only SWQoS endpoints may not expose `getGenesisHash` (`-32601 Method not found`).
+    // Allow fallback ONLY when caller explicitly verified the primary read/blockhash RPC already.
+    if (opts?.allowMethodNotFound && err instanceof SolanaRpcJsonError && err.code === -32601) {
+      if (genesisHashCache.size >= 64) genesisHashCache.clear()
+      genesisHashCache.set(cacheKey, now)
+      return
+    }
+    throw err
+  }
+  if (typeof actual !== 'string' || actual !== expected) {
+    throw new RpcClusterMismatchError(
+      `Configured ${cluster} RPC returned unexpected genesis hash (${typeof actual === 'string' ? actual.slice(0, 16) : 'invalid'}…). Refusing to sign or broadcast.`,
+    )
+  }
+  if (genesisHashCache.size >= 64) {
+    genesisHashCache.clear()
+  }
+  genesisHashCache.set(cacheKey, now)
 }
 
 export interface RpcAccountInfo {
@@ -364,15 +445,20 @@ export function applyToken2022FeeHaircut(params: {
 }
 
 export interface LiveRentSchedule {
+  /** Active on-chain `PoolState.vk_id`, or `null` when `PoolState` could not be read/decoded. */
+  vkId: number | null
   nullifierRentLamports: bigint
   nfPageRentPerNfLamports: bigint
   noteRentPerLeafLamports: bigint
+  kemRentPerCapsuleLamports: bigint
   ataRentLamports: bigint
   swapBaselineLamports: bigint
-  laneRentVaultReserveLamports: bigint
-  subtreePageRentLamports: bigint
+  rentVaultReserveLamports: bigint
+  bundlePageRentLamports: bigint
+  siblingPageRentLamports: bigint
   subrootPageRentLamports: bigint
   memoPageRentLamports: bigint
+  kemPageRentLamports: bigint
   nfPageRentLamports: bigint
 }
 
@@ -441,18 +527,22 @@ export async function fetchLiveRentSchedule(
   let nfRent: number | null = computeSysvarRentMinBalance(rentAcc, 0)
   let ataRent: number | null = computeSysvarRentMinBalance(rentAcc, CLASSIC_SPL_ATA_LEN)
   let sentinelRent: number | null = computeSysvarRentMinBalance(rentAcc, 16)
-  let subRent: number | null = computeSysvarRentMinBalance(rentAcc, SUBTREE_PAGE_LEN)
+  let bundleRent: number | null = computeSysvarRentMinBalance(rentAcc, BUNDLE_PAGE_LEN)
+  let siblingRent: number | null = computeSysvarRentMinBalance(rentAcc, SIBLING_PAGE_LEN)
   let srRent: number | null = computeSysvarRentMinBalance(rentAcc, SUBROOT_PAGE_LEN)
   let memoRent: number | null = computeSysvarRentMinBalance(rentAcc, MEMO_PAGE_LEN)
+  let kemRent: number | null = computeSysvarRentMinBalance(rentAcc, KEM_PAGE_LEN)
   let nfPageRent: number | null = computeSysvarRentMinBalance(rentAcc, NF_PAGE_LEN)
 
   if (
     nfRent === null ||
     ataRent === null ||
     sentinelRent === null ||
-    subRent === null ||
+    bundleRent === null ||
+    siblingRent === null ||
     srRent === null ||
     memoRent === null ||
+    kemRent === null ||
     nfPageRent === null
   ) {
     // Fallback for mock RPCs or clusters where SysvarRent wasn't returned; chunked <= 4 concurrent calls.
@@ -460,19 +550,21 @@ export async function fetchLiveRentSchedule(
       rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [0]),
       rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [CLASSIC_SPL_ATA_LEN]),
       rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [16]),
-      rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [SUBTREE_PAGE_LEN]),
+      rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [BUNDLE_PAGE_LEN]),
     ])
     const [r4, r5, r6] = await Promise.all([
-      rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [SUBROOT_PAGE_LEN]),
       rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [MEMO_PAGE_LEN]),
+      rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [KEM_PAGE_LEN]),
       rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [NF_PAGE_LEN]),
     ])
     nfRent = r0
     ataRent = r1
     sentinelRent = r2
-    subRent = r3
-    srRent = r4
-    memoRent = r5
+    bundleRent = r3
+    siblingRent = r3 // BundlePage, SiblingPage, and SubrootPage are all 10,240 B
+    srRent = r3
+    memoRent = r4
+    kemRent = r5
     nfPageRent = r6
   }
 
@@ -482,44 +574,55 @@ export async function fetchLiveRentSchedule(
   }
   const nullifierRentLamports = clamp1(nfRent)
   const ataRentLamports = clamp1(ataRent)
-  const laneRentVaultReserveLamports = clamp1(sentinelRent)
-  const subtreePageRentLamports = clamp1(subRent)
+  const rentVaultReserveLamports = clamp1(sentinelRent)
+  const bundlePageRentLamports = clamp1(bundleRent)
+  const siblingPageRentLamports = clamp1(siblingRent)
   const subrootPageRentLamports = clamp1(srRent)
   const memoPageRentLamports = clamp1(memoRent)
+  const kemPageRentLamports = clamp1(kemRent)
   const nfPageRentLamports = clamp1(nfPageRent)
 
   const livePerNote =
-    divCeil(subtreePageRentLamports, BigInt(SUBTREE_LEAVES)) +
-    divCeil(subrootPageRentLamports, BigInt(SUBTREE_LEAVES * SUBROOTS_PER_PAGE)) +
+    divCeil(bundlePageRentLamports, BigInt(BUNDLES_PER_PAGE)) +
+    divCeil(siblingPageRentLamports, BigInt(SIBLINGS_PER_PAGE)) +
+    divCeil(subrootPageRentLamports, SUBROOT_CHUNK_BUNDLES * BigInt(SUBROOTS_PER_PAGE)) +
     divCeil(memoPageRentLamports, BigInt(MEMO_NOTES_PER_PAGE))
+  const livePerKem = divCeil(kemPageRentLamports, BigInt(KEMS_PER_PAGE))
   const livePerNf = divCeil(nfPageRentLamports, BigInt(NF_PER_PAGE))
 
   let noteRentPerLeafLamports = livePerNote
+  let kemRentPerCapsuleLamports = livePerKem
   let nfPageRentPerNfLamports = livePerNf
+  let vkId: number | null = null
   let cacheTtlMs = RENT_CACHE_TTL_MS
   if (poolAcc && poolAcc.owner === programId && poolAcc.bytes.length > 0) {
     try {
       const pool = decodePoolState(poolAcc.bytes)
+      vkId = pool.vkId
       if (pool.paused !== PAUSE_OPEN) {
-        // Match on-chain Transact behavior (collect_lane_rent_fee skipped when paused != PAUSE_OPEN)
+        // Match on-chain Transact behavior (collect_rent_fee skipped when paused != PAUSE_OPEN)
         // with a short cache TTL so pause -> open transitions refresh promptly.
         noteRentPerLeafLamports = 0n
+        kemRentPerCapsuleLamports = 0n
         nfPageRentPerNfLamports = 0n
         cacheTtlMs = PAUSED_RENT_CACHE_TTL_MS
       } else {
         noteRentPerLeafLamports =
           pool.noteRentFee > 0n
-            ? deterministicNoteRentFee(
-                pool.noteRentFee,
-                subtreePageRentLamports,
-                subrootPageRentLamports,
-                memoPageRentLamports,
-              )
+            ? pool.noteRentFee < livePerNote
+              ? pool.noteRentFee
+              : livePerNote
+            : 0n
+        kemRentPerCapsuleLamports =
+          pool.kemRentFee > 0n
+            ? pool.kemRentFee < livePerKem
+              ? pool.kemRentFee
+              : livePerKem
             : 0n
         nfPageRentPerNfLamports = pool.nfRentFee < livePerNf ? pool.nfRentFee : livePerNf
       }
     } catch {
-      // keep live fallback
+      // Keep vkId = null and avoid caching degraded PoolState reads below.
     }
   }
 
@@ -529,18 +632,25 @@ export async function fetchLiveRentSchedule(
     20_000n
 
   const schedule: LiveRentSchedule = {
+    vkId,
     nullifierRentLamports,
     nfPageRentPerNfLamports,
     noteRentPerLeafLamports,
+    kemRentPerCapsuleLamports,
     ataRentLamports,
     swapBaselineLamports,
-    laneRentVaultReserveLamports,
-    subtreePageRentLamports,
+    rentVaultReserveLamports,
+    bundlePageRentLamports,
+    siblingPageRentLamports,
     subrootPageRentLamports,
     memoPageRentLamports,
+    kemPageRentLamports,
     nfPageRentLamports,
   }
-  RENT_CACHE.set(key, { schedule, expiresAt: now + cacheTtlMs })
+  // Never cache a degraded schedule whose PoolState / vk_id could not be read.
+  if (vkId !== null) {
+    RENT_CACHE.set(key, { schedule, expiresAt: now + cacheTtlMs })
+  }
   return schedule
 }
 
@@ -620,7 +730,10 @@ export async function sendSignedTransaction(
   return rpcCall<string>(
     sendRpcUrl,
     'sendTransaction',
-    [toBase64(wireBytes), { encoding: 'base64', skipPreflight: true, maxRetries: 3 }],
+    [
+      toBase64(wireBytes),
+      { encoding: 'base64', skipPreflight: false, preflightCommitment: 'processed', maxRetries: 3 },
+    ],
     15_000,
     extraHeaders,
   )

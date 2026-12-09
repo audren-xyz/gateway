@@ -16,8 +16,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'
       - name: Install PyYAML
@@ -25,7 +25,7 @@ jobs:
       - name: Validate OpenAPI 3.1 YAML & enforce Solana terminology and standalone boundary
         run: |
           python3 - <<'PY'
-          import pathlib, re, sys, yaml
+          import json, pathlib, re, sys, yaml
 
           spec = yaml.safe_load(pathlib.Path("spec/openapi.yaml").read_text())
           assert spec.get("openapi") == "3.1.0", f"unexpected openapi version: {spec.get('openapi')}"
@@ -44,9 +44,12 @@ jobs:
           assert "exemptLamports" in stats_props, "/v1/stats must include exemptLamports"
 
           cf_dir = pathlib.Path("cloudflare").resolve()
-          cf_pkg = (cf_dir / "package.json").read_text()
-          assert "workspace:" not in cf_pkg, "cloudflare/package.json must not use workspace:*"
-          assert "file:" not in cf_pkg, "cloudflare/package.json must not use file: local deps"
+          local_spec_re = re.compile(r"^(file:|workspace:|link:|\.\.?/)", re.IGNORECASE)
+          for pkg_rel in ["cloudflare/package.json", "packages/gateway-core/package.json", "spec/conformance/package.json"]:
+              pkg_obj = json.loads(pathlib.Path(pkg_rel).read_text())
+              for dep_section in ("dependencies", "peerDependencies", "optionalDependencies"):
+                  for dep_name, dep_val in (pkg_obj.get(dep_section) or {}).items():
+                      assert not local_spec_re.match(str(dep_val)), f"{pkg_rel} {dep_section}.{dep_name} must not use local specifier: {dep_val}"
 
           import_re = re.compile(r"""(?:from|import)\s+['"](\.\.?/[^'"]+)['"]""")
           for ts in (cf_dir / "src").rglob("*.ts"):
@@ -84,11 +87,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         with:
           version: 10
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
       - run: pnpm --dir tools/screening-publisher install --frozen-lockfile
@@ -101,11 +104,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         with:
           version: 10
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
       - run: pnpm --dir cloudflare install --frozen-lockfile

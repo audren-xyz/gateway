@@ -44,25 +44,31 @@ import {
 } from './pricing'
 import {
   ASSET_MODE_PUBLIC,
+  BUNDLES_PER_PAGE,
+  KEMS_PER_PAGE,
+  MEMO_NOTES_PER_PAGE,
   NF_PER_PAGE,
   PAUSE_HARD_FREEZE,
   PAUSE_OPEN,
   PAUSE_SOFT,
   PROTOCOL_VERSION,
+  SIBLINGS_PER_PAGE,
+  SUBROOTS_PER_PAGE,
+  SUBROOT_CHUNK_BUNDLES,
   TAG_EXEC_VIA_ESCROW,
   TAG_TRANSACT,
+  VK_ID_DEFAULT,
   computeOpenPageIxCuLimit,
   computeToken2022AtaByteLen,
   decodePoolState,
   decodeVaultGuard,
   deriveGuardianPda,
-  deriveLanePda,
-  deriveLaneRentVaultPda,
   derivePoolPda,
+  deriveRentVaultPda,
   deriveRootsPda,
+  deriveTreePda,
   deriveVaultAuthPda,
   deriveVaultGuardPda,
-  deterministicNoteRentFee,
   evaluateVaultGuardOutflow,
   listReferencedPageSlots,
 } from './solana/audren'
@@ -96,11 +102,13 @@ import {
   type RentFloors,
 } from './solana/open-page'
 import {
+  RpcClusterMismatchError,
   SolanaRpcJsonError,
   applyToken2022FeeHaircut,
   confirmSignature,
   fetchCurrentEpoch,
   fetchLiveRentSchedule,
+  clearGenesisHashCacheForTests,
   clearRentCache,
   fetchMintMetasWithData,
   fetchMultipleAccounts,
@@ -111,6 +119,7 @@ import {
   rpcCall,
   sendSignedTransaction,
   simulateV1Transaction,
+  verifyRpcGenesisHash,
   type LiveRentSchedule,
   type RpcAccountInfo,
   type SimulationResult,
@@ -146,6 +155,7 @@ export function clearGatewayRuntimeCaches(): void {
   PAYER_BALANCE_CACHE.clear()
   PAYER_BALANCE_INFLIGHT.clear()
   clearRentCache()
+  clearGenesisHashCacheForTests()
 }
 
 export interface GatewayGeoInfo {
@@ -182,7 +192,7 @@ function getCorsHeaders(request: Request, cfg: GatewayConfig): Record<string, st
     'access-control-allow-methods': 'GET, POST, OPTIONS',
     'access-control-allow-headers': allowHeaders,
     'access-control-expose-headers':
-      'retry-after, www-authenticate, payment-required, x-audren-holdings-challenge',
+      'retry-after, www-authenticate, payment-required, payment-response, x-audren-holdings-challenge',
     'access-control-max-age': '86400',
     'x-content-type-options': 'nosniff',
     'cache-control': 'no-store',
@@ -423,7 +433,13 @@ async function runOnBeforeBroadcastHooks(
   tx: PreBroadcastTxSummary,
 ): Promise<
   | { ok: true }
-  | { ok: false; status: 403 | 503; code: 'POLICY_DENIED' | 'SCREENING_UNAVAILABLE' | 'POLICY_ERROR'; error: string }
+  | {
+      ok: false
+      status: 402 | 403 | 503
+      code: 'PAYMENT_REQUIRED' | 'POLICY_DENIED' | 'SCREENING_UNAVAILABLE' | 'POLICY_ERROR'
+      error: string
+      headers?: Readonly<Record<string, string>>
+    }
 > {
   for (const hook of hooks) {
     if (!hook.onBeforeBroadcast) continue
@@ -448,6 +464,15 @@ async function runOnBeforeBroadcastHooks(
           error: isScreening ? 'Screening service unavailable.' : 'Policy evaluation unavailable.',
         }
       }
+      if (decision.status === 402 && decision.code === 'PAYMENT_REQUIRED') {
+        return {
+          ok: false,
+          status: 402,
+          code: 'PAYMENT_REQUIRED',
+          error: decision.error ?? 'Payment is required for this request.',
+          ...(decision.headers ? { headers: decision.headers } : {}),
+        }
+      }
       return {
         ok: false,
         status: 403,
@@ -457,6 +482,83 @@ async function runOnBeforeBroadcastHooks(
     }
   }
   return { ok: true }
+}
+
+/**
+ * Run post-veto `onSettleBeforeBroadcast` hooks strictly AFTER all veto-capable `onBeforeBroadcast`
+ * hooks have allowed the submission and the durable WAL entry is prepared.
+ */
+async function runOnSettleBeforeBroadcastHooks(
+  hooks: readonly GatewayHooks[],
+  ctx: GatewayRequestContext,
+  tx: PreBroadcastTxSummary,
+): Promise<
+  | { ok: true; settledHooks: GatewayHooks[]; headers: Record<string, string> }
+  | {
+      ok: false
+      status: 403 | 503
+      code: 'POLICY_DENIED' | 'POLICY_ERROR'
+      error: string
+      settledHooks: GatewayHooks[]
+    }
+> {
+  const settledHooks: GatewayHooks[] = []
+  const headers: Record<string, string> = {}
+  for (const hook of hooks) {
+    if (!hook.onSettleBeforeBroadcast) continue
+    let decision: HookDecision
+    try {
+      decision = await hook.onSettleBeforeBroadcast(ctx, tx)
+    } catch {
+      return {
+        ok: false,
+        status: 503,
+        code: 'POLICY_ERROR',
+        error: 'Payment settlement failed.',
+        settledHooks,
+      }
+    }
+    if (!decision.allow) {
+      if (decision.status === 503) {
+        return {
+          ok: false,
+          status: 503,
+          code: 'POLICY_ERROR',
+          error: 'Payment settlement unavailable.',
+          settledHooks,
+        }
+      }
+      return {
+        ok: false,
+        status: 403,
+        code: 'POLICY_DENIED',
+        error: 'Request denied by operator policy.',
+        settledHooks,
+      }
+    }
+    settledHooks.push(hook)
+    if (decision.headers) {
+      for (const [k, v] of Object.entries(decision.headers)) {
+        if (typeof v === 'string' && v.length > 0) headers[k] = v
+      }
+    }
+  }
+  return { ok: true, settledHooks, headers }
+}
+
+async function runOnBroadcastAbortedHooks(
+  hooks: readonly GatewayHooks[],
+  ctx: GatewayRequestContext,
+  tx: PreBroadcastTxSummary,
+): Promise<void> {
+  for (const hook of hooks) {
+    if (!hook.onBroadcastAborted) continue
+    try {
+      await hook.onBroadcastAborted(ctx, tx)
+    } catch {
+      // Best-effort compensation hook; never obscure the 422 response
+    }
+  }
 }
 
 function scheduleAfterSubmitHooks(
@@ -902,7 +1004,8 @@ async function handleInfo(
 
   const activePubkey = healthySigners[0]?.pubkeyB58 ?? signers[0]?.pubkeyB58 ?? null
   const feeOwner = cfg.feeOwnerPubkey ?? activePubkey
-  const rootsPda = base58Encode(deriveRootsPda(cfg.allowedPoolIdList[0] ?? 0, cfg.programId).address)
+  const primaryPoolId = cfg.allowedPoolIdList[0] ?? 0
+  const rootsPda = base58Encode(deriveRootsPda(primaryPoolId, cfg.programId).address)
   const holdingsGateInfo = hooks.find((h) => h.holdingsGateInfo !== undefined)?.holdingsGateInfo ?? null
   const capabilities = [
     'fee-quote',
@@ -924,6 +1027,12 @@ async function handleInfo(
     allowedPoolIds: cfg.allowedPoolIdList,
     escrowShards: cfg.allowedEscrowShardList,
     rootsPda,
+    rootHistory: {
+      poolId: primaryPoolId,
+      pda: rootsPda,
+      rootsPda,
+      vkId: rentSchedule ? rentSchedule.vkId : null,
+    },
     relayerPubkey: activePubkey,
     relayerPubkeys: healthySigners.map((s) => s.pubkeyB58),
     feeOwner,
@@ -962,6 +1071,7 @@ async function handleInfo(
           nullifierRentLamports: rentSchedule.nullifierRentLamports.toString(),
           nfPageRentPerNfLamports: rentSchedule.nfPageRentPerNfLamports.toString(),
           noteRentPerLeafLamports: rentSchedule.noteRentPerLeafLamports.toString(),
+          kemRentPerCapsuleLamports: rentSchedule.kemRentPerCapsuleLamports.toString(),
           ataRentLamports: rentSchedule.ataRentLamports.toString(),
           swapBaselineLamports: rentSchedule.swapBaselineLamports.toString(),
         }
@@ -1080,6 +1190,52 @@ async function handleFeeQuote(
     outputCount = parsedOut
   }
 
+  const rawPoolId = url.searchParams.get('poolId')?.trim()
+  let quotePoolId = cfg.allowedPoolIdList[0] ?? 0
+  if (rawPoolId !== undefined && rawPoolId !== '') {
+    if (!/^\d{1,10}$/.test(rawPoolId)) {
+      return errorResponse(request, cfg, 400, 'INVALID_REQUEST', 'Invalid poolId.')
+    }
+    const parsedPoolId = Number(rawPoolId)
+    if (!Number.isSafeInteger(parsedPoolId) || !cfg.allowedPoolIds.has(parsedPoolId)) {
+      return errorResponse(
+        request,
+        cfg,
+        400,
+        'INVALID_REQUEST',
+        `poolId ${rawPoolId} is not permitted on this gateway (allowed: ${cfg.allowedPoolIdList.join(', ')}).`,
+      )
+    }
+    quotePoolId = parsedPoolId
+  }
+
+  const maxKems =
+    op === 'transfer' || op === 'withdraw' ? Math.min(2, outputCount) : op === 'exec_escrow' ? 1 : 0
+  const rawKemCount = url.searchParams.get('kemCount')?.trim()
+  let kemCount =
+    op === 'transfer' && outputCount > 0
+      ? Math.min(
+          maxKems,
+          fvkBundle && cfg.feeModel !== 'free' && cfg.feeModel !== 'offchain' ? 2 : 1,
+        )
+      : 0
+  if (rawKemCount !== undefined && rawKemCount !== '') {
+    if (!/^\d{1,2}$/.test(rawKemCount)) {
+      return errorResponse(request, cfg, 400, 'INVALID_REQUEST', 'Invalid kemCount.')
+    }
+    const parsedKem = Number(rawKemCount)
+    if (parsedKem > maxKems) {
+      return errorResponse(
+        request,
+        cfg,
+        400,
+        'INVALID_REQUEST',
+        `kemCount must be in 0..=${maxKems} for ${op}.`,
+      )
+    }
+    kemCount = parsedKem
+  }
+
   const allowExtraAtas = op === 'exec_escrow' || (op === 'withdraw' && !unwrapWsol)
   const rawMissingAta = url.searchParams.get('missingAtaCount')?.trim()
   let missingAtaCount = 0
@@ -1132,7 +1288,7 @@ async function handleFeeQuote(
   let currentEpoch: bigint | null
   try {
     ;[rentSchedule, mintMetas, pricesUsd, currentEpoch] = await Promise.all([
-      fetchLiveRentSchedule(cfg.rpcUrl, cfg.programId, cfg.allowedPoolIdList[0] ?? 0),
+      fetchLiveRentSchedule(cfg.rpcUrl, cfg.programId, quotePoolId),
       fetchMintMetasWithData(cfg.rpcUrl, mintsToFetch, cfg.cluster),
       fetchOptInMintPricesUsd(
         cfg,
@@ -1206,6 +1362,7 @@ async function handleFeeQuote(
     op,
     omitNf1,
     outputCount,
+    kemCount,
     missingAtaCount,
     extraAtaRentLamports,
     feeAtaRentLamports,
@@ -1257,7 +1414,10 @@ async function handleFeeQuote(
   const finalDraft = hookDraftRes.draft
 
   let effectiveBillingMode = finalDraft.billingMode
-  let effectiveFeeBps = finalDraft.feeBps
+  let effectiveFeeBps =
+    finalDraft.maxFeeBps !== null
+      ? Math.min(Math.max(0, Math.trunc(finalDraft.feeBps)), finalDraft.maxFeeBps)
+      : Math.max(0, Math.trunc(finalDraft.feeBps))
   let effectiveReason = finalDraft.reason
   let relayerFee = effectiveBillingMode === 'sponsored' ? 0n : finalDraft.requiredNetUnits
   let minFlatFeeUnits = finalDraft.minFlatFeeUnits
@@ -1359,8 +1519,8 @@ function collectExcludedProtocolAddresses(
     excluded.add(base58Encode(deriveRootsPda(ix.poolId, cfg.programId).address))
     excluded.add(base58Encode(deriveVaultAuthPda(ix.poolId, cfg.programId).address))
     excluded.add(base58Encode(deriveGuardianPda(ix.poolId, cfg.programId).address))
-    excluded.add(base58Encode(deriveLanePda(ix.poolId, ix.outLaneId, cfg.programId).address))
-    excluded.add(base58Encode(deriveLaneRentVaultPda(ix.poolId, ix.outLaneId, cfg.programId).address))
+    excluded.add(base58Encode(deriveTreePda(ix.poolId, cfg.programId).address))
+    excluded.add(base58Encode(deriveRentVaultPda(ix.poolId, cfg.programId).address))
     for (const nf of ix.nullifiers) excluded.add(nf)
     for (const slot of listReferencedPageSlots(ix.pages)) excluded.add(slot.pda)
     if (ix.transactMeta?.vaultAta) excluded.add(ix.transactMeta.vaultAta)
@@ -1519,9 +1679,15 @@ async function handleSubmit(
   }
   const requestedMaxValidBlockHeight = parsedMaxValidBlockHeight.value
 
+  const submitPayloadSha256 = Array.from(
+    sha256(new TextEncoder().encode(JSON.stringify(body))),
+  )
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('')
+  const initialReqCtx = buildInitialRequestContext(request, env, cfg, 'submit', opts)
   const hookReqRes = await runOnRequestHooks(
     hooks,
-    buildInitialRequestContext(request, env, cfg, 'submit', opts),
+    { ...initialReqCtx, metadata: { ...initialReqCtx.metadata, submitPayloadSha256 } },
     execCtx,
   )
   if (!hookReqRes.ok) {
@@ -1582,6 +1748,7 @@ async function handleSubmit(
       verdict = validateGatewaySubmission(body, signer.pubkey, cfg, fvkBundle?.fvk ?? null, {
         relayerPoolPubkeys: signers.map((s) => s.pubkey),
         deferCm2Verification: true,
+        deferVkIdCheck: true,
       })
     } catch (err) {
       if (err instanceof FirewallError) {
@@ -1592,19 +1759,6 @@ async function handleSubmit(
       return errorResponse(request, cfg, 400, 'FIREWALL_REJECTED', 'Invalid submission payload.')
     }
     resolvedOp = verdict.opKind
-
-    const balances = await fetchPayerBalancesCached(cfg.rpcUrl, [signer])
-    const knownBal = balances.get(signer.pubkeyB58)
-    if (knownBal !== undefined && knownBal < LOW_BALANCE_LAMPORTS) {
-      emitRejectedOutcome(503, 'LOW_BALANCE')
-      return errorResponse(
-        request,
-        cfg,
-        503,
-        'LOW_BALANCE',
-        'Selected gateway fee payer balance is below operational threshold.',
-      )
-    }
 
     const payloadHash = computeSubmitPayloadHash(verdict, {
       computeUnitLimit: requestedComputeUnitLimit,
@@ -1652,6 +1806,7 @@ async function handleSubmit(
           }
         }
         outcomeEmitted = true
+        const replayPaymentResp = reqCtx.metadata.paymentResponseHeader
         return jsonResponse(
           request,
           cfg,
@@ -1666,6 +1821,7 @@ async function handleSubmit(
             idempotentReplay: true,
           },
           httpStatus,
+          replayPaymentResp ? { 'payment-response': replayPaymentResp } : undefined,
         )
       }
       const status = beginRes.status ?? 429
@@ -1683,6 +1839,7 @@ async function handleSubmit(
 
     const ipHash = beginRes.ipHash!
     const lockOwner = beginRes.lockOwner
+    const chargedCallerBucketKey = beginRes.callerBucketKey
     const hasRecentRevert = beginRes.hasRecentRevert === true
     const hasActiveSelfPay = beginRes.hasActiveSelfPay === true
     const openPageLeaseId = crypto.randomUUID()
@@ -1707,7 +1864,11 @@ async function handleSubmit(
     let reservationId: string | undefined
     let guardSettled = false
 
-    const releaseAll = async (recordFailure: boolean, recordPolicyThrottle = false) => {
+    const releaseAll = async (
+      recordFailure: boolean,
+      recordPolicyThrottle = false,
+      refundCallerQuota = false,
+    ) => {
       const allHeld = getAllHeldOpenPageLanes()
       if (allHeld.length > 0) {
         await guard
@@ -1730,13 +1891,36 @@ async function handleSubmit(
             nullifiers: verdict.nullifiers,
             recordFailure,
             recordPolicyThrottle,
+            ...(refundCallerQuota && effectiveCallerRateLimit !== null
+              ? {
+                  refundCallerId: reqCtx.rateLimitKey ?? reqCtx.callerId,
+                  ...(chargedCallerBucketKey ? { refundCallerBucketKey: chargedCallerBucketKey } : {}),
+                }
+              : {}),
           })
           .catch(() => {})
       }
     }
 
     try {
-    // Deferred X25519 + Poseidon cm2 fee decryption (only after guard.begin succeeds)
+    // Check hot payer balance AFTER `guard.begin` so idempotent retries of an already-submitted
+    // transaction still receive their original receipt even if that tx drained the payer below
+    // `LOW_BALANCE_LAMPORTS`. Refund caller 1m quota if rejecting on operator LOW_BALANCE.
+    const balances = await fetchPayerBalancesCached(cfg.rpcUrl, [signer])
+    const knownBal = balances.get(signer.pubkeyB58)
+    if (knownBal !== undefined && knownBal < LOW_BALANCE_LAMPORTS) {
+      await releaseAll(false, false, true)
+      emitRejectedOutcome(503, 'LOW_BALANCE')
+      return errorResponse(
+        request,
+        cfg,
+        503,
+        'LOW_BALANCE',
+        'Selected gateway fee payer balance is below operational threshold.',
+      )
+    }
+
+    // Deferred X-Wing + Poseidon2 cm2 fee decryption (only after guard.begin succeeds)
     resolveShieldedCm2Fees(verdict, fvkBundle?.fvk ?? null)
 
     // On-chain ExecViaEscrow forbids setting EXEC_FLAG_FEE_ON_OUTPUT when `relayerFee === 0n`
@@ -1773,7 +1957,7 @@ async function handleSubmit(
       new Set([feeMintCandidate, WSOL_MINT_STR, ...setupT22Mints].filter((m): m is string => Boolean(m))),
     )
 
-    // Build initial pre-fetch set (pool, vaultGuard, lanes, lane rent vaults, referenced page PDAs, setupAtas, fee ATA, payer)
+    // Build initial pre-fetch set (pool, vaultGuard, tree, rentVault, referenced page PDAs, setupAtas, fee ATA, payer)
     const poolPdaB58 = base58Encode(derivePoolPda(verdict.poolId, cfg.programId).address)
     const preFetchSet = new Set<string>([signer.pubkeyB58, poolPdaB58])
     const activeVaultGuardB58 =
@@ -1783,8 +1967,8 @@ async function handleSubmit(
     if (verdict.nativeSolFeeRecipient) preFetchSet.add(verdict.nativeSolFeeRecipient)
     for (const s of verdict.setupAtas) preFetchSet.add(base58Encode(s.ata))
     for (const ix of verdict.audrenInstructions) {
-      preFetchSet.add(base58Encode(deriveLanePda(ix.poolId, ix.outLaneId, cfg.programId).address))
-      preFetchSet.add(base58Encode(deriveLaneRentVaultPda(ix.poolId, ix.outLaneId, cfg.programId).address))
+      preFetchSet.add(base58Encode(deriveTreePda(ix.poolId, cfg.programId).address))
+      preFetchSet.add(base58Encode(deriveRentVaultPda(ix.poolId, cfg.programId).address))
       for (const slot of listReferencedPageSlots(ix.pages)) preFetchSet.add(slot.pda)
     }
 
@@ -1880,6 +2064,20 @@ async function handleSubmit(
           'Shielded pool is currently soft-paused (PAUSE_SOFT); only whole-note full exits (output_mask == 0) remain enabled.',
         )
       }
+    }
+
+    const expectedPoolVkId = decodedPrePool?.vkId ?? VK_ID_DEFAULT
+    const mismatchedVkIx = verdict.audrenInstructions.find((ix) => ix.vkId !== expectedPoolVkId)
+    if (mismatchedVkIx) {
+      await releaseAll(false)
+      emitRejectedOutcome(400, 'FIREWALL_REJECTED')
+      return errorResponse(
+        request,
+        cfg,
+        400,
+        'FIREWALL_REJECTED',
+        `Unsupported vk_id ${mismatchedVkIx.vkId} (expected active pool vk_id ${expectedPoolVkId}).`,
+      )
     }
 
     // Pre-evaluate per-mint VaultGuard outflow cap from the already-fetched account before
@@ -1978,7 +2176,7 @@ async function handleSubmit(
               requestedPreOutflow,
               BigInt(initialPreCtx.slot) + 4n,
             )
-            if (evalWithGrace === null) {
+            if (!evalWithGrace.allowed) {
               await releaseAll(false, true)
               emitRejectedOutcome(429, 'OUTFLOW_CAP_EXCEEDED')
               return errorResponse(
@@ -1999,12 +2197,13 @@ async function handleSubmit(
       poolId: ix.poolId,
       outLaneId: ix.outLaneId,
       outputCount: ix.outputCount,
+      kemCount: ix.kemCount,
       nullifierCount: ix.nullifiers.length,
       pages: ix.pages,
     }))
 
     // Pass MAX_SELF_PAY_OPEN_PAGE_OUTFLOW_LAMPORTS initially so exact rollover simulation succeeds
-    // when LaneRentVault has a deficit; pre-sign convergence tightens each ix to its exact simulated deficit.
+    // when RentVault has a deficit; pre-sign convergence tightens each ix to its exact simulated deficit.
     const exactPlan = planBatchMissingOpenPageIxs({
       payerB58: signer.pubkeyB58,
       programId: cfg.programId,
@@ -2019,10 +2218,12 @@ async function handleSubmit(
     }
 
     const rentFloors: RentFloors = {
-      laneRentVaultReserveFloor: rentSchedule.laneRentVaultReserveLamports,
-      subRentFloor: rentSchedule.subtreePageRentLamports,
-      srRentFloor: rentSchedule.subrootPageRentLamports,
+      rentVaultReserveFloor: rentSchedule.rentVaultReserveLamports,
+      bundleRentFloor: rentSchedule.bundlePageRentLamports,
+      siblingRentFloor: rentSchedule.siblingPageRentLamports,
+      subrootRentFloor: rentSchedule.subrootPageRentLamports,
       memoRentFloor: rentSchedule.memoPageRentLamports,
+      kemRentFloor: rentSchedule.kemPageRentLamports,
       nfPageRentFloor: rentSchedule.nfPageRentLamports,
     }
 
@@ -2176,6 +2377,7 @@ async function handleSubmit(
     let finalAllIxs: SolanaInstruction[] = []
     let finalWatchAddresses: string[] = []
     let finalOpenPageDeficitFloor = 0n
+    let finalPostOpenVaultAvail = new Map<string, bigint>()
     let slotSkewed = false
 
     for (let pass = 0; pass < 5; pass++) {
@@ -2306,7 +2508,10 @@ async function handleSubmit(
         finalTxConfig,
       )
 
-      const watchSet = new Set<string>([signer.pubkeyB58])
+      const watchSet = new Set<string>([
+        signer.pubkeyB58,
+        base58Encode(deriveRentVaultPda(verdict.poolId, cfg.programId).address),
+      ])
       if (verdict.watchedRelayerFeeAta) watchSet.add(verdict.watchedRelayerFeeAta)
       if (verdict.nativeSolFeeRecipient) watchSet.add(verdict.nativeSolFeeRecipient)
       if (verdict.execMeta && (verdict.execMeta.feeOnOutput || fallbackToOutputFeeMint)) {
@@ -2454,7 +2659,7 @@ async function handleSubmit(
         let tightened = false
         activeExactOpenIxs = activeExactOpenIxs.map((ix, i) => {
           const targetDeficit = deficits.perExactDeficits[i] ?? 0n
-          const prevDeficit = new DataView(ix.data.buffer, ix.data.byteOffset, ix.data.byteLength).getBigUint64(15, true)
+          const prevDeficit = new DataView(ix.data.buffer, ix.data.byteOffset, ix.data.byteLength).getBigUint64(14, true)
           if (prevDeficit !== targetDeficit) tightened = true
           return withOpenPageMaxPayerDeficit(ix, targetDeficit)
         })
@@ -2466,6 +2671,7 @@ async function handleSubmit(
       finalSim = sim
       finalPreMap = passPreMap
       finalOpenPageDeficitFloor = deficits.totalDeficitFloor
+      finalPostOpenVaultAvail = deficits.postOpenVaultAvail
       finalAllIxs = [
         ...activeExactOpenIxs,
         ...activeProactiveIxs,
@@ -2559,6 +2765,7 @@ async function handleSubmit(
 
     // Determine exact verified fee received (strictly capped at parsed protocol relayerFee)
     let verifiedFeeMint: string | null = null
+    let verifiedGrossFeeUnits = 0n
     let verifiedNetFeeUnits = 0n
     let nativeSolCreditedToSigner = 0n
 
@@ -2584,6 +2791,7 @@ async function handleSubmit(
               hops: 2,
             })
             verifiedFeeMint = firstMint
+            verifiedGrossFeeUnits = totalGross
             verifiedNetFeeUnits = haircut.netAmount
           }
         }
@@ -2591,6 +2799,7 @@ async function handleSubmit(
     } else if (verdict.nativeSolFeeToRelayer > 0n && verdict.nativeSolFeeRecipient) {
       if (verdict.nativeSolFeeRecipient === signer.pubkeyB58) {
         verifiedFeeMint = WSOL_MINT_STR
+        verifiedGrossFeeUnits = verdict.nativeSolFeeToRelayer
         verifiedNetFeeUnits = verdict.nativeSolFeeToRelayer
         nativeSolCreditedToSigner = verdict.nativeSolFeeToRelayer
       } else {
@@ -2598,8 +2807,9 @@ async function handleSubmit(
         const postFeeOwner = BigInt(postSimMap.get(verdict.nativeSolFeeRecipient)!.lamports)
         const delta = postFeeOwner > preFeeOwner ? postFeeOwner - preFeeOwner : 0n
         verifiedFeeMint = WSOL_MINT_STR
-        verifiedNetFeeUnits =
+        verifiedGrossFeeUnits =
           delta > verdict.nativeSolFeeToRelayer ? verdict.nativeSolFeeToRelayer : delta
+        verifiedNetFeeUnits = verifiedGrossFeeUnits
       }
     } else if (verdict.watchedRelayerFeeAta && verdict.watchedRelayerFeeMint) {
       const m = verdict.watchedRelayerFeeMint
@@ -2627,6 +2837,10 @@ async function handleSubmit(
           hops: 1,
         })
         verifiedFeeMint = m
+        // `feePaidUnits` records the exact on-chain gross protocol fee encoded in the instruction
+        // once confirmed (never a Token-2022 simulated net credit that can shift across epochs),
+        // while `verifiedNetFeeUnits` applies the Token-2022 haircut for break-even pricing.
+        verifiedGrossFeeUnits = rawDelta > 0n ? expectedProtocolFee : 0n
         verifiedNetFeeUnits = haircut.netAmount
       }
     }
@@ -2648,21 +2862,33 @@ async function handleSubmit(
         setupAtaDeficitFloor += estimateAtaRentLamports(rentSchedule.ataRentLamports, tpB58, ataByteLen)
       }
     }
-    const totalOutputs = verdict.audrenInstructions.reduce((sum, ix) => sum + ix.outputCount, 0)
-    const liveNfRentCap =
-      (rentSchedule.nfPageRentLamports + BigInt(NF_PER_PAGE) - 1n) / BigInt(NF_PER_PAGE)
+    const minGuaranteedOutputs = verdict.audrenInstructions.reduce(
+      (sum, ix) => sum + ix.minOutputCount,
+      0,
+    )
+    const totalKems = verdict.audrenInstructions.reduce((sum, ix) => sum + ix.kemCount, 0)
+    const divCeil = (a: bigint, b: bigint) => (a + b - 1n) / b
+    const liveNoteRentCap =
+      divCeil(rentSchedule.bundlePageRentLamports, BigInt(BUNDLES_PER_PAGE)) +
+      divCeil(rentSchedule.siblingPageRentLamports, BigInt(SIBLINGS_PER_PAGE)) +
+      divCeil(rentSchedule.subrootPageRentLamports, SUBROOT_CHUNK_BUNDLES * BigInt(SUBROOTS_PER_PAGE)) +
+      divCeil(rentSchedule.memoPageRentLamports, BigInt(MEMO_NOTES_PER_PAGE))
+    const liveKemRentCap = divCeil(rentSchedule.kemPageRentLamports, BigInt(KEMS_PER_PAGE))
+    const liveNfRentCap = divCeil(rentSchedule.nfPageRentLamports, BigInt(NF_PER_PAGE))
     const livePoolNoteRentPerNote = decodedPrePool
       ? decodedPrePool.paused !== PAUSE_OPEN
         ? 0n
-        : decodedPrePool.noteRentFee > 0n
-          ? deterministicNoteRentFee(
-              decodedPrePool.noteRentFee,
-              rentSchedule.subtreePageRentLamports,
-              rentSchedule.subrootPageRentLamports,
-              rentSchedule.memoPageRentLamports,
-            )
-          : 0n
+        : decodedPrePool.noteRentFee < liveNoteRentCap
+          ? decodedPrePool.noteRentFee
+          : liveNoteRentCap
       : rentSchedule.noteRentPerLeafLamports
+    const livePoolKemRentPerKem = decodedPrePool
+      ? decodedPrePool.paused !== PAUSE_OPEN
+        ? 0n
+        : decodedPrePool.kemRentFee < liveKemRentCap
+          ? decodedPrePool.kemRentFee
+          : liveKemRentCap
+      : rentSchedule.kemRentPerCapsuleLamports
     const livePoolNfRentPerNf = decodedPrePool
       ? decodedPrePool.paused !== PAUSE_OPEN
         ? 0n
@@ -2670,12 +2896,43 @@ async function handleSubmit(
           ? decodedPrePool.nfRentFee
           : liveNfRentCap
       : rentSchedule.nfPageRentPerNfLamports
+    // Cap amortized rent contribution at RentVault's remaining post-OpenPage deficit,
+    // matching program/src/custody.rs:967-991 (`collect_amortized_rent` `.min(deficit)`).
+    // Uses `minGuaranteedOutputs` so conditional `REFUND_LEFTOVER` outputs do not inflate the floor
+    // when simulation proves no leftover refund note was emitted (while actual refunds are captured
+    // by `rawGrossCostLamports`).
+    const rawAmortizedRentFloor =
+      BigInt(verdict.nullifiers.length) * livePoolNfRentPerNf +
+      BigInt(minGuaranteedOutputs) * livePoolNoteRentPerNote +
+      BigInt(totalKems) * livePoolKemRentPerKem
+    const poolRentVaultPdaB58 = base58Encode(deriveRentVaultPda(verdict.poolId, cfg.programId).address)
+    const poolRentVaultAcc = finalPreMap.get(poolRentVaultPdaB58)
+    let cappedAmortizedRentFloor = rawAmortizedRentFloor
+    if (poolRentVaultAcc && poolRentVaultAcc.owner === cfg.programId) {
+      const targetRentVaultBalance =
+        rentSchedule.rentVaultReserveLamports +
+        3n * rentSchedule.bundlePageRentLamports +
+        rentSchedule.memoPageRentLamports +
+        rentSchedule.kemPageRentLamports +
+        rentSchedule.nfPageRentLamports
+      const postOpenVaultLamports = finalPostOpenVaultAvail.has(poolRentVaultPdaB58)
+        ? rentSchedule.rentVaultReserveLamports +
+          (finalPostOpenVaultAvail.get(poolRentVaultPdaB58) ?? 0n)
+        : BigInt(poolRentVaultAcc.lamports)
+      const remainingVaultDeficit =
+        targetRentVaultBalance > postOpenVaultLamports
+          ? targetRentVaultBalance - postOpenVaultLamports
+          : 0n
+      if (cappedAmortizedRentFloor > remainingVaultDeficit) {
+        cappedAmortizedRentFloor = remainingVaultDeficit
+      }
+    }
+
     const minExpectedCostLamports =
       5_000n +
       priorityFeeLamports +
-      BigInt(verdict.nullifiers.length) *
-        (rentSchedule.nullifierRentLamports + livePoolNfRentPerNf) +
-      BigInt(totalOutputs) * livePoolNoteRentPerNote +
+      BigInt(verdict.nullifiers.length) * rentSchedule.nullifierRentLamports +
+      cappedAmortizedRentFloor +
       setupAtaDeficitFloor +
       finalOpenPageDeficitFloor
 
@@ -3088,11 +3345,8 @@ async function handleSubmit(
         ttlMs: OPEN_PAGE_LOCK_TTL_MS,
       })
       if (!proRenewed.allowed) {
-        const lostSet = new Set(heldProactiveOpenPageLanes)
-        const droppedProactive = new Set(
-          activeProactiveIxs.filter((ix) => lostSet.has(ix.data[6]!)),
-        )
-        activeProactiveIxs = activeProactiveIxs.filter((ix) => !droppedProactive.has(ix))
+        const droppedProactive = new Set(activeProactiveIxs)
+        activeProactiveIxs = []
         await releaseProactiveOpenPageLanes()
         finalAllIxs = finalAllIxs.filter((ix) => !droppedProactive.has(ix))
         const remainingProactiveCu = activeProactiveIxs.reduce(
@@ -3117,32 +3371,62 @@ async function handleSubmit(
       }
     }
 
-    // Run `onBeforeBroadcast` hooks (with mandatory core anti-oracle 403 POLICY_DENIED normalization)
-    const beforeBroadcastRes = await runOnBeforeBroadcastHooks(hooks, reqCtx, txSummary)
-    if (!beforeBroadcastRes.ok) {
+    // Fail closed if the configured read or send RPC endpoint does not match the declared cluster genesis.
+    // MUST run BEFORE `onBeforeBroadcast` hooks so irreversible payment-settlement hooks (e.g. x402)
+    // never collect funds if cluster identity verification fails or RPC is unavailable.
+    try {
+      await verifyRpcGenesisHash(cfg.rpcUrl, cfg.cluster)
+      if (cfg.sendRpcUrl !== cfg.rpcUrl) {
+        await verifyRpcGenesisHash(cfg.sendRpcUrl, cfg.cluster, {
+          extraHeaders: cfg.sendRpcHeaders,
+          allowMethodNotFound: true,
+        })
+      }
+    } catch (genesisErr) {
       await releaseAll(false)
-      emitRejectedOutcome(beforeBroadcastRes.status, beforeBroadcastRes.code, feeMode)
+      const isMismatch = genesisErr instanceof RpcClusterMismatchError
+      const code = isMismatch ? 'RPC_CLUSTER_MISMATCH' : 'RPC_UNAVAILABLE'
+      emitRejectedOutcome(503, code, feeMode)
       return errorResponse(
         request,
         cfg,
-        beforeBroadcastRes.status,
-        beforeBroadcastRes.code,
-        beforeBroadcastRes.error,
+        503,
+        code,
+        isMismatch
+          ? 'Configured Solana RPC cluster genesis does not match gateway cluster.'
+          : 'Unable to verify Solana RPC cluster identity before broadcast; retry.',
       )
     }
 
-    // Final sign (with tightened max_payer_deficit and converged setupAtas) and pre-broadcast WAL
+    // Final sign (with tightened max_payer_deficit and converged setupAtas) and pre-broadcast WAL.
+    // Persist the durable WAL + verify reservation/nullifier lock ownership BEFORE running
+    // `onBeforeBroadcast` hooks so irreversible payment-settlement hooks (e.g. x402) NEVER collect
+    // payment for a submission that fails WAL persistence or lost its reservation lock.
     const finalTx = buildAndSignV1Transaction(
       signer.secret32,
       finalBlockhash,
       finalAllIxs,
       finalTxConfig,
     )
-    const openedPagesCount = activeExactOpenIxs.length + activeProactiveIxs.length
+    // Count only OpenPage instructions targeting pages that were genuinely uninitialized pre-sim
+    // (excluding idempotent no-op OpenPage calls where the page account already existed).
+    // OpenPage (0x11) canonical account layout: [0]=payer, [1]=pool, [2]=tree, [3]=rent_vault, [4]=page, [5]=system.
+    const attemptedOpenIxs = [...activeExactOpenIxs, ...activeProactiveIxs]
+    let newlyCreatedPagesCount = 0
+    for (const openIx of attemptedOpenIxs) {
+      const pageMeta = openIx.accounts[4]
+      if (!pageMeta) continue
+      const pageB58 = base58Encode(pageMeta.pubkey)
+      const prePage = finalPreMap.get(pageB58)
+      if (!prePage || prePage.bytes.length === 0) {
+        newlyCreatedPagesCount += 1
+      }
+    }
 
-    // Durable pre-broadcast WAL: persist pending_broadcasts + attach tx_signature to
-    // inflight_nullifiers BEFORE calling sendTransaction so even a mid-dispatch isolate crash
-    // reconciles safely and allows deterministic payload-matched idempotent client retries.
+    // Durable pre-broadcast WAL (`initialStatus: 'prepared'`): atomically verify reservation +
+    // nullifier ownership, persist `pending_broadcasts`, and attach `tx_signature` BEFORE running
+    // veto & settlement hooks. Concurrent identical requests see `409 NULLIFIER_IN_FLIGHT` (never
+    // `202 sent_unconfirmed`) until `markPendingBroadcastSent` flips `'broadcast'` right before send.
     try {
       await guard.recordPendingBroadcast({
         signature: finalTx.signature,
@@ -3159,24 +3443,116 @@ async function handleSubmit(
         nullifiers: verdict.nullifiers,
         lockOwner,
         payloadHash,
+        initialStatus: 'prepared',
       })
-    } catch {
+    } catch (walErr) {
       await releaseAll(false)
-      emitRejectedOutcome(503, 'RPC_UNAVAILABLE', feeMode)
+      const isExpired =
+        walErr instanceof Error && walErr.message.startsWith('RESERVATION_EXPIRED')
+      const status = isExpired ? 409 : 503
+      const code = isExpired ? 'NULLIFIER_IN_FLIGHT' : 'RPC_UNAVAILABLE'
+      emitRejectedOutcome(status, code, feeMode)
       return errorResponse(
         request,
         cfg,
-        503,
-        'RPC_UNAVAILABLE',
-        'Gateway guard state temporarily unavailable before broadcast; retry.',
+        status,
+        code,
+        isExpired
+          ? 'Submission reservation or nullifier lock expired before broadcast; retry.'
+          : 'Gateway guard state temporarily unavailable before broadcast; retry.',
+        isExpired ? { retryAfterSec: 5 } : undefined,
       )
     }
 
-    // Durable WAL is now committed: `finally` MUST NEVER delete `inflight_nullifiers`
-    // (only definite preflight rejection cancels the WAL explicitly below).
+    // Durable WAL is now prepared: `finally` MUST NEVER delete `inflight_nullifiers`
+    // (only hook denial, dispatch-promotion failure, or definite preflight rejection cancels the WAL explicitly).
     guardSettled = true
 
+    const cancelPreparedWalWithRetry = async (recordFailure: boolean) => {
+      const cancelReq = {
+        signature: finalTx.signature,
+        reservationId,
+        lockOwner,
+        ipHash,
+        nullifiers: verdict.nullifiers,
+        recordFailure,
+      }
+      try {
+        await guard.cancelPendingBroadcast(cancelReq)
+      } catch {
+        await guard.cancelPendingBroadcast(cancelReq).catch(() => {})
+      }
+      const heldLanes = getAllHeldOpenPageLanes()
+      if (heldLanes.length > 0) {
+        await guard
+          .releaseOpenPageLock({
+            poolId: verdict.poolId,
+            laneIds: heldLanes,
+            leaseId: openPageLeaseId,
+          })
+          .catch(() => {})
+        heldExactOpenPageLanes = []
+        heldProactiveOpenPageLanes = []
+      }
+    }
+
+    // Phase 1: Run ALL veto-capable `onBeforeBroadcast` hooks (screening, KYC, PoI, risk, cost caps)
+    // BEFORE any payment-settlement hook executes, so a later policy denial can never charge a payer.
+    const beforeBroadcastRes = await runOnBeforeBroadcastHooks(hooks, reqCtx, txSummary)
+    if (!beforeBroadcastRes.ok) {
+      await cancelPreparedWalWithRetry(false)
+      emitRejectedOutcome(beforeBroadcastRes.status, beforeBroadcastRes.code, feeMode)
+      return errorResponse(
+        request,
+        cfg,
+        beforeBroadcastRes.status,
+        beforeBroadcastRes.code,
+        beforeBroadcastRes.error,
+        beforeBroadcastRes.headers ? { headers: beforeBroadcastRes.headers } : undefined,
+      )
+    }
+
+    // Phase 2: All policy vetoes passed and durable WAL is prepared -> execute payment settlement hooks.
+    const settleRes = await runOnSettleBeforeBroadcastHooks(hooks, reqCtx, txSummary)
+    if (!settleRes.ok) {
+      if (settleRes.settledHooks.length > 0) {
+        await runOnBroadcastAbortedHooks(settleRes.settledHooks, reqCtx, txSummary)
+      }
+      await cancelPreparedWalWithRetry(false)
+      emitRejectedOutcome(settleRes.status, settleRes.code, feeMode)
+      return errorResponse(request, cfg, settleRes.status, settleRes.code, settleRes.error)
+    }
+    const settleHeaders =
+      Object.keys(settleRes.headers).length > 0 ? settleRes.headers : undefined
+
     const signature = finalTx.signature
+    // Phase 3: Promote WAL from `'prepared'` -> `'broadcast'` immediately before network dispatch.
+    try {
+      await guard.markPendingBroadcastSent({
+        signature,
+        nullifiers: verdict.nullifiers,
+        lockOwner,
+      })
+    } catch (promoteErr) {
+      await cancelPreparedWalWithRetry(false)
+      await runOnBroadcastAbortedHooks(settleRes.settledHooks, reqCtx, txSummary)
+      const isExpired =
+        promoteErr instanceof Error && promoteErr.message.startsWith('RESERVATION_EXPIRED')
+      const status = isExpired ? 409 : 503
+      const code = isExpired ? 'NULLIFIER_IN_FLIGHT' : 'RPC_UNAVAILABLE'
+      emitRejectedOutcome(status, code, feeMode)
+      return errorResponse(
+        request,
+        cfg,
+        status,
+        code,
+        isExpired
+          ? 'Submission reservation or nullifier lock expired before broadcast; retry.'
+          : 'Gateway guard state temporarily unavailable before broadcast; retry.',
+        isExpired ? { retryAfterSec: 5 } : undefined,
+      )
+    }
+
     try {
       await sendSignedTransaction(
         cfg.sendRpcUrl,
@@ -3185,28 +3561,8 @@ async function handleSubmit(
       )
     } catch (err) {
       if (isDefiniteSendPreflightRejection(err)) {
-        await guard
-          .cancelPendingBroadcast({
-            signature,
-            reservationId,
-            lockOwner,
-            ipHash,
-            nullifiers: verdict.nullifiers,
-            recordFailure: true,
-          })
-          .catch(() => {})
-        const heldAfterReject = getAllHeldOpenPageLanes()
-        if (heldAfterReject.length > 0) {
-          await guard
-            .releaseOpenPageLock({
-              poolId: verdict.poolId,
-              laneIds: heldAfterReject,
-              leaseId: openPageLeaseId,
-            })
-            .catch(() => {})
-          heldExactOpenPageLanes = []
-          heldProactiveOpenPageLanes = []
-        }
+        await cancelPreparedWalWithRetry(true)
+        await runOnBroadcastAbortedHooks(settleRes.settledHooks, reqCtx, txSummary)
         emitRejectedOutcome(422, 'SIMULATION_FAILED', feeMode)
         return errorResponse(
           request,
@@ -3239,9 +3595,9 @@ async function handleSubmit(
         relayerPubkey: signer.pubkeyB58,
         feeMode,
         feeMint: verifiedFeeMint,
-        feePaidUnits: verifiedNetFeeUnits.toString(),
+        feePaidUnits: null,
         simulatedCostLamports: grossCostLamports.toString(),
-        openedPagesCount,
+        openedPagesCount: 0,
         errorCode: null,
       })
       return jsonResponse(
@@ -3253,11 +3609,12 @@ async function handleSubmit(
           signature,
           cluster: cfg.cluster,
           relayerPubkey: signer.pubkeyB58,
-          openedPagesCount,
+          openedPagesCount: 0,
           feeMode,
           warning: 'Broadcast transport was ambiguous; transaction is being reconciled asynchronously.',
         },
         202,
+        settleHeaders,
       )
     }
 
@@ -3304,9 +3661,9 @@ async function handleSubmit(
         relayerPubkey: signer.pubkeyB58,
         feeMode,
         feeMint: verifiedFeeMint,
-        feePaidUnits: verifiedNetFeeUnits.toString(),
+        feePaidUnits: verifiedGrossFeeUnits.toString(),
         simulatedCostLamports: grossCostLamports.toString(),
-        openedPagesCount,
+        openedPagesCount: newlyCreatedPagesCount,
         errorCode: null,
       })
       return jsonResponse(
@@ -3319,10 +3676,11 @@ async function handleSubmit(
           cluster: cfg.cluster,
           relayerPubkey: signer.pubkeyB58,
           slot: confirm.slot,
-          openedPagesCount,
+          openedPagesCount: newlyCreatedPagesCount,
           feeMode,
         },
         200,
+        settleHeaders,
       )
     }
 
@@ -3363,9 +3721,9 @@ async function handleSubmit(
         relayerPubkey: signer.pubkeyB58,
         feeMode,
         feeMint: verifiedFeeMint,
-        feePaidUnits: verifiedNetFeeUnits.toString(),
+        feePaidUnits: '0',
         simulatedCostLamports: grossCostLamports.toString(),
-        openedPagesCount,
+        openedPagesCount: 0,
         errorCode: 'TRANSACTION_REVERTED',
       })
       const decodedRevert =
@@ -3384,7 +3742,7 @@ async function handleSubmit(
         422,
         'TRANSACTION_REVERTED',
         revertMsg,
-        { signature },
+        { signature, headers: settleHeaders },
       )
     }
 
@@ -3412,9 +3770,9 @@ async function handleSubmit(
       relayerPubkey: signer.pubkeyB58,
       feeMode,
       feeMint: verifiedFeeMint,
-      feePaidUnits: verifiedNetFeeUnits.toString(),
+      feePaidUnits: null,
       simulatedCostLamports: grossCostLamports.toString(),
-      openedPagesCount,
+      openedPagesCount: 0,
       errorCode: null,
     })
     return jsonResponse(
@@ -3426,11 +3784,12 @@ async function handleSubmit(
         signature,
         cluster: cfg.cluster,
         relayerPubkey: signer.pubkeyB58,
-        openedPagesCount,
+        openedPagesCount: 0,
         feeMode,
         warning: 'Transaction was broadcast to Solana; confirmation is still pending.',
       },
       202,
+      settleHeaders,
     )
     } finally {
       await releaseAll(false)
@@ -3590,11 +3949,48 @@ export async function handleGatewayScheduled(
   await reconcilePendingBroadcasts(cfg, guard).catch(() => {})
 
   if (cfg.enableRefillCron && signers.length > 0) {
-    await runWsolRefill({ cfg, signers, guard, force: false }).catch(() => {})
+    try {
+      const refillResults = await runWsolRefill({ cfg, signers, guard, force: false })
+      const notable = refillResults.filter(
+        (r) => r.action === 'failed' || r.action === 'sent_unconfirmed',
+      )
+      if (notable.length > 0) {
+        console.warn(
+          JSON.stringify({
+            event: 'gateway_refill_cron_notice',
+            cluster: cfg.cluster,
+            results: notable.map((r) => ({
+              payerPubkey: r.payerPubkey,
+              action: r.action,
+              signature: r.signature ?? null,
+              reason: (r.reason ?? '').replace(/https?:\/\/\S+/gi, '[redacted-url]').slice(0, 160),
+            })),
+          }),
+        )
+      }
+    } catch {
+      // Never abort subsequent scheduled tasks if refill cron encounters a transient error.
+    }
   }
 
   if (cfg.enableOpenPageLookaheadCron && signers.length > 0) {
-    await runOpenPageLookahead({ cfg, signers, guard }).catch(() => {})
+    try {
+      const lookahead = await runOpenPageLookahead({ cfg, signers, guard })
+      if (lookahead.signatures.length > 0 || lookahead.pagesSubmitted > 0) {
+        console.warn(
+          JSON.stringify({
+            event: 'gateway_open_page_lookahead_cron',
+            cluster: cfg.cluster,
+            poolsChecked: lookahead.poolsChecked,
+            lanesChecked: lookahead.lanesChecked,
+            pagesSubmitted: lookahead.pagesSubmitted,
+            signatures: lookahead.signatures,
+          }),
+        )
+      }
+    } catch {
+      // Never abort scheduled handler if OpenPage lookahead encounters a transient error.
+    }
   }
 }
 

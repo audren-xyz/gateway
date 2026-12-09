@@ -5,46 +5,52 @@ import {
   ASSET_MODE_PRIVATE,
   ASSET_MODE_PUBLIC,
   AUDREN_PROGRAM_ID,
-  BALANCE_PROOF_CHALLENGE_HTTP_HEADER,
   BALANCE_PROOF_HTTP_HEADER,
   CLASSIC_TOKEN_PROGRAM_ID,
   ELGAMAL_REGISTRY_PROGRAM_ID,
   EXEC_FLAG_FEE_ON_OUTPUT,
   EXEC_FLAG_ZERO_OUTPUT,
   MEMO_ENTRY_WIRE_LEN,
+  PROTOCOL_VERSION,
   SYSTEM_PROGRAM_ID,
   TAG_ARCHIVE_ROOT,
   TAG_DEPOSIT,
   TAG_EXEC_VIA_ESCROW,
-  TAG_INIT_LANE,
   TAG_INIT_POOL,
-  TAG_INIT_ROOT_HISTORY,
   TAG_OPEN_PAGE,
+  TAG_REGISTER_KEM_KEY,
   TAG_SET_PAUSED,
   TAG_TRANSACT,
   TAG_TRIP_SOUNDNESS_CANARY,
   TAG_UPDATE_POOL,
+  TRANSACT_FLAG_NEXT_BUNDLE,
   WITHDRAW_FLAG_UNWRAP_WSOL,
   WSOL_MINT,
   base58Decode,
   base58Encode,
+  computeTransactBundle,
   deriveAssociatedTokenAddressSync,
+  deriveBundlePdaSync,
   deriveEscrowPdaSync,
   deriveGuardianPdaSync,
-  deriveLanePdaSync,
-  deriveLaneRentVaultPdaSync,
   deriveMemoPdaSync,
   deriveNfPagePdaSync,
   deriveNullifierPdaSync,
   derivePoolPdaSync,
+  deriveRentVaultPdaSync,
   deriveRootsPdaSync,
+  deriveSiblingPdaSync,
   deriveSubrootPdaSync,
-  deriveSubtreePdaSync,
+  deriveTreePdaSync,
   deriveUnwrapPdaSync,
   deriveVaultAuthPdaSync,
   deriveVaultGuardPdaSync,
+  frFromBeBytesStrict,
+  frToBeBytes,
   isGatewayVerifierDomainAllowed,
 } from '@audren-xyz/sdk'
+
+const BALANCE_PROOF_CHALLENGE_HTTP_HEADER = 'X-Audren-Holdings-Challenge'
 
 const JUPITER_V6_PROGRAM_ID = 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4'
 const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
@@ -98,7 +104,6 @@ function buildTransactPayload(params: {
   payerB58: string
   programId: string
   poolId: number
-  outLaneId?: number
   outputMask?: number
   assetMode?: number
   flags?: number
@@ -112,22 +117,21 @@ function buildTransactPayload(params: {
   feeRecipientB58?: string
   recipientAccountB58?: string
   corruptProof?: boolean
-  nextSubSeq?: bigint
+  nextBundleSeq?: bigint
 }) {
-  const outLaneId = params.outLaneId ?? 0
   const outputMask = params.outputMask ?? 0x03
   const assetMode = params.assetMode ?? ASSET_MODE_PRIVATE
   const flags = params.flags ?? 0
   const outputCount = (outputMask & 1) + ((outputMask >> 1) & 1) + ((outputMask >> 2) & 1)
-  const ixData = new Uint8Array(380 + outputCount * MEMO_ENTRY_WIRE_LEN)
+  const ixData = new Uint8Array(412 + outputCount * MEMO_ENTRY_WIRE_LEN)
   const dv = new DataView(ixData.buffer)
   ixData[0] = TAG_TRANSACT
   dv.setUint32(1, params.poolId, true)
   ixData[5] = params.vkId ?? 0
-  ixData[6] = outLaneId
-  ixData[7] = outputMask
-  ixData[8] = assetMode
-  ixData[9] = flags
+  ixData[6] = outputMask
+  ixData[7] = assetMode
+  ixData[8] = flags
+  ixData[9] = 0 // kemMask
   ixData[10] = params.rootRingKind ?? 0
   ixData[11] = params.rootRingIdx ?? 0
   if (params.corruptProof) {
@@ -135,11 +139,33 @@ function buildTransactPayload(params: {
     ixData.set(new TextEncoder().encode('CORRUPT_PROOF'), 12)
   }
   const nf0 = new Uint8Array(32).fill(params.nf0Fill ?? 11)
+  nf0[0] &= 0x3f // guarantee canonical BLS12-381 Fr scalar (< r)
   const nf1 = params.nf1Fill ? new Uint8Array(32).fill(params.nf1Fill) : new Uint8Array(32)
+  if (params.nf1Fill) nf1[0] &= 0x3f
   ixData.set(nf0, 204)
   ixData.set(nf1, 236)
-  dv.setBigUint64(364, params.publicAmountOut ?? 0n, true)
-  dv.setBigUint64(372, params.relayerFee ?? 0n, true)
+  // Populate canonical non-zero commitments & matching bInner whenever outputMask != 0 so
+  // synthetic fixtures satisfy every on-chain pre-pairing invariant (program/src/lib.rs:1274-1286).
+  const cm0 = (outputMask & 1) !== 0 ? frToBeBytes(0x101n + BigInt(params.nf0Fill ?? 11)) : new Uint8Array(32)
+  const cm1 = (outputMask & 2) !== 0 ? frToBeBytes(0x202n + BigInt(params.nf0Fill ?? 11)) : new Uint8Array(32)
+  const cm2 = (outputMask & 4) !== 0 ? frToBeBytes(0x303n + BigInt(params.nf0Fill ?? 11)) : new Uint8Array(32)
+  const bInner =
+    outputMask !== 0
+      ? frToBeBytes(
+          computeTransactBundle(
+            frFromBeBytesStrict(cm0),
+            frFromBeBytesStrict(cm1),
+            frFromBeBytesStrict(cm2),
+            frFromBeBytesStrict(nf0),
+          ),
+        )
+      : new Uint8Array(32)
+  ixData.set(cm0, 268)
+  ixData.set(cm1, 300)
+  ixData.set(cm2, 332)
+  ixData.set(bInner, 364)
+  dv.setBigUint64(396, params.publicAmountOut ?? 0n, true)
+  dv.setBigUint64(404, params.relayerFee ?? 0n, true)
 
   const poolPda = derivePoolPdaSync(params.poolId, params.programId).address
   const rootsPda = deriveRootsPdaSync(params.poolId, params.programId).address
@@ -147,12 +173,13 @@ function buildTransactPayload(params: {
   const nf1Pda = params.nf1Fill
     ? deriveNullifierPdaSync(params.poolId, nf1, params.programId).address
     : SYSTEM_PROGRAM_ID
-  const lanePda = deriveLanePdaSync(params.poolId, outLaneId, params.programId).address
-  const vaultRentPda = deriveLaneRentVaultPdaSync(params.poolId, outLaneId, params.programId).address
-  const subPda = deriveSubtreePdaSync(params.poolId, outLaneId, 0n, params.programId).address
-  const srPda = deriveSubrootPdaSync(params.poolId, outLaneId, 0n, params.programId).address
-  const memoPda = deriveMemoPdaSync(params.poolId, outLaneId, 0n, params.programId).address
-  const nfPagePda = deriveNfPagePdaSync(params.poolId, outLaneId, 0n, params.programId).address
+  const treePda = deriveTreePdaSync(params.poolId, params.programId).address
+  const rentVaultPda = deriveRentVaultPdaSync(params.poolId, params.programId).address
+  const bundlePda = deriveBundlePdaSync(params.poolId, 0n, params.programId).address
+  const siblingPda = deriveSiblingPdaSync(params.poolId, 0n, params.programId).address
+  const srPda = deriveSubrootPdaSync(params.poolId, 0n, params.programId).address
+  const memoPda = deriveMemoPdaSync(params.poolId, 0n, params.programId).address
+  const nfPagePda = deriveNfPagePdaSync(params.poolId, 0n, params.programId).address
 
   const accounts = [
     { pubkey: params.payerB58, isSigner: true, isWritable: true },
@@ -160,9 +187,10 @@ function buildTransactPayload(params: {
     { pubkey: rootsPda, isSigner: false, isWritable: outputMask !== 0 },
     { pubkey: nf0Pda, isSigner: false, isWritable: true },
     { pubkey: nf1Pda, isSigner: false, isWritable: Boolean(params.nf1Fill) },
-    { pubkey: lanePda, isSigner: false, isWritable: true },
-    { pubkey: vaultRentPda, isSigner: false, isWritable: true },
-    { pubkey: subPda, isSigner: false, isWritable: true },
+    { pubkey: treePda, isSigner: false, isWritable: true },
+    { pubkey: rentVaultPda, isSigner: false, isWritable: true },
+    { pubkey: bundlePda, isSigner: false, isWritable: true },
+    { pubkey: siblingPda, isSigner: false, isWritable: true },
     { pubkey: srPda, isSigner: false, isWritable: true },
     { pubkey: memoPda, isSigner: false, isWritable: true },
     { pubkey: nfPagePda, isSigner: false, isWritable: true },
@@ -198,9 +226,9 @@ function buildTransactPayload(params: {
     }
   }
 
-  if ((flags & 0x01) !== 0) {
+  if ((flags & TRANSACT_FLAG_NEXT_BUNDLE) !== 0) {
     accounts.push({
-      pubkey: deriveSubtreePdaSync(params.poolId, outLaneId, params.nextSubSeq ?? 1n, params.programId).address,
+      pubkey: deriveBundlePdaSync(params.poolId, params.nextBundleSeq ?? 1n, params.programId).address,
       isSigner: false,
       isWritable: true,
     })
@@ -213,6 +241,8 @@ function buildExecEscrowPayload(params: {
   payerB58: string
   programId: string
   poolId: number
+  vkId?: number
+  shardId?: number
   nf0Fill?: number
   feeOnOutput?: boolean
   zeroOutput?: boolean
@@ -222,35 +252,33 @@ function buildExecEscrowPayload(params: {
   targetProgramId?: string
   routerAccounts?: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>
 }) {
-  const outLaneId = 0
-  const shardId = 0
+  const shardId = params.shardId ?? 0
   const zeroOutput = params.zeroOutput === true
   const changeMask = params.changeMask ?? (zeroOutput ? 0 : 0x01)
-  const changeCount = (changeMask & 1) + ((changeMask >> 1) & 1) + ((changeMask >> 2) & 1)
+  const changeCount = (changeMask & 1) + ((changeMask >> 1) & 1)
   const routerIx = new Uint8Array([1, 2, 3, 4])
-  const ixData = new Uint8Array(560 + routerIx.length + changeCount * MEMO_ENTRY_WIRE_LEN)
+  const ixData = new Uint8Array(623 + routerIx.length + changeCount * MEMO_ENTRY_WIRE_LEN)
   const dv = new DataView(ixData.buffer)
   ixData[0] = TAG_EXEC_VIA_ESCROW
   dv.setUint32(1, params.poolId, true)
-  ixData[5] = 0
-  ixData[6] = outLaneId
-  ixData[7] = shardId
-  ixData[8] = changeMask
-  ixData[9] =
+  ixData[5] = params.vkId ?? 0
+  ixData[6] = shardId
+  ixData[7] = changeMask
+  ixData[8] =
     (params.feeOnOutput ? EXEC_FLAG_FEE_ON_OUTPUT : 0) |
     (zeroOutput ? EXEC_FLAG_ZERO_OUTPUT : 0)
+  ixData[9] = 0
   ixData[10] = 0
-  ixData[11] = 0
   const nf0 = new Uint8Array(32).fill(params.nf0Fill ?? 51)
-  ixData.set(nf0, 204)
-  dv.setBigUint64(364, 1_000_000n, true)
-  dv.setBigUint64(372, zeroOutput ? 0n : 900_000n, true)
-  dv.setBigUint64(380, params.relayerFee ?? 0n, true)
+  ixData.set(nf0, 203)
+  dv.setBigUint64(427, 1_000_000n, true)
+  dv.setBigUint64(435, zeroOutput ? 0n : 900_000n, true)
+  dv.setBigUint64(443, params.relayerFee ?? 0n, true)
   if (!zeroOutput) {
-    ixData.set(new Uint8Array(32).fill(9), 420)
+    ixData.set(new Uint8Array(32).fill(9), 483)
   }
-  dv.setUint16(558, routerIx.length, true)
-  ixData.set(routerIx, 560)
+  dv.setUint16(621, routerIx.length, true)
+  ixData.set(routerIx, 623)
 
   const vaultAuth = deriveVaultAuthPdaSync(params.poolId, params.programId).address
   const escrow = deriveEscrowPdaSync(params.poolId, shardId, params.programId).address
@@ -263,12 +291,13 @@ function buildExecEscrowPayload(params: {
     { pubkey: deriveRootsPdaSync(params.poolId, params.programId).address, isSigner: false, isWritable: needsRootWrite },
     { pubkey: deriveNullifierPdaSync(params.poolId, nf0, params.programId).address, isSigner: false, isWritable: true },
     { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
-    { pubkey: deriveLanePdaSync(params.poolId, outLaneId, params.programId).address, isSigner: false, isWritable: true },
-    { pubkey: deriveLaneRentVaultPdaSync(params.poolId, outLaneId, params.programId).address, isSigner: false, isWritable: true },
-    { pubkey: deriveSubtreePdaSync(params.poolId, outLaneId, 0n, params.programId).address, isSigner: false, isWritable: true },
-    { pubkey: deriveSubrootPdaSync(params.poolId, outLaneId, 0n, params.programId).address, isSigner: false, isWritable: true },
-    { pubkey: deriveMemoPdaSync(params.poolId, outLaneId, 0n, params.programId).address, isSigner: false, isWritable: true },
-    { pubkey: deriveNfPagePdaSync(params.poolId, outLaneId, 0n, params.programId).address, isSigner: false, isWritable: true },
+    { pubkey: deriveTreePdaSync(params.poolId, params.programId).address, isSigner: false, isWritable: true },
+    { pubkey: deriveRentVaultPdaSync(params.poolId, params.programId).address, isSigner: false, isWritable: true },
+    { pubkey: deriveBundlePdaSync(params.poolId, 0n, params.programId).address, isSigner: false, isWritable: true },
+    { pubkey: deriveSiblingPdaSync(params.poolId, 0n, params.programId).address, isSigner: false, isWritable: true },
+    { pubkey: deriveSubrootPdaSync(params.poolId, 0n, params.programId).address, isSigner: false, isWritable: true },
+    { pubkey: deriveMemoPdaSync(params.poolId, 0n, params.programId).address, isSigner: false, isWritable: true },
+    { pubkey: deriveNfPagePdaSync(params.poolId, 0n, params.programId).address, isSigner: false, isWritable: true },
     { pubkey: escrow, isSigner: false, isWritable: true },
     { pubkey: params.targetProgramId ?? JUPITER_V6_PROGRAM_ID, isSigner: false, isWritable: false },
     { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
@@ -377,6 +406,9 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
   let relayerPubkey = ''
   let feeOwner = ''
   let poolId = 0
+  let allowedPoolSet = new Set<number>([0])
+  let activeVkId = 0
+  let allowedShard = 0
   let authRequired = false
   let authMode = 'none'
   let capabilities: string[] = []
@@ -394,6 +426,21 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     feeOwner = typeof json.feeOwner === 'string' ? json.feeOwner : ''
     const allowedPools = Array.isArray(json.allowedPoolIds) ? (json.allowedPoolIds as number[]) : [0]
     poolId = allowedPools[0] ?? 0
+    allowedPoolSet = new Set(
+      allowedPools.filter((p): p is number => typeof p === 'number' && Number.isInteger(p) && p >= 0),
+    )
+    const advertisedShards = Array.isArray(json.escrowShards)
+      ? (json.escrowShards as unknown[]).filter(
+          (s): s is number => typeof s === 'number' && Number.isInteger(s) && s >= 0 && s < 16,
+        )
+      : []
+    if (advertisedShards.length > 0) {
+      allowedShard = advertisedShards[0]!
+    }
+    const rootHist = isPlainObj(json.rootHistory) ? json.rootHistory : null
+    if (typeof rootHist?.vkId === 'number' && Number.isInteger(rootHist.vkId) && rootHist.vkId >= 0) {
+      activeVkId = rootHist.vkId
+    }
     capabilities = Array.isArray(json.capabilities) ? (json.capabilities as string[]) : []
     const authObj = isPlainObj(json.auth) ? json.auth : null
     const limitsObj = isPlainObj(json.limits) ? json.limits : null
@@ -478,7 +525,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       json.spec === 'audren-gateway/v1' &&
       json.cluster === options.cluster &&
       json.configured === true &&
-      json.protocolVersion === 1 &&
+      json.protocolVersion === PROTOCOL_VERSION &&
       json.programId === programId &&
       json.rootsPda === rootsPda &&
       (!expectedRoots || json.rootsPda === expectedRoots) &&
@@ -548,47 +595,50 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     record(4, 'Body > 32,768 B returns 413 PAYLOAD_TOO_LARGE', ok, `status=${r.status} code=${r.json.code}`)
   }
 
-  // Check 5: Non-{5,6} tags rejected (including ArchiveRoot Tag 10 and unknown tag 255)
+  // Check 5: Non-{0x14,0x15} tags rejected (including ArchiveRoot 0x19, legacy v1 tags 0x05/0x06, and unknown tag 255)
   {
     const forbiddenTags = [
       TAG_INIT_POOL,
-      TAG_INIT_LANE,
       TAG_OPEN_PAGE,
       TAG_DEPOSIT,
-      TAG_INIT_ROOT_HISTORY,
+      TAG_REGISTER_KEM_KEY,
       TAG_SET_PAUSED,
       TAG_UPDATE_POOL,
       TAG_TRIP_SOUNDNESS_CANARY,
       TAG_ARCHIVE_ROOT,
+      0x05,
+      0x06,
       255,
     ]
-    const base = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId })
+    const base = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, vkId: activeVkId })
     let allRejected = true
     let failDetail = 'all rejected'
     for (const tag of forbiddenTags) {
-      const data = new Uint8Array(400)
+      const data = new Uint8Array(420)
       data[0] = tag
       const r = await postSubmit({ cluster: options.cluster, instructionDataB64: toBase64(data), accounts: base.accounts })
       if (r.status !== 400 || r.json.code !== 'FIREWALL_REJECTED') {
         allRejected = false
-        failDetail = `tag=${tag} got status=${r.status} code=${r.json.code}`
+        failDetail = `tag=0x${tag.toString(16)} got status=${r.status} code=${r.json.code}`
         break
       }
     }
-    record(5, 'Non-{5,6} instruction tags return 400 FIREWALL_REJECTED', allRejected, failDetail)
+    record(5, 'Non-{0x14,0x15} instruction tags return 400 FIREWALL_REJECTED', allRejected, failDetail)
   }
 
   // Check 6: Mismatched pool / roots / vk_id / root_ring bounds
   {
-    const base = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId })
+    let forbiddenPoolId = 9999
+    while (allowedPoolSet.has(forbiddenPoolId)) forbiddenPoolId += 1
+    const base = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, vkId: activeVkId })
     const cases = [
       { ...base, accounts: base.accounts.map((a, i) => (i === 1 ? { ...a, pubkey: makeDummyPubkey(91) } : a)) },
       { ...base, accounts: base.accounts.map((a, i) => (i === 2 ? { ...a, pubkey: makeDummyPubkey(92) } : a)) },
-      buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId: 9999 }),
-      buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, vkId: 1 }),
-      buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, rootRingKind: 2 }),
-      buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, rootRingKind: 0, rootRingIdx: 128 }),
-      buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, rootRingKind: 1, rootRingIdx: 89 }),
+      buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId: forbiddenPoolId, vkId: activeVkId }),
+      buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, vkId: (activeVkId + 1) & 0xff }),
+      buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, vkId: activeVkId, rootRingKind: 2 }),
+      buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, vkId: activeVkId, rootRingKind: 0, rootRingIdx: 104 }),
+      buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, vkId: activeVkId, rootRingKind: 1, rootRingIdx: 44 }),
     ]
     let ok = true
     let detail = '7/7 rejected'
@@ -609,6 +659,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       payerB58: safePayer,
       programId: safeProg,
       poolId,
+      vkId: activeVkId,
       outputMask: 0,
       assetMode: ASSET_MODE_PUBLIC,
       flags: WITHDRAW_FLAG_UNWRAP_WSOL,
@@ -623,6 +674,8 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       payerB58: safePayer,
       programId: safeProg,
       poolId,
+      vkId: activeVkId,
+      shardId: allowedShard,
       targetProgramId: targetProg,
       routerAccounts: [{ pubkey: rootsPda || fullExit.accounts[2]!.pubkey, isSigner: false, isWritable: false }],
     })
@@ -631,6 +684,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       payerB58: safePayer,
       programId: safeProg,
       poolId,
+      vkId: activeVkId,
       outputMask: 0x03,
     })
     const r3 = await postSubmit({
@@ -642,6 +696,8 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       payerB58: safePayer,
       programId: safeProg,
       poolId,
+      vkId: activeVkId,
+      shardId: allowedShard,
       targetProgramId: targetProg,
       zeroOutput: true,
     })
@@ -665,43 +721,47 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
 
   // Check 8: Mismatched nf0_pda / nf1_pda and invalid / read-only VaultGuard PDAs (v1.6.0+)
   {
-    const base = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, nf0Fill: 15, nf1Fill: 16 })
+    const base = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, vkId: activeVkId, nf0Fill: 15, nf1Fill: 16 })
     const badNf0 = { ...base, accounts: base.accounts.map((a, i) => (i === 3 ? { ...a, pubkey: makeDummyPubkey(93) } : a)) }
     const badNf1 = { ...base, accounts: base.accounts.map((a, i) => (i === 4 ? { ...a, pubkey: makeDummyPubkey(94) } : a)) }
     const pubWithdraw = buildTransactPayload({
       payerB58: safePayer,
       programId: safeProg,
       poolId,
+      vkId: activeVkId,
       outputMask: 0,
       assetMode: ASSET_MODE_PUBLIC,
       publicAmountOut: 100_000n,
     })
     const badWithdrawVgPda = {
       ...pubWithdraw,
-      accounts: pubWithdraw.accounts.map((a, i) => (i === 18 ? { ...a, pubkey: makeDummyPubkey(95) } : a)),
+      accounts: pubWithdraw.accounts.map((a, i) => (i === 19 ? { ...a, pubkey: makeDummyPubkey(95) } : a)),
     }
     const badWithdrawVgRo = {
       ...pubWithdraw,
-      accounts: pubWithdraw.accounts.map((a, i) => (i === 18 ? { ...a, isWritable: false } : a)),
+      accounts: pubWithdraw.accounts.map((a, i) => (i === 19 ? { ...a, isWritable: false } : a)),
     }
     const execBase = buildExecEscrowPayload({
       payerB58: safePayer,
       programId: safeProg,
       poolId,
+      vkId: activeVkId,
+      shardId: allowedShard,
       targetProgramId: targetProg,
     })
     const badExecVgPda = {
       ...execBase,
-      accounts: execBase.accounts.map((a, i) => (i === 19 ? { ...a, pubkey: makeDummyPubkey(96) } : a)),
+      accounts: execBase.accounts.map((a, i) => (i === 20 ? { ...a, pubkey: makeDummyPubkey(96) } : a)),
     }
     const badExecVgRo = {
       ...execBase,
-      accounts: execBase.accounts.map((a, i) => (i === 19 ? { ...a, isWritable: false } : a)),
+      accounts: execBase.accounts.map((a, i) => (i === 20 ? { ...a, isWritable: false } : a)),
     }
     const unwrapBase = buildTransactPayload({
       payerB58: safePayer,
       programId: safeProg,
       poolId,
+      vkId: activeVkId,
       outputMask: 0,
       assetMode: ASSET_MODE_PUBLIC,
       flags: WITHDRAW_FLAG_UNWRAP_WSOL,
@@ -709,7 +769,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     })
     const badUnwrapRo = {
       ...unwrapBase,
-      accounts: unwrapBase.accounts.map((a, i) => (i === 19 ? { ...a, isWritable: false } : a)),
+      accounts: unwrapBase.accounts.map((a, i) => (i === 20 ? { ...a, isWritable: false } : a)),
     }
     const r1 = await postSubmit({ cluster: options.cluster, ...badNf0 })
     const r2 = await postSubmit({ cluster: options.cluster, ...badNf1 })
@@ -736,7 +796,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
 
   // Check 9: Secondary isSigner: true rejected
   {
-    const base = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId })
+    const base = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, vkId: activeVkId })
     const bad = { ...base, accounts: base.accounts.map((a, i) => (i === 5 ? { ...a, isSigner: true } : a)) }
     const r = await postSubmit({ cluster: options.cluster, ...bad })
     const ok = r.status === 400 && r.json.code === 'FIREWALL_REJECTED'
@@ -749,6 +809,8 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       payerB58: safePayer,
       programId: safeProg,
       poolId,
+      vkId: activeVkId,
+      shardId: allowedShard,
       targetProgramId: targetProg,
     })
     const rPre = await postSubmit({
@@ -764,6 +826,8 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
         payerB58: safePayer,
         programId: safeProg,
         poolId,
+        vkId: activeVkId,
+        shardId: allowedShard,
         targetProgramId: ELGAMAL_REGISTRY_PROGRAM_ID,
       }),
     })
@@ -773,6 +837,8 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
         payerB58: safePayer,
         programId: safeProg,
         poolId,
+        vkId: activeVkId,
+        shardId: allowedShard,
         targetProgramId: targetProg,
         routerAccounts: [{ pubkey: feeOwner || safePayer, isSigner: false, isWritable: true }],
       }),
@@ -783,6 +849,8 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
         payerB58: safePayer,
         programId: safeProg,
         poolId,
+        vkId: activeVkId,
+        shardId: allowedShard,
         targetProgramId: targetProg,
         routerAccounts: [{ pubkey: ELGAMAL_REGISTRY_PROGRAM_ID, isSigner: false, isWritable: false }],
       }),
@@ -793,6 +861,8 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
         payerB58: safePayer,
         programId: safeProg,
         poolId,
+        vkId: activeVkId,
+        shardId: allowedShard,
         targetProgramId: SYSTEM_PROGRAM_ID,
       }),
     })
@@ -804,6 +874,8 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
         payerB58: safePayer,
         programId: safeProg,
         poolId,
+        vkId: activeVkId,
+        shardId: allowedShard,
         targetProgramId: targetProg,
         routerAccounts: [{ pubkey: guardianPda, isSigner: false, isWritable: true }],
       }),
@@ -814,6 +886,8 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
         payerB58: safePayer,
         programId: safeProg,
         poolId,
+        vkId: activeVkId,
+        shardId: allowedShard,
         targetProgramId: targetProg,
         routerAccounts: [{ pubkey: wsolVaultGuardPda, isSigner: false, isWritable: true }],
       }),
@@ -836,7 +910,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
 
   // Check 11: setupAtas rules (forbidden on private / unwrapWsol / >5 / unrelated)
   {
-    const priv = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId })
+    const priv = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, vkId: activeVkId })
     const rPriv = await postSubmit({
       cluster: options.cluster,
       ...priv,
@@ -846,6 +920,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       payerB58: safePayer,
       programId: safeProg,
       poolId,
+      vkId: activeVkId,
       outputMask: 0,
       assetMode: ASSET_MODE_PUBLIC,
       flags: WITHDRAW_FLAG_UNWRAP_WSOL,
@@ -860,6 +935,8 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       payerB58: safePayer,
       programId: safeProg,
       poolId,
+      vkId: activeVkId,
+      shardId: allowedShard,
       targetProgramId: targetProg,
     })
     const rUnrelated = await postSubmit({
@@ -901,13 +978,13 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
 
   // Check 12: Multi-ix batch (>2 outputs/ix, mixed single+batch rejected + intra-ix & intra-batch duplicate nullifier)
   {
-    const ixThreeOut = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, nf0Fill: 60, outputMask: 0x07 })
-    const ixTwoOut = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, nf0Fill: 61, outputMask: 0x03 })
+    const ixThreeOut = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, vkId: activeVkId, nf0Fill: 60, outputMask: 0x07 })
+    const ixTwoOut = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, vkId: activeVkId, nf0Fill: 61, outputMask: 0x03 })
     const rOut = await postSubmit({ cluster: options.cluster, instructions: [ixThreeOut, ixTwoOut] })
-    const ixDupA = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, nf0Fill: 62, outputMask: 0x03 })
-    const ixDupB = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, nf0Fill: 62, outputMask: 0x03 })
+    const ixDupA = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, vkId: activeVkId, nf0Fill: 62, outputMask: 0x03 })
+    const ixDupB = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, vkId: activeVkId, nf0Fill: 62, outputMask: 0x03 })
     const rDup = await postSubmit({ cluster: options.cluster, instructions: [ixDupA, ixDupB] })
-    const ixSameNf = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, nf0Fill: 63, nf1Fill: 63, outputMask: 0x03 })
+    const ixSameNf = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, vkId: activeVkId, nf0Fill: 63, nf1Fill: 63, outputMask: 0x03 })
     const rSameNf = await postSubmit({ cluster: options.cluster, ...ixSameNf })
     const rMixed = await postSubmit({
       cluster: options.cluster,
@@ -937,23 +1014,27 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     return r.status === 200 || r.status === 202 || r.status === 422 || r.status === 402
   }
 
-  // Check 13: Valid Tag 5 PRIVATE single + 2-instruction batch
+  // Check 13: Firewall-valid Tag 0x14 PRIVATE single + 2-instruction batch
   {
-    const single = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, nf0Fill: 101 })
+    const single = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, vkId: activeVkId, nf0Fill: 101 })
     const rSingle = await postSubmit({ cluster: options.cluster, ...single })
-    const b1 = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, nf0Fill: 102, outputMask: 0x03 })
-    const b2 = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, nf0Fill: 103, outputMask: 0x03 })
+    const b1 = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, vkId: activeVkId, nf0Fill: 102, outputMask: 0x03 })
+    const b2 = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, vkId: activeVkId, nf0Fill: 103, outputMask: 0x03 })
     const rBatch = await postSubmit({ cluster: options.cluster, instructions: [b1, b2] })
     const ok = acceptSubmitStatus(rSingle) && acceptSubmitStatus(rBatch)
-    record(13, 'Valid Tag 5 PRIVATE single & 2-ix batch accepted', ok, `single=${rSingle.status} batch=${rBatch.status}`)
+    const label13 = options.expectSyntheticConfirm
+      ? 'Valid Tag 0x14 PRIVATE single & 2-ix batch confirmed (synthetic RPC)'
+      : 'Firewall-valid Tag 0x14 PRIVATE single & 2-ix batch reaches simulation/fee check'
+    record(13, label13, ok, `single=${rSingle.status} batch=${rBatch.status}`)
   }
 
-  // Check 14: Valid Tag 5 PUBLIC full exit (SPL + unwrapWsol) with read-only accounts[2]
+  // Check 14: Firewall-valid Tag 0x14 PUBLIC full exit (SPL + unwrapWsol) with read-only accounts[2]
   {
     const splExit = buildTransactPayload({
       payerB58: safePayer,
       programId: safeProg,
       poolId,
+      vkId: activeVkId,
       nf0Fill: 104,
       outputMask: 0,
       assetMode: ASSET_MODE_PUBLIC,
@@ -966,6 +1047,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       payerB58: safePayer,
       programId: safeProg,
       poolId,
+      vkId: activeVkId,
       nf0Fill: 105,
       outputMask: 0,
       assetMode: ASSET_MODE_PUBLIC,
@@ -977,16 +1059,21 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     const rSpl = await postSubmit({ cluster: options.cluster, ...splExit })
     const rUnwrap = await postSubmit({ cluster: options.cluster, ...unwrapExit })
     const ok = acceptSubmitStatus(rSpl) && acceptSubmitStatus(rUnwrap)
-    record(14, 'Valid Tag 5 PUBLIC full exit (SPL & unwrapWsol, read-only roots)', ok, `spl=${rSpl.status} unwrap=${rUnwrap.status}`)
+    const label14 = options.expectSyntheticConfirm
+      ? 'Valid Tag 0x14 PUBLIC full exit (SPL & unwrapWsol, read-only roots) confirmed'
+      : 'Firewall-valid Tag 0x14 PUBLIC full exit (SPL & unwrapWsol) reaches simulation/fee check'
+    record(14, label14, ok, `spl=${rSpl.status} unwrap=${rUnwrap.status}`)
   }
 
-  // Check 15: Valid Tag 6 ExecViaEscrow (input fee & feeOnOutput)
+  // Check 15: Firewall-valid Tag 0x15 ExecViaEscrow (input fee & feeOnOutput)
   {
     const tag6DeniedByPolicy = Array.isArray(allowedTargetPrograms) && allowedTargetPrograms.length === 0
     const exIn = buildExecEscrowPayload({
       payerB58: safePayer,
       programId: safeProg,
       poolId,
+      vkId: activeVkId,
+      shardId: allowedShard,
       nf0Fill: 106,
       targetProgramId: targetProg,
       feeOnOutput: false,
@@ -997,6 +1084,8 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       payerB58: safePayer,
       programId: safeProg,
       poolId,
+      vkId: activeVkId,
+      shardId: allowedShard,
       nf0Fill: 107,
       targetProgramId: targetProg,
       feeOnOutput: true,
@@ -1011,8 +1100,10 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     record(
       15,
       tag6DeniedByPolicy
-        ? 'Tag 6 ExecViaEscrow denied cleanly when ALLOWED_TARGET_PROGRAMS is empty'
-        : 'Valid Tag 6 ExecViaEscrow (input & feeOnOutput) accepted',
+        ? 'Tag 0x15 ExecViaEscrow denied cleanly when ALLOWED_TARGET_PROGRAMS is empty'
+        : options.expectSyntheticConfirm
+          ? 'Valid Tag 0x15 ExecViaEscrow (input & feeOnOutput) confirmed'
+          : 'Firewall-valid Tag 0x15 ExecViaEscrow (input & feeOnOutput) reaches simulation/fee check',
       ok,
       `in=${r1.status} out=${r2.status}`,
     )
@@ -1020,7 +1111,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
 
   // Check 16: Concurrent duplicate nf0 returns 409 NULLIFIER_IN_FLIGHT with positive integer Retry-After
   {
-    const dupPayload = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, nf0Fill: 108 })
+    const dupPayload = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, vkId: activeVkId, nf0Fill: 108 })
     const [a, b] = await Promise.all([
       postSubmit({ cluster: options.cluster, ...dupPayload }),
       postSubmit({ cluster: options.cluster, ...dupPayload }),
@@ -1043,6 +1134,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       payerB58: safePayer,
       programId: safeProg,
       poolId,
+      vkId: activeVkId,
       nf0Fill: 109,
       corruptProof: true,
     })
@@ -1057,28 +1149,29 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       payerB58: safePayer,
       programId: safeProg,
       poolId,
+      vkId: activeVkId,
       nf0Fill: 110,
-      flags: 0x01, // hasNextSub pointing to guaranteed non-canonical / uninitialized seq 999,999
-      nextSubSeq: 999_999n,
+      flags: TRANSACT_FLAG_NEXT_BUNDLE, // hasNextBundle pointing to guaranteed non-canonical / uninitialized seq 999,999
+      nextBundleSeq: 999_999n,
     })
     const r = await postSubmit({ cluster: options.cluster, ...premature })
     const ok = r.status === 400 && r.json.code === 'INVALID_PAGE_PDA'
     record(18, 'Premature rollover OpenPage returns 400 INVALID_PAGE_PDA', ok, `status=${r.status} code=${r.json.code}`)
   }
 
-  // Check 19: Inflated computeUnitLimit: 1400000 on Tag 5 PRIVATE tightly clamped (<= 280_000)
+  // Check 19: Inflated computeUnitLimit: 1400000 on Tag 0x14 PRIVATE tightly clamped (<= 850_000)
   {
-    const payload = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, nf0Fill: 111 })
+    const payload = buildTransactPayload({ payerB58: safePayer, programId: safeProg, poolId, vkId: activeVkId, nf0Fill: 111 })
     const r = await postSubmit({ cluster: options.cluster, ...payload, computeUnitLimit: 1_400_000 })
     const observed = options.inspectLastObservedTx?.() ?? null
     const cuOk =
       observed?.computeUnitLimit !== undefined
-        ? observed.computeUnitLimit > 0 && observed.computeUnitLimit <= 280_000
+        ? observed.computeUnitLimit > 0 && observed.computeUnitLimit <= 850_000
         : true
     const ok = acceptSubmitStatus(r) && cuOk
     record(
       19,
-      'Inflated CU on Tag 5 PRIVATE clamped (<= 280,000 CU)',
+      'Inflated CU on Tag 0x14 PRIVATE clamped (<= 850,000 CU)',
       ok,
       `status=${r.status} observedCu=${observed?.computeUnitLimit ?? 'black-box(accepted; wire check requires mock-RPC inspector)'}`,
     )
@@ -1090,6 +1183,8 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       payerB58: safePayer,
       programId: safeProg,
       poolId,
+      vkId: activeVkId,
+      shardId: allowedShard,
       nf0Fill: 112,
       targetProgramId: makeDummyPubkey(177),
     })
@@ -1127,6 +1222,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       expose.includes('retry-after') &&
       expose.includes('www-authenticate') &&
       expose.includes('payment-required') &&
+      expose.includes('payment-response') &&
       expose.includes('x-audren-holdings-challenge')
     record(
       21,
@@ -1249,18 +1345,80 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       const qwJson = (await qWithdraw.json().catch(() => ({}))) as Record<string, unknown>
       const qsJson = (await qSwap.json().catch(() => ({}))) as Record<string, unknown>
       const qBadJson = (await qBadOp.json().catch(() => ({}))) as Record<string, unknown>
-      const hasRequiredQuoteFields = (j: Record<string, unknown>) =>
-        j.ok === true &&
-        j.cluster === options.cluster &&
-        typeof j.op === 'string' &&
-        (j.billingMode === 'self_paying' || j.billingMode === 'sponsored') &&
-        (j.feeSide === 'in' || j.feeSide === 'out' || j.feeSide === 'shielded_cm2') &&
-        typeof j.feeMint === 'string' &&
-        typeof j.relayerFee === 'string' &&
-        typeof j.feeBps === 'number' &&
-        typeof j.estimatedRelayCostLamports === 'string' &&
-        typeof j.validUntilUnix === 'number' &&
-        typeof j.reason === 'string'
+      const hasRequiredQuoteFields = (
+        j: Record<string, unknown>,
+        expectedOp: 'transfer' | 'withdraw' | 'exec_escrow',
+        reqAmt: bigint | null,
+      ) => {
+        if (
+          j.ok !== true ||
+          j.cluster !== options.cluster ||
+          j.op !== expectedOp ||
+          !('relayerPubkey' in j) ||
+          (j.relayerPubkey !== null && typeof j.relayerPubkey !== 'string') ||
+          !('feeOwner' in j) ||
+          (j.feeOwner !== null && typeof j.feeOwner !== 'string') ||
+          (j.billingMode !== 'self_paying' && j.billingMode !== 'sponsored') ||
+          (j.feeSide !== 'in' && j.feeSide !== 'out' && j.feeSide !== 'shielded_cm2') ||
+          typeof j.feeMint !== 'string' ||
+          j.feeMint.length < 32 ||
+          !('feeTokenProgram' in j) ||
+          (j.feeTokenProgram !== null && typeof j.feeTokenProgram !== 'string') ||
+          typeof j.feeDecimals !== 'number' ||
+          !Number.isInteger(j.feeDecimals) ||
+          j.feeDecimals < 0 ||
+          j.feeDecimals > 18 ||
+          !('feeRecipient' in j) ||
+          (j.feeRecipient !== null && typeof j.feeRecipient !== 'string') ||
+          !('feeShieldedAddress' in j) ||
+          (j.feeShieldedAddress !== null && typeof j.feeShieldedAddress !== 'string') ||
+          typeof j.feeRecipientExists !== 'boolean' ||
+          typeof j.needsFeeAtaSetup !== 'boolean' ||
+          typeof j.relayerFee !== 'string' ||
+          !/^(0|[1-9]\d*)$/.test(j.relayerFee) ||
+          BigInt(j.relayerFee) > 0xffff_ffff_ffff_ffffn ||
+          typeof j.minFlatFeeUnits !== 'string' ||
+          !/^(0|[1-9]\d*)$/.test(j.minFlatFeeUnits) ||
+          BigInt(j.minFlatFeeUnits) > 0xffff_ffff_ffff_ffffn ||
+          typeof j.feeBps !== 'number' ||
+          !Number.isInteger(j.feeBps) ||
+          j.feeBps < 0 ||
+          j.feeBps > 10_000 ||
+          !('maxFeeBps' in j) ||
+          (j.maxFeeBps !== null &&
+            (typeof j.maxFeeBps !== 'number' ||
+              !Number.isInteger(j.maxFeeBps) ||
+              j.maxFeeBps < 0 ||
+              j.maxFeeBps > 10_000)) ||
+          (typeof j.maxFeeBps === 'number' && j.feeBps > j.maxFeeBps) ||
+          typeof j.estimatedRelayCostLamports !== 'string' ||
+          !/^(0|[1-9]\d*)$/.test(j.estimatedRelayCostLamports) ||
+          BigInt(j.estimatedRelayCostLamports) > 0xffff_ffff_ffff_ffffn ||
+          !('estimatedRelayCostUsd' in j) ||
+          (j.estimatedRelayCostUsd !== null &&
+            (typeof j.estimatedRelayCostUsd !== 'number' ||
+              !Number.isFinite(j.estimatedRelayCostUsd) ||
+              j.estimatedRelayCostUsd < 0)) ||
+          typeof j.validUntilUnix !== 'number' ||
+          !Number.isSafeInteger(j.validUntilUnix) ||
+          j.validUntilUnix <= 0 ||
+          typeof j.reason !== 'string'
+        ) {
+          return false
+        }
+        if (expectedOp !== 'transfer' && reqAmt !== null && reqAmt > 0n) {
+          const feeUnits = BigInt(j.relayerFee)
+          if (feeUnits >= reqAmt) return false
+          if (
+            typeof j.maxFeeBps === 'number' &&
+            feeUnits * 10_000n > reqAmt * BigInt(j.maxFeeBps)
+          ) {
+            return false
+          }
+        }
+        return true
+      }
+      const probeAmtBig = BigInt(probeAmount)
       const transferRequiresFvk =
         !relayerShieldedAddress &&
         (feeModel === 'onchain' || (feeModel === 'hybrid' && !allowPublicOnboardingSubsidy))
@@ -1268,7 +1426,8 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       const transferValid200 =
         qTransfer.status === 200 &&
         qTransferWithAmt.status === 200 &&
-        hasRequiredQuoteFields(qtJson) &&
+        hasRequiredQuoteFields(qtJson, 'transfer', null) &&
+        hasRequiredQuoteFields(qtAmtJson, 'transfer', null) &&
         qtJson.relayerFee === qtAmtJson.relayerFee &&
         qtJson.feeBps === 0
       const transferPrivacyOk = transferRequiresFvk
@@ -1284,9 +1443,9 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       quoteOk =
         transferPrivacyOk &&
         qWithdraw.status === 200 &&
-        hasRequiredQuoteFields(qwJson) &&
+        hasRequiredQuoteFields(qwJson, 'withdraw', probeAmtBig) &&
         qSwap.status === 200 &&
-        hasRequiredQuoteFields(qsJson) &&
+        hasRequiredQuoteFields(qsJson, 'exec_escrow', probeAmtBig) &&
         qBadOp.status === 400 &&
         qBadJson.code === 'INVALID_REQUEST'
       detail = `quote=${qTransfer.status}/${qWithdraw.status}/${qSwap.status} badOp=${qBadOp.status} mint=${quoteMint.slice(0, 6)}...`
@@ -1295,11 +1454,20 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     }
 
     let screenOk = true
+    let screenState:
+      | 'disabled'
+      | 'verified'
+      | 'unverified_no_fixture'
+      | 'unverified_pre_sim'
+      | 'unverified_opaque_denial'
+      | 'unverified_inconclusive'
+      | 'failed' = screeningEnabled ? 'unverified_no_fixture' : 'disabled'
     if (screeningEnabled && options.testBlockedAddress) {
       const blockedPayload = buildTransactPayload({
         payerB58: safePayer,
         programId: safeProg,
         poolId,
+        vkId: activeVkId,
         nf0Fill: 115,
         outputMask: 0,
         assetMode: ASSET_MODE_PUBLIC,
@@ -1309,22 +1477,83 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       })
       const r = await postSubmit({ cluster: options.cluster, ...blockedPayload })
       const rawBody = JSON.stringify(r.json)
-      if (options.expectSyntheticConfirm) {
-        screenOk =
-          r.status === 403 &&
-          r.json.code === 'POLICY_DENIED' &&
-          !rawBody.includes(options.testBlockedAddress)
+      const opaque403 =
+        r.status === 403 &&
+        r.json.code === 'POLICY_DENIED' &&
+        !rawBody.includes(options.testBlockedAddress)
+      if (opaque403) {
+        // Differentiate address screening from an unrelated blanket 403 POLICY_DENIED hook
+        // by probing an identical payload with an unblocked control recipient.
+        const controlRecipient =
+          makeDummyPubkey(116) === options.testBlockedAddress
+            ? makeDummyPubkey(117)
+            : makeDummyPubkey(116)
+        const ctrlPayload = buildTransactPayload({
+          payerB58: safePayer,
+          programId: safeProg,
+          poolId,
+          vkId: activeVkId,
+          nf0Fill: 116,
+          outputMask: 0,
+          assetMode: ASSET_MODE_PUBLIC,
+          flags: WITHDRAW_FLAG_UNWRAP_WSOL,
+          publicAmountOut: 1_000_000n,
+          recipientAccountB58: controlRecipient,
+        })
+        const ctrl = await postSubmit({ cluster: options.cluster, ...ctrlPayload })
+        const isConformingSubmitReceipt = (resp: typeof ctrl): boolean => {
+          if (resp.status !== 200 && resp.status !== 202) return false
+          const j = resp.json as Record<string, unknown>
+          if (j.ok !== true || j.cluster !== options.cluster) return false
+          const expectedStatus = resp.status === 200 ? 'confirmed' : 'sent_unconfirmed'
+          if (j.status !== expectedStatus) return false
+          if (typeof j.signature !== 'string' || j.signature.length === 0 || j.signature.length > 128) {
+            return false
+          }
+          try {
+            return base58Decode(j.signature).byteLength === 64
+          } catch {
+            return false
+          }
+        }
+        if (ctrl.status === 403 && ctrl.json.code === 'POLICY_DENIED') {
+          screenOk = false
+          screenState = 'unverified_opaque_denial'
+          detail += ` screen=failed(blanket 403/POLICY_DENIED matched unblocked control too)`
+        } else if (ctrl.status === 200 || ctrl.status === 202) {
+          if (isConformingSubmitReceipt(ctrl)) {
+            screenOk = true
+            screenState = 'verified'
+            detail += ` screen=verified(403/POLICY_DENIED vs control ${ctrl.status}/${String(ctrl.json.status ?? 'ok')})`
+          } else {
+            screenOk = false
+            screenState = 'unverified_inconclusive'
+            detail += ` screen=failed(control ${ctrl.status} returned non-conforming non-receipt payload)`
+          }
+        } else {
+          screenOk = false
+          screenState = 'unverified_inconclusive'
+          detail += ` screen=failed(control ${ctrl.status}/${String(ctrl.json.code ?? 'error')} did not reach broadcast)`
+        }
+      } else if (r.status === 422) {
+        screenOk = false
+        screenState = 'unverified_pre_sim'
+        detail += ` screen=failed(422/${String(r.json.code ?? 'SIMULATION_FAILED')} before post-sim screening; fixture did not prove screening)`
       } else {
-        // Against a live RPC without a real Groth16 proof, simulation fails (422) before post-sim screening (403)
-        screenOk =
-          (r.status === 403 &&
-            r.json.code === 'POLICY_DENIED' &&
-            !rawBody.includes(options.testBlockedAddress)) ||
-          r.status === 422
+        screenOk = false
+        screenState = 'failed'
+        detail += ` screen=failed(${r.status}/${String(r.json.code ?? '')})`
       }
-      detail += ` screen=${r.status}/${r.json.code}`
+    } else if (screeningEnabled) {
+      detail += ' screen=unverified(no --test-blocked-address fixture)'
     }
-    record(24, 'Fee quote schema, transfer privacy & opaque 403 POLICY_DENIED screening', quoteOk && screenOk, detail)
+    const check24Label =
+      screenState === 'verified'
+        ? 'Fee quote schema, transfer privacy & opaque 403 POLICY_DENIED screening'
+        : screenState === 'disabled'
+          ? 'Fee quote schema & transfer privacy (screening disabled)'
+          : 'Fee quote schema & transfer privacy (screening unverified)'
+    record(24, check24Label, quoteOk && screenOk, detail)
   }
 
   const passed = results.filter((r) => r.passed).length

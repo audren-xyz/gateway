@@ -8,6 +8,7 @@ import {
   type GuardDecision,
   type GuardReleaseRequest,
   type GuardStatsResponse,
+  type MarkPendingBroadcastSentRequest,
   type OpenPageLockAcquireRequest,
   type OpenPageLockAcquireResult,
   type OpenPageLockReleaseRequest,
@@ -62,6 +63,10 @@ export class RelayGuard extends DurableObject<GatewayEnv> {
 
   async recordPendingBroadcast(req: RecordPendingBroadcastRequest): Promise<void> {
     this.core.recordPendingBroadcast(req)
+  }
+
+  async markPendingBroadcastSent(req: MarkPendingBroadcastSentRequest): Promise<void> {
+    this.core.markPendingBroadcastSent(req)
   }
 
   async cancelPendingBroadcast(req: CancelPendingBroadcastRequest): Promise<void> {

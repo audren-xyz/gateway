@@ -12,8 +12,8 @@ export const FAILED_SIM_PER_IP_PER_HOUR = 30
 export const POLICY_THROTTLE_PER_IP_PER_MIN = 20
 export const REPLAY_PER_IP_PER_MIN = 30
 export const MAX_CONCURRENT_SELF_PAY_PER_IP = 3
-// Generous 24h safety-net prune age so transient RPC/cron outages never silently drop unsettled broadcasts
-const PENDING_BROADCAST_PRUNE_AGE_MS = 86_400_000
+// Generous 7-day safety-net prune age so multi-day RPC/cron outages never drop unsettled WAL state
+const PENDING_BROADCAST_PRUNE_AGE_MS = 7 * 86_400_000
 
 const MINUTE_MS = 60_000
 const TEN_MIN_MS = 600_000
@@ -29,10 +29,11 @@ export interface SqlCursorLike {
 export interface SqlStorageLike {
   exec(query: string, ...bindings: unknown[]): SqlCursorLike
   /**
-   * Optional synchronous atomic transaction wrapper (`BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`
-   * on Node SQLite, `ctx.storage.transactionSync` on Cloudflare Durable Objects).
+   * Required synchronous atomic transaction wrapper (`BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`
+   * on Node SQLite, `ctx.storage.transactionSync` on Cloudflare Durable Objects) so multi-statement
+   * budget, nullifier, and WAL transitions commit or roll back atomically without double-counting.
    */
-  transaction?<T>(fn: () => T): T
+  transaction<T>(fn: () => T): T
 }
 
 export interface GuardBeginRequest {
@@ -88,6 +89,7 @@ export interface GuardDecision {
   allowed: boolean
   ipHash?: string
   lockOwner?: string
+  callerBucketKey?: string
   hasRecentRevert?: boolean
   hasActiveSelfPay?: boolean
   reservationId?: string
@@ -104,6 +106,8 @@ export interface GuardCommitRequest {
   ipHash: string
   opKind: AudrenOpKind
   nullifiers: string[]
+  /** Optional explicit UTC accounting day (`YYYY-MM-DD`) so rollover commits debit the authorization day. */
+  accountingDay?: string
   signature?: string
   relayerPubkey?: string
   lastValidBlockHeight?: number
@@ -121,6 +125,10 @@ export interface GuardReleaseRequest {
   nullifiers: string[]
   recordFailure?: boolean
   recordPolicyThrottle?: boolean
+  /** Optional caller ID whose 1-minute caller rate-limit increment should be refunded (e.g. operator 503 LOW_BALANCE). */
+  refundCallerId?: string | null
+  /** Exact caller bucket key returned by `begin()` (preserves salted `holdings:` keys across refund). */
+  refundCallerBucketKey?: string | null
 }
 
 /**
@@ -149,6 +157,20 @@ export interface RecordPendingBroadcastRequest extends Omit<PendingBroadcastReco
   nullifiers?: string[]
   lockOwner?: string
   payloadHash?: string
+  /**
+   * Initial `inflight_nullifiers.tx_status` recorded with this WAL entry:
+   * - `'prepared'`: durable WAL & budget hold committed, awaiting policy/settlement hooks (concurrent
+   *   retries receive `409 NULLIFIER_IN_FLIGHT`, never `202 sent_unconfirmed` before dispatch).
+   * - `'broadcast'` (default for backwards compatibility): dispatch has started and exact-payload
+   *   retries may receive `202 IDEMPOTENT_REPLAY`.
+   */
+  initialStatus?: 'prepared' | 'broadcast'
+}
+
+export interface MarkPendingBroadcastSentRequest {
+  signature: string
+  nullifiers: readonly string[]
+  lockOwner?: string
 }
 
 export interface CancelPendingBroadcastRequest {
@@ -202,6 +224,7 @@ export interface RelayGuardRpc {
   commit(req: GuardCommitRequest): Promise<void>
   release(req: GuardReleaseRequest): Promise<void>
   recordPendingBroadcast(req: RecordPendingBroadcastRequest): Promise<void>
+  markPendingBroadcastSent(req: MarkPendingBroadcastSentRequest): Promise<void>
   cancelPendingBroadcast(req: CancelPendingBroadcastRequest): Promise<void>
   listPendingBroadcasts(): Promise<PendingBroadcastRecord[]>
   settlePendingBroadcast(req: {
@@ -219,6 +242,12 @@ export interface RelayGuardRpc {
 
 function utcDayKey(nowMs: number): string {
   return new Date(nowMs).toISOString().slice(0, 10)
+}
+
+function utcDayBoundsMs(day: string): [number, number] {
+  const start = Date.parse(`${day}T00:00:00.000Z`)
+  if (!Number.isFinite(start)) return [0, 0]
+  return [start, start + DAY_MS]
 }
 
 export function nextUtcMidnightMs(nowMs: number): number {
@@ -333,13 +362,18 @@ export class RelayGuardCore {
   private txDepth = 0
 
   constructor(sql: SqlStorageLike, scheduleAlarm?: (tsMs: number) => Promise<void> | void) {
+    if (!sql || typeof sql.exec !== 'function' || typeof sql.transaction !== 'function') {
+      throw new Error(
+        'RelayGuardCore requires a transactional SqlStorageLike adapter implementing both exec() and transaction().',
+      )
+    }
     this.sql = sql
     this.scheduleAlarm = scheduleAlarm
     this.initSchema()
   }
 
   private runInTransaction<T>(fn: () => T): T {
-    if (!this.sql.transaction || this.txDepth > 0) {
+    if (this.txDepth > 0) {
       return fn()
     }
     this.txDepth += 1
@@ -348,6 +382,13 @@ export class RelayGuardCore {
     } finally {
       this.txDepth -= 1
     }
+  }
+
+  private computeCallerBucketKey(callerId: string, nowMs: number): string {
+    const trimmed = callerId.trim()
+    return trimmed.startsWith('holdings:')
+      ? `caller:h:${toHex(sha256(utf8(`audren-gateway/v1/caller-salt|${this.getOrCreateDailySaltHex(nowMs)}|${trimmed}`))).slice(0, 32)}:1m`
+      : `caller:${trimmed}:1m`
   }
 
   private initSchema(): void {
@@ -411,6 +452,7 @@ export class RelayGuardCore {
 
       CREATE TABLE IF NOT EXISTS pending_broadcasts (
         signature               TEXT PRIMARY KEY,
+        utc_day                 TEXT NOT NULL DEFAULT '',
         payer_pubkey            TEXT NOT NULL,
         op_kind                 TEXT NOT NULL,
         self_paying             INTEGER NOT NULL,
@@ -438,6 +480,7 @@ export class RelayGuardCore {
       "ALTER TABLE daily_spend ADD COLUMN exempt_lamports TEXT NOT NULL DEFAULT '0'",
       'ALTER TABLE pending_reservations ADD COLUMN exempt_lamports INTEGER NOT NULL DEFAULT 0',
       'ALTER TABLE pending_reservations ADD COLUMN untrusted_risk INTEGER NOT NULL DEFAULT 0',
+      "ALTER TABLE pending_broadcasts ADD COLUMN utc_day TEXT NOT NULL DEFAULT ''",
       'ALTER TABLE pending_broadcasts ADD COLUMN exempt_lamports INTEGER NOT NULL DEFAULT 0',
       "ALTER TABLE inflight_nullifiers ADD COLUMN payload_hash TEXT NOT NULL DEFAULT ''",
       'ALTER TABLE inflight_nullifiers ADD COLUMN last_valid_block_height INTEGER NOT NULL DEFAULT 0',
@@ -465,6 +508,7 @@ export class RelayGuardCore {
         this.sql.exec(`
           CREATE TABLE IF NOT EXISTS pending_broadcasts_v2 (
             signature               TEXT PRIMARY KEY,
+            utc_day                 TEXT NOT NULL DEFAULT '',
             payer_pubkey            TEXT NOT NULL,
             op_kind                 TEXT NOT NULL,
             self_paying             INTEGER NOT NULL,
@@ -476,9 +520,9 @@ export class RelayGuardCore {
             created_at_ms           INTEGER NOT NULL
           );
           INSERT OR IGNORE INTO pending_broadcasts_v2
-            (signature, payer_pubkey, op_kind, self_paying, fee_exempt, sponsored_lamports, exempt_lamports, burned_fee_lamports, last_valid_block_height, created_at_ms)
+            (signature, utc_day, payer_pubkey, op_kind, self_paying, fee_exempt, sponsored_lamports, exempt_lamports, burned_fee_lamports, last_valid_block_height, created_at_ms)
           SELECT
-            signature, payer_pubkey, op_kind, self_paying, fee_exempt, sponsored_lamports, exempt_lamports, burned_fee_lamports, last_valid_block_height, created_at_ms
+            signature, utc_day, payer_pubkey, op_kind, self_paying, fee_exempt, sponsored_lamports, exempt_lamports, burned_fee_lamports, last_valid_block_height, created_at_ms
           FROM pending_broadcasts;
           DROP TABLE pending_broadcasts;
           ALTER TABLE pending_broadcasts_v2 RENAME TO pending_broadcasts;
@@ -534,11 +578,14 @@ export class RelayGuardCore {
   prune(nowMs = Date.now(), currentBlockHeight?: number): void {
     const day = utcDayKey(nowMs)
     this.purgeStaleSalts(day)
-    const pendingCutoff = nowMs - PENDING_BROADCAST_PRUNE_AGE_MS
+    const settledCutoff = nowMs - PENDING_BROADCAST_PRUNE_AGE_MS
+    let activePending = new Set<string>()
     this.runInTransaction(() => {
-      // Prune 24h-old WAL & settled-signature rows FIRST so orphaned WAL rows do not pin nullifiers forever.
-      this.sql.exec('DELETE FROM pending_broadcasts WHERE created_at_ms < ?', pendingCutoff)
-      this.sql.exec('DELETE FROM settled_signatures WHERE settled_at_ms < ?', pendingCutoff)
+      // Never delete unresolved `pending_broadcasts` purely by age before reconciliation observes a
+      // terminal on-chain outcome or block-height expiry. Only age-prune `settled_signatures`.
+      this.sql.exec('DELETE FROM settled_signatures WHERE settled_at_ms < ?', settledCutoff)
+      const pendingRows = this.sql.exec('SELECT signature FROM pending_broadcasts').toArray()
+      activePending = new Set(pendingRows.map((r) => String(r.signature)))
       // Never prune an inflight_nullifiers row whose tx_signature is still present in pending_broadcasts.
       this.sql.exec(
         "DELETE FROM inflight_nullifiers WHERE expires_at_ms < ? AND (tx_signature = '' OR tx_signature NOT IN (SELECT signature FROM pending_broadcasts))",
@@ -560,8 +607,8 @@ export class RelayGuardCore {
       this.sql.exec('DELETE FROM refill_locks WHERE expires_at_ms <= ?', nowMs)
       this.sql.exec('DELETE FROM rate_buckets WHERE last_at_ms < ?', nowMs - DAY_MS - HOUR_MS)
     })
-    for (const [sig, meta] of this.ephemeralPendingMeta) {
-      if (meta.createdAtMs < pendingCutoff) {
+    for (const [sig] of this.ephemeralPendingMeta) {
+      if (!activePending.has(sig)) {
         this.ephemeralPendingMeta.delete(sig)
       }
     }
@@ -617,6 +664,17 @@ export class RelayGuardCore {
     return next
   }
 
+  private decrementBucket(key: string, windowMs: number, nowMs: number): void {
+    const rows = this.sql
+      .exec('SELECT window_start_ms, count FROM rate_buckets WHERE bucket_key = ?', key)
+      .toArray()
+    const row = rows[0]
+    if (!row || nowMs - Number(row.window_start_ms ?? 0) >= windowMs) return
+    const cur = Number(row.count ?? 0)
+    const next = cur > 1 ? cur - 1 : 0
+    this.sql.exec('UPDATE rate_buckets SET count = ? WHERE bucket_key = ?', next, key)
+  }
+
   private getDailySponsoredLamports(day: string): bigint {
     const rows = this.sql
       .exec('SELECT sponsored_lamports FROM daily_spend WHERE utc_day = ?', day)
@@ -658,11 +716,23 @@ export class RelayGuardCore {
     if (rawCap === null) return null
 
     const burnedToday = Number(this.getDailyBurnedLamports(params.day))
-    const pendingBurnRisk = Number(
+    const [dayStartMs, dayEndMs] = utcDayBoundsMs(params.day)
+    const pendingResBurnRisk = Number(
       this.sql
         .exec('SELECT COALESCE(SUM(burn_risk_lamports), 0) AS lamports FROM pending_reservations WHERE utc_day = ?', params.day)
         .one().lamports ?? 0,
     )
+    const pendingBroadcastBurnRisk = Number(
+      this.sql
+        .exec(
+          "SELECT COALESCE(SUM(burned_fee_lamports), 0) AS lamports FROM pending_broadcasts WHERE utc_day = ? OR (utc_day = '' AND created_at_ms >= ? AND created_at_ms < ?)",
+          params.day,
+          dayStartMs,
+          dayEndMs,
+        )
+        .one().lamports ?? 0,
+    )
+    const pendingBurnRisk = pendingResBurnRisk + pendingBroadcastBurnRisk
     if (rawCap === 0) {
       if (burnedToday <= 0 && pendingBurnRisk <= 0) return null
       const exhausted = burnedToday > 0
@@ -719,7 +789,7 @@ export class RelayGuardCore {
             this.sql
               .exec(
                 isBurnRiskCaller
-                  ? 'SELECT MAX(created_at_ms) AS ts FROM pending_reservations WHERE ip_hash = ? AND (sponsored_lamports > 0 OR untrusted_risk = 1)'
+                  ? 'SELECT MAX(created_at_ms) AS ts FROM pending_reservations WHERE ip_hash = ? AND (self_paying = 0 OR untrusted_risk = 1)'
                   : 'SELECT MAX(created_at_ms) AS ts FROM pending_reservations WHERE ip_hash = ? AND untrusted_risk = 1',
                 ipHash,
               )
@@ -748,7 +818,7 @@ export class RelayGuardCore {
           this.sql
             .exec(
               isBurnRiskCaller
-                ? 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND (sponsored_lamports > 0 OR untrusted_risk = 1) AND created_at_ms >= ?'
+                ? 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND (self_paying = 0 OR untrusted_risk = 1) AND created_at_ms >= ?'
                 : 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND untrusted_risk = 1 AND created_at_ms >= ?',
               ipHash,
               nowMs - HOUR_MS,
@@ -775,7 +845,7 @@ export class RelayGuardCore {
           this.sql
             .exec(
               isBurnRiskCaller
-                ? 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND (sponsored_lamports > 0 OR untrusted_risk = 1) AND created_at_ms >= ?'
+                ? 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND (self_paying = 0 OR untrusted_risk = 1) AND created_at_ms >= ?'
                 : 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND untrusted_risk = 1 AND created_at_ms >= ?',
               ipHash,
               nowMs - DAY_MS,
@@ -950,9 +1020,7 @@ export class RelayGuardCore {
     if (req.callerId && req.callerRateLimitPerMin && req.callerRateLimitPerMin > 0) {
       // Salt proof-bound `holdings:` keys with the ephemeral RAM-only daily secret so zero
       // linkable nullifier hashes ever touch SQLite disk while staying cross-isolate deterministic.
-      const callerKey = req.callerId.startsWith('holdings:')
-        ? `caller:h:${toHex(sha256(utf8(`audren-gateway/v1/caller-salt|${this.getOrCreateDailySaltHex(nowMs)}|${req.callerId}`))).slice(0, 32)}:1m`
-        : `caller:${req.callerId}:1m`
+      const callerKey = this.computeCallerBucketKey(req.callerId, nowMs)
       const cur = this.readBucket(callerKey, MINUTE_MS, nowMs)
       if (cur.count >= req.callerRateLimitPerMin) {
         return {
@@ -997,6 +1065,7 @@ export class RelayGuardCore {
       allowed: true,
       ipHash,
       lockOwner,
+      ...(callerKeyToCharge ? { callerBucketKey: callerKeyToCharge } : {}),
       hasRecentRevert,
       hasActiveSelfPay: activeSelfPay > 0,
     }
@@ -1158,7 +1227,8 @@ export class RelayGuardCore {
         : 0
       if (req.feeExempt && hasMaxDailyExemptCap && exemptLamports > 0) {
         const spentExempt = Number(this.getDailyExemptLamports(day))
-        const pendingExempt = Number(
+        const [dayStartMs, dayEndMs] = utcDayBoundsMs(day)
+        const pendingResExempt = Number(
           this.sql
             .exec(
               'SELECT COALESCE(SUM(exempt_lamports), 0) AS lamports FROM pending_reservations WHERE utc_day = ?',
@@ -1166,6 +1236,17 @@ export class RelayGuardCore {
             )
             .one().lamports ?? 0,
         )
+        const pendingBroadcastExempt = Number(
+          this.sql
+            .exec(
+              "SELECT COALESCE(SUM(exempt_lamports), 0) AS lamports FROM pending_broadcasts WHERE fee_exempt = 1 AND (utc_day = ? OR (utc_day = '' AND created_at_ms >= ? AND created_at_ms < ?))",
+              day,
+              dayStartMs,
+              dayEndMs,
+            )
+            .one().lamports ?? 0,
+        )
+        const pendingExempt = pendingResExempt + pendingBroadcastExempt
         if (spentExempt + pendingExempt + exemptLamports > maxDailyExemptLamports) {
           return deny({
             allowed: false,
@@ -1200,7 +1281,8 @@ export class RelayGuardCore {
 
     // Sponsored path
     const spentToday = Number(this.getDailySponsoredLamports(day))
-    const pendingToday = Number(
+    const [dayStartMs, dayEndMs] = utcDayBoundsMs(day)
+    const pendingResToday = Number(
       this.sql
         .exec(
           'SELECT COALESCE(SUM(sponsored_lamports), 0) AS lamports FROM pending_reservations WHERE utc_day = ?',
@@ -1208,6 +1290,17 @@ export class RelayGuardCore {
         )
         .one().lamports ?? 0,
     )
+    const pendingBroadcastToday = Number(
+      this.sql
+        .exec(
+          "SELECT COALESCE(SUM(sponsored_lamports), 0) AS lamports FROM pending_broadcasts WHERE self_paying = 0 AND fee_exempt = 0 AND (utc_day = ? OR (utc_day = '' AND created_at_ms >= ? AND created_at_ms < ?))",
+          day,
+          dayStartMs,
+          dayEndMs,
+        )
+        .one().lamports ?? 0,
+    )
+    const pendingToday = pendingResToday + pendingBroadcastToday
     if (spentToday + pendingToday + req.sponsoredLamports > req.limits.maxDailySponsoredLamports) {
       return deny({
         allowed: false,
@@ -1310,7 +1403,32 @@ export class RelayGuardCore {
   commit(req: GuardCommitRequest, nowMs = Date.now()): void {
     const sigKey = typeof req.signature === 'string' && req.signature.length > 0 ? req.signature : ''
     this.runInTransaction(() => {
-      const day = utcDayKey(nowMs)
+      let day =
+        typeof req.accountingDay === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.accountingDay)
+          ? req.accountingDay
+          : ''
+      if (sigKey && !day) {
+        const pbRows = this.sql
+          .exec('SELECT utc_day, created_at_ms FROM pending_broadcasts WHERE signature = ?', sigKey)
+          .toArray()
+        if (pbRows.length > 0) {
+          const rowDay = String(pbRows[0]?.utc_day ?? '')
+          day = /^\d{4}-\d{2}-\d{2}$/.test(rowDay)
+            ? rowDay
+            : utcDayKey(Number(pbRows[0]?.created_at_ms ?? nowMs))
+        }
+      }
+      if (req.reservationId) {
+        if (!day) {
+          const resRows = this.sql
+            .exec('SELECT utc_day FROM pending_reservations WHERE id = ?', req.reservationId)
+            .toArray()
+          const resDay = String(resRows[0]?.utc_day ?? '')
+          if (/^\d{4}-\d{2}-\d{2}$/.test(resDay)) day = resDay
+        }
+        this.sql.exec('DELETE FROM pending_reservations WHERE id = ?', req.reservationId)
+      }
+      if (!day) day = utcDayKey(nowMs)
       const isFailed = req.recordFailure === true
       const isExempt = !isFailed && req.feeExempt === true
       const isSelf = !isFailed && !isExempt && req.selfPaying
@@ -1322,26 +1440,17 @@ export class RelayGuardCore {
       const burnLamports = isFailed ? rawLamports : 0n
       const sponsoredSpend = isSponsored ? rawLamports : 0n
 
-      if (req.reservationId) {
-        this.sql.exec('DELETE FROM pending_reservations WHERE id = ?', req.reservationId)
-      }
-
       let alreadySettled = false
       if (sigKey) {
         const settledRows = this.sql
           .exec('SELECT 1 AS ok FROM settled_signatures WHERE signature = ?', sigKey)
           .toArray()
         alreadySettled = settledRows.length > 0
-        if (!alreadySettled) {
-          this.sql.exec(
-            'INSERT OR IGNORE INTO settled_signatures (signature, settled_at_ms) VALUES (?, ?)',
-            sigKey,
-            nowMs,
-          )
-        }
-        this.sql.exec('DELETE FROM pending_broadcasts WHERE signature = ?', sigKey)
       }
 
+      // Post daily accounting & rate buckets BEFORE inserting `settled_signatures` and deleting
+      // `pending_broadcasts` so even a non-transactional custom `SqlStorageLike` adapter can never
+      // lose a settled spend on crash (fails safe by replaying rather than dropping accounting).
       if (!alreadySettled) {
         const hasIpHash = typeof req.ipHash === 'string' && req.ipHash.length > 0
         if (isFailed) {
@@ -1409,6 +1518,17 @@ export class RelayGuardCore {
           isSelf ? 1 : 0,
           isExempt ? 1 : 0,
         )
+      }
+
+      if (sigKey) {
+        if (!alreadySettled) {
+          this.sql.exec(
+            'INSERT OR IGNORE INTO settled_signatures (signature, settled_at_ms) VALUES (?, ?)',
+            sigKey,
+            nowMs,
+          )
+        }
+        this.sql.exec('DELETE FROM pending_broadcasts WHERE signature = ?', sigKey)
       }
 
       if (isFailed) {
@@ -1506,17 +1626,52 @@ export class RelayGuardCore {
       if (req.recordPolicyThrottle && req.ipHash) {
         this.incrementBucket(`ip:${req.ipHash}:policy_throttle_1m`, MINUTE_MS, nowMs)
       }
+      if (typeof req.refundCallerBucketKey === 'string' && req.refundCallerBucketKey.length > 0) {
+        this.decrementBucket(req.refundCallerBucketKey, MINUTE_MS, nowMs)
+      } else if (typeof req.refundCallerId === 'string' && req.refundCallerId.trim().length > 0) {
+        this.decrementBucket(this.computeCallerBucketKey(req.refundCallerId, nowMs), MINUTE_MS, nowMs)
+      }
     })
   }
 
   recordPendingBroadcast(req: RecordPendingBroadcastRequest, nowMs = Date.now()): void {
     this.runInTransaction(() => {
       const lvbh = Math.max(0, Math.trunc(req.lastValidBlockHeight))
+      let broadcastDay = utcDayKey(nowMs)
+      if (req.reservationId) {
+        const resRows = this.sql
+          .exec('SELECT utc_day, expires_at_ms FROM pending_reservations WHERE id = ?', req.reservationId)
+          .toArray()
+        const resRow = resRows[0]
+        if (!resRow || Number(resRow.expires_at_ms ?? 0) <= nowMs) {
+          throw new Error('RESERVATION_EXPIRED: reservation missing or expired before broadcast WAL')
+        }
+        const resDay = String(resRow.utc_day ?? '')
+        if (resDay.length === 10) broadcastDay = resDay
+      }
+      if (req.lockOwner && Array.isArray(req.nullifiers) && req.nullifiers.length > 0) {
+        // Atomically verify every nullifier in the batch is STILL owned and unexpired under this
+        // request's lockOwner so a slow hook can NEVER broadcast after another request acquired it.
+        for (const nf of req.nullifiers) {
+          const existing = this.sql
+            .exec('SELECT owner_token, expires_at_ms FROM inflight_nullifiers WHERE nf_hex = ?', nf)
+            .toArray()
+          const row = existing[0]
+          if (
+            !row ||
+            String(row.owner_token ?? '') !== req.lockOwner ||
+            Number(row.expires_at_ms ?? 0) <= nowMs
+          ) {
+            throw new Error('RESERVATION_EXPIRED: nullifier lock expired or contested before broadcast WAL')
+          }
+        }
+      }
       this.sql.exec(
         `INSERT OR IGNORE INTO pending_broadcasts
-           (signature, payer_pubkey, op_kind, self_paying, fee_exempt, sponsored_lamports, exempt_lamports, burned_fee_lamports, last_valid_block_height, created_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (signature, utc_day, payer_pubkey, op_kind, self_paying, fee_exempt, sponsored_lamports, exempt_lamports, burned_fee_lamports, last_valid_block_height, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         req.signature,
+        broadcastDay,
         req.payerPubkey,
         req.opKind,
         req.selfPaying ? 1 : 0,
@@ -1528,8 +1683,10 @@ export class RelayGuardCore {
         nowMs,
       )
       if (req.reservationId) {
+        // Transfer financial budget holds atomically to `pending_broadcasts` (zeroing reservation
+        // lamports to avoid double-counting while retaining the reservation row for per-IP rate limits).
         this.sql.exec(
-          'UPDATE pending_reservations SET expires_at_ms = ? WHERE id = ?',
+          'UPDATE pending_reservations SET sponsored_lamports = 0, exempt_lamports = 0, burn_risk_lamports = 0, expires_at_ms = ? WHERE id = ?',
           nowMs + 180_000,
           req.reservationId,
         )
@@ -1539,55 +1696,41 @@ export class RelayGuardCore {
         const ownerToken = req.lockOwner ?? ''
         const payloadHash = typeof req.payloadHash === 'string' ? req.payloadHash : ''
         const broadcastFeeMode = req.feeExempt ? 'exempt' : req.selfPaying ? 'self_paying' : 'sponsored'
+        const txStatus = req.initialStatus === 'prepared' ? 'prepared' : 'broadcast'
         for (const nf of req.nullifiers) {
           if (req.lockOwner) {
-            const existing = this.sql
-              .exec('SELECT owner_token FROM inflight_nullifiers WHERE nf_hex = ?', nf)
-              .toArray()
-            if (existing.length === 0) {
-              this.sql.exec(
-                "INSERT OR IGNORE INTO inflight_nullifiers (nf_hex, expires_at_ms, owner_token, payload_hash, last_valid_block_height, tx_signature, relayer_pubkey, tx_status, fee_mode) VALUES (?, ?, ?, ?, ?, ?, ?, 'broadcast', ?)",
-                nf,
-                extendedUntil,
-                ownerToken,
-                payloadHash,
-                lvbh,
-                req.signature,
-                req.payerPubkey,
-                broadcastFeeMode,
-              )
-            } else if (String(existing[0]?.owner_token ?? '') === req.lockOwner) {
-              this.sql.exec(
-                `UPDATE inflight_nullifiers
-                 SET expires_at_ms = MAX(expires_at_ms, ?),
-                     payload_hash = CASE WHEN ? != '' THEN ? ELSE payload_hash END,
-                     last_valid_block_height = CASE WHEN ? > 0 THEN ? ELSE last_valid_block_height END,
-                     tx_signature = ?,
-                     relayer_pubkey = ?,
-                     tx_status = 'broadcast',
-                     fee_mode = ?
-                 WHERE nf_hex = ? AND owner_token = ?`,
-                extendedUntil,
-                payloadHash,
-                payloadHash,
-                lvbh,
-                lvbh,
-                req.signature,
-                req.payerPubkey,
-                broadcastFeeMode,
-                nf,
-                req.lockOwner,
-              )
-            }
+            this.sql.exec(
+              `UPDATE inflight_nullifiers
+               SET expires_at_ms = MAX(expires_at_ms, ?),
+                   payload_hash = CASE WHEN ? != '' THEN ? ELSE payload_hash END,
+                   last_valid_block_height = CASE WHEN ? > 0 THEN ? ELSE last_valid_block_height END,
+                   tx_signature = ?,
+                   relayer_pubkey = ?,
+                   tx_status = ?,
+                   fee_mode = ?
+               WHERE nf_hex = ? AND owner_token = ?`,
+              extendedUntil,
+              payloadHash,
+              payloadHash,
+              lvbh,
+              lvbh,
+              req.signature,
+              req.payerPubkey,
+              txStatus,
+              broadcastFeeMode,
+              nf,
+              req.lockOwner,
+            )
           } else {
             this.sql.exec(
-              "INSERT OR IGNORE INTO inflight_nullifiers (nf_hex, expires_at_ms, owner_token, payload_hash, last_valid_block_height, tx_signature, relayer_pubkey, tx_status, fee_mode) VALUES (?, ?, '', ?, ?, ?, ?, 'broadcast', ?)",
+              "INSERT OR IGNORE INTO inflight_nullifiers (nf_hex, expires_at_ms, owner_token, payload_hash, last_valid_block_height, tx_signature, relayer_pubkey, tx_status, fee_mode) VALUES (?, ?, '', ?, ?, ?, ?, ?, ?)",
               nf,
               extendedUntil,
               payloadHash,
               lvbh,
               req.signature,
               req.payerPubkey,
+              txStatus,
               broadcastFeeMode,
             )
             this.sql.exec(
@@ -1597,7 +1740,7 @@ export class RelayGuardCore {
                    last_valid_block_height = CASE WHEN ? > 0 THEN ? ELSE last_valid_block_height END,
                    tx_signature = ?,
                    relayer_pubkey = ?,
-                   tx_status = 'broadcast',
+                   tx_status = ?,
                    fee_mode = ?
                WHERE nf_hex = ?`,
               extendedUntil,
@@ -1607,6 +1750,7 @@ export class RelayGuardCore {
               lvbh,
               req.signature,
               req.payerPubkey,
+              txStatus,
               broadcastFeeMode,
               nf,
             )
@@ -1621,6 +1765,57 @@ export class RelayGuardCore {
         createdAtMs: nowMs,
       })
     }
+  }
+
+  /**
+   * Atomically promote a `'prepared'` WAL entry to `'broadcast'` immediately before `sendTransaction`,
+   * enabling exact-payload `202 IDEMPOTENT_REPLAY` only once network dispatch has genuinely begun.
+   */
+  markPendingBroadcastSent(req: MarkPendingBroadcastSentRequest, nowMs = Date.now()): void {
+    this.runInTransaction(() => {
+      const pending = this.sql
+        .exec('SELECT signature FROM pending_broadcasts WHERE signature = ?', req.signature)
+        .toArray()
+      if (pending.length === 0) {
+        throw new Error('RESERVATION_EXPIRED: pending broadcast WAL missing before dispatch')
+      }
+      if (Array.isArray(req.nullifiers) && req.nullifiers.length > 0) {
+        for (const nf of req.nullifiers) {
+          if (req.lockOwner) {
+            const rows = this.sql
+              .exec(
+                'SELECT owner_token, expires_at_ms FROM inflight_nullifiers WHERE nf_hex = ?',
+                nf,
+              )
+              .toArray()
+            const row = rows[0]
+            if (
+              !row ||
+              String(row.owner_token ?? '') !== req.lockOwner ||
+              Number(row.expires_at_ms ?? 0) <= nowMs
+            ) {
+              throw new Error('RESERVATION_EXPIRED: nullifier lock lost before dispatch')
+            }
+            this.sql.exec(
+              `UPDATE inflight_nullifiers
+               SET tx_status = 'broadcast'
+               WHERE nf_hex = ? AND owner_token = ? AND tx_signature = ?`,
+              nf,
+              req.lockOwner,
+              req.signature,
+            )
+          } else {
+            this.sql.exec(
+              `UPDATE inflight_nullifiers
+               SET tx_status = 'broadcast'
+               WHERE nf_hex = ? AND tx_signature = ?`,
+              nf,
+              req.signature,
+            )
+          }
+        }
+      }
+    })
   }
 
   /**
@@ -1672,7 +1867,6 @@ export class RelayGuardCore {
         .toArray()
       const r = rows[0]
       if (!r) return false
-      this.sql.exec('DELETE FROM pending_broadcasts WHERE signature = ?', req.signature)
       const meta = this.ephemeralPendingMeta.get(req.signature)
       const reservationId = meta?.reservationId
       const ipHash = meta?.ipHash ?? ''
@@ -1685,6 +1879,7 @@ export class RelayGuardCore {
         if (reservationId) {
           this.sql.exec('DELETE FROM pending_reservations WHERE id = ?', reservationId)
         }
+        this.sql.exec('DELETE FROM pending_broadcasts WHERE signature = ?', req.signature)
         return false
       }
 
@@ -1693,6 +1888,7 @@ export class RelayGuardCore {
           this.sql.exec('DELETE FROM pending_reservations WHERE id = ?', reservationId)
         }
         this.sql.exec('DELETE FROM inflight_nullifiers WHERE tx_signature = ?', req.signature)
+        this.sql.exec('DELETE FROM pending_broadcasts WHERE signature = ?', req.signature)
         return true
       }
 
@@ -1706,6 +1902,13 @@ export class RelayGuardCore {
         )
       }
 
+      const broadcastDayRaw = String(r.utc_day ?? '')
+      const accountingDay = /^\d{4}-\d{2}-\d{2}$/.test(broadcastDayRaw)
+        ? broadcastDayRaw
+        : utcDayKey(Number(r.created_at_ms ?? nowMs))
+      // Run idempotent `commit()` (which inserts `settled_signatures` and posts daily accounting)
+      // BEFORE deleting `pending_broadcasts` so even a non-transactional custom `SqlStorageLike`
+      // adapter can never lose accounting if a crash occurs between statements.
       this.commit(
         {
           reservationId,
@@ -1713,6 +1916,7 @@ export class RelayGuardCore {
           opKind: String(r.op_kind) as AudrenOpKind,
           nullifiers: [],
           signature: req.signature,
+          accountingDay,
           sponsoredLamports:
             req.outcome === 'failed'
               ? Number(r.burned_fee_lamports ?? 0)
@@ -1725,6 +1929,7 @@ export class RelayGuardCore {
         },
         nowMs,
       )
+      this.sql.exec('DELETE FROM pending_broadcasts WHERE signature = ?', req.signature)
       return true
     })
     this.ephemeralPendingMeta.delete(req.signature)

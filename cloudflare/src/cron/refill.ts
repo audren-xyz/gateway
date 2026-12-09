@@ -8,6 +8,7 @@ import {
   buildAndSignV1Transaction,
   buildCloseAccountIx,
   buildCreateAtaIdempotentIx,
+  buildUnsignedV1TransactionForSimulation,
   deriveAta,
   readSplTokenAccountAmount,
 } from '../solana/codec'
@@ -19,6 +20,7 @@ import {
   rpcCall,
   sendSignedTransaction,
   simulateV1Transaction,
+  verifyRpcGenesisHash,
 } from '../solana/rpc'
 
 export const MIN_WSOL_UNWRAP_LAMPORTS = 5_000_000n
@@ -50,6 +52,14 @@ export async function runWsolRefill(params: {
 }): Promise<RefillResult[]> {
   const { cfg, signers, guard, force = false } = params
   if (!cfg.rpcUrl || !cfg.sendRpcUrl || signers.length === 0) return []
+
+  await verifyRpcGenesisHash(cfg.rpcUrl, cfg.cluster)
+  if (cfg.sendRpcUrl !== cfg.rpcUrl) {
+    await verifyRpcGenesisHash(cfg.sendRpcUrl, cfg.cluster, {
+      extraHeaders: cfg.sendRpcHeaders,
+      allowMethodNotFound: true,
+    })
+  }
 
   const results: RefillResult[] = []
   const wsolAtas = signers.map((s) => deriveAta(s.pubkey, CLASSIC_TOKEN_PROGRAM_ID, WSOL_MINT))
@@ -112,7 +122,11 @@ export async function runWsolRefill(params: {
         }),
       ]
 
-      let finalTx: ReturnType<typeof buildAndSignV1Transaction> | null = null
+      const txConfig = {
+        computeUnitLimit: REFILL_CU_LIMIT,
+        priorityFeeLamports: REFILL_PRIORITY_FEE_LAMPORTS,
+      }
+      let approvedBlockhash: string | null = null
       let netGainLamports = 0n
       let simFailedReason: string | null = null
 
@@ -122,13 +136,15 @@ export async function runWsolRefill(params: {
           'getLatestBlockhash',
           [{ commitment: 'confirmed' }],
         )
-        const tx = buildAndSignV1Transaction(signer.secret32, bh.blockhash, ixs, {
-          computeUnitLimit: REFILL_CU_LIMIT,
-          priorityFeeLamports: REFILL_PRIORITY_FEE_LAMPORTS,
-        })
+        const unsignedTx = buildUnsignedV1TransactionForSimulation(
+          signer.pubkey,
+          bh.blockhash,
+          ixs,
+          txConfig,
+        )
         const [preCtx, sim] = await Promise.all([
           fetchMultipleAccountsWithContext(cfg.rpcUrl, [signer.pubkeyB58]),
-          simulateV1Transaction(cfg.rpcUrl, tx.wireBytes, [signer.pubkeyB58]),
+          simulateV1Transaction(cfg.rpcUrl, unsignedTx.wireBytes, [signer.pubkeyB58]),
         ])
         if (sim.err) {
           simFailedReason = 'Refill simulation reverted'
@@ -148,13 +164,13 @@ export async function runWsolRefill(params: {
           simFailedReason = 'Refill simulation did not produce a net native SOL gain'
           break
         }
-        finalTx = tx
+        approvedBlockhash = bh.blockhash
         netGainLamports = postPayerLamports - livePreLamports
         simFailedReason = null
         break
       }
 
-      if (!finalTx) {
+      if (!approvedBlockhash) {
         results.push({
           payerPubkey: signer.pubkeyB58,
           action: 'failed',
@@ -163,33 +179,56 @@ export async function runWsolRefill(params: {
         continue
       }
 
-      let sig: string
+      const finalTx = buildAndSignV1Transaction(signer.secret32, approvedBlockhash, ixs, txConfig)
+      const localSig = finalTx.signature
+
+      let rpcSig: string
       try {
-        sig = await sendSignedTransaction(cfg.sendRpcUrl, finalTx.wireBytes, cfg.sendRpcHeaders)
+        rpcSig = await sendSignedTransaction(cfg.sendRpcUrl, finalTx.wireBytes, cfg.sendRpcHeaders)
       } catch (sendErr) {
         // Non-definite send errors (network timeout, HTTP 5xx, ambiguous JSON-RPC errors) may have
-        // dispatched the tx: hold the refill lock grace TTL so a concurrent tick does not double-submit.
+        // dispatched the tx: hold the refill lock grace TTL and return `sent_unconfirmed` with the
+        // locally derived signature so operators/monitors can reconcile it.
         if (!isDefiniteSendPreflightRejection(sendErr)) {
           keepGrace = true
+          results.push({
+            payerPubkey: signer.pubkeyB58,
+            action: 'sent_unconfirmed',
+            signature: localSig,
+            netGainLamports: netGainLamports.toString(),
+            reason: sendErr instanceof Error ? sendErr.message : 'Ambiguous refill send error',
+          })
+          continue
         }
         throw sendErr
       }
+      if (rpcSig !== localSig) {
+        keepGrace = true
+        results.push({
+          payerPubkey: signer.pubkeyB58,
+          action: 'sent_unconfirmed',
+          signature: localSig,
+          netGainLamports: netGainLamports.toString(),
+          reason: 'RPC returned mismatched signature for locally signed refill transaction',
+        })
+        continue
+      }
       // Transaction was accepted by RPC; keep grace TTL if confirmation throws or times out.
       keepGrace = true
-      const outcome = await confirmSignature(cfg.rpcUrl, sig, 15_000, 500)
+      const outcome = await confirmSignature(cfg.rpcUrl, localSig, 15_000, 500)
       if (outcome.status === 'reverted') {
         keepGrace = false
         results.push({
           payerPubkey: signer.pubkeyB58,
           action: 'failed',
-          signature: sig,
+          signature: localSig,
           reason: 'Refill transaction reverted on-chain',
         })
       } else if (outcome.status === 'timeout') {
         results.push({
           payerPubkey: signer.pubkeyB58,
           action: 'sent_unconfirmed',
-          signature: sig,
+          signature: localSig,
           netGainLamports: netGainLamports.toString(),
         })
       } else {
@@ -197,7 +236,7 @@ export async function runWsolRefill(params: {
         results.push({
           payerPubkey: signer.pubkeyB58,
           action: 'unwrapped',
-          signature: sig,
+          signature: localSig,
           netGainLamports: netGainLamports.toString(),
         })
       }

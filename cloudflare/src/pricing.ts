@@ -1,6 +1,7 @@
 import { computeToken2022NetAmount, type Token2022TransferFee } from '@audren-xyz/sdk'
+import { sha256 } from '@noble/hashes/sha2.js'
 import type { GatewayConfig } from './config'
-import { TOKEN_2022_PROGRAM_ID_STR, WSOL_MINT_STR } from './solana/codec'
+import { TOKEN_2022_PROGRAM_ID_STR, WSOL_MINT_STR, toHex, utf8 } from './solana/codec'
 import type { LiveRentSchedule } from './solana/rpc'
 import type { AudrenOpKind, CallerFeeOverride, FeeQuoteDraft } from './types'
 
@@ -83,6 +84,13 @@ const PRICE_TTL_MS = 60_000
 const NEGATIVE_PRICE_TTL_MS = 15_000
 const PRICE_CACHE_MAX = 512
 
+function priceCacheScopePrefix(cfg: GatewayConfig): string {
+  const keyScope = cfg.priceFeedApiKey
+    ? `auth:${toHex(sha256(utf8(cfg.priceFeedApiKey))).slice(0, 16)}`
+    : 'pub'
+  return `${cfg.cluster}|${cfg.priceFeedUrl ?? ''}|${keyScope}|`
+}
+
 export async function fetchOptInMintPricesUsd(
   cfg: GatewayConfig,
   mints: string[],
@@ -90,14 +98,16 @@ export async function fetchOptInMintPricesUsd(
   const out: Record<string, number> = {}
   if (!cfg.priceFeedUrl || mints.length === 0) return out
   const now = Date.now()
+  const scopePrefix = priceCacheScopePrefix(cfg)
   const missing: string[] = []
   for (const m of mints) {
-    const cached = PRICE_CACHE.get(m)
+    const cacheKey = `${scopePrefix}${m}`
+    const cached = PRICE_CACHE.get(cacheKey)
     const ttl = cached?.usd === null ? NEGATIVE_PRICE_TTL_MS : PRICE_TTL_MS
     if (cached && now - cached.fetchedAt < ttl) {
       if (cached.usd !== null) out[m] = cached.usd
     } else {
-      if (cached) PRICE_CACHE.delete(m)
+      if (cached) PRICE_CACHE.delete(cacheKey)
       if (!missing.includes(m)) missing.push(m)
     }
   }
@@ -121,6 +131,7 @@ export async function fetchOptInMintPricesUsd(
     const map =
       (body as { data?: Record<string, { usdPrice?: number; price?: string | number }> }).data ?? body
     for (const m of missing) {
+      const cacheKey = `${scopePrefix}${m}`
       const entry = map[m]
       const val = Number(entry?.usdPrice ?? entry?.price ?? NaN)
       if (PRICE_CACHE.size >= PRICE_CACHE_MAX) {
@@ -129,9 +140,9 @@ export async function fetchOptInMintPricesUsd(
       }
       if (Number.isFinite(val) && val > 0) {
         out[m] = val
-        PRICE_CACHE.set(m, { usd: val, fetchedAt: now })
+        PRICE_CACHE.set(cacheKey, { usd: val, fetchedAt: now })
       } else {
-        PRICE_CACHE.set(m, { usd: null, fetchedAt: now })
+        PRICE_CACHE.set(cacheKey, { usd: null, fetchedAt: now })
       }
     }
   } catch {
@@ -174,21 +185,25 @@ export function resolveEffectiveMintFeeRules(
   const baseMult = opOv?.costMultiplierBps ?? entry?.costMultiplierBps ?? cfg.selfPayMarginBps
   const perMissingAta = entry?.perMissingAtaBaseUnits ?? 0n
 
+  const resolvedMaxBps =
+    callerOverride && 'maxFeeBps' in callerOverride
+      ? callerOverride.maxFeeBps === null
+        ? null
+        : typeof callerOverride.maxFeeBps === 'number' && Number.isFinite(callerOverride.maxFeeBps)
+          ? Math.min(5_000, Math.max(1, Math.trunc(callerOverride.maxFeeBps)))
+          : baseMaxBps
+      : baseMaxBps
+  const rawBps =
+    typeof callerOverride?.bps === 'number' && Number.isFinite(callerOverride.bps)
+      ? Math.min(2_000, Math.max(0, Math.trunc(callerOverride.bps)))
+      : baseBps
+  const resolvedBps = resolvedMaxBps !== null ? Math.min(rawBps, resolvedMaxBps) : rawBps
+
   return {
     minFeeBaseUnits: parseOverrideBigInt(callerOverride?.minFeeBaseUnits) ?? baseMin,
     flatTollBaseUnits: parseOverrideBigInt(callerOverride?.flatTollBaseUnits) ?? baseToll,
-    bps:
-      typeof callerOverride?.bps === 'number' && Number.isFinite(callerOverride.bps)
-        ? Math.min(2_000, Math.max(0, Math.trunc(callerOverride.bps)))
-        : baseBps,
-    maxFeeBps:
-      callerOverride && 'maxFeeBps' in callerOverride
-        ? callerOverride.maxFeeBps === null
-          ? null
-          : typeof callerOverride.maxFeeBps === 'number' && Number.isFinite(callerOverride.maxFeeBps)
-            ? Math.min(5_000, Math.max(1, Math.trunc(callerOverride.maxFeeBps)))
-            : baseMaxBps
-        : baseMaxBps,
+    bps: resolvedBps,
+    maxFeeBps: resolvedMaxBps,
     costMultiplierBps:
       typeof callerOverride?.costMultiplierBps === 'number' &&
       Number.isFinite(callerOverride.costMultiplierBps)
@@ -203,6 +218,7 @@ export function estimateTxCostLamports(params: {
   op: AudrenOpKind
   omitNf1: boolean
   outputCount: number
+  kemCount?: number
   missingAtaCount: number
   extraAtaRentLamports?: bigint
   feeAtaRentLamports?: bigint
@@ -212,10 +228,12 @@ export function estimateTxCostLamports(params: {
   const outCount = BigInt(
     Math.max(0, Math.min(params.op === 'exec_escrow' ? 4 : 3, Math.trunc(params.outputCount))),
   )
+  const kemCount = BigInt(Math.max(0, Math.min(2, Math.trunc(params.kemCount ?? 0))))
   const baseRent =
     nfCount *
       (params.rentSchedule.nullifierRentLamports + params.rentSchedule.nfPageRentPerNfLamports) +
     outCount * params.rentSchedule.noteRentPerLeafLamports +
+    kemCount * params.rentSchedule.kemRentPerCapsuleLamports +
     20_000n
   const extraAtas =
     params.extraAtaRentLamports !== undefined
@@ -382,7 +400,7 @@ export function computeFeeQuoteDraft(params: {
   const bpsFee =
     op === 'transfer' || !basisAmount || basisAmount <= 0n || bps <= 0
       ? 0n
-      : (basisAmount * BigInt(bps) + 9_999n) / 10_000n
+      : (basisAmount * BigInt(bps)) / 10_000n
 
   const batchScale = BigInt(Math.max(1, Math.min(4, Math.trunc(instructionCount))))
   const scaledMinFee = rules.minFeeBaseUnits * batchScale

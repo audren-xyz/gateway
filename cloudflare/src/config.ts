@@ -5,11 +5,15 @@ import {
   WSOL_MINT,
   base58Decode,
   base58Encode,
+  computeKemKeyHash,
   formatAudrenAddress,
+  formatAudrenFullAddress,
+  frFromBeBytesStrict,
   validateNk,
+  xwingPublicKeyFromSeed,
   type FullViewingKey,
 } from '@audren-xyz/sdk'
-import { ed25519, x25519 } from '@noble/curves/ed25519.js'
+import { ed25519 } from '@noble/curves/ed25519.js'
 import type {
   AudrenOpKind,
   AuthMode,
@@ -95,7 +99,10 @@ export interface RelayerSigner {
 
 export interface RelayerFvkBundle {
   fvk: FullViewingKey
+  /** Zero-RPC full `audpq1...` address embedding the Gateway's 1,216 B X-Wing public key. */
   shieldedAddress: string
+  /** Compact `aud1...` address (usable once registered via `RegisterKemKey 0x13`). */
+  shortShieldedAddress: string
 }
 
 export type SupportedJwtAlg = 'EdDSA' | 'ES256' | 'RS256'
@@ -1251,7 +1258,7 @@ export function loadRelayerSigners(env: GatewayEnv): RelayerSigner[] {
   return parsed.invalid ? [] : parsed.signers
 }
 
-/** Load optional read-only `FullViewingKey` (zero spend authority) for shielded `cm2` transfer fee verification. */
+/** Load optional read-only Audren v2 `FullViewingKey` (zero spend authority) for shielded X-Wing `cm2` transfer fee verification. */
 export function loadRelayerFvk(env: GatewayEnv): RelayerFvkBundle | null {
   const raw = env.RELAYER_FVK_JSON?.trim()
   if (!raw) return null
@@ -1259,31 +1266,28 @@ export function loadRelayerFvk(env: GatewayEnv): RelayerFvkBundle | null {
     const obj = JSON.parse(raw) as Record<string, unknown>
     const spendPk = parseHexBytes(String(obj.spendPkHex ?? ''))
     const nk = parseHexBytes(String(obj.nkHex ?? ''))
-    const viewSk = parseHexBytes(String(obj.viewSkHex ?? ''))
-    const viewPk = parseHexBytes(String(obj.viewPkHex ?? ''))
+    const xwingSeed = parseHexBytes(String(obj.xwingSeedHex ?? ''))
     if (
       !spendPk ||
       spendPk.byteLength !== 32 ||
       !nk ||
       nk.byteLength !== 32 ||
-      !viewSk ||
-      viewSk.byteLength !== 32 ||
-      !viewPk ||
-      viewPk.byteLength !== 32
+      !xwingSeed ||
+      xwingSeed.byteLength !== 32
     ) {
       return null
     }
+    frFromBeBytesStrict(spendPk)
     validateNk(nk)
-    const derivedViewPk = x25519.getPublicKey(viewSk)
-    if (
-      derivedViewPk.byteLength !== viewPk.byteLength ||
-      derivedViewPk.some((b, i) => b !== viewPk[i])
-    ) {
-      return null
+    const xwingPk = xwingPublicKeyFromSeed(xwingSeed)
+    const fvk: FullViewingKey = {
+      spendPk,
+      nk,
+      xwingSeed,
     }
-    const fvk: FullViewingKey = { spendPk, nk, viewSk, viewPk }
-    const shieldedAddress = formatAudrenAddress(spendPk, viewPk)
-    return { fvk, shieldedAddress }
+    const shieldedAddress = formatAudrenFullAddress(spendPk, xwingPk)
+    const shortShieldedAddress = formatAudrenAddress(spendPk, computeKemKeyHash(xwingPk))
+    return { fvk, shieldedAddress, shortShieldedAddress }
   } catch {
     return null
   }

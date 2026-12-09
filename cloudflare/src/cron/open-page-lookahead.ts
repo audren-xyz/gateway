@@ -10,14 +10,18 @@ import {
   PAUSE_SOFT,
   buildOpenPageSolanaIx,
   computeOpenPageIxCuLimit,
-  decodeLaneHeader,
   decodePoolState,
-  deriveLanePda,
-  deriveLaneRentVaultPda,
+  decodeTreeState,
   derivePoolPda,
+  deriveRentVaultPda,
+  deriveTreePda,
   planAutoOpenPages,
 } from '../solana/audren'
-import { base58Encode, buildAndSignV1Transaction } from '../solana/codec'
+import {
+  base58Encode,
+  buildAndSignV1Transaction,
+  buildUnsignedV1TransactionForSimulation,
+} from '../solana/codec'
 import { pageRentForKind, type RentFloors } from '../solana/open-page'
 import {
   fetchLiveRentSchedule,
@@ -26,25 +30,27 @@ import {
   rpcCall,
   sendSignedTransaction,
   simulateV1Transaction,
+  verifyRpcGenesisHash,
 } from '../solana/rpc'
 
-const LOOKAHEAD_MAX_PAGES_PER_TX = 4
+const LOOKAHEAD_MAX_PAGES_PER_TX = 6
 const LOOKAHEAD_PRIORITY_FEE_LAMPORTS = 1_000n
 const LOOKAHEAD_MIN_SIGNER_LAMPORTS = 1_000_000n
 
 export interface OpenPageLookaheadSummary {
   poolsChecked: number
   lanesChecked: number
-  pagesOpened: number
+  /** Count of `OpenPage` instructions submitted to RPC (best-effort; confirmation is asynchronous). */
+  pagesSubmitted: number
   signatures: string[]
 }
 
 /**
- * Optional proactive `OpenPage` lookahead cron (`ENABLE_OPEN_PAGE_LOOKAHEAD_CRON="true"`).
+ * Optional proactive `OpenPage` (`0x11`) lookahead cron (`ENABLE_OPEN_PAGE_LOOKAHEAD_CRON="true"`).
  *
- * Scans active lanes in `ALLOWED_POOL_IDS` and opens upcoming rollover pages (`>= 90%` occupancy)
- * STRICTLY when `LaneRentVault` covers 100% of page rent (`max_payer_deficit = 0n`), rotating
- * across funded configured signers so the hot fee payer never subsidizes page rent from its own SOL.
+ * Scans each unified H = 26 `TreeState` in `ALLOWED_POOL_IDS` and opens upcoming rollover pages
+ * (`>= 90%` occupancy across all 6 page kinds) STRICTLY when `RentVault` covers 100% of page rent
+ * (`max_payer_deficit = 0n`), so hot fee payers never subsidize page rent from their own SOL.
  */
 export async function runOpenPageLookahead(params: {
   cfg: GatewayConfig
@@ -53,7 +59,7 @@ export async function runOpenPageLookahead(params: {
 }): Promise<OpenPageLookaheadSummary> {
   const { cfg, signers, guard } = params
   if (!cfg.rpcUrl || !cfg.sendRpcUrl || cfg.allowedPoolIdList.length === 0 || signers.length === 0) {
-    return { poolsChecked: 0, lanesChecked: 0, pagesOpened: 0, signatures: [] }
+    return { poolsChecked: 0, lanesChecked: 0, pagesSubmitted: 0, signatures: [] }
   }
 
   const poolPdas = cfg.allowedPoolIdList.map((id) =>
@@ -83,19 +89,21 @@ export async function runOpenPageLookahead(params: {
     .sort((a, b) => (b.lamports > a.lamports ? 1 : b.lamports < a.lamports ? -1 : 0))
     .map((entry) => entry.signer)
   if (fundedSigners.length === 0) {
-    return { poolsChecked: cfg.allowedPoolIdList.length, lanesChecked: 0, pagesOpened: 0, signatures: [] }
+    return { poolsChecked: cfg.allowedPoolIdList.length, lanesChecked: 0, pagesSubmitted: 0, signatures: [] }
   }
 
   const floors: RentFloors = {
-    laneRentVaultReserveFloor: rentSchedule.laneRentVaultReserveLamports,
-    subRentFloor: rentSchedule.subtreePageRentLamports,
-    srRentFloor: rentSchedule.subrootPageRentLamports,
+    rentVaultReserveFloor: rentSchedule.rentVaultReserveLamports,
+    bundleRentFloor: rentSchedule.bundlePageRentLamports,
+    siblingRentFloor: rentSchedule.siblingPageRentLamports,
+    subrootRentFloor: rentSchedule.subrootPageRentLamports,
     memoRentFloor: rentSchedule.memoPageRentLamports,
+    kemRentFloor: rentSchedule.kemPageRentLamports,
     nfPageRentFloor: rentSchedule.nfPageRentLamports,
   }
 
   let lanesChecked = 0
-  let pagesOpened = 0
+  let pagesSubmitted = 0
   let signerCursor = 0
   const signatures: string[] = []
 
@@ -104,167 +112,149 @@ export async function runOpenPageLookahead(params: {
     const poolAcc = poolAccs[pIdx]
     if (!poolAcc || poolAcc.owner !== cfg.programId || poolAcc.bytes.length === 0) continue
 
-    let activeLanes = 0
     let poolPaused = 0
     try {
       const pool = decodePoolState(poolAcc.bytes)
       if (pool.poolId !== poolId) continue
       if (pool.paused >= PAUSE_HARD_FREEZE) continue
       poolPaused = pool.paused
-      activeLanes = Math.min(16, Math.max(0, pool.activeLanes))
     } catch {
       continue
     }
-    if (activeLanes === 0) continue
 
-    const lanePdas: string[] = []
-    const vaultPdas: string[] = []
-    for (let laneId = 0; laneId < activeLanes; laneId++) {
-      lanePdas.push(base58Encode(deriveLanePda(poolId, laneId, cfg.programId).address))
-      vaultPdas.push(base58Encode(deriveLaneRentVaultPda(poolId, laneId, cfg.programId).address))
+    const treePda = base58Encode(deriveTreePda(poolId, cfg.programId).address)
+    const vaultPda = base58Encode(deriveRentVaultPda(poolId, cfg.programId).address)
+    const [treeAcc, vaultAcc] = await fetchMultipleAccounts(cfg.rpcUrl, [treePda, vaultPda])
+    if (!treeAcc || treeAcc.owner !== cfg.programId || treeAcc.bytes.length === 0) continue
+    lanesChecked++
+
+    let tree
+    try {
+      tree = decodeTreeState(treeAcc.bytes)
+    } catch {
+      continue
     }
-    const laneAndVaultAccs = await fetchMultipleAccounts(cfg.rpcUrl, [...lanePdas, ...vaultPdas])
+    if (tree.poolId !== poolId) continue
 
-    const candidates: Array<{
-      laneId: number
-      pageKind: number
-      pageSeq: bigint
-      pda: string
-      vaultPda: string
-    }> = []
-
-    for (let laneId = 0; laneId < activeLanes; laneId++) {
-      lanesChecked++
-      const laneAcc = laneAndVaultAccs[laneId]
-      if (!laneAcc || laneAcc.owner !== cfg.programId || laneAcc.bytes.length === 0) continue
-      let hdr
-      try {
-        hdr = decodeLaneHeader(laneAcc.bytes)
-      } catch {
-        continue
-      }
-      if (hdr.poolId !== poolId || hdr.laneId !== laneId) continue
-      const targets = planAutoOpenPages({
-        programId: cfg.programId,
-        poolId,
-        laneId,
-        nextLeaf: hdr.nextLeaf,
-        nfCount: hdr.nfCount,
-        // Under PAUSE_SOFT, only whole-note full exits (0 new notes, up to 2 nullifiers) execute;
-        // keep NullifierPage lookahead active so emergency exits avoid inline page rollover latency.
-        numOutputs: poolPaused === PAUSE_SOFT ? 0 : 3,
-        numNfs: 2,
-      })
-      for (const t of targets) {
-        candidates.push({
-          laneId,
-          pageKind: t.pageKind,
-          pageSeq: t.pageSeq,
-          pda: t.pda,
-          vaultPda: vaultPdas[laneId]!,
-        })
-      }
-    }
-
-    if (candidates.length === 0) continue
+    const softPaused = poolPaused === PAUSE_SOFT
+    const targets = planAutoOpenPages({
+      programId: cfg.programId,
+      poolId,
+      tree,
+      numBundles: softPaused ? 0 : 1,
+      numSiblings: softPaused ? 0 : 1,
+      numMemos: softPaused ? 0 : 3,
+      numKems: softPaused ? 0 : 2,
+      numNfs: 2,
+    })
+    if (targets.length === 0) continue
 
     const targetAccs = await fetchMultipleAccounts(
       cfg.rpcUrl,
-      candidates.map((c) => c.pda),
+      targets.map((c) => c.pda),
       { dataSlice: { offset: 0, length: 0 } },
     )
 
-    const vaultAvail = new Map<string, bigint>()
-    for (let laneId = 0; laneId < activeLanes; laneId++) {
-      const vAcc = laneAndVaultAccs[activeLanes + laneId]
-      const raw = BigInt(vAcc?.lamports ?? 0)
-      vaultAvail.set(
-        vaultPdas[laneId]!,
-        raw > floors.laneRentVaultReserveFloor ? raw - floors.laneRentVaultReserveFloor : 0n,
-      )
-    }
+    let avail = BigInt(vaultAcc?.lamports ?? 0)
+    avail = avail > floors.rentVaultReserveFloor ? avail - floors.rentVaultReserveFloor : 0n
 
-    const byLane = new Map<number, Array<{ pageKind: number; pageSeq: bigint }>>()
-    for (let i = 0; i < candidates.length; i++) {
-      const c = candidates[i]!
+    const poolTargets: Array<{ pageKind: number; pageSeq: bigint }> = []
+    for (let i = 0; i < targets.length; i++) {
+      const c = targets[i]!
       const acc = targetAccs[i]
       if (acc && acc.owner === cfg.programId) continue
       const rent = pageRentForKind(c.pageKind, floors)
-      const avail = vaultAvail.get(c.vaultPda) ?? 0n
       if (avail < rent) continue
-      const list = byLane.get(c.laneId) ?? []
-      if (list.length >= LOOKAHEAD_MAX_PAGES_PER_TX) continue
-      vaultAvail.set(c.vaultPda, avail - rent)
-      list.push({ pageKind: c.pageKind, pageSeq: c.pageSeq })
-      byLane.set(c.laneId, list)
+      if (poolTargets.length >= LOOKAHEAD_MAX_PAGES_PER_TX) break
+      avail -= rent
+      poolTargets.push({ pageKind: c.pageKind, pageSeq: c.pageSeq })
     }
+    if (poolTargets.length === 0) continue
 
-    for (const [laneId, laneTargets] of byLane.entries()) {
-      const leaseId = crypto.randomUUID()
-      const lock = await guard.acquireOpenPageLock({
+    const leaseId = crypto.randomUUID()
+    const lock = await guard.acquireOpenPageLock({
+      poolId,
+      laneIds: [0],
+      leaseId,
+      ttlMs: 30_000,
+    })
+    if (!lock.allowed) continue
+
+    const signer = fundedSigners[signerCursor++ % fundedSigners.length]!
+    const ixs = poolTargets.map((t) =>
+      buildOpenPageSolanaIx({
+        payer: signer.pubkeyB58,
+        pageKind: t.pageKind,
         poolId,
-        laneIds: [laneId],
-        leaseId,
-        ttlMs: 30_000,
-      })
-      if (!lock.allowed) continue
+        pageSeq: t.pageSeq,
+        maxPayerDeficit: 0n,
+        programId: cfg.programId,
+      }),
+    )
 
-      const signer = fundedSigners[signerCursor++ % fundedSigners.length]!
-      const ixs = laneTargets.map((t) =>
-        buildOpenPageSolanaIx({
-          payer: signer.pubkeyB58,
-          pageKind: t.pageKind,
-          poolId,
-          laneId,
-          pageSeq: t.pageSeq,
-          maxPayerDeficit: 0n,
-          programId: cfg.programId,
-        }),
+    let keepGrace = false
+    try {
+      const cuLimit = ixs.reduce((sum, ix) => sum + computeOpenPageIxCuLimit(ix, cfg.programId), 15_000)
+      const { value: bh } = await rpcCall<{ value: { blockhash: string } }>(
+        cfg.rpcUrl,
+        'getLatestBlockhash',
+        [{ commitment: 'confirmed' }],
       )
-
-      let keepGrace = false
-      try {
-        const cuLimit = ixs.reduce((sum, ix) => sum + computeOpenPageIxCuLimit(ix, cfg.programId), 15_000)
-        const { value: bh } = await rpcCall<{ value: { blockhash: string } }>(
-          cfg.rpcUrl,
-          'getLatestBlockhash',
-          [{ commitment: 'confirmed' }],
-        )
-        const tx = buildAndSignV1Transaction(signer.secret32, bh.blockhash, ixs, {
-          computeUnitLimit: Math.min(1_400_000, cuLimit),
-          priorityFeeLamports: LOOKAHEAD_PRIORITY_FEE_LAMPORTS,
-        })
-        const sim = await simulateV1Transaction(cfg.rpcUrl, tx.wireBytes, [])
-        if (sim.err) continue
-        let sig: string
-        try {
-          sig = await sendSignedTransaction(cfg.sendRpcUrl, tx.wireBytes, cfg.sendRpcHeaders)
-        } catch (sendErr) {
-          if (!isDefiniteSendPreflightRejection(sendErr)) keepGrace = true
-          throw sendErr
-        }
-        keepGrace = true
-        signatures.push(sig)
-        pagesOpened += ixs.length
-      } catch {
-        // Best-effort lookahead; never fail the entire cron tick
-      } finally {
-        await guard
-          .releaseOpenPageLock({
-            poolId,
-            laneIds: [laneId],
-            leaseId,
-            ...(keepGrace ? { graceTtlMs: OPEN_PAGE_GRACE_TTL_MS } : {}),
-          })
-          .catch(() => {})
+      const txConfig = {
+        computeUnitLimit: Math.min(1_400_000, cuLimit),
+        priorityFeeLamports: LOOKAHEAD_PRIORITY_FEE_LAMPORTS,
       }
+      const unsignedTx = buildUnsignedV1TransactionForSimulation(
+        signer.pubkey,
+        bh.blockhash,
+        ixs,
+        txConfig,
+      )
+      const sim = await simulateV1Transaction(cfg.rpcUrl, unsignedTx.wireBytes, [])
+      if (sim.err) continue
+      await verifyRpcGenesisHash(cfg.rpcUrl, cfg.cluster)
+      if (cfg.sendRpcUrl !== cfg.rpcUrl) {
+        await verifyRpcGenesisHash(cfg.sendRpcUrl, cfg.cluster, {
+          extraHeaders: cfg.sendRpcHeaders,
+          allowMethodNotFound: true,
+        })
+      }
+      const tx = buildAndSignV1Transaction(signer.secret32, bh.blockhash, ixs, txConfig)
+      const localSig = tx.signature
+      let rpcSig: string
+      try {
+        rpcSig = await sendSignedTransaction(cfg.sendRpcUrl, tx.wireBytes, cfg.sendRpcHeaders)
+      } catch (sendErr) {
+        if (!isDefiniteSendPreflightRejection(sendErr)) {
+          keepGrace = true
+          signatures.push(localSig)
+        }
+        throw sendErr
+      }
+      keepGrace = true
+      signatures.push(localSig)
+      if (rpcSig !== localSig) {
+        continue
+      }
+      pagesSubmitted += ixs.length
+    } catch {
+      // Best-effort lookahead; never fail the entire cron tick
+    } finally {
+      await guard
+        .releaseOpenPageLock({
+          poolId,
+          laneIds: [0],
+          leaseId,
+          ...(keepGrace ? { graceTtlMs: OPEN_PAGE_GRACE_TTL_MS } : {}),
+        })
+        .catch(() => {})
     }
   }
 
   return {
     poolsChecked: cfg.allowedPoolIdList.length,
     lanesChecked,
-    pagesOpened,
+    pagesSubmitted,
     signatures,
   }
 }

@@ -1,10 +1,12 @@
 openapi: 3.1.0
 info:
   title: Audren Gateway v1 API
-  version: 1.1.1
+  version: 2.0.0
   description: >
     Language-agnostic HTTP specification for Audren Gateways (optional third-party
-    Solana fee payers and Transaction v1 0x81 signers for Audren Protocol v1.7.0).
+    Solana fee payers and Transaction v1 0x81 signers for Audren Protocol v2.0.0 —
+    Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality
+    for supported recipient memos, and classical BLS12-381 spend soundness).
   license:
     name: Apache-2.0
     url: https://www.apache.org/licenses/LICENSE-2.0.html
@@ -79,7 +81,7 @@ paths:
         - name: X-Audren-Holdings-Proof
           in: header
           required: false
-          description: Optional compact base64url Mode 3 holdings proof (`audren-balance-proof/v1`, <= 16 KiB) when a holdings threshold gate protects `/v1/info`
+          description: Optional compact base64url Mode 3 holdings proof (`audren-balance-proof/v2`, <= 16 KiB) when a holdings threshold gate protects `/v1/info`
           schema: { type: string, maxLength: 16384 }
       responses:
         '200':
@@ -163,6 +165,11 @@ paths:
           in: query
           required: false
           schema: { type: string, enum: [mainnet, devnet] }
+        - name: poolId
+          in: query
+          required: false
+          description: Target allowlisted pool ID (defaults to first configured pool in allowedPoolIds)
+          schema: { type: integer, minimum: 0 }
         - name: mint
           in: query
           required: false
@@ -185,6 +192,11 @@ paths:
           required: false
           description: Number of shielded outputs (0..=3 for transfer/withdraw; 0..=4 for exec_escrow with EXEC_FLAG_REFUND_LEFTOVER)
           schema: { type: integer, minimum: 0, maximum: 4 }
+        - name: kemCount
+          in: query
+          required: false
+          description: Number of 1,120 B X-Wing KEM capsules attached (0..=min(2, outputCount) for transfer/withdraw; 0..=1 for exec_escrow)
+          schema: { type: integer, minimum: 0, maximum: 2 }
         - name: omitNf1
           in: query
           required: false
@@ -205,12 +217,12 @@ paths:
         - name: targetProgramId
           in: query
           required: false
-          description: Optional Tag 6 target program ID for per-protocol pricing hooks
+          description: Optional Tag 0x15 target program ID for per-protocol pricing hooks
           schema: { type: string }
         - name: X-Audren-Holdings-Proof
           in: header
           required: false
-          description: Optional compact base64url Mode 3 holdings proof (`audren-balance-proof/v1`, <= 16 KiB) for holdings-gated fee exemptions or discounts
+          description: Optional compact base64url Mode 3 holdings proof (`audren-balance-proof/v2`, <= 16 KiB) for holdings-gated fee exemptions or discounts
           schema: { type: string, maxLength: 16384 }
       responses:
         '200':
@@ -285,7 +297,7 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
   /v1/relay/submit:
     post:
-      summary: Validate, simulate, sign as fee payer, and broadcast Audren Tag 5 or Tag 6 transaction
+      summary: Validate, simulate, sign as fee payer, and broadcast Audren Tag 0x14 or Tag 0x15 transaction
       operationId: submitRelayedTransaction
       security:
         - {}
@@ -295,7 +307,7 @@ paths:
         - name: X-Audren-Holdings-Proof
           in: header
           required: false
-          description: Optional compact base64url Mode 3 holdings proof (`audren-balance-proof/v1`, <= 16 KiB) for holdings-gated access or fee exemption
+          description: Optional compact base64url Mode 3 holdings proof (`audren-balance-proof/v2`, <= 16 KiB) for holdings-gated access or fee exemption
           schema: { type: string, maxLength: 16384 }
       requestBody:
         required: true
@@ -403,7 +415,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '503':
-          description: Pool paused (`POOL_PAUSED`), pool cryptographically hard-frozen (`POOL_HARD_FROZEN`), lane rollover busy, upstream Solana RPC unavailable, holdings verification RPC unavailable (`HOLDINGS_VERIFICATION_UNAVAILABLE`), slot skew, low payer balance, price feed unavailable, screening unavailable, or policy/configuration error
+          description: Pool paused (`POOL_PAUSED`), pool cryptographically hard-frozen (`POOL_HARD_FROZEN`), lane rollover busy, upstream Solana RPC unavailable or cluster genesis mismatch (`RPC_CLUSTER_MISMATCH`), holdings verification RPC unavailable (`HOLDINGS_VERIFICATION_UNAVAILABLE`), slot skew, low payer balance, price feed unavailable, screening unavailable, or policy/configuration error
           headers:
             Retry-After:
               description: Dynamic retry delay (1..15s) returned on LANE_ROLLOVER_BUSY
@@ -545,7 +557,7 @@ components:
           maxLength: 5400
         accounts:
           type: array
-          minItems: 12
+          minItems: 13
           maxItems: 96
           items: { $ref: '#/components/schemas/AccountMeta' }
     SetupAta:
@@ -602,13 +614,13 @@ components:
           maxLength: 5400
         accounts:
           type: array
-          minItems: 12
+          minItems: 13
           maxItems: 96
           items: { $ref: '#/components/schemas/AccountMeta' }
         instructions:
           type: array
           minItems: 1
-          maxItems: 4
+          maxItems: 2
           items: { $ref: '#/components/schemas/InstructionPayload' }
         setupAtas:
           type: array
@@ -655,7 +667,7 @@ components:
       properties:
         spec: { type: string, const: audren-gateway/v1 }
         configured: { type: boolean }
-        protocolVersion: { type: integer, const: 1 }
+        protocolVersion: { type: integer, const: 2 }
         cluster: { type: string, enum: [mainnet, devnet] }
         programId: { type: string }
         allowedPoolIds:
@@ -666,6 +678,15 @@ components:
           type: array
           items: { type: integer, minimum: 0, maximum: 15 }
         rootsPda: { type: string }
+        rootHistory:
+          type: object
+          description: Active GlobalRootHistory PDA and PoolState verifying-key ID (`vk_id`; `null` if PoolState is currently unreachable) for the first configured allowed pool (default Pool #0).
+          required: [poolId, pda, rootsPda, vkId]
+          properties:
+            poolId: { type: integer, minimum: 0 }
+            pda: { type: string }
+            rootsPda: { type: string }
+            vkId: { type: [integer, 'null'], minimum: 0, maximum: 255 }
         relayerPubkey: { type: [string, 'null'] }
         relayerPubkeys:
           type: array
@@ -731,11 +752,12 @@ components:
             enum: [auto-open-page, v1-tx, fee-quote, batch-private, shielded-cm2-fee, holdings-gate, idempotent-retry, deadline-block-height]
         rentSchedule:
           type: [object, 'null']
-          required: [nullifierRentLamports, nfPageRentPerNfLamports, noteRentPerLeafLamports, ataRentLamports, swapBaselineLamports]
+          required: [nullifierRentLamports, nfPageRentPerNfLamports, noteRentPerLeafLamports, kemRentPerCapsuleLamports, ataRentLamports, swapBaselineLamports]
           properties:
             nullifierRentLamports: { type: string }
             nfPageRentPerNfLamports: { type: string }
             noteRentPerLeafLamports: { type: string }
+            kemRentPerCapsuleLamports: { type: string }
             ataRentLamports: { type: string }
             swapBaselineLamports: { type: string }
         termsUrl: { type: [string, 'null'] }
@@ -806,6 +828,7 @@ components:
             - POOL_HARD_FROZEN
             - LANE_ROLLOVER_BUSY
             - RPC_UNAVAILABLE
+            - RPC_CLUSTER_MISMATCH
             - SLOT_SKEW
             - SCREENING_UNAVAILABLE
             - PRICE_FEED_UNAVAILABLE

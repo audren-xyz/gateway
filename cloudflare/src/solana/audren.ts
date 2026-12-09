@@ -2,6 +2,8 @@ import {
   ASSET_MODE_PRIVATE,
   ASSET_MODE_PUBLIC,
   AUDREN_PROGRAM_ID as DEFAULT_AUDREN_PROGRAM_ID_STR,
+  BUNDLES_PER_PAGE,
+  BUNDLE_PAGE_LEN,
   CU_LIMIT_EXEC_VIA_ESCROW_BASE,
   CU_LIMIT_OPEN_PAGE,
   CU_LIMIT_TRANSACT_FULL_EXIT,
@@ -10,26 +12,38 @@ import {
   CU_LIMIT_TRANSACT_WITHDRAW_HOOK,
   EPOCH_RING_LEN,
   EXEC_EXT_FLAG_NATIVE_SOL_OUT,
+  EXEC_EXT_FLAG_NEXT_BUNDLE,
+  EXEC_EXT_FLAG_NEXT_KEM,
+  EXEC_EXT_FLAG_NEXT_SIBLING,
   EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS,
   EXEC_FLAG_EXTENDED,
   EXEC_FLAG_FEE_ON_OUTPUT,
   EXEC_FLAG_NATIVE_SOL_IN,
+  EXEC_FLAG_NEXT_MEMO,
+  EXEC_FLAG_NEXT_NF,
+  EXEC_FLAG_OUT_KEM_CAPSULE,
   EXEC_FLAG_REFUND_LEFTOVER,
   EXEC_FLAG_ZERO_OUTPUT,
+  KEMS_PER_PAGE,
+  KEM_PAGE_LEN,
   MEMO_ENTRY_WIRE_LEN,
   MEMO_NOTES_PER_PAGE,
   MEMO_PAGE_LEN,
   NF_PAGE_LEN,
   NF_PER_PAGE,
   NUM_ESCROW_SHARDS,
-  NUM_LANES,
+  OPEN_PAGE_BUNDLE_LOOKAHEAD_SLOT,
+  OPEN_PAGE_KEM_LOOKAHEAD_SLOT,
+  OPEN_PAGE_KIND_BUNDLE,
+  OPEN_PAGE_KIND_KEM,
   OPEN_PAGE_KIND_MEMO,
   OPEN_PAGE_KIND_NULLIFIER,
+  OPEN_PAGE_KIND_SIBLING,
   OPEN_PAGE_KIND_SUBROOT,
-  OPEN_PAGE_KIND_SUBTREE,
   OPEN_PAGE_MEMO_LOOKAHEAD_SLOT,
   OPEN_PAGE_NF_LOOKAHEAD_SLOT,
-  OPEN_PAGE_SUBTREE_LOOKAHEAD_SLOT,
+  OPEN_PAGE_SIBLING_LOOKAHEAD_SLOT,
+  OPEN_PAGE_SUBROOT_LOOKAHEAD_SLOT,
   OPEN_PAGE_WIRE_LEN,
   PAUSE_HARD_FREEZE,
   PAUSE_OPEN,
@@ -37,44 +51,62 @@ import {
   PROTOCOL_VERSION,
   ROOT_RING_EPOCH,
   ROOT_RING_SLOT,
+  SIBLINGS_PER_PAGE,
+  SIBLING_PAGE_LEN,
   SLOT_RING_LEN,
   SUBROOTS_PER_PAGE,
+  SUBROOT_CHUNK_BUNDLES,
   SUBROOT_PAGE_LEN,
-  SUBTREE_LEAVES,
-  SUBTREE_PAGE_LEN,
+  TAG_ARCHIVE_ROOT,
   TAG_DEPOSIT,
   TAG_EXEC_VIA_ESCROW,
-  TAG_INIT_ROOT_HISTORY,
+  TAG_INIT_POOL,
   TAG_OPEN_PAGE,
+  TAG_REGISTER_KEM_KEY,
+  TAG_SET_PAUSED,
   TAG_TRANSACT,
   TAG_TRIP_SOUNDNESS_CANARY,
+  TAG_UPDATE_POOL,
+  TRANSACT_FLAG_NEXT_BUNDLE,
+  TRANSACT_FLAG_NEXT_KEM,
+  TRANSACT_FLAG_NEXT_MEMO,
+  TRANSACT_FLAG_NEXT_NF,
+  TRANSACT_FLAG_NEXT_SIBLING,
   VK_ID_DEFAULT,
   WITHDRAW_FLAG_UNWRAP_WSOL,
+  XWING_CT_LEN,
   buildOpenPageInstruction,
-  decodeLaneHeader,
+  computeNoteCommitment,
+  computeTransactEffBlinding,
   decodePoolState,
+  decodeTreeState,
   decodeVaultGuard,
+  deriveAssetId,
+  deriveBundlePdaSync,
   deriveEscrowPdaSync,
   deriveGuardianPdaSync,
-  deriveLanePdaSync,
-  deriveLaneRentVaultPdaSync,
+  deriveKemPdaSync,
   deriveMemoPdaSync,
   deriveNfPagePdaSync,
   deriveNullifierPdaSync,
   derivePoolPdaSync,
+  deriveRentVaultPdaSync,
   deriveRootsPdaSync,
+  deriveSiblingPdaSync,
   deriveSubrootPdaSync,
-  deriveSubtreePdaSync,
+  deriveTreePdaSync,
   deriveUnwrapPdaSync,
   deriveVaultAuthPdaSync,
   deriveVaultGuardPdaSync,
-  deterministicNoteRentFee,
+  deterministicDepositRentFee,
   evaluateVaultGuardOutflow,
+  frFromBeBytesStrict,
+  frToBeBytes,
   inspectToken2022UnsafeSelfPay,
   planAutoOpenPages,
-  tryDecryptAndVerifyX25519StaticMemo,
-  type DecodedLaneHeader,
+  tryDecryptMemoEntry,
   type FullViewingKey,
+  type TreeState,
 } from '@audren-xyz/sdk'
 import { TRUSTED_FREEZE_AUTHORITY_MINTS } from '../config'
 import type { SolanaAccountMeta, SolanaInstruction } from '../types'
@@ -95,55 +127,83 @@ import {
 export {
   ASSET_MODE_PRIVATE,
   ASSET_MODE_PUBLIC,
+  BUNDLES_PER_PAGE,
+  BUNDLE_PAGE_LEN,
   CU_LIMIT_EXEC_VIA_ESCROW_BASE,
+  CU_LIMIT_OPEN_PAGE,
   CU_LIMIT_TRANSACT_FULL_EXIT,
   CU_LIMIT_TRANSACT_PRIVATE,
   CU_LIMIT_TRANSACT_WITHDRAW,
   CU_LIMIT_TRANSACT_WITHDRAW_HOOK,
   DEFAULT_AUDREN_PROGRAM_ID_STR,
   EXEC_EXT_FLAG_NATIVE_SOL_OUT,
+  EXEC_EXT_FLAG_NEXT_BUNDLE,
+  EXEC_EXT_FLAG_NEXT_KEM,
+  EXEC_EXT_FLAG_NEXT_SIBLING,
   EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS,
   EXEC_FLAG_EXTENDED,
   EXEC_FLAG_FEE_ON_OUTPUT,
   EXEC_FLAG_NATIVE_SOL_IN,
+  EXEC_FLAG_NEXT_MEMO,
+  EXEC_FLAG_NEXT_NF,
+  EXEC_FLAG_OUT_KEM_CAPSULE,
   EXEC_FLAG_REFUND_LEFTOVER,
   EXEC_FLAG_ZERO_OUTPUT,
+  KEMS_PER_PAGE,
+  KEM_PAGE_LEN,
   MEMO_ENTRY_WIRE_LEN,
   MEMO_NOTES_PER_PAGE,
   MEMO_PAGE_LEN,
   NF_PAGE_LEN,
   NF_PER_PAGE,
+  OPEN_PAGE_BUNDLE_LOOKAHEAD_SLOT,
+  OPEN_PAGE_KEM_LOOKAHEAD_SLOT,
+  OPEN_PAGE_KIND_BUNDLE,
+  OPEN_PAGE_KIND_KEM,
   OPEN_PAGE_KIND_MEMO,
   OPEN_PAGE_KIND_NULLIFIER,
+  OPEN_PAGE_KIND_SIBLING,
   OPEN_PAGE_KIND_SUBROOT,
-  OPEN_PAGE_KIND_SUBTREE,
   OPEN_PAGE_MEMO_LOOKAHEAD_SLOT,
   OPEN_PAGE_NF_LOOKAHEAD_SLOT,
-  OPEN_PAGE_SUBTREE_LOOKAHEAD_SLOT,
+  OPEN_PAGE_SIBLING_LOOKAHEAD_SLOT,
+  OPEN_PAGE_SUBROOT_LOOKAHEAD_SLOT,
   OPEN_PAGE_WIRE_LEN,
   PAUSE_HARD_FREEZE,
   PAUSE_OPEN,
   PAUSE_SOFT,
   PROTOCOL_VERSION,
   ROOT_RING_SLOT,
+  SIBLINGS_PER_PAGE,
+  SIBLING_PAGE_LEN,
   SUBROOTS_PER_PAGE,
+  SUBROOT_CHUNK_BUNDLES,
   SUBROOT_PAGE_LEN,
-  SUBTREE_LEAVES,
-  SUBTREE_PAGE_LEN,
+  TAG_ARCHIVE_ROOT,
   TAG_DEPOSIT,
   TAG_EXEC_VIA_ESCROW,
-  TAG_INIT_ROOT_HISTORY,
+  TAG_INIT_POOL,
+  TAG_OPEN_PAGE,
+  TAG_REGISTER_KEM_KEY,
+  TAG_SET_PAUSED,
   TAG_TRANSACT,
   TAG_TRIP_SOUNDNESS_CANARY,
+  TAG_UPDATE_POOL,
+  TRANSACT_FLAG_NEXT_BUNDLE,
+  TRANSACT_FLAG_NEXT_KEM,
+  TRANSACT_FLAG_NEXT_MEMO,
+  TRANSACT_FLAG_NEXT_NF,
+  TRANSACT_FLAG_NEXT_SIBLING,
   VK_ID_DEFAULT,
   WITHDRAW_FLAG_UNWRAP_WSOL,
-  decodeLaneHeader,
+  XWING_CT_LEN,
   decodePoolState,
+  decodeTreeState,
   decodeVaultGuard,
-  deterministicNoteRentFee,
+  deterministicDepositRentFee,
   evaluateVaultGuardOutflow,
   planAutoOpenPages,
-  type DecodedLaneHeader,
+  type TreeState,
 }
 
 const toPdaBytes = (derived: { addressBytes: Uint8Array; bump: number }) => ({
@@ -151,46 +211,56 @@ const toPdaBytes = (derived: { addressBytes: Uint8Array; bump: number }) => ({
   bump: derived.bump,
 })
 
-export const derivePoolPda = (poolId: number, programId: string | Uint8Array = DEFAULT_AUDREN_PROGRAM_ID_STR) =>
-  toPdaBytes(derivePoolPdaSync(poolId, programId))
-export const deriveVaultAuthPda = (poolId: number, programId: string | Uint8Array = DEFAULT_AUDREN_PROGRAM_ID_STR) =>
-  toPdaBytes(deriveVaultAuthPdaSync(poolId, programId))
-export const deriveLanePda = (
+export const derivePoolPda = (
   poolId: number,
-  laneId: number,
   programId: string | Uint8Array = DEFAULT_AUDREN_PROGRAM_ID_STR,
-) => toPdaBytes(deriveLanePdaSync(poolId, laneId, programId))
-export const deriveLaneRentVaultPda = (
+) => toPdaBytes(derivePoolPdaSync(poolId, programId))
+export const deriveVaultAuthPda = (
   poolId: number,
-  laneId: number,
   programId: string | Uint8Array = DEFAULT_AUDREN_PROGRAM_ID_STR,
-) => toPdaBytes(deriveLaneRentVaultPdaSync(poolId, laneId, programId))
-export const deriveSubtreePda = (
+) => toPdaBytes(deriveVaultAuthPdaSync(poolId, programId))
+export const deriveTreePda = (
   poolId: number,
-  laneId: number,
+  programId: string | Uint8Array = DEFAULT_AUDREN_PROGRAM_ID_STR,
+) => toPdaBytes(deriveTreePdaSync(poolId, programId))
+export const deriveRentVaultPda = (
+  poolId: number,
+  programId: string | Uint8Array = DEFAULT_AUDREN_PROGRAM_ID_STR,
+) => toPdaBytes(deriveRentVaultPdaSync(poolId, programId))
+export const deriveBundlePda = (
+  poolId: number,
   seq: bigint,
   programId: string | Uint8Array = DEFAULT_AUDREN_PROGRAM_ID_STR,
-) => toPdaBytes(deriveSubtreePdaSync(poolId, laneId, seq, programId))
+) => toPdaBytes(deriveBundlePdaSync(poolId, seq, programId))
+export const deriveSiblingPda = (
+  poolId: number,
+  seq: bigint,
+  programId: string | Uint8Array = DEFAULT_AUDREN_PROGRAM_ID_STR,
+) => toPdaBytes(deriveSiblingPdaSync(poolId, seq, programId))
 export const deriveSubrootPda = (
   poolId: number,
-  laneId: number,
   seq: bigint,
   programId: string | Uint8Array = DEFAULT_AUDREN_PROGRAM_ID_STR,
-) => toPdaBytes(deriveSubrootPdaSync(poolId, laneId, seq, programId))
+) => toPdaBytes(deriveSubrootPdaSync(poolId, seq, programId))
 export const deriveMemoPda = (
   poolId: number,
-  laneId: number,
   seq: bigint,
   programId: string | Uint8Array = DEFAULT_AUDREN_PROGRAM_ID_STR,
-) => toPdaBytes(deriveMemoPdaSync(poolId, laneId, seq, programId))
+) => toPdaBytes(deriveMemoPdaSync(poolId, seq, programId))
+export const deriveKemPda = (
+  poolId: number,
+  seq: bigint,
+  programId: string | Uint8Array = DEFAULT_AUDREN_PROGRAM_ID_STR,
+) => toPdaBytes(deriveKemPdaSync(poolId, seq, programId))
 export const deriveNfPagePda = (
   poolId: number,
-  laneId: number,
   seq: bigint,
   programId: string | Uint8Array = DEFAULT_AUDREN_PROGRAM_ID_STR,
-) => toPdaBytes(deriveNfPagePdaSync(poolId, laneId, seq, programId))
-export const deriveRootsPda = (poolId: number, programId: string | Uint8Array = DEFAULT_AUDREN_PROGRAM_ID_STR) =>
-  toPdaBytes(deriveRootsPdaSync(poolId, programId))
+) => toPdaBytes(deriveNfPagePdaSync(poolId, seq, programId))
+export const deriveRootsPda = (
+  poolId: number,
+  programId: string | Uint8Array = DEFAULT_AUDREN_PROGRAM_ID_STR,
+) => toPdaBytes(deriveRootsPdaSync(poolId, programId))
 export const deriveNullifierPda = (
   poolId: number,
   nf32: Uint8Array,
@@ -285,12 +355,6 @@ export function computeToken2022AtaByteLen(
   )
 }
 
-/**
- * Inspect raw SPL / Token-2022 mint bytes to verify self-pay fee safety:
- * rejects untrusted FreezeAuthority, Pausable, DefaultAccountState=Frozen, mutable TransferFeeConfig
- * authority, TransferFeeConfig > 500 bps, PermanentDelegate, NonTransferable, TransferHook,
- * ScaledUiAmount, and InterestBearingConfig (TLV 10).
- */
 export function parseMintSafetyInfo(
   mint: string,
   tokenProgram: string,
@@ -458,12 +522,13 @@ export function deriveOpenPageBumpFromIx(
   if (openIx.data.length !== OPEN_PAGE_WIRE_LEN || openIx.data[0] !== TAG_OPEN_PAGE) return 255
   const pageKind = openIx.data[1]!
   const poolId = readU32le(openIx.data, 2)
-  const laneId = openIx.data[6]!
-  const pageSeq = readU64le(openIx.data, 7)
-  if (pageKind === OPEN_PAGE_KIND_SUBTREE) return deriveSubtreePda(poolId, laneId, pageSeq, programId).bump
-  if (pageKind === OPEN_PAGE_KIND_SUBROOT) return deriveSubrootPda(poolId, laneId, pageSeq, programId).bump
-  if (pageKind === OPEN_PAGE_KIND_MEMO) return deriveMemoPda(poolId, laneId, pageSeq, programId).bump
-  if (pageKind === OPEN_PAGE_KIND_NULLIFIER) return deriveNfPagePda(poolId, laneId, pageSeq, programId).bump
+  const pageSeq = readU64le(openIx.data, 6)
+  if (pageKind === OPEN_PAGE_KIND_BUNDLE) return deriveBundlePda(poolId, pageSeq, programId).bump
+  if (pageKind === OPEN_PAGE_KIND_SIBLING) return deriveSiblingPda(poolId, pageSeq, programId).bump
+  if (pageKind === OPEN_PAGE_KIND_SUBROOT) return deriveSubrootPda(poolId, pageSeq, programId).bump
+  if (pageKind === OPEN_PAGE_KIND_MEMO) return deriveMemoPda(poolId, pageSeq, programId).bump
+  if (pageKind === OPEN_PAGE_KIND_KEM) return deriveKemPda(poolId, pageSeq, programId).bump
+  if (pageKind === OPEN_PAGE_KIND_NULLIFIER) return deriveNfPagePda(poolId, pageSeq, programId).bump
   return 255
 }
 
@@ -478,7 +543,6 @@ export function buildOpenPageSolanaIx(params: {
   payer: string
   pageKind: number
   poolId: number
-  laneId: number
   pageSeq: bigint
   maxPayerDeficit?: bigint
   programId?: string
@@ -487,9 +551,8 @@ export function buildOpenPageSolanaIx(params: {
     payer: params.payer,
     pageKind: params.pageKind,
     poolId: params.poolId,
-    laneId: params.laneId,
     pageSeq: params.pageSeq,
-    maxPayerDeficit: params.maxPayerDeficit,
+    maxPayerDeficit: params.maxPayerDeficit ?? 0n,
     programId: params.programId,
   })
   return {
@@ -519,7 +582,7 @@ function isValidRootRing(rootRingKind: number, rootRingIdx: number): boolean {
 }
 
 export function extractNullifierPdas(tag: number, accounts: SolanaAccountMeta[]): string[] {
-  if ((tag !== TAG_TRANSACT && tag !== TAG_EXEC_VIA_ESCROW) || accounts.length < 12) return []
+  if ((tag !== TAG_TRANSACT && tag !== TAG_EXEC_VIA_ESCROW) || accounts.length < 13) return []
   const out = [base58Encode(accounts[3]!.pubkey)]
   if (!bytesEqual(accounts[4]!.pubkey, SYSTEM_PROGRAM_ID)) {
     out.push(base58Encode(accounts[4]!.pubkey))
@@ -528,12 +591,16 @@ export function extractNullifierPdas(tag: number, accounts: SolanaAccountMeta[])
 }
 
 export interface ParsedPageAccounts {
-  outSub: string
-  outRoot: string
-  outMemo: string
+  bundlePage: string
+  siblingPage: string
+  subrootPage: string
+  memoPage: string
   nfPage: string
-  nextSub: string | null
+  kemPage: string | null
+  nextBundle: string | null
+  nextSibling: string | null
   nextMemo: string | null
+  nextKem: string | null
   nextNf: string | null
 }
 
@@ -542,6 +609,8 @@ export interface ParsedTransactMeta extends ParsedPageAccounts {
   vkId: number
   outLaneId: number
   outputMask: number
+  kemMask: number
+  kemCount: number
   outputCount: number
   assetMode: number
   flags: number
@@ -554,6 +623,7 @@ export interface ParsedTransactMeta extends ParsedPageAccounts {
   cm0: Uint8Array
   cm1: Uint8Array
   cm2: Uint8Array
+  bInner: Uint8Array
   publicAmountOut: bigint
   relayerFee: bigint
   mint: string | null
@@ -565,45 +635,74 @@ export interface ParsedTransactMeta extends ParsedPageAccounts {
   hasTrailingHookAccounts: boolean
   trailingHookAccountsStartIdx: number
   cm2Memo: Uint8Array | null
+  cm2KemCt: Uint8Array | null
 }
 
+/**
+ * Parse Audren v2 `Transact` (`0x14`) wire payload (`412 + popcount(output_mask)*106 + popcount(kem_mask)*1120 B`)
+ * and account layout (13 fixed head + optional 7/8 outflow + optional kemPage + optional rollovers + hooks).
+ */
 export function parseTransactMeta(
   ixData: Uint8Array,
   accounts: SolanaAccountMeta[],
   programId: string | Uint8Array = DEFAULT_AUDREN_PROGRAM_ID_STR,
 ): ParsedTransactMeta | null {
-  const FIXED_LEN = 380
-  if (ixData.length < FIXED_LEN || ixData[0] !== TAG_TRANSACT || accounts.length < 12) return null
+  const FIXED_LEN = 412
+  if (ixData.length < FIXED_LEN || ixData[0] !== TAG_TRANSACT || accounts.length < 13) return null
   const poolId = readU32le(ixData, 1)
   const vkId = ixData[5]!
-  const outLaneId = ixData[6]!
-  const outputMask = ixData[7]!
-  const assetMode = ixData[8]!
-  const flags = ixData[9]!
+  const outputMask = ixData[6]!
+  const assetMode = ixData[7]!
+  const flags = ixData[8]!
+  const kemMask = ixData[9]!
   const rootRingKind = ixData[10]!
   const rootRingIdx = ixData[11]!
+  const ALLOWED_FLAGS =
+    TRANSACT_FLAG_NEXT_MEMO |
+    TRANSACT_FLAG_NEXT_KEM |
+    TRANSACT_FLAG_NEXT_NF |
+    WITHDRAW_FLAG_UNWRAP_WSOL |
+    TRANSACT_FLAG_NEXT_BUNDLE |
+    TRANSACT_FLAG_NEXT_SIBLING
   if (
-    outLaneId >= NUM_LANES ||
     (outputMask & ~0x07) !== 0 ||
+    (kemMask & ~outputMask) !== 0 ||
+    popcount3(kemMask) > 2 ||
     (assetMode !== ASSET_MODE_PRIVATE && assetMode !== ASSET_MODE_PUBLIC) ||
-    (flags & ~(0x07 | WITHDRAW_FLAG_UNWRAP_WSOL)) !== 0 ||
+    (flags & ~ALLOWED_FLAGS) !== 0 ||
     !isValidRootRing(rootRingKind, rootRingIdx)
   ) {
     return null
   }
   const outputCount = popcount3(outputMask)
-  if (ixData.length !== FIXED_LEN + outputCount * MEMO_ENTRY_WIRE_LEN) return null
+  const kemCount = popcount3(kemMask)
+  if (ixData.length !== FIXED_LEN + outputCount * MEMO_ENTRY_WIRE_LEN + kemCount * XWING_CT_LEN) {
+    return null
+  }
 
   const unwrapWsol = (flags & WITHDRAW_FLAG_UNWRAP_WSOL) !== 0
   if (unwrapWsol && assetMode !== ASSET_MODE_PUBLIC) return null
+  if ((flags & TRANSACT_FLAG_NEXT_KEM) !== 0 && kemCount === 0) return null
+  if (
+    outputCount === 0 &&
+    (flags &
+      (TRANSACT_FLAG_NEXT_BUNDLE |
+        TRANSACT_FLAG_NEXT_SIBLING |
+        TRANSACT_FLAG_NEXT_MEMO |
+        TRANSACT_FLAG_NEXT_KEM)) !==
+      0
+  ) {
+    return null
+  }
 
   const nf0 = ixData.subarray(204, 236)
   const nf1 = ixData.subarray(236, 268)
   const cm0 = ixData.subarray(268, 300)
   const cm1 = ixData.subarray(300, 332)
   const cm2 = ixData.subarray(332, 364)
-  const publicAmountOut = readU64le(ixData, 364)
-  const relayerFee = readU64le(ixData, 372)
+  const bInner = ixData.subarray(364, 396)
+  const publicAmountOut = readU64le(ixData, 396)
+  const relayerFee = readU64le(ixData, 404)
 
   if (unwrapWsol && publicAmountOut === 0n) return null
   if (assetMode === ASSET_MODE_PRIVATE && (publicAmountOut !== 0n || relayerFee !== 0n)) return null
@@ -619,22 +718,27 @@ export function parseTransactMeta(
     if (bytesEqual(nf0, nf1)) return null
     if (!bytesEqual(accounts[4]!.pubkey, deriveNullifierPda(poolId, nf1, programId).address)) return null
   }
-  if (!bytesEqual(accounts[5]!.pubkey, deriveLanePda(poolId, outLaneId, programId).address)) return null
-  if (!bytesEqual(accounts[6]!.pubkey, deriveLaneRentVaultPda(poolId, outLaneId, programId).address)) {
-    return null
-  }
-  if (!bytesEqual(accounts[11]!.pubkey, SYSTEM_PROGRAM_ID)) return null
+  if (!bytesEqual(accounts[5]!.pubkey, deriveTreePda(poolId, programId).address)) return null
+  if (!bytesEqual(accounts[6]!.pubkey, deriveRentVaultPda(poolId, programId).address)) return null
+  if (!bytesEqual(accounts[12]!.pubkey, SYSTEM_PROGRAM_ID)) return null
 
-  const outSub = base58Encode(accounts[7]!.pubkey)
-  const outRoot = base58Encode(accounts[8]!.pubkey)
-  const outMemo = base58Encode(accounts[9]!.pubkey)
-  const nfPage = base58Encode(accounts[10]!.pubkey)
+  const bundlePage = base58Encode(accounts[7]!.pubkey)
+  const siblingPage = base58Encode(accounts[8]!.pubkey)
+  const subrootPage = base58Encode(accounts[9]!.pubkey)
+  const memoPage = base58Encode(accounts[10]!.pubkey)
+  const nfPage = base58Encode(accounts[11]!.pubkey)
 
   let cm2Memo: Uint8Array | null = null
+  let cm2KemCt: Uint8Array | null = null
   if ((outputMask & 0x04) !== 0) {
     const idx = (outputMask & 1) + ((outputMask >> 1) & 1)
     const off = FIXED_LEN + idx * MEMO_ENTRY_WIRE_LEN
     cm2Memo = ixData.subarray(off, off + MEMO_ENTRY_WIRE_LEN)
+  }
+  if ((kemMask & 0x04) !== 0) {
+    const kIdx = (kemMask & 1) + ((kemMask >> 1) & 1)
+    const kOff = FIXED_LEN + outputCount * MEMO_ENTRY_WIRE_LEN + kIdx * XWING_CT_LEN
+    cm2KemCt = ixData.subarray(kOff, kOff + XWING_CT_LEN)
   }
 
   let mint: string | null = null
@@ -643,28 +747,27 @@ export function parseTransactMeta(
   let recipientAccount: string | null = null
   let feeRecipient: string | null = null
   let vaultGuard: string | null = null
-  let cursor = 12
+  let cursor = 13
 
   if (assetMode === ASSET_MODE_PUBLIC) {
-    const minAccs = unwrapWsol ? 20 : 19
-    if (accounts.length < minAccs) return null
+    const outAccs = unwrapWsol ? 8 : 7
+    if (accounts.length < cursor + outAccs) return null
     const expectedVaultAuth = deriveVaultAuthPda(poolId, programId).address
-    if (!bytesEqual(accounts[12]!.pubkey, expectedVaultAuth)) return null
-    const mintBytes = accounts[13]!.pubkey
-    const vaultAtaBytes = accounts[14]!.pubkey
-    const tokenProgBytes = accounts[15]!.pubkey
+    if (!bytesEqual(accounts[cursor++]!.pubkey, expectedVaultAuth)) return null
+    const mintBytes = accounts[cursor++]!.pubkey
+    const vaultAtaBytes = accounts[cursor++]!.pubkey
+    const tokenProgBytes = accounts[cursor++]!.pubkey
     mint = base58Encode(mintBytes)
     tokenProgram = base58Encode(tokenProgBytes)
     if (!isSupportedTokenProgram(tokenProgram)) return null
     const expectedVaultAta = deriveAta(expectedVaultAuth, tokenProgBytes, mintBytes)
     if (!bytesEqual(vaultAtaBytes, expectedVaultAta)) return null
     vaultAta = base58Encode(vaultAtaBytes)
-    recipientAccount = base58Encode(accounts[16]!.pubkey)
-    feeRecipient = base58Encode(accounts[17]!.pubkey)
-    // Gateways strictly require writable VaultGuard (matching all official SDK builders and
-    // Gateway v1 Invariant 6) so mid-flight VaultGuard enablement never causes on-chain revert burn.
+    recipientAccount = base58Encode(accounts[cursor++]!.pubkey)
+    feeRecipient = base58Encode(accounts[cursor++]!.pubkey)
+    const vgAcc = accounts[cursor++]!
     const expectedVaultGuard = deriveVaultGuardPda(poolId, mintBytes, programId).address
-    if (!bytesEqual(accounts[18]!.pubkey, expectedVaultGuard) || !accounts[18]!.isWritable) {
+    if (!bytesEqual(vgAcc.pubkey, expectedVaultGuard) || !vgAcc.isWritable) {
       return null
     }
     vaultGuard = base58Encode(expectedVaultGuard)
@@ -673,31 +776,45 @@ export function parseTransactMeta(
     }
     if (unwrapWsol) {
       if (mint !== WSOL_MINT_STR || tokenProgram !== CLASSIC_TOKEN_PROGRAM_ID_STR) return null
-      if (
-        !bytesEqual(accounts[19]!.pubkey, deriveUnwrapPda(poolId, nf0, programId).address) ||
-        !accounts[19]!.isWritable
-      ) {
+      const unwrapAcc = accounts[cursor++]!
+      if (!bytesEqual(unwrapAcc.pubkey, deriveUnwrapPda(poolId, nf0, programId).address) || !unwrapAcc.isWritable) {
         return null
       }
     }
-    cursor = minAccs
   }
 
-  const hasNextSub = (flags & 0x01) !== 0
-  const hasNextMemo = (flags & 0x02) !== 0
-  const hasNextNf = (flags & 0x04) !== 0
-  const rolloverCount = (hasNextSub ? 1 : 0) + (hasNextMemo ? 1 : 0) + (hasNextNf ? 1 : 0)
+  let kemPage: string | null = null
+  if (kemCount > 0) {
+    if (cursor >= accounts.length) return null
+    kemPage = base58Encode(accounts[cursor++]!.pubkey)
+  }
+
+  const hasNextBundle = (flags & TRANSACT_FLAG_NEXT_BUNDLE) !== 0
+  const hasNextSibling = (flags & TRANSACT_FLAG_NEXT_SIBLING) !== 0
+  const hasNextMemo = (flags & TRANSACT_FLAG_NEXT_MEMO) !== 0
+  const hasNextKem = (flags & TRANSACT_FLAG_NEXT_KEM) !== 0
+  const hasNextNf = (flags & TRANSACT_FLAG_NEXT_NF) !== 0
+  const rolloverCount =
+    (hasNextBundle ? 1 : 0) +
+    (hasNextSibling ? 1 : 0) +
+    (hasNextMemo ? 1 : 0) +
+    (hasNextKem ? 1 : 0) +
+    (hasNextNf ? 1 : 0)
   if (accounts.length < cursor + rolloverCount) return null
-  const nextSub = hasNextSub ? base58Encode(accounts[cursor++]!.pubkey) : null
+  const nextBundle = hasNextBundle ? base58Encode(accounts[cursor++]!.pubkey) : null
+  const nextSibling = hasNextSibling ? base58Encode(accounts[cursor++]!.pubkey) : null
   const nextMemo = hasNextMemo ? base58Encode(accounts[cursor++]!.pubkey) : null
+  const nextKem = hasNextKem ? base58Encode(accounts[cursor++]!.pubkey) : null
   const nextNf = hasNextNf ? base58Encode(accounts[cursor++]!.pubkey) : null
   const hasTrailingHookAccounts = accounts.length > cursor
 
   return {
     poolId,
     vkId,
-    outLaneId,
+    outLaneId: 0,
     outputMask,
+    kemMask,
+    kemCount,
     outputCount,
     assetMode,
     flags,
@@ -710,6 +827,7 @@ export function parseTransactMeta(
     cm0,
     cm1,
     cm2,
+    bInner,
     publicAmountOut,
     relayerFee,
     mint,
@@ -721,26 +839,52 @@ export function parseTransactMeta(
     hasTrailingHookAccounts,
     trailingHookAccountsStartIdx: cursor,
     cm2Memo,
-    outSub,
-    outRoot,
-    outMemo,
+    cm2KemCt,
+    bundlePage,
+    siblingPage,
+    subrootPage,
+    memoPage,
     nfPage,
-    nextSub,
+    kemPage,
+    nextBundle,
+    nextSibling,
     nextMemo,
+    nextKem,
     nextNf,
   }
 }
 
+/**
+ * Audren v2 Shielded `cm2` Relayer Fee Verification (1- or 2-capsule X-Wing):
+ * Uses ONLY the Gateway's read-only v2 `FullViewingKey` (`spendPk`, `nk`, `xwingSeed`)
+ * to decapsulate the `1,120 B` X-Wing capsule + decrypt `memo[2]` AND strictly verify
+ * `computeNoteCommitment(stealthOwner, deriveAssetId(mint), amount, computeTransactEffBlinding(nf0, 2, blinding)) == cm2`.
+ */
 export function verifyShieldedCm2RelayerFee(
   fvk: FullViewingKey,
   meta: ParsedTransactMeta,
 ): { mint: string; amount: bigint } | null {
-  if (meta.assetMode !== ASSET_MODE_PRIVATE || !meta.cm2Memo) return null
-  const dec = tryDecryptAndVerifyX25519StaticMemo(fvk, meta.cm2Memo, meta.cm2)
-  if (!dec || dec.amount <= 0n || isAllZero32(dec.mint)) return null
-  return {
-    mint: base58Encode(dec.mint),
-    amount: dec.amount,
+  if (meta.assetMode !== ASSET_MODE_PRIVATE || !meta.cm2Memo || !meta.cm2KemCt) return null
+  const dec = tryDecryptMemoEntry(fvk, meta.cm2Memo, meta.cm2KemCt, false, false)
+  if (!dec || dec.isSelfMemo || dec.amount <= 0n || isAllZero32(dec.mint)) return null
+  try {
+    const nf0Fr = frFromBeBytesStrict(meta.nf0)
+    const effBlind = computeTransactEffBlinding(nf0Fr, 2, frFromBeBytesStrict(dec.blinding))
+    const expectedCm2 = frToBeBytes(
+      computeNoteCommitment(
+        frFromBeBytesStrict(dec.stealthOwner),
+        deriveAssetId(dec.mint),
+        dec.amount,
+        effBlind,
+      ),
+    )
+    if (!bytesEqual(expectedCm2, meta.cm2)) return null
+    return {
+      mint: base58Encode(dec.mint),
+      amount: dec.amount,
+    }
+  } catch {
+    return null
   }
 }
 
@@ -751,6 +895,9 @@ export interface ParsedExecEscrowMeta extends ParsedPageAccounts {
   shardId: number
   changeMask: number
   outputCount: number
+  /** Mandatory outputs unconditionally emitted on-chain (excludes conditional `REFUND_LEFTOVER` note). */
+  minOutputCount: number
+  kemCount: number
   flags: number
   extFlags: number
   rootRingKind: number
@@ -761,6 +908,7 @@ export interface ParsedExecEscrowMeta extends ParsedPageAccounts {
   nativeSolIn: boolean
   nativeSolOut: boolean
   separateHookAccounts: boolean
+  hasOutKem: boolean
   needsRootWrite: boolean
   amountIn: bigint
   minAmountOut: bigint
@@ -789,27 +937,27 @@ export function parseExecEscrowMeta(
   accounts: SolanaAccountMeta[],
   programId: string | Uint8Array = DEFAULT_AUDREN_PROGRAM_ID_STR,
 ): ParsedExecEscrowMeta | null {
-  const BASE_HEADER_LEN = 560
-  if (ixData.length < BASE_HEADER_LEN || ixData[0] !== TAG_EXEC_VIA_ESCROW || accounts.length < 26) {
+  const BASE_HEADER_LEN = 623
+  if (ixData.length < BASE_HEADER_LEN || ixData[0] !== TAG_EXEC_VIA_ESCROW || accounts.length < 27) {
     return null
   }
   const poolId = readU32le(ixData, 1)
   const vkId = ixData[5]!
-  const outLaneId = ixData[6]!
-  const shardId = ixData[7]!
-  const changeMask = ixData[8]!
-  const flags = ixData[9]!
-  const rootRingKind = ixData[10]!
-  const rootRingIdx = ixData[11]!
+  const shardId = ixData[6]!
+  const changeMask = ixData[7]!
+  const flags = ixData[8]!
+  const rootRingKind = ixData[9]!
+  const rootRingIdx = ixData[10]!
   const ALLOWED_FLAGS =
-    0x07 |
+    EXEC_FLAG_NEXT_MEMO |
+    EXEC_FLAG_OUT_KEM_CAPSULE |
+    EXEC_FLAG_NEXT_NF |
     EXEC_FLAG_FEE_ON_OUTPUT |
     EXEC_FLAG_REFUND_LEFTOVER |
     EXEC_FLAG_ZERO_OUTPUT |
     EXEC_FLAG_NATIVE_SOL_IN |
     EXEC_FLAG_EXTENDED
   if (
-    outLaneId >= NUM_LANES ||
     shardId >= NUM_ESCROW_SHARDS ||
     (changeMask & ~0x03) !== 0 ||
     (flags & ~ALLOWED_FLAGS) !== 0 ||
@@ -817,6 +965,7 @@ export function parseExecEscrowMeta(
   ) {
     return null
   }
+  const hasOutKem = (flags & EXEC_FLAG_OUT_KEM_CAPSULE) !== 0
   const feeOnOutput = (flags & EXEC_FLAG_FEE_ON_OUTPUT) !== 0
   const refundLeftover = (flags & EXEC_FLAG_REFUND_LEFTOVER) !== 0
   const zeroOutput = (flags & EXEC_FLAG_ZERO_OUTPUT) !== 0
@@ -829,11 +978,23 @@ export function parseExecEscrowMeta(
     if (ixData.length < headerLen + 1) return null
     extFlags = ixData[headerLen++]!
     const ALLOWED_EXT_FLAGS =
-      EXEC_EXT_FLAG_NATIVE_SOL_OUT | EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS
+      EXEC_EXT_FLAG_NATIVE_SOL_OUT |
+      EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS |
+      EXEC_EXT_FLAG_NEXT_BUNDLE |
+      EXEC_EXT_FLAG_NEXT_SIBLING |
+      EXEC_EXT_FLAG_NEXT_KEM
     if (extFlags === 0 || (extFlags & ~ALLOWED_EXT_FLAGS) !== 0) return null
   }
   const nativeSolOut = (extFlags & EXEC_EXT_FLAG_NATIVE_SOL_OUT) !== 0
   const separateHookAccounts = (extFlags & EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS) !== 0
+  const hasNextBundle = (extFlags & EXEC_EXT_FLAG_NEXT_BUNDLE) !== 0
+  const hasNextSibling = (extFlags & EXEC_EXT_FLAG_NEXT_SIBLING) !== 0
+  const hasNextKem = (extFlags & EXEC_EXT_FLAG_NEXT_KEM) !== 0
+  const hasNextMemo = (flags & EXEC_FLAG_NEXT_MEMO) !== 0
+  const hasNextNf = (flags & EXEC_FLAG_NEXT_NF) !== 0
+
+  if (zeroOutput && hasOutKem) return null
+  if (hasNextKem && !hasOutKem) return null
 
   let explicitRouterAccCount = 0
   if (separateHookAccounts) {
@@ -842,13 +1003,16 @@ export function parseExecEscrowMeta(
     if (explicitRouterAccCount < 1 || explicitRouterAccCount > 64) return null
   }
 
-  const routerIxLen = readU16le(ixData, 558)
+  const routerIxLen = readU16le(ixData, 621)
   const changeCount = (changeMask & 1) + ((changeMask >> 1) & 1)
-  if (ixData.length !== headerLen + routerIxLen + changeCount * MEMO_ENTRY_WIRE_LEN) return null
+  const kemBytes = hasOutKem ? XWING_CT_LEN : 0
+  if (ixData.length !== headerLen + routerIxLen + changeCount * MEMO_ENTRY_WIRE_LEN + kemBytes) {
+    return null
+  }
 
-  const nf0 = ixData.subarray(204, 236)
-  const nf1 = ixData.subarray(236, 268)
-  const outBlinding = ixData.subarray(420, 452)
+  const nf0 = ixData.subarray(203, 235)
+  const nf1 = ixData.subarray(235, 267)
+  const outBlinding = ixData.subarray(483, 515)
   if (isAllZero32(nf0)) return null
   if (!(zeroOutput && !refundLeftover) && isAllZero32(outBlinding)) return null
   if (!bytesEqual(accounts[1]!.pubkey, derivePoolPda(poolId, programId).address)) return null
@@ -860,31 +1024,30 @@ export function parseExecEscrowMeta(
     if (bytesEqual(nf0, nf1)) return null
     if (!bytesEqual(accounts[4]!.pubkey, deriveNullifierPda(poolId, nf1, programId).address)) return null
   }
-  if (!bytesEqual(accounts[5]!.pubkey, deriveLanePda(poolId, outLaneId, programId).address)) return null
-  if (!bytesEqual(accounts[6]!.pubkey, deriveLaneRentVaultPda(poolId, outLaneId, programId).address)) {
-    return null
-  }
-  if (!bytesEqual(accounts[13]!.pubkey, SYSTEM_PROGRAM_ID)) return null
+  if (!bytesEqual(accounts[5]!.pubkey, deriveTreePda(poolId, programId).address)) return null
+  if (!bytesEqual(accounts[6]!.pubkey, deriveRentVaultPda(poolId, programId).address)) return null
+  if (!bytesEqual(accounts[14]!.pubkey, SYSTEM_PROGRAM_ID)) return null
 
-  const outSub = base58Encode(accounts[7]!.pubkey)
-  const outRoot = base58Encode(accounts[8]!.pubkey)
-  const outMemo = base58Encode(accounts[9]!.pubkey)
-  const nfPage = base58Encode(accounts[10]!.pubkey)
+  const bundlePage = base58Encode(accounts[7]!.pubkey)
+  const siblingPage = base58Encode(accounts[8]!.pubkey)
+  const subrootPage = base58Encode(accounts[9]!.pubkey)
+  const memoPage = base58Encode(accounts[10]!.pubkey)
+  const nfPage = base58Encode(accounts[11]!.pubkey)
 
-  const amountIn = readU64le(ixData, 364)
-  const minAmountOut = readU64le(ixData, 372)
-  const relayerFee = readU64le(ixData, 380)
+  const amountIn = readU64le(ixData, 427)
+  const minAmountOut = readU64le(ixData, 435)
+  const relayerFee = readU64le(ixData, 443)
   if (amountIn === 0n) return null
   if (feeOnOutput && relayerFee === 0n) return null
   if (zeroOutput && (feeOnOutput || minAmountOut > 0n || nativeSolOut)) return null
 
   const expectedVaultAuth = deriveVaultAuthPda(poolId, programId).address
   const expectedEscrow = deriveEscrowPda(poolId, shardId, programId).address
-  if (!bytesEqual(accounts[11]!.pubkey, expectedEscrow)) return null
-  if ((nativeSolIn || nativeSolOut) && !accounts[11]!.isWritable) return null
-  const targetProgramId = base58Encode(accounts[12]!.pubkey)
+  if (!bytesEqual(accounts[12]!.pubkey, expectedEscrow)) return null
+  if ((nativeSolIn || nativeSolOut) && !accounts[12]!.isWritable) return null
+  const targetProgramId = base58Encode(accounts[13]!.pubkey)
 
-  let cursor = 14
+  let cursor = 15
   let feeRecipient: string | null = null
 
   if (cursor + 6 > accounts.length) return null
@@ -899,8 +1062,6 @@ export function parseExecEscrowMeta(
   const mintIn = base58Encode(mintInBytes)
   if (!bytesEqual(vaInBytes, expectedVaultAuth) || !isSupportedTokenProgram(tokenProgIn)) return null
   if (!bytesEqual(vaultInBytes, deriveAta(expectedVaultAuth, tokenProgInBytes, mintInBytes))) return null
-  // Gateways strictly require writable VaultGuard (matching all official SDK builders and
-  // Gateway v1 Invariant 6) so mid-flight VaultGuard enablement never causes on-chain revert burn.
   const expectedVaultGuardIn = deriveVaultGuardPda(poolId, mintInBytes, programId).address
   if (!bytesEqual(vaultGuardInAcc.pubkey, expectedVaultGuardIn) || !vaultGuardInAcc.isWritable) {
     return null
@@ -953,10 +1114,18 @@ export function parseExecEscrowMeta(
     feeRecipient = base58Encode(accounts[cursor++]!.pubkey)
   }
 
-  const hasNextSub = (flags & 0x01) !== 0
-  const hasNextMemo = (flags & 0x02) !== 0
-  const hasNextNf = (flags & 0x04) !== 0
-  const rolloverCount = (hasNextSub ? 1 : 0) + (hasNextMemo ? 1 : 0) + (hasNextNf ? 1 : 0)
+  let kemPage: string | null = null
+  if (hasOutKem) {
+    if (cursor >= accounts.length) return null
+    kemPage = base58Encode(accounts[cursor++]!.pubkey)
+  }
+
+  const rolloverCount =
+    (hasNextBundle ? 1 : 0) +
+    (hasNextSibling ? 1 : 0) +
+    (hasNextMemo ? 1 : 0) +
+    (hasNextKem ? 1 : 0) +
+    (hasNextNf ? 1 : 0)
   const routerAccountsStartIdx = cursor + rolloverCount
   const routerAccountsEndIdx = separateHookAccounts
     ? routerAccountsStartIdx + explicitRouterAccCount
@@ -964,20 +1133,25 @@ export function parseExecEscrowMeta(
   const routerCount = routerAccountsEndIdx - routerAccountsStartIdx
   if (routerAccountsEndIdx > accounts.length || routerCount < 1 || routerCount > 64) return null
   if (separateHookAccounts && accounts.length - routerAccountsEndIdx > 64) return null
-  const nextSub = hasNextSub ? base58Encode(accounts[cursor++]!.pubkey) : null
+  const nextBundle = hasNextBundle ? base58Encode(accounts[cursor++]!.pubkey) : null
+  const nextSibling = hasNextSibling ? base58Encode(accounts[cursor++]!.pubkey) : null
   const nextMemo = hasNextMemo ? base58Encode(accounts[cursor++]!.pubkey) : null
+  const nextKem = hasNextKem ? base58Encode(accounts[cursor++]!.pubkey) : null
   const nextNf = hasNextNf ? base58Encode(accounts[cursor++]!.pubkey) : null
 
   const needsRootWrite = !(zeroOutput && changeMask === 0 && !refundLeftover)
-  const outputCount = changeCount + (zeroOutput ? 0 : 1) + (refundLeftover ? 1 : 0)
+  const minOutputCount = changeCount + (zeroOutput ? 0 : 1)
+  const outputCount = minOutputCount + (refundLeftover ? 1 : 0)
 
   return {
     poolId,
     vkId,
-    outLaneId,
+    outLaneId: 0,
     shardId,
     changeMask,
     outputCount,
+    minOutputCount,
+    kemCount: hasOutKem ? 1 : 0,
     flags,
     extFlags,
     rootRingKind,
@@ -988,6 +1162,7 @@ export function parseExecEscrowMeta(
     nativeSolIn,
     nativeSolOut,
     separateHookAccounts,
+    hasOutKem,
     needsRootWrite,
     amountIn,
     minAmountOut,
@@ -1009,23 +1184,31 @@ export function parseExecEscrowMeta(
     routerAccountsStartIdx,
     routerAccountsEndIdx,
     hasTrailingHookAccounts: accounts.length > routerAccountsEndIdx,
-    outSub,
-    outRoot,
-    outMemo,
+    bundlePage,
+    siblingPage,
+    subrootPage,
+    memoPage,
     nfPage,
-    nextSub,
+    kemPage,
+    nextBundle,
+    nextSibling,
     nextMemo,
+    nextKem,
     nextNf,
   }
 }
 
 export type PageSlotName =
-  | 'outSub'
-  | 'outRoot'
-  | 'outMemo'
+  | 'bundlePage'
+  | 'siblingPage'
+  | 'subrootPage'
+  | 'memoPage'
+  | 'kemPage'
   | 'nfPage'
-  | 'nextSub'
+  | 'nextBundle'
+  | 'nextSibling'
   | 'nextMemo'
+  | 'nextKem'
   | 'nextNf'
 
 export interface PageSlotEntry {
@@ -1035,13 +1218,17 @@ export interface PageSlotEntry {
 
 export function listReferencedPageSlots(pages: ParsedPageAccounts): PageSlotEntry[] {
   const slots: PageSlotEntry[] = [
-    { slot: 'outSub', pda: pages.outSub },
-    { slot: 'outRoot', pda: pages.outRoot },
-    { slot: 'outMemo', pda: pages.outMemo },
+    { slot: 'bundlePage', pda: pages.bundlePage },
+    { slot: 'siblingPage', pda: pages.siblingPage },
+    { slot: 'subrootPage', pda: pages.subrootPage },
+    { slot: 'memoPage', pda: pages.memoPage },
     { slot: 'nfPage', pda: pages.nfPage },
   ]
-  if (pages.nextSub) slots.push({ slot: 'nextSub', pda: pages.nextSub })
+  if (pages.kemPage) slots.push({ slot: 'kemPage', pda: pages.kemPage })
+  if (pages.nextBundle) slots.push({ slot: 'nextBundle', pda: pages.nextBundle })
+  if (pages.nextSibling) slots.push({ slot: 'nextSibling', pda: pages.nextSibling })
   if (pages.nextMemo) slots.push({ slot: 'nextMemo', pda: pages.nextMemo })
+  if (pages.nextKem) slots.push({ slot: 'nextKem', pda: pages.nextKem })
   if (pages.nextNf) slots.push({ slot: 'nextNf', pda: pages.nextNf })
   return slots
 }

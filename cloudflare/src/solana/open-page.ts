@@ -1,33 +1,42 @@
 import type { SolanaInstruction } from '../types'
 import { base58Encode } from './codec'
 import {
+  BUNDLES_PER_PAGE,
   DEFAULT_AUDREN_PROGRAM_ID_STR,
+  KEMS_PER_PAGE,
   MEMO_NOTES_PER_PAGE,
   NF_PER_PAGE,
+  OPEN_PAGE_BUNDLE_LOOKAHEAD_SLOT,
+  OPEN_PAGE_KEM_LOOKAHEAD_SLOT,
+  OPEN_PAGE_KIND_BUNDLE,
+  OPEN_PAGE_KIND_KEM,
   OPEN_PAGE_KIND_MEMO,
   OPEN_PAGE_KIND_NULLIFIER,
+  OPEN_PAGE_KIND_SIBLING,
   OPEN_PAGE_KIND_SUBROOT,
-  OPEN_PAGE_KIND_SUBTREE,
   OPEN_PAGE_MEMO_LOOKAHEAD_SLOT,
   OPEN_PAGE_NF_LOOKAHEAD_SLOT,
-  OPEN_PAGE_SUBTREE_LOOKAHEAD_SLOT,
+  OPEN_PAGE_SIBLING_LOOKAHEAD_SLOT,
+  OPEN_PAGE_SUBROOT_LOOKAHEAD_SLOT,
   OPEN_PAGE_WIRE_LEN,
+  SIBLINGS_PER_PAGE,
   SUBROOTS_PER_PAGE,
-  SUBTREE_LEAVES,
   buildOpenPageSolanaIx,
   computeOpenPageIxCuLimit,
-  decodeLaneHeader,
-  deriveLanePda,
-  deriveLaneRentVaultPda,
+  decodeTreeState,
+  deriveBundlePda,
+  deriveKemPda,
   deriveMemoPda,
   deriveNfPagePda,
+  deriveRentVaultPda,
+  deriveSiblingPda,
   deriveSubrootPda,
-  deriveSubtreePda,
+  deriveTreePda,
   listReferencedPageSlots,
   planAutoOpenPages,
-  type DecodedLaneHeader,
   type PageSlotEntry,
   type ParsedPageAccounts,
+  type TreeState,
 } from './audren'
 import { fetchMultipleAccounts } from './rpc'
 
@@ -55,35 +64,48 @@ export function withOpenPageMaxPayerDeficit(
 ): SolanaInstruction {
   if (ix.data.length !== OPEN_PAGE_WIRE_LEN) return ix
   const data = new Uint8Array(ix.data)
-  new DataView(data.buffer, data.byteOffset, data.byteLength).setBigUint64(15, maxPayerDeficit, true)
-  return { ...ix, data }
+  new DataView(data.buffer, data.byteOffset, data.byteLength).setBigUint64(14, maxPayerDeficit, true)
+  const accounts = ix.accounts.map((a, idx) =>
+    idx === 0 ? { ...a, isWritable: maxPayerDeficit > 0n } : a,
+  )
+  return { ...ix, accounts, data }
+}
+
+interface TreeCounters {
+  nextBundleIndex: bigint
+  nextSiblingIndex: bigint
+  subrootCount: bigint
+  nextMemoIndex: bigint
+  nextKemIndex: bigint
+  nfCount: bigint
+  digits?: Uint8Array
 }
 
 export function planMissingOpenPageIxs(params: {
   payerB58: string
   poolId: number
-  outLaneId: number
-  laneAcc: FetchedAccountMeta | null | undefined
+  treeAcc: FetchedAccountMeta | null | undefined
   pages: ParsedPageAccounts
   pageSlots: PageSlotEntry[]
   pageAccs: Array<FetchedAccountMeta | null | undefined>
   programId?: string
   outputCount?: number
-  laneCounters?: { nextLeaf: bigint; nfCount: bigint }
+  kemCount?: number
+  treeCounters?: TreeCounters
   alreadyScheduledPdas?: Set<string>
   maxPayerDeficit?: bigint
 }): MissingPagePlanResult {
   const {
     payerB58,
     poolId,
-    outLaneId,
-    laneAcc,
+    treeAcc,
     pages,
     pageSlots,
     pageAccs,
     programId = DEFAULT_AUDREN_PROGRAM_ID_STR,
     outputCount = 3,
-    laneCounters,
+    kemCount = 0,
+    treeCounters,
     alreadyScheduledPdas,
   } = params
 
@@ -96,83 +118,132 @@ export function planMissingOpenPageIxs(params: {
   }
   if (missing.length === 0) return { ok: true, openPageIxs: [] }
 
-  let nextLeaf: bigint
-  let nfCount: bigint
-  if (laneCounters) {
-    nextLeaf = laneCounters.nextLeaf
-    nfCount = laneCounters.nfCount
+  let counters: TreeCounters
+  if (treeCounters) {
+    counters = treeCounters
   } else {
-    if (!laneAcc || laneAcc.owner !== programId || laneAcc.bytes.length === 0) {
+    if (!treeAcc || treeAcc.owner !== programId || treeAcc.bytes.length === 0) {
       return {
         ok: false,
-        error: `Cannot open missing page(s): LaneTreeState for pool ${poolId} lane ${outLaneId} is not initialized`,
+        error: `Cannot open missing page(s): TreeState for pool ${poolId} is not initialized`,
       }
     }
-    let hdr: DecodedLaneHeader
+    let tree: TreeState
     try {
-      hdr = decodeLaneHeader(laneAcc.bytes)
+      tree = decodeTreeState(treeAcc.bytes)
     } catch {
       return {
         ok: false,
-        error: `Cannot open missing page(s): invalid LaneTreeState for pool ${poolId} lane ${outLaneId}`,
+        error: `Cannot open missing page(s): invalid TreeState for pool ${poolId}`,
       }
     }
-    if (hdr.poolId !== poolId || hdr.laneId !== outLaneId) {
-      return { ok: false, error: `LaneTreeState header mismatch for pool ${poolId} lane ${outLaneId}` }
+    if (tree.poolId !== poolId) {
+      return { ok: false, error: `TreeState poolId mismatch for pool ${poolId}` }
     }
-    nextLeaf = hdr.nextLeaf
-    nfCount = hdr.nfCount
+    counters = {
+      nextBundleIndex: tree.nextBundleIndex,
+      nextSiblingIndex: tree.nextSiblingIndex,
+      subrootCount: tree.subrootCount,
+      nextMemoIndex: tree.nextMemoIndex,
+      nextKemIndex: tree.nextKemIndex,
+      nfCount: tree.nfCount,
+    }
   }
 
-  const curSub = nextLeaf / BigInt(SUBTREE_LEAVES)
-  const curRoot = curSub / BigInt(SUBROOTS_PER_PAGE)
-  const curMemo = nextLeaf / BigInt(MEMO_NOTES_PER_PAGE)
-  const curNf = nfCount / BigInt(NF_PER_PAGE)
+  const curBundle = counters.nextBundleIndex / BigInt(BUNDLES_PER_PAGE)
+  const curSibling = counters.nextSiblingIndex / BigInt(SIBLINGS_PER_PAGE)
+  const curSubroot = counters.subrootCount / BigInt(SUBROOTS_PER_PAGE)
+  const curMemo = counters.nextMemoIndex / BigInt(MEMO_NOTES_PER_PAGE)
+  const curKem = counters.nextKemIndex / BigInt(KEMS_PER_PAGE)
+  const curNf = counters.nfCount / BigInt(NF_PER_PAGE)
 
   const deriveKindPda = (pageKind: number, seq: bigint): string => {
-    if (pageKind === OPEN_PAGE_KIND_SUBTREE) {
-      return base58Encode(deriveSubtreePda(poolId, outLaneId, seq, programId).address)
+    if (pageKind === OPEN_PAGE_KIND_BUNDLE) {
+      return base58Encode(deriveBundlePda(poolId, seq, programId).address)
+    }
+    if (pageKind === OPEN_PAGE_KIND_SIBLING) {
+      return base58Encode(deriveSiblingPda(poolId, seq, programId).address)
     }
     if (pageKind === OPEN_PAGE_KIND_SUBROOT) {
-      return base58Encode(deriveSubrootPda(poolId, outLaneId, seq, programId).address)
+      return base58Encode(deriveSubrootPda(poolId, seq, programId).address)
     }
     if (pageKind === OPEN_PAGE_KIND_MEMO) {
-      return base58Encode(deriveMemoPda(poolId, outLaneId, seq, programId).address)
+      return base58Encode(deriveMemoPda(poolId, seq, programId).address)
     }
-    return base58Encode(deriveNfPagePda(poolId, outLaneId, seq, programId).address)
+    if (pageKind === OPEN_PAGE_KIND_KEM) {
+      return base58Encode(deriveKemPda(poolId, seq, programId).address)
+    }
+    return base58Encode(deriveNfPagePda(poolId, seq, programId).address)
   }
 
   const seenOpened = alreadyScheduledPdas ?? new Set<string>()
   const openPageIxs: SolanaInstruction[] = []
 
   for (const item of missing) {
+    const clampedOut = Math.max(0, Math.min(4, Math.trunc(outputCount)))
+    if (
+      clampedOut === 0 &&
+      (item.slot === 'bundlePage' ||
+        item.slot === 'siblingPage' ||
+        item.slot === 'subrootPage' ||
+        item.slot === 'memoPage' ||
+        item.slot === 'kemPage' ||
+        item.slot === 'nextBundle' ||
+        item.slot === 'nextSibling' ||
+        item.slot === 'nextMemo' ||
+        item.slot === 'nextKem')
+    ) {
+      continue
+    }
+    if (kemCount === 0 && (item.slot === 'kemPage' || item.slot === 'nextKem')) {
+      continue
+    }
+
     let pageKind: number
     let expectedSeq: bigint
 
-    if (item.slot === 'outSub') {
-      pageKind = OPEN_PAGE_KIND_SUBTREE
-      expectedSeq = curSub
-    } else if (item.slot === 'outRoot') {
+    if (item.slot === 'bundlePage') {
+      pageKind = OPEN_PAGE_KIND_BUNDLE
+      expectedSeq = curBundle
+    } else if (item.slot === 'siblingPage') {
+      pageKind = OPEN_PAGE_KIND_SIBLING
+      expectedSeq = curSibling
+    } else if (item.slot === 'subrootPage') {
       pageKind = OPEN_PAGE_KIND_SUBROOT
-      expectedSeq = curRoot
-    } else if (item.slot === 'outMemo') {
+      expectedSeq = curSubroot
+    } else if (item.slot === 'memoPage') {
       pageKind = OPEN_PAGE_KIND_MEMO
       expectedSeq = curMemo
+    } else if (item.slot === 'kemPage') {
+      pageKind = OPEN_PAGE_KIND_KEM
+      expectedSeq = curKem
     } else if (item.slot === 'nfPage') {
       pageKind = OPEN_PAGE_KIND_NULLIFIER
       expectedSeq = curNf
-    } else if (item.slot === 'nextSub') {
-      pageKind = OPEN_PAGE_KIND_SUBTREE
+    } else if (item.slot === 'nextBundle') {
+      pageKind = OPEN_PAGE_KIND_BUNDLE
       expectedSeq =
-        curSub > 0n && pages.outSub === deriveKindPda(OPEN_PAGE_KIND_SUBTREE, curSub - 1n)
-          ? curSub
-          : curSub + 1n
+        curBundle > 0n && pages.bundlePage === deriveKindPda(OPEN_PAGE_KIND_BUNDLE, curBundle - 1n)
+          ? curBundle
+          : curBundle + 1n
+    } else if (item.slot === 'nextSibling') {
+      pageKind = OPEN_PAGE_KIND_SIBLING
+      expectedSeq =
+        curSibling > 0n && pages.siblingPage === deriveKindPda(OPEN_PAGE_KIND_SIBLING, curSibling - 1n)
+          ? curSibling
+          : curSibling + 1n
     } else if (item.slot === 'nextMemo') {
       pageKind = OPEN_PAGE_KIND_MEMO
       expectedSeq =
-        curMemo > 0n && pages.outMemo === deriveKindPda(OPEN_PAGE_KIND_MEMO, curMemo - 1n)
+        curMemo > 0n && pages.memoPage === deriveKindPda(OPEN_PAGE_KIND_MEMO, curMemo - 1n)
           ? curMemo
           : curMemo + 1n
+    } else if (item.slot === 'nextKem') {
+      pageKind = OPEN_PAGE_KIND_KEM
+      expectedSeq =
+        curKem > 0n && pages.kemPage === deriveKindPda(OPEN_PAGE_KIND_KEM, curKem - 1n)
+          ? curKem
+          : curKem + 1n
     } else {
       pageKind = OPEN_PAGE_KIND_NULLIFIER
       expectedSeq =
@@ -189,40 +260,52 @@ export function planMissingOpenPageIxs(params: {
       }
     }
 
-    const clampedOut = Math.max(0, Math.min(4, Math.trunc(outputCount)))
-    if (
-      clampedOut === 0 &&
-      (item.slot === 'outSub' ||
-        item.slot === 'outRoot' ||
-        item.slot === 'outMemo' ||
-        item.slot === 'nextSub' ||
-        item.slot === 'nextMemo')
-    ) {
-      continue
-    }
-
-    if (item.slot === 'nextSub' && expectedSeq > curSub) {
-      const subSlot = Number(nextLeaf % BigInt(SUBTREE_LEAVES))
-      if (subSlot < Number(OPEN_PAGE_SUBTREE_LOOKAHEAD_SLOT)) {
+    if (item.slot === 'nextBundle' && expectedSeq > curBundle) {
+      const slotOff = Number(counters.nextBundleIndex % BigInt(BUNDLES_PER_PAGE))
+      if (slotOff < Number(OPEN_PAGE_BUNDLE_LOOKAHEAD_SLOT)) {
         return {
           ok: false,
-          error: `Premature rollover OpenPage rejected for nextSub (offset ${subSlot}/${SUBTREE_LEAVES})`,
+          error: `Premature rollover OpenPage rejected for nextBundle (offset ${slotOff}/${BUNDLES_PER_PAGE})`,
+        }
+      }
+    } else if (item.slot === 'nextSibling' && expectedSeq > curSibling) {
+      const slotOff = Number(counters.nextSiblingIndex % BigInt(SIBLINGS_PER_PAGE))
+      if (slotOff < Number(OPEN_PAGE_SIBLING_LOOKAHEAD_SLOT)) {
+        return {
+          ok: false,
+          error: `Premature rollover OpenPage rejected for nextSibling (offset ${slotOff}/${SIBLINGS_PER_PAGE})`,
         }
       }
     } else if (item.slot === 'nextMemo' && expectedSeq > curMemo) {
-      const memoSlot = Number(nextLeaf % BigInt(MEMO_NOTES_PER_PAGE))
-      if (memoSlot < Number(OPEN_PAGE_MEMO_LOOKAHEAD_SLOT)) {
+      const slotOff = Number(counters.nextMemoIndex % BigInt(MEMO_NOTES_PER_PAGE))
+      if (slotOff < Number(OPEN_PAGE_MEMO_LOOKAHEAD_SLOT)) {
         return {
           ok: false,
-          error: `Premature rollover OpenPage rejected for nextMemo (offset ${memoSlot}/${MEMO_NOTES_PER_PAGE})`,
+          error: `Premature rollover OpenPage rejected for nextMemo (offset ${slotOff}/${MEMO_NOTES_PER_PAGE})`,
+        }
+      }
+    } else if (item.slot === 'nextKem' && expectedSeq > curKem) {
+      const slotOff = Number(counters.nextKemIndex % BigInt(KEMS_PER_PAGE))
+      if (slotOff < Number(OPEN_PAGE_KEM_LOOKAHEAD_SLOT)) {
+        return {
+          ok: false,
+          error: `Premature rollover OpenPage rejected for nextKem (offset ${slotOff}/${KEMS_PER_PAGE})`,
         }
       }
     } else if (item.slot === 'nextNf' && expectedSeq > curNf) {
-      const nfSlot = Number(nfCount % BigInt(NF_PER_PAGE))
-      if (nfSlot < Number(OPEN_PAGE_NF_LOOKAHEAD_SLOT)) {
+      const slotOff = Number(counters.nfCount % BigInt(NF_PER_PAGE))
+      if (slotOff < Number(OPEN_PAGE_NF_LOOKAHEAD_SLOT)) {
         return {
           ok: false,
-          error: `Premature rollover OpenPage rejected for nextNf (offset ${nfSlot}/${NF_PER_PAGE})`,
+          error: `Premature rollover OpenPage rejected for nextNf (offset ${slotOff}/${NF_PER_PAGE})`,
+        }
+      }
+    } else if (pageKind === OPEN_PAGE_KIND_SUBROOT && expectedSeq > curSubroot) {
+      const slotOff = Number(counters.subrootCount % BigInt(SUBROOTS_PER_PAGE))
+      if (slotOff < Number(OPEN_PAGE_SUBROOT_LOOKAHEAD_SLOT)) {
+        return {
+          ok: false,
+          error: `Premature rollover OpenPage rejected for subrootPage (offset ${slotOff}/${SUBROOTS_PER_PAGE})`,
         }
       }
     }
@@ -234,7 +317,6 @@ export function planMissingOpenPageIxs(params: {
           payer: payerB58,
           pageKind,
           poolId,
-          laneId: outLaneId,
           pageSeq: expectedSeq,
           maxPayerDeficit: params.maxPayerDeficit,
           programId,
@@ -253,6 +335,7 @@ export function planBatchMissingOpenPageIxs(params: {
     poolId: number
     outLaneId: number
     outputCount: number
+    kemCount?: number
     nullifierCount: number
     pages: ParsedPageAccounts
   }>
@@ -260,24 +343,31 @@ export function planBatchMissingOpenPageIxs(params: {
   maxPayerDeficit?: bigint
 }): MissingPagePlanResult {
   const { payerB58, entries, fetchedAccounts, programId = DEFAULT_AUDREN_PROGRAM_ID_STR } = params
-  const laneCountersByKey = new Map<string, { nextLeaf: bigint; nfCount: bigint }>()
+  const countersByPool = new Map<number, TreeCounters>()
   const alreadyScheduledPdas = new Set<string>()
   const openPageIxs: SolanaInstruction[] = []
 
   for (const entry of entries) {
-    const laneKey = `${entry.poolId}:${entry.outLaneId}`
-    const lanePda = base58Encode(deriveLanePda(entry.poolId, entry.outLaneId, programId).address)
-    const laneAcc = fetchedAccounts.get(lanePda) ?? null
+    const treePda = base58Encode(deriveTreePda(entry.poolId, programId).address)
+    const treeAcc = fetchedAccounts.get(treePda) ?? null
     const pageSlots = listReferencedPageSlots(entry.pages)
     const pageAccs = pageSlots.map((s) => fetchedAccounts.get(s.pda) ?? null)
 
-    let counters = laneCountersByKey.get(laneKey)
-    if (!counters && laneAcc && laneAcc.owner === programId && laneAcc.bytes.length > 0) {
+    let counters = countersByPool.get(entry.poolId)
+    if (!counters && treeAcc && treeAcc.owner === programId && treeAcc.bytes.length > 0) {
       try {
-        const hdr = decodeLaneHeader(laneAcc.bytes)
-        if (hdr.poolId === entry.poolId && hdr.laneId === entry.outLaneId) {
-          counters = { nextLeaf: hdr.nextLeaf, nfCount: hdr.nfCount }
-          laneCountersByKey.set(laneKey, counters)
+        const tree = decodeTreeState(treeAcc.bytes)
+        if (tree.poolId === entry.poolId) {
+          counters = {
+            nextBundleIndex: tree.nextBundleIndex,
+            nextSiblingIndex: tree.nextSiblingIndex,
+            subrootCount: tree.subrootCount,
+            nextMemoIndex: tree.nextMemoIndex,
+            nextKemIndex: tree.nextKemIndex,
+            nfCount: tree.nfCount,
+            digits: new Uint8Array(tree.digits),
+          }
+          countersByPool.set(entry.poolId, counters)
         }
       } catch {
         // Handled cleanly inside planMissingOpenPageIxs when any page is missing
@@ -287,14 +377,14 @@ export function planBatchMissingOpenPageIxs(params: {
     const res = planMissingOpenPageIxs({
       payerB58,
       poolId: entry.poolId,
-      outLaneId: entry.outLaneId,
-      laneAcc,
+      treeAcc,
       pages: entry.pages,
       pageSlots,
       pageAccs,
       programId,
       outputCount: entry.outputCount,
-      laneCounters: counters,
+      kemCount: entry.kemCount ?? 0,
+      treeCounters: counters,
       alreadyScheduledPdas,
       maxPayerDeficit: params.maxPayerDeficit,
     })
@@ -302,7 +392,24 @@ export function planBatchMissingOpenPageIxs(params: {
     openPageIxs.push(...res.openPageIxs)
 
     if (counters) {
-      counters.nextLeaf += BigInt(entry.outputCount)
+      if (entry.outputCount > 0) {
+        if (counters.digits) {
+          // Exact Regular Redundant Binary Forest transition matching program/src/forest.rs:253-302
+          const lowestTwo = counters.digits.findIndex((d) => d === 2)
+          if (lowestTwo >= 0 && lowestTwo + 1 < counters.digits.length) {
+            counters.digits[lowestTwo] = 0
+            counters.digits[lowestTwo + 1] = (counters.digits[lowestTwo + 1] ?? 0) + 1
+            if (lowestTwo === 7) {
+              counters.subrootCount += 1n
+            }
+          }
+          counters.digits[0] = (counters.digits[0] ?? 0) + 1
+        }
+        counters.nextBundleIndex += 1n
+        counters.nextSiblingIndex += 1n
+        counters.nextMemoIndex += BigInt(entry.outputCount)
+        counters.nextKemIndex += BigInt(entry.kemCount ?? 0)
+      }
       counters.nfCount += BigInt(entry.nullifierCount)
     }
   }
@@ -311,17 +418,21 @@ export function planBatchMissingOpenPageIxs(params: {
 }
 
 export interface RentFloors {
-  laneRentVaultReserveFloor: bigint
-  subRentFloor: bigint
-  srRentFloor: bigint
+  rentVaultReserveFloor: bigint
+  bundleRentFloor: bigint
+  siblingRentFloor: bigint
+  subrootRentFloor: bigint
   memoRentFloor: bigint
+  kemRentFloor: bigint
   nfPageRentFloor: bigint
 }
 
 export function pageRentForKind(pageKind: number, floors: RentFloors): bigint {
-  if (pageKind === OPEN_PAGE_KIND_SUBTREE) return floors.subRentFloor
-  if (pageKind === OPEN_PAGE_KIND_SUBROOT) return floors.srRentFloor
+  if (pageKind === OPEN_PAGE_KIND_BUNDLE) return floors.bundleRentFloor
+  if (pageKind === OPEN_PAGE_KIND_SIBLING) return floors.siblingRentFloor
+  if (pageKind === OPEN_PAGE_KIND_SUBROOT) return floors.subrootRentFloor
   if (pageKind === OPEN_PAGE_KIND_MEMO) return floors.memoRentFloor
+  if (pageKind === OPEN_PAGE_KIND_KEM) return floors.kemRentFloor
   return floors.nfPageRentFloor
 }
 
@@ -336,29 +447,30 @@ export function computeOpenPageDeficits(params: {
   proactiveDeficitFloor: bigint
   totalDeficitFloor: bigint
   perExactDeficits: bigint[]
+  postOpenVaultAvail: Map<string, bigint>
 } {
   const { exactIxs, proactiveIxs, preAccountInfoMap, floors, programId = DEFAULT_AUDREN_PROGRAM_ID_STR } = params
-  const laneVaultAvail = new Map<string, bigint>()
+  const vaultAvail = new Map<string, bigint>()
 
   const consumeOpenIx = (openIx: SolanaInstruction, subtractExistingLamports: boolean): bigint => {
     const pagePdaB58 = base58Encode(openIx.accounts[4]!.pubkey)
     const pageAcc = preAccountInfoMap.get(pagePdaB58)
     if (pageAcc?.owner === programId && pageAcc.bytes.length > 0) return 0n
     const vaultPdaB58 = base58Encode(openIx.accounts[3]!.pubkey)
-    if (!laneVaultAvail.has(vaultPdaB58)) {
+    if (!vaultAvail.has(vaultPdaB58)) {
       const vaultAcc = preAccountInfoMap.get(vaultPdaB58)
       const rawVault = BigInt(vaultAcc?.lamports ?? 0)
-      laneVaultAvail.set(
+      vaultAvail.set(
         vaultPdaB58,
-        rawVault > floors.laneRentVaultReserveFloor ? rawVault - floors.laneRentVaultReserveFloor : 0n,
+        rawVault > floors.rentVaultReserveFloor ? rawVault - floors.rentVaultReserveFloor : 0n,
       )
     }
     const pageRent = pageRentForKind(openIx.data[1]!, floors)
     const existingPageLamports = subtractExistingLamports ? BigInt(pageAcc?.lamports ?? 0) : 0n
     const needed = pageRent > existingPageLamports ? pageRent - existingPageLamports : 0n
-    const avail = laneVaultAvail.get(vaultPdaB58) ?? 0n
+    const avail = vaultAvail.get(vaultPdaB58) ?? 0n
     const subsidy = avail < needed ? avail : needed
-    laneVaultAvail.set(vaultPdaB58, avail - subsidy)
+    vaultAvail.set(vaultPdaB58, avail - subsidy)
     return needed - subsidy
   }
 
@@ -378,6 +490,7 @@ export function computeOpenPageDeficits(params: {
     proactiveDeficitFloor,
     totalDeficitFloor: exactDeficitFloor + proactiveDeficitFloor,
     perExactDeficits,
+    postOpenVaultAvail: vaultAvail,
   }
 }
 
@@ -389,6 +502,7 @@ export async function planRolloverOpenPages(params: {
     poolId: number
     outLaneId: number
     outputCount: number
+    kemCount?: number
     nullifierCount: number
     pages: ParsedPageAccounts
   }>
@@ -421,7 +535,7 @@ export async function planRolloverOpenPages(params: {
   } = params
 
   const exactOpenPageIxs = exactPlan.openPageIxs
-  const exactLaneIds = Array.from(new Set(exactOpenPageIxs.map((ix) => ix.data[6]!)))
+  const exactLaneIds = exactOpenPageIxs.length > 0 ? [0] : []
   const proactiveLaneMap = new Map<number, SolanaInstruction[]>()
   if (!allowProactive || maxExtraAccounts <= 0 || maxExtraByBytes <= 0 || maxExtraCu <= 0) {
     return { exactOpenPageIxs, exactLaneIds, proactiveLaneMap }
@@ -430,21 +544,26 @@ export async function planRolloverOpenPages(params: {
   const alreadyScheduledPdas = new Set<string>(
     exactOpenPageIxs.map((ix) => base58Encode(ix.accounts[4]!.pubkey)),
   )
-  const totalsByLane = new Map<
-    string,
-    { poolId: number; laneId: number; numOutputs: number; numNfs: number }
+  const totalsByPool = new Map<
+    number,
+    { poolId: number; numBundles: number; numSiblings: number; numMemos: number; numKems: number; numNfs: number }
   >()
   for (const e of entries) {
-    const k = `${e.poolId}:${e.outLaneId}`
-    const prev = totalsByLane.get(k)
+    const hasOut = e.outputCount > 0 ? 1 : 0
+    const prev = totalsByPool.get(e.poolId)
     if (prev) {
-      prev.numOutputs += e.outputCount
+      prev.numBundles += hasOut
+      prev.numSiblings += hasOut
+      prev.numMemos += e.outputCount
+      prev.numKems += e.kemCount ?? 0
       prev.numNfs += e.nullifierCount
     } else {
-      totalsByLane.set(k, {
+      totalsByPool.set(e.poolId, {
         poolId: e.poolId,
-        laneId: e.outLaneId,
-        numOutputs: e.outputCount,
+        numBundles: hasOut,
+        numSiblings: hasOut,
+        numMemos: e.outputCount,
+        numKems: e.kemCount ?? 0,
         numNfs: e.nullifierCount,
       })
     }
@@ -452,37 +571,35 @@ export async function planRolloverOpenPages(params: {
 
   const candidates: Array<{
     poolId: number
-    laneId: number
     pageKind: number
     pageSeq: bigint
     pda: string
-    laneRentVaultPda: string
+    rentVaultPda: string
   }> = []
 
-  for (const lane of totalsByLane.values()) {
-    const lanePda = base58Encode(deriveLanePda(lane.poolId, lane.laneId, programId).address)
-    const laneAcc = fetchedAccounts.get(lanePda)
-    if (!laneAcc || laneAcc.owner !== programId || laneAcc.bytes.length === 0) continue
-    let hdr: DecodedLaneHeader
+  for (const pool of totalsByPool.values()) {
+    const treePda = base58Encode(deriveTreePda(pool.poolId, programId).address)
+    const treeAcc = fetchedAccounts.get(treePda)
+    if (!treeAcc || treeAcc.owner !== programId || treeAcc.bytes.length === 0) continue
+    let tree: TreeState
     try {
-      hdr = decodeLaneHeader(laneAcc.bytes)
+      tree = decodeTreeState(treeAcc.bytes)
     } catch {
       continue
     }
-    if (hdr.poolId !== lane.poolId || hdr.laneId !== lane.laneId) continue
+    if (tree.poolId !== pool.poolId) continue
     const targets = planAutoOpenPages({
       programId,
-      poolId: lane.poolId,
-      laneId: lane.laneId,
-      nextLeaf: hdr.nextLeaf,
-      nfCount: hdr.nfCount,
-      numOutputs: lane.numOutputs,
-      numNfs: lane.numNfs,
+      poolId: pool.poolId,
+      tree,
+      numBundles: pool.numBundles,
+      numSiblings: pool.numSiblings,
+      numMemos: pool.numMemos,
+      numKems: pool.numKems,
+      numNfs: pool.numNfs,
       existingPages: alreadyScheduledPdas,
     })
-    const laneRentVaultPda = base58Encode(
-      deriveLaneRentVaultPda(lane.poolId, lane.laneId, programId).address,
-    )
+    const rentVaultPda = base58Encode(deriveRentVaultPda(pool.poolId, programId).address)
     for (const t of targets) {
       if (alreadyScheduledPdas.has(t.pda)) continue
       const existing = fetchedAccounts.get(t.pda)
@@ -492,12 +609,11 @@ export async function planRolloverOpenPages(params: {
       }
       alreadyScheduledPdas.add(t.pda)
       candidates.push({
-        poolId: lane.poolId,
-        laneId: lane.laneId,
+        poolId: pool.poolId,
         pageKind: t.pageKind,
         pageSeq: t.pageSeq,
         pda: t.pda,
-        laneRentVaultPda,
+        rentVaultPda,
       })
     }
   }
@@ -520,7 +636,7 @@ export async function planRolloverOpenPages(params: {
     }
   }
 
-  // Reserve exact rollover LaneRentVault spend first so proactive opens NEVER starve exact rollovers
+  // Reserve exact rollover RentVault spend first so proactive opens NEVER starve exact rollovers
   const vaultAvail = new Map<string, bigint>()
   const getVaultAvail = (vaultPda: string): bigint => {
     if (!vaultAvail.has(vaultPda)) {
@@ -528,7 +644,7 @@ export async function planRolloverOpenPages(params: {
       const raw = BigInt(acc?.lamports ?? 0)
       vaultAvail.set(
         vaultPda,
-        raw > rentFloors.laneRentVaultReserveFloor ? raw - rentFloors.laneRentVaultReserveFloor : 0n,
+        raw > rentFloors.rentVaultReserveFloor ? raw - rentFloors.rentVaultReserveFloor : 0n,
       )
     }
     return vaultAvail.get(vaultPda)!
@@ -548,26 +664,25 @@ export async function planRolloverOpenPages(params: {
     const existingAcc = preAccountInfoMap.get(cand.pda)
     if (existingAcc && existingAcc.owner === programId) continue
     const rent = pageRentForKind(cand.pageKind, rentFloors)
-    const avail = getVaultAvail(cand.laneRentVaultPda)
+    const avail = getVaultAvail(cand.rentVaultPda)
     if (avail < rent) continue
     const openIx = buildOpenPageSolanaIx({
       payer: payerB58,
       pageKind: cand.pageKind,
       poolId: cand.poolId,
-      laneId: cand.laneId,
       pageSeq: cand.pageSeq,
       maxPayerDeficit: 0n,
       programId,
     })
     const ixCu = computeOpenPageIxCuLimit(openIx, programId)
     if (remAccounts < 1 || remBytes < 1 || remCu < ixCu) continue
-    vaultAvail.set(cand.laneRentVaultPda, avail - rent)
+    vaultAvail.set(cand.rentVaultPda, avail - rent)
     remAccounts -= 1
     remBytes -= 1
     remCu -= ixCu
-    const list = proactiveLaneMap.get(cand.laneId) ?? []
+    const list = proactiveLaneMap.get(0) ?? []
     list.push(openIx)
-    proactiveLaneMap.set(cand.laneId, list)
+    proactiveLaneMap.set(0, list)
   }
 
   return { exactOpenPageIxs, exactLaneIds, proactiveLaneMap }

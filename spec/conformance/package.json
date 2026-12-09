@@ -1,6 +1,6 @@
 {
   "name": "@audren-xyz/gateway-conformance",
-  "version": "1.0.6",
+  "version": "2.0.0",
   "description": "Language-agnostic 24-check conformance verification CLI for Audren Gateway v1 (audren-gateway/v1)",
   "homepage": "https://audren.xyz/gateways/",
   "bugs": {
@@ -35,11 +35,12 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && node -e \"import('node:fs').then(fs => fs.chmodSync('dist/cli.js', 0o755))\"",
     "prepack": "pnpm build",
+    "prepublishOnly": "node -e \"import('node:fs').then(fs=>{const p=JSON.parse(fs.readFileSync('package.json','utf8'));for(const k of ['dependencies','peerDependencies','optionalDependencies']){for(const [n,v] of Object.entries(p[k]||{})){if(/^(file:|workspace:|link:|\\.\\.?\\/)/i.test(String(v))){console.error('Refusing to publish local specifier:',n,v);process.exit(1);}}}})\"",
     "typecheck": "tsc --noEmit",
     "test": "tsx --test test/*.test.mjs"
   },
   "dependencies": {
-    "@audren-xyz/sdk": "^1.7.4"
+    "@audren-xyz/sdk": "^2.0.1"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

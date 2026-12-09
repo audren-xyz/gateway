@@ -11,13 +11,15 @@ import {
 } from '../src/router.ts'
 import {
   DEFAULT_AUDREN_PROGRAM_ID_STR,
-  deriveLanePda,
-  deriveLaneRentVaultPda,
+  PROTOCOL_VERSION,
+  deriveBundlePda,
   deriveMemoPda,
   deriveNfPagePda,
   derivePoolPda,
+  deriveRentVaultPda,
+  deriveSiblingPda,
   deriveSubrootPda,
-  deriveSubtreePda,
+  deriveTreePda,
 } from '../src/solana/audren.ts'
 import {
   CLASSIC_TOKEN_PROGRAM_ID_STR,
@@ -36,23 +38,28 @@ import {
 } from './helpers.mjs'
 
 function makePoolStateBytes() {
-  const b = new Uint8Array(128)
-  b.set(new TextEncoder().encode('AUD1PL01'), 0)
-  b[8] = 1 // PROTOCOL_VERSION
+  const b = new Uint8Array(256)
+  b.set(new TextEncoder().encode('AUDQPL01'), 0)
+  b[8] = PROTOCOL_VERSION
   b[9] = 255 // bump
   b[10] = 0 // PAUSE_OPEN
-  b[11] = 4 // active_lanes
   const dv = new DataView(b.buffer)
   dv.setUint32(12, 0, true) // pool_id
   dv.setBigUint64(16, 32n, true) // root_epoch_interval
-  dv.setBigUint64(72, 1_000_000n, true) // note_rent_fee
-  dv.setBigUint64(80, 120_000n, true) // nf_rent_fee
+  b[24] = 0 // vk_id
+  dv.setBigUint64(96, 1_000_000n, true) // note_rent_fee
+  dv.setBigUint64(104, 120_000n, true) // nf_rent_fee
+  dv.setBigUint64(112, 6_000_000n, true) // kem_rent_fee
   return b
 }
 
-function makeLaneStateBytes() {
-  const b = new Uint8Array(64)
-  b.set(new TextEncoder().encode('AUD1LN01'), 0)
+function makeTreeStateBytes() {
+  const b = new Uint8Array(4_816)
+  b.set(new TextEncoder().encode('AUDQTR01'), 0)
+  b[8] = PROTOCOL_VERSION
+  b[9] = 255 // bump
+  b[10] = 254 // rent_bump
+  new DataView(b.buffer).setUint32(12, 0, true) // pool_id
   return b
 }
 
@@ -70,19 +77,21 @@ function makeMockRpc({
   sendObservedHeaders = [],
 }) {
   const poolPda = base58Encode(derivePoolPda(0, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
-  const lanePda = base58Encode(deriveLanePda(0, 0, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
-  const rentVault = base58Encode(deriveLaneRentVaultPda(0, 0, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
-  const subPda = base58Encode(deriveSubtreePda(0, 0, 0n, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
-  const srPda = base58Encode(deriveSubrootPda(0, 0, 0n, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
-  const memoPda = base58Encode(deriveMemoPda(0, 0, 0n, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
-  const nfPda = base58Encode(deriveNfPagePda(0, 0, 0n, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const treePda = base58Encode(deriveTreePda(0, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const rentVault = base58Encode(deriveRentVaultPda(0, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const bundlePda = base58Encode(deriveBundlePda(0, 0n, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const siblingPda = base58Encode(deriveSiblingPda(0, 0n, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const srPda = base58Encode(deriveSubrootPda(0, 0n, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const memoPda = base58Encode(deriveMemoPda(0, 0n, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const nfPda = base58Encode(deriveNfPagePda(0, 0n, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
 
   const accountMap = new Map([
     [signerPubkeyB58, { lamports: 5_000_000_000, owner: SYSTEM_PROGRAM_ID_STR, data: ['', 'base64'] }],
     [poolPda, { lamports: 1_000_000, owner: DEFAULT_AUDREN_PROGRAM_ID_STR, data: [toBase64(makePoolStateBytes()), 'base64'] }],
-    [lanePda, { lamports: 1_000_000, owner: DEFAULT_AUDREN_PROGRAM_ID_STR, data: [toBase64(makeLaneStateBytes()), 'base64'] }],
+    [treePda, { lamports: 1_000_000, owner: DEFAULT_AUDREN_PROGRAM_ID_STR, data: [toBase64(makeTreeStateBytes()), 'base64'] }],
     [rentVault, { lamports: 500_000_000, owner: SYSTEM_PROGRAM_ID_STR, data: ['', 'base64'] }],
-    [subPda, { lamports: 10_000_000, owner: DEFAULT_AUDREN_PROGRAM_ID_STR, data: [toBase64(makeEmptyAccountBytes()), 'base64'] }],
+    [bundlePda, { lamports: 10_000_000, owner: DEFAULT_AUDREN_PROGRAM_ID_STR, data: [toBase64(makeEmptyAccountBytes()), 'base64'] }],
+    [siblingPda, { lamports: 10_000_000, owner: DEFAULT_AUDREN_PROGRAM_ID_STR, data: [toBase64(makeEmptyAccountBytes()), 'base64'] }],
     [srPda, { lamports: 10_000_000, owner: DEFAULT_AUDREN_PROGRAM_ID_STR, data: [toBase64(makeEmptyAccountBytes()), 'base64'] }],
     [memoPda, { lamports: 10_000_000, owner: DEFAULT_AUDREN_PROGRAM_ID_STR, data: [toBase64(makeEmptyAccountBytes()), 'base64'] }],
     [nfPda, { lamports: 10_000_000, owner: DEFAULT_AUDREN_PROGRAM_ID_STR, data: [toBase64(makeEmptyAccountBytes()), 'base64'] }],
@@ -133,7 +142,7 @@ function makeMockRpc({
       })
     }
 
-    observedHeaders.push({ method: req.method, headers: hdrs })
+    observedHeaders.push({ url: String(url), method: req.method, headers: hdrs })
 
     if (req.method === 'getMinimumBalanceForRentExemption') {
       const len = req.params[0] ?? 0
@@ -147,6 +156,12 @@ function makeMockRpc({
       const value = keys.map((k) => accountMap.get(k) ?? null)
       return new Response(
         JSON.stringify({ jsonrpc: '2.0', id: 1, result: { context: { slot: 12345 }, value } }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    if (req.method === 'getGenesisHash') {
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: 1, result: 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG' }),
         { status: 200, headers: { 'content-type': 'application/json' } },
       )
     }
@@ -252,6 +267,17 @@ test('pending_broadcasts has zero ip_hash/reservation_id on disk and auto-migrat
       legacyDb.prepare(query).run(...bindings)
       return { toArray: () => [], one: () => ({}) }
     },
+    transaction(fn) {
+      legacyDb.exec('BEGIN IMMEDIATE')
+      try {
+        const res = fn()
+        legacyDb.exec('COMMIT')
+        return res
+      } catch (err) {
+        try { legacyDb.exec('ROLLBACK') } catch {}
+        throw err
+      }
+    },
   }
   const migratedCore = new RelayGuardCore(sql)
   const migratedCols = legacyDb
@@ -355,7 +381,7 @@ test('User Note #1: payloadHash ignores server-selected payer key; matching retr
 
   const payloadA = makeValidTransactPayload({ payerB58: signerA.pubkeyB58, nf0Byte: 71 })
   const payloadB = makeValidTransactPayload({ payerB58: signerB.pubkeyB58, nf0Byte: 71 })
-  const payloadDifferent = makeValidTransactPayload({ payerB58: signerA.pubkeyB58, nf0Byte: 71, outLaneId: 1 })
+  const payloadDifferent = makeValidTransactPayload({ payerB58: signerA.pubkeyB58, nf0Byte: 71, outputMask: 0x01 })
 
   const vA = validateGatewaySubmission(payloadA, signerA.pubkey, cfg, null, {
     relayerPoolPubkeys: [signerA.pubkey, signerB.pubkey],
@@ -561,14 +587,20 @@ test('E2E submit: Pre-broadcast WAL, SEND_RPC_HEADERS_JSON isolation, 408 DEADLI
       assert.equal(sendObservedHeaders.length, 1)
       assert.equal(sendObservedHeaders[0]['x-swqos-auth'], 'secret-swqos-token')
       assert.equal(sendObservedHeaders[0]['x-priority-lane'], 'ultra')
-      assert.ok(observedHeaders.length > 0)
-      for (const h of observedHeaders) {
+      const readRpcCalls = observedHeaders.filter((h) => h.url === env.RPC_URL)
+      assert.ok(readRpcCalls.length > 0)
+      for (const h of readRpcCalls) {
         assert.equal(
           h.headers['x-swqos-auth'],
           undefined,
-          `SEND_RPC_HEADERS_JSON must NEVER leak to read RPC method ${h.method}`,
+          `SEND_RPC_HEADERS_JSON must NEVER leak to read RPC ${h.url} method ${h.method}`,
         )
       }
+      const sendGenesisCall = observedHeaders.find(
+        (h) => h.url === env.SEND_RPC_URL && h.method === 'getGenesisHash',
+      )
+      assert.ok(sendGenesisCall, 'SEND_RPC_URL must also be verified via getGenesisHash')
+      assert.equal(sendGenesisCall.headers['x-swqos-auth'], 'secret-swqos-token')
 
       // Immediate identical retry after confirmation -> deterministic 200 idempotentReplay without re-broadcast!
       const res2 = await handleGatewayRequest(

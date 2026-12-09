@@ -73,18 +73,19 @@ function installMockRpc(handler) {
   }
 }
 
-function makePoolStateMockAccount(poolId = 0, pausedLevel = 0) {
-  const buf = new Uint8Array(128)
-  buf.set(new TextEncoder().encode('AUD1PL01'), 0)
-  buf[8] = 1 // PROTOCOL_VERSION
+function makePoolStateMockAccount(poolId = 0, pausedLevel = 0, vkId = 0) {
+  const buf = new Uint8Array(256)
+  buf.set(new TextEncoder().encode('AUDQPL01'), 0)
+  buf[8] = 2 // PROTOCOL_VERSION
   buf[9] = 255 // bump
   buf[10] = pausedLevel // PL_OFF_PAUSED
-  buf[11] = 4 // PL_OFF_ACTIVE_LANES
   const dv = new DataView(buf.buffer)
   dv.setUint32(12, poolId, true) // PL_OFF_POOL_ID
   dv.setBigUint64(16, 32n, true) // PL_OFF_ROOT_EPOCH_INTERVAL
-  dv.setBigUint64(72, 1_000_000n, true) // PL_OFF_NOTE_RENT_FEE
-  dv.setBigUint64(80, 120_000n, true) // PL_OFF_NF_RENT_FEE
+  buf[24] = vkId // PL_OFF_VK_ID
+  dv.setBigUint64(96, 1_000_000n, true) // PL_OFF_NOTE_RENT_FEE
+  dv.setBigUint64(104, 120_000n, true) // PL_OFF_NF_RENT_FEE
+  dv.setBigUint64(112, 6_000_000n, true) // PL_OFF_KEM_RENT_FEE
   return {
     lamports: 2_000_000,
     owner: DEFAULT_AUDREN_PROGRAM_ID_STR,
@@ -124,11 +125,20 @@ function defaultAccountMock(addr, opts = {}) {
 function buildStandardRpcHandler(opts = {}) {
   const slot = opts.slot ?? 500
   return (method, params) => {
+    if (method === 'getGenesisHash') {
+      return opts.genesisHash ?? '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d'
+    }
     if (method === 'getMinimumBalanceForRentExemption') {
       const len = params[0] ?? 0
       return Math.max(890_880, (len + 128) * 6_960)
     }
-    if (method === 'getEpochInfo') return { epoch: 800 }
+    if (method === 'getEpochInfo') {
+      return {
+        epoch: 800,
+        absoluteSlot: opts.epochAbsoluteSlot ?? slot + 20_000,
+        blockHeight: opts.blockHeight ?? 10_005,
+      }
+    }
     if (method === 'getLatestBlockhash') {
       return {
         value: {
@@ -171,14 +181,29 @@ function buildStandardRpcHandler(opts = {}) {
     }
     if (method === 'sendTransaction') {
       if (opts.sendError) return { __rpcError: opts.sendError }
-      return opts.signature ?? base58Encode(new Uint8Array(64).fill(77))
+      if (opts.signature) return opts.signature
+      if (typeof params?.[0] === 'string') {
+        const wire = Buffer.from(params[0], 'base64')
+        if (wire.length >= 65 && wire[0] === 0x81 && wire[1] >= 1) {
+          const sigStart = wire.length - wire[1] * 64
+          if (sigStart >= 0) return base58Encode(wire.subarray(sigStart, sigStart + 64))
+        }
+      }
+      return base58Encode(new Uint8Array(64).fill(77))
     }
     if (method === 'getSignatureStatuses') {
-      if (opts.confirmStatus === 'timeout') return { value: [null] }
+      const ctxSlot = opts.statusContextSlot ?? slot + 20_000
+      if (opts.confirmStatus === 'timeout') return { context: { slot: ctxSlot }, value: [null] }
       if (opts.confirmStatus === 'reverted') {
-        return { value: [{ confirmationStatus: 'confirmed', err: { InstructionError: [0, 'Custom'] }, slot: slot + 1 }] }
+        return {
+          context: { slot: ctxSlot },
+          value: [{ confirmationStatus: 'confirmed', err: { InstructionError: [0, 'Custom'] }, slot: slot + 1 }],
+        }
       }
-      return { value: [{ confirmationStatus: 'confirmed', err: null, slot: slot + 1 }] }
+      return {
+        context: { slot: ctxSlot },
+        value: [{ confirmationStatus: 'confirmed', err: null, slot: slot + 1 }],
+      }
     }
     if (method === 'getBlockHeight') return opts.blockHeight ?? 10_005
     throw new Error(`Unhandled RPC method: ${method}`)
@@ -313,7 +338,7 @@ test('POST /v1/relay/submit confirmed 200, cold FEE_OWNER_PUBKEY onchain fee che
   const { rpc } = createSqliteGuard()
 
   // 1. Confirmed 200 on free mode private Transact
-  let mock = installMockRpc(buildStandardRpcHandler())
+  let mock = installMockRpc(buildStandardRpcHandler({ genesisHash: 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG' }))
   try {
     const env = {
       CLUSTER: 'devnet',
@@ -561,7 +586,12 @@ test('Slot skew returns 503 SLOT_SKEW, revert returns 422 TRANSACTION_REVERTED, 
   }
 
   // On-chain revert -> 422 TRANSACTION_REVERTED with signature
-  mock = installMockRpc(buildStandardRpcHandler({ confirmStatus: 'reverted' }))
+  mock = installMockRpc(
+    buildStandardRpcHandler({
+      confirmStatus: 'reverted',
+      genesisHash: 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG',
+    }),
+  )
   try {
     const env = {
       CLUSTER: 'devnet',
@@ -1573,17 +1603,18 @@ test('v1.6.0 PoolState.paused (PAUSE_SOFT vs PAUSE_HARD_FREEZE) and 429 OUTFLOW_
   } = await import('../src/solana/audren.ts')
 
   const makePoolStateBytes = (pausedLevel) => {
-    const buf = new Uint8Array(128)
-    buf.set(new TextEncoder().encode('AUD1PL01'), 0)
-    buf[8] = 1 // PROTOCOL_VERSION
+    const buf = new Uint8Array(256)
+    buf.set(new TextEncoder().encode('AUDQPL01'), 0)
+    buf[8] = 2 // PROTOCOL_VERSION
     buf[9] = 255 // bump
     buf[10] = pausedLevel // PL_OFF_PAUSED
-    buf[11] = 4 // PL_OFF_ACTIVE_LANES
     const dv = new DataView(buf.buffer)
     dv.setUint32(12, 0, true) // PL_OFF_POOL_ID
     dv.setBigUint64(16, 32n, true) // PL_OFF_ROOT_EPOCH_INTERVAL
-    dv.setBigUint64(72, 1_000_000n, true) // PL_OFF_NOTE_RENT_FEE
-    dv.setBigUint64(80, 120_000n, true) // PL_OFF_NF_RENT_FEE
+    buf[24] = 0 // PL_OFF_VK_ID
+    dv.setBigUint64(96, 1_000_000n, true) // PL_OFF_NOTE_RENT_FEE
+    dv.setBigUint64(104, 120_000n, true) // PL_OFF_NF_RENT_FEE
+    dv.setBigUint64(112, 6_000_000n, true) // PL_OFF_KEM_RENT_FEE
     return Buffer.from(buf).toString('base64')
   }
 
@@ -1800,8 +1831,8 @@ test('v1.6.0 PoolState.paused (PAUSE_SOFT vs PAUSE_HARD_FREEZE) and 429 OUTFLOW_
   const wsolVgB58 = base58Encode(deriveVaultGuardPda(0, WSOL_MINT_STR, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
   const makeVaultGuardBytes = (maxSingleTx, maxOutflow) => {
     const buf = new Uint8Array(96)
-    buf.set(new TextEncoder().encode('AUD1VG01'), 0)
-    buf[8] = 1 // PROTOCOL_VERSION
+    buf.set(new TextEncoder().encode('AUDQVG01'), 0)
+    buf[8] = 2 // PROTOCOL_VERSION
     buf[9] = 255 // bump
     buf[10] = 1 // enabled
     const dv = new DataView(buf.buffer)
@@ -2253,8 +2284,8 @@ test('VaultGuard & PoolState fail-closed on malformed/mismatched bytes, u64 over
 
   // 3. VaultGuard owned by PROGRAM_ID with mismatched poolId -> fail-closed 503 RPC_UNAVAILABLE
   const mismatchedVgBuf = new Uint8Array(96)
-  mismatchedVgBuf.set(new TextEncoder().encode('AUD1VG01'), 0)
-  mismatchedVgBuf[8] = 1
+  mismatchedVgBuf.set(new TextEncoder().encode('AUDQVG01'), 0)
+  mismatchedVgBuf[8] = 2
   mismatchedVgBuf[9] = 255
   mismatchedVgBuf[10] = 1 // enabled
   new DataView(mismatchedVgBuf.buffer).setUint32(12, 99, true) // WRONG poolId = 99 (expected 0)
@@ -2305,8 +2336,8 @@ test('VaultGuard & PoolState fail-closed on malformed/mismatched bytes, u64 over
   // 4. Rolling-window VaultGuard exhaustion (requestedOutflow <= maxSingleTx, but used + req > maxOutflow)
   //    MUST return 429 OUTFLOW_CAP_EXCEEDED WITH Retry-After: 15, AND requestedOutflow > u64Max -> 400!
   const rollingVgBuf = new Uint8Array(96)
-  rollingVgBuf.set(new TextEncoder().encode('AUD1VG01'), 0)
-  rollingVgBuf[8] = 1
+  rollingVgBuf.set(new TextEncoder().encode('AUDQVG01'), 0)
+  rollingVgBuf[8] = 2
   rollingVgBuf[9] = 255
   rollingVgBuf[10] = 1 // enabled
   const vgDv = new DataView(rollingVgBuf.buffer)
@@ -2584,27 +2615,32 @@ test('Proactive OpenPage lock-renewal failure drops proactive ixs AND decrements
   const {
     ASSET_MODE_PRIVATE,
     DEFAULT_AUDREN_PROGRAM_ID_STR,
-    deriveLanePda,
-    deriveLaneRentVaultPda,
-    deriveSubtreePda,
+    deriveBundlePda,
+    deriveRentVaultPda,
+    deriveTreePda,
   } = await import('../src/solana/audren.ts')
   const { CU_LIMIT_TRANSACT_PRIVATE } = await import('@audren-xyz/sdk')
 
-  const lane0B58 = base58Encode(deriveLanePda(0, 0, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
-  const rentVault0B58 = base58Encode(deriveLaneRentVaultPda(0, 0, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
-  const nextSub1B58 = base58Encode(deriveSubtreePda(0, 0, 1n, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const treeB58 = base58Encode(deriveTreePda(0, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const rentVaultB58 = base58Encode(deriveRentVaultPda(0, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const nextBundle1B58 = base58Encode(deriveBundlePda(0, 1n, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
 
-  // Lane at nextLeaf = 235 (>= 230/256 lookahead threshold) so proactive OpenPage(nextSub1) is planned
-  const laneBuf = new Uint8Array(1_824)
-  laneBuf.set(new TextEncoder().encode('AUD1LN01'), 0)
-  laneBuf[8] = 1
-  laneBuf[9] = 0 // LN_OFF_LANE_ID = 9
-  laneBuf[10] = 255 // LN_OFF_BUMP = 10
-  laneBuf[11] = 254 // LN_OFF_RENT_BUMP = 11
-  const ldv = new DataView(laneBuf.buffer)
-  ldv.setUint32(12, 0, true) // LN_OFF_POOL_ID = 12
-  ldv.setBigUint64(16, 235n, true) // LN_OFF_NEXT_LEAF = 16 (triggers subtree lookahead!)
-  ldv.setBigUint64(24, 0n, true) // LN_OFF_NF_COUNT = 24
+  // Tree at nextBundleIndex = 290 (>= 286/318 lookahead threshold) so proactive OpenPage(nextBundle1) is planned
+  const treeBuf = new Uint8Array(4_816)
+  treeBuf.set(new TextEncoder().encode('AUDQTR01'), 0)
+  treeBuf[8] = 2
+  treeBuf[9] = 255 // TR_OFF_BUMP = 9
+  treeBuf[10] = 254 // TR_OFF_RENT_BUMP = 10
+  const tdv = new DataView(treeBuf.buffer)
+  tdv.setUint32(12, 0, true) // TR_OFF_POOL_ID = 12
+  tdv.setBigUint64(16, 290n, true) // TR_OFF_NEXT_BUNDLE = 16 (triggers bundle lookahead!)
+  tdv.setBigUint64(56, 290n >> 8n, true) // TR_OFF_SUBROOT_COUNT = 56
+  for (let h = 0; h < 26; h++) {
+    if ((290 >> h) & 1) {
+      treeBuf[80 + h] = 1
+      treeBuf[144 + (2 * h) * 32 + 31] = 1
+    }
+  }
 
   let capturedWireB64 = null
   const mock = installMockRpc((method, params) => {
@@ -2618,13 +2654,13 @@ test('Proactive OpenPage lock-renewal failure drops proactive ixs AND decrements
       return {
         ...base,
         value: addrs.map((a, idx) => {
-          if (a === lane0B58) {
-            return { lamports: 5_000_000, owner: DEFAULT_AUDREN_PROGRAM_ID_STR, data: [Buffer.from(laneBuf).toString('base64'), 'base64'] }
+          if (a === treeB58) {
+            return { lamports: 5_000_000, owner: DEFAULT_AUDREN_PROGRAM_ID_STR, data: [Buffer.from(treeBuf).toString('base64'), 'base64'] }
           }
-          if (a === rentVault0B58) {
+          if (a === rentVaultB58) {
             return { lamports: 500_000_000, owner: '11111111111111111111111111111111', data: ['', 'base64'] }
           }
-          if (a === nextSub1B58) {
+          if (a === nextBundle1B58) {
             return null // triggers proactive OpenPage!
           }
           return base.value[idx]
@@ -2694,53 +2730,56 @@ test('Cron hardening: open-page-lookahead rotates across funded signers, and ref
   const { loadGatewayConfig } = await import('../src/config.ts')
   const {
     DEFAULT_AUDREN_PROGRAM_ID_STR,
-    deriveLanePda,
-    deriveLaneRentVaultPda,
-    deriveSubtreePda,
+    deriveBundlePda,
+    deriveRentVaultPda,
+    deriveTreePda,
   } = await import('../src/solana/audren.ts')
   const { CLASSIC_TOKEN_PROGRAM_ID_STR, TOKEN_2022_PROGRAM_ID_STR, deriveAta, CLASSIC_TOKEN_PROGRAM_ID, WSOL_MINT } =
     await import('../src/solana/codec.ts')
 
   const signer0 = makeSigner(31) // unfunded (0 lamports)
   const signer1 = makeSigner(32) // funded (2 SOL)
-  const lane0B58 = base58Encode(deriveLanePda(0, 0, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
-  const rentVault0B58 = base58Encode(deriveLaneRentVaultPda(0, 0, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
-  const nextSub1B58 = base58Encode(deriveSubtreePda(0, 0, 1n, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const treeB58 = base58Encode(deriveTreePda(0, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const rentVaultB58 = base58Encode(deriveRentVaultPda(0, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const nextBundle1B58 = base58Encode(deriveBundlePda(0, 1n, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
 
-  const laneBuf = new Uint8Array(1_824)
-  laneBuf.set(new TextEncoder().encode('AUD1LN01'), 0)
-  laneBuf[8] = 1
-  laneBuf[9] = 0 // LN_OFF_LANE_ID
-  laneBuf[10] = 255 // LN_OFF_BUMP
-  laneBuf[11] = 254 // LN_OFF_RENT_BUMP
-  const ldv = new DataView(laneBuf.buffer)
-  ldv.setUint32(12, 0, true)
-  ldv.setBigUint64(16, 235n, true) // triggers subtree lookahead!
-  ldv.setBigUint64(24, 0n, true)
+  const treeBuf = new Uint8Array(4_816)
+  treeBuf.set(new TextEncoder().encode('AUDQTR01'), 0)
+  treeBuf[8] = 2
+  treeBuf[9] = 255
+  treeBuf[10] = 254
+  const tdv = new DataView(treeBuf.buffer)
+  tdv.setUint32(12, 0, true)
+  tdv.setBigUint64(16, 290n, true) // triggers bundle lookahead!
+  tdv.setBigUint64(56, 290n >> 8n, true)
+  for (let h = 0; h < 26; h++) {
+    if ((290 >> h) & 1) {
+      treeBuf[80 + h] = 1
+      treeBuf[144 + (2 * h) * 32 + 31] = 1
+    }
+  }
 
-  const pool1LaneBuf = makePoolStateMockAccount(0, 0)
-  // Patch active_lanes = 1 on pool1LaneBuf so lookahead only checks lane 0
-  const pBytes = new Uint8Array(Buffer.from(pool1LaneBuf.data[0], 'base64'))
-  pBytes[11] = 1
-  const poolOneLane = { ...pool1LaneBuf, data: [Buffer.from(pBytes).toString('base64'), 'base64'] }
+  const poolAccount = makePoolStateMockAccount(0, 0)
 
   let sentWireB64 = null
   const lookaheadMock = installMockRpc((method, params) => {
     if (method === 'sendTransaction') {
       sentWireB64 = params[0]
-      return '5' + '3'.repeat(87)
+      const wire = Buffer.from(params[0], 'base64')
+      const sigStart = wire.length - wire[1] * 64
+      return base58Encode(wire.subarray(sigStart, sigStart + 64))
     }
     if (method === 'getMultipleAccounts') {
       const addrs = params[0]
       return {
         context: { slot: 500 },
         value: addrs.map((a) => {
-          if (a === POOL0_PDA_B58) return poolOneLane
+          if (a === POOL0_PDA_B58) return poolAccount
           if (a === signer0.pubkeyB58) return { lamports: 0, owner: '11111111111111111111111111111111', data: ['', 'base64'] }
           if (a === signer1.pubkeyB58) return { lamports: 2_000_000_000, owner: '11111111111111111111111111111111', data: ['', 'base64'] }
-          if (a === lane0B58) return { lamports: 5_000_000, owner: DEFAULT_AUDREN_PROGRAM_ID_STR, data: [Buffer.from(laneBuf).toString('base64'), 'base64'] }
-          if (a === rentVault0B58) return { lamports: 500_000_000, owner: '11111111111111111111111111111111', data: ['', 'base64'] }
-          if (a === nextSub1B58) return null
+          if (a === treeB58) return { lamports: 5_000_000, owner: DEFAULT_AUDREN_PROGRAM_ID_STR, data: [Buffer.from(treeBuf).toString('base64'), 'base64'] }
+          if (a === rentVaultB58) return { lamports: 500_000_000, owner: '11111111111111111111111111111111', data: ['', 'base64'] }
+          if (a === nextBundle1B58) return null
           return { lamports: 2_000_000, owner: DEFAULT_AUDREN_PROGRAM_ID_STR, data: [Buffer.alloc(64).toString('base64'), 'base64'] }
         }),
       }
@@ -2751,7 +2790,7 @@ test('Cron hardening: open-page-lookahead rotates across funded signers, and ref
     const cfg = loadGatewayConfig({ CLUSTER: 'mainnet', RPC_URL, SEND_RPC_URL: RPC_URL })
     const { rpc } = createSqliteGuard()
     const summary = await runOpenPageLookahead({ cfg, signers: [signer0, signer1], guard: rpc })
-    assert.equal(summary.pagesOpened, 1)
+    assert.equal(summary.pagesSubmitted, 1)
     assert.ok(sentWireB64)
     // First address in v1 wire message (offset 42..74) is the fee payer -> MUST be funded signer1, NOT unfunded signer0!
     const wire = Buffer.from(sentWireB64, 'base64')
@@ -2813,7 +2852,11 @@ test('Cron hardening: open-page-lookahead rotates across funded signers, and ref
     const cfg = loadGatewayConfig({ CLUSTER: 'mainnet', RPC_URL, SEND_RPC_URL: RPC_URL })
     const results = await runWsolRefill({ cfg, signers: [signer0, signer1], guard: trackedRefillGuard })
     assert.equal(results[0].action, 'skipped_low_wsol', 'Non-Classic-Token-owned WSOL ATA must be ignored')
-    assert.equal(results[1].action, 'failed')
+    assert.equal(results[1].action, 'sent_unconfirmed', 'Ambiguous refill send must report sent_unconfirmed')
+    assert.ok(
+      typeof results[1].signature === 'string' && results[1].signature.length >= 43,
+      'Ambiguous refill send MUST preserve deterministic local tx signature',
+    )
     assert.ok(
       releasedGraceCalls.some((ttl) => ttl > 0),
       `Ambiguous send error in refill MUST retain positive graceTtlMs, got ${JSON.stringify(releasedGraceCalls)}`,
@@ -2892,9 +2935,10 @@ test('Wave 4: reconcilePendingBroadcasts skips <30s rows, prunes nullifiers stri
     },
   }
   const matureMock = installMockRpc((method) => {
-    if (method === 'getBlockHeight') return 2000 // > 1000 + 8!
+    if (method === 'getGenesisHash') return 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG'
+    if (method === 'getEpochInfo') return { epoch: 800, absoluteSlot: 22_000, blockHeight: 2000 } // > 1000 + 8!
     if (method === 'getSignatureStatuses') {
-      return { value: [null] } // sig-young expired on-chain
+      return { context: { slot: 22_000 }, value: [null] } // sig-young expired on-chain
     }
     return buildStandardRpcHandler({ slot: 500 })(method, [])
   })
@@ -2942,6 +2986,7 @@ test('Wave 4: router hardening — idempotent replay suppresses audit hooks, get
   // 1. Hook corsAllowHeaders auto-registration (x402 + custom valid + rejects malformed non-RFC7230 token)
   const x402 = createX402MicropaymentHook({
     facilitatorVerifyUrl: 'https://facilitator.example/verify',
+    facilitatorSettleUrl: 'https://facilitator.example/settle',
     network: 'solana:mainnet',
     assetMint: WSOL_MINT_STR,
     amountBaseUnits: '1000',
@@ -3137,8 +3182,8 @@ test('Wave 4: router hardening — idempotent replay suppresses audit hooks, get
   const wsolVgB58 = base58Encode(deriveVaultGuardPda(0, WSOL_MINT_STR, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
   const makeVgAccount = (windowSlots) => {
     const buf = new Uint8Array(96)
-    buf.set(new TextEncoder().encode('AUD1VG01'), 0)
-    buf[8] = 1
+    buf.set(new TextEncoder().encode('AUDQVG01'), 0)
+    buf[8] = 2
     buf[9] = 255
     buf[10] = 1 // enabled
     const dv = new DataView(buf.buffer)
@@ -3230,7 +3275,10 @@ test('Fresh-eyes security regressions: unsigned simulation tx, strict subsidy bo
   // 2. Simulation wire bytes MUST carry an all-zero 64-byte dummy signature (never a live fee-payer signature)
   const simSigs = []
   const sentSigs = []
-  const stdHandler = buildStandardRpcHandler({ slot: 700 })
+  const stdHandler = buildStandardRpcHandler({
+    slot: 700,
+    genesisHash: 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG',
+  })
   const rpcMock = installMockRpc(async (method, params) => {
     if (method === 'simulateTransaction') {
       const wire = Buffer.from(params[0], 'base64')
@@ -3323,5 +3371,309 @@ test('Fresh-eyes security regressions: unsigned simulation tx, strict subsidy bo
     assert.equal(afterSubmits, 0, 'onAfterSubmit MUST remain suppressed on cached replay')
   } finally {
     rpcMock.restore()
+  }
+})
+
+test('Round 4: fetchLiveRentSchedule surfaces vkId=null without caching synthetic 0 during PoolState RPC degradation', async () => {
+  const { clearRentCache, fetchLiveRentSchedule } = await import('../src/solana/rpc.ts')
+  clearRentCache()
+  const rotatedPool = makePoolStateMockAccount(0, 0, 1)
+  let poolAvailable = false
+  const degradedMock = installMockRpc((method, params) => {
+    if (method === 'getMultipleAccounts') {
+      const addrs = params[0]
+      return {
+        context: { slot: 600 },
+        value: addrs.map((a) => {
+          if (a === POOL0_PDA_B58) return poolAvailable ? rotatedPool : null
+          return null
+        }),
+      }
+    }
+    return buildStandardRpcHandler({ slot: 600 })(method, params)
+  })
+  try {
+    const degraded = await fetchLiveRentSchedule(RPC_URL, DEFAULT_AUDREN_PROGRAM_ID_STR, 0)
+    assert.equal(degraded.vkId, null, 'Degraded PoolState read MUST surface vkId=null, never synthetic 0')
+    poolAvailable = true
+    const recovered = await fetchLiveRentSchedule(RPC_URL, DEFAULT_AUDREN_PROGRAM_ID_STR, 0)
+    assert.equal(recovered.vkId, 1, 'Once PoolState recovers, live vkId=1 MUST be fetched immediately without 5m stale cache')
+  } finally {
+    degradedMock.restore()
+    clearRentCache()
+  }
+})
+
+test('Round 5: wrong-cluster genesis 503 RPC_CLUSTER_MISMATCH, idempotent replay survives LOW_BALANCE, accurate reverted/unconfirmed outcome fees, and partial-RPC reconcile', async () => {
+  clearGatewayRuntimeCaches()
+  const { reconcilePendingBroadcasts } = await import('../src/cron/reconcile.ts')
+  const { loadGatewayConfig } = await import('../src/config.ts')
+  const { DEVNET_GENESIS_HASH } = await import('../src/solana/rpc.ts')
+
+  const baseEnv = {
+    CLUSTER: 'mainnet',
+    RPC_URL,
+    SEND_RPC_URL: RPC_URL,
+    RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+    FEE_MODEL: 'free',
+    ALLOW_MICRO_SUBSIDY: 'true',
+  }
+
+  // 1. Wrong-cluster genesis hash MUST reject fail-closed with 503 RPC_CLUSTER_MISMATCH BEFORE signing/sendTransaction
+  let sentOnWrongCluster = 0
+  const wrongGenesisMock = installMockRpc((method, params) => {
+    if (method === 'sendTransaction') {
+      sentOnWrongCluster++
+      return '5' + '9'.repeat(87)
+    }
+    return buildStandardRpcHandler({ slot: 700, genesisHash: DEVNET_GENESIS_HASH })(method, params)
+  })
+  try {
+    const { rpc } = createSqliteGuard()
+    const payload = makeValidTransactPayload({ payerB58: signer.pubkeyB58, nf0Byte: 201 })
+    const r = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+      baseEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(r.status, 503)
+    assert.equal((await r.json()).code, 'RPC_CLUSTER_MISMATCH')
+    assert.equal(sentOnWrongCluster, 0, 'Wrong-cluster RPC MUST NEVER invoke sendTransaction')
+  } finally {
+    wrongGenesisMock.restore()
+    clearGatewayRuntimeCaches()
+  }
+
+  // 2. Idempotent replay MUST succeed even if payer balance subsequently dropped below LOW_BALANCE_LAMPORTS
+  let payerLamports = 2_000_000_000
+  const replayLowBalMock = installMockRpc((method, params) => {
+    if (method === 'getMultipleAccounts') {
+      const base = buildStandardRpcHandler({ slot: 705 })(method, params)
+      const addrs = params[0]
+      return {
+        context: base.context,
+        value: base.value.map((acc, idx) =>
+          addrs[idx] === signer.pubkeyB58 && acc ? { ...acc, lamports: payerLamports } : acc,
+        ),
+      }
+    }
+    return buildStandardRpcHandler({ slot: 705 })(method, params)
+  })
+  try {
+    const { rpc } = createSqliteGuard()
+    const payload = makeValidTransactPayload({ payerB58: signer.pubkeyB58, nf0Byte: 202 })
+    const r1 = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+      baseEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(r1.status, 200)
+    const j1 = await r1.json()
+    // Now drop payer balance below LOW_BALANCE_LAMPORTS and clear payer balance cache via clearGatewayRuntimeCaches
+    payerLamports = 1_000_000
+    clearGatewayRuntimeCaches()
+    const r2 = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+      baseEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(r2.status, 200, 'Idempotent retry MUST return prior receipt even when payer is below LOW_BALANCE_LAMPORTS')
+    const j2 = await r2.json()
+    assert.equal(j2.idempotentReplay, true)
+    assert.equal(j2.signature, j1.signature)
+  } finally {
+    replayLowBalMock.restore()
+    clearGatewayRuntimeCaches()
+  }
+
+  // 3. Reverted tx emits feePaidUnits='0' & openedPagesCount=0; ambiguous send emits feePaidUnits=null
+  const outcomes = []
+  const captureHook = {
+    name: 'capture-outcomes',
+    onAfterSubmit(_ctx, outcome) {
+      outcomes.push(outcome)
+    },
+  }
+  const revertMock = installMockRpc((method, params) => {
+    if (method === 'getSignatureStatuses') {
+      return { value: [{ confirmationStatus: 'confirmed', err: { InstructionError: [0, { Custom: 6001 }] }, slot: 710 }] }
+    }
+    return buildStandardRpcHandler({ slot: 710 })(method, params)
+  })
+  try {
+    const { rpc } = createSqliteGuard()
+    const rRev = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(makeValidTransactPayload({ payerB58: signer.pubkeyB58, nf0Byte: 203 })),
+      }),
+      baseEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc, extraHooks: [captureHook] },
+    )
+    assert.equal(rRev.status, 422)
+    assert.equal(outcomes[0]?.status, 'reverted')
+    assert.equal(outcomes[0]?.feePaidUnits, '0')
+    assert.equal(outcomes[0]?.openedPagesCount, 0)
+  } finally {
+    revertMock.restore()
+    clearGatewayRuntimeCaches()
+  }
+
+  const ambigMock = installMockRpc((method, params) => {
+    if (method === 'sendTransaction') {
+      return { __rpcError: { code: -32005, message: 'Node is unhealthy' } }
+    }
+    return buildStandardRpcHandler({ slot: 711 })(method, params)
+  })
+  try {
+    const { rpc } = createSqliteGuard()
+    const rAmb = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(makeValidTransactPayload({ payerB58: signer.pubkeyB58, nf0Byte: 204 })),
+      }),
+      baseEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc, extraHooks: [captureHook] },
+    )
+    assert.equal(rAmb.status, 202)
+    assert.equal(outcomes[1]?.status, 'sent_unconfirmed')
+    assert.equal(outcomes[1]?.feePaidUnits, null)
+  } finally {
+    ambigMock.restore()
+    clearGatewayRuntimeCaches()
+  }
+
+  // 4. reconcilePendingBroadcasts settles confirmed statuses even when getBlockHeight fails,
+  //    and rejects truncated getSignatureStatuses arrays without false expiration.
+  const { core, rpc: recGuard } = createSqliteGuard()
+  const now = 1_760_000_000_000
+  core.recordPendingBroadcast(
+    {
+      signature: 'sig-r5-confirmed',
+      payerPubkey: signer.pubkeyB58,
+      ipHash: 'ip',
+      opKind: 'transfer',
+      selfPaying: false,
+      sponsoredLamports: 10_000,
+      burnedFeeLamports: 5_000,
+      lastValidBlockHeight: 5000,
+      nullifiers: [],
+    },
+    now - 60_000,
+  )
+  core.recordPendingBroadcast(
+    {
+      signature: 'sig-r5-null',
+      payerPubkey: signer.pubkeyB58,
+      ipHash: 'ip',
+      opKind: 'transfer',
+      selfPaying: false,
+      sponsoredLamports: 10_000,
+      burnedFeeLamports: 5_000,
+      lastValidBlockHeight: 5000,
+      nullifiers: [],
+    },
+    now - 60_000,
+  )
+  const cfg = loadGatewayConfig({ CLUSTER: 'mainnet', RPC_URL, SEND_RPC_URL: RPC_URL })
+
+  clearGatewayRuntimeCaches()
+  const MAINNET_GENESIS = '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d'
+  // 4a. Truncated status array (length 1 for 2 pending) MUST NOT expire missing entry
+  const truncMock = installMockRpc((method) => {
+    if (method === 'getGenesisHash') return MAINNET_GENESIS
+    if (method === 'getEpochInfo') return { epoch: 800, absoluteSlot: 1_050_000, blockHeight: 999_999 }
+    if (method === 'getSignatureStatuses') {
+      return { context: { slot: 1_050_000 }, value: [{ confirmationStatus: 'confirmed', err: null }] }
+    }
+    return null
+  })
+  try {
+    const sumTrunc = await reconcilePendingBroadcasts(cfg, recGuard, now)
+    assert.equal(sumTrunc.confirmed, 0)
+    assert.equal(sumTrunc.expired, 0)
+    assert.equal(sumTrunc.stillPending, 2)
+  } finally {
+    truncMock.restore()
+  }
+
+  // 4a-bis (Round 10 regression): lagging statusContextSlot (< epochInfo.absoluteSlot) OR missing context.slot
+  // MUST suppress block-height expiry even when statusContextSlot >> blockHeight (slot vs height mismatch guard).
+  for (const laggingStatusResp of [
+    { context: { slot: 1_049_990 }, value: [null, null] }, // 10 slots behind epoch absoluteSlot 1_050_000 (> blockHeight 999_999!)
+    { value: [null, null] }, // missing context.slot
+  ]) {
+    const lagMock = installMockRpc((method) => {
+      if (method === 'getGenesisHash') return MAINNET_GENESIS
+      if (method === 'getEpochInfo') return { epoch: 800, absoluteSlot: 1_050_000, blockHeight: 999_999 }
+      if (method === 'getSignatureStatuses') return laggingStatusResp
+      return null
+    })
+    try {
+      const sumLag = await reconcilePendingBroadcasts(cfg, recGuard, now)
+      assert.equal(
+        sumLag.expired,
+        0,
+        'Lagging statusContextSlot (< absoluteSlot) or missing context.slot MUST suppress expiry',
+      )
+      assert.equal(sumLag.stillPending, 2)
+    } finally {
+      lagMock.restore()
+    }
+  }
+
+  // 4b. Full-length statuses with failing getEpochInfo MUST still settle sig-r5-confirmed,
+  //     AND MUST NOT expire sig-r5-null (positive lastValidBlockHeight) even past 10m wall-clock age!
+  const partialMock = installMockRpc((method) => {
+    if (method === 'getGenesisHash') return MAINNET_GENESIS
+    if (method === 'getSignatureStatuses') {
+      return { context: { slot: 1_050_000 }, value: [{ confirmationStatus: 'confirmed', err: null }, null] }
+    }
+    if (method === 'getEpochInfo') {
+      return { __rpcError: { code: -32005, message: 'epoch info unavailable' } }
+    }
+    return null
+  })
+  try {
+    const sumPartial = await reconcilePendingBroadcasts(cfg, recGuard, now)
+    assert.equal(sumPartial.confirmed, 1, 'Confirmed status MUST settle even if getEpochInfo fails')
+    assert.equal(sumPartial.expired, 0, 'Null status with positive lastValidBlockHeight MUST stay pending when getEpochInfo fails')
+    assert.equal(sumPartial.stillPending, 1)
+
+    // Even 20 minutes later with getEpochInfo still failing, positive lastValidBlockHeight MUST NOT expire on wall-clock age
+    const oldPartialMock = installMockRpc((method) => {
+      if (method === 'getGenesisHash') return MAINNET_GENESIS
+      if (method === 'getSignatureStatuses') return { context: { slot: 1_050_000 }, value: [null] }
+      if (method === 'getEpochInfo') return { __rpcError: { code: -32005, message: 'unavailable' } }
+      return null
+    })
+    try {
+      const sumOld = await reconcilePendingBroadcasts(cfg, recGuard, now + 20 * 60_000)
+      assert.equal(sumOld.expired, 0, 'Positive lastValidBlockHeight row MUST NOT expire solely on 10m age when getBlockHeight fails')
+      assert.equal(sumOld.stillPending, 1)
+    } finally {
+      oldPartialMock.restore()
+    }
+  } finally {
+    partialMock.restore()
   }
 })

@@ -6,20 +6,24 @@ import {
   ASSET_MODE_PUBLIC,
   DEFAULT_AUDREN_PROGRAM_ID_STR,
   EXEC_FLAG_FEE_ON_OUTPUT,
+  EXEC_FLAG_OUT_KEM_CAPSULE,
   MEMO_ENTRY_WIRE_LEN,
   TAG_EXEC_VIA_ESCROW,
   TAG_TRANSACT,
   WITHDRAW_FLAG_UNWRAP_WSOL,
+  XWING_CT_LEN,
+  deriveBundlePda,
   deriveEscrowPda,
-  deriveLanePda,
-  deriveLaneRentVaultPda,
+  deriveKemPda,
   deriveMemoPda,
   deriveNfPagePda,
   deriveNullifierPda,
   derivePoolPda,
+  deriveRentVaultPda,
   deriveRootsPda,
+  deriveSiblingPda,
   deriveSubrootPda,
-  deriveSubtreePda,
+  deriveTreePda,
   deriveUnwrapPda,
   deriveVaultAuthPda,
   deriveVaultGuardPda,
@@ -93,6 +97,7 @@ export function createSqliteGuard() {
     commit: async (req) => core.commit(req),
     release: async (req) => core.release(req),
     recordPendingBroadcast: async (req) => core.recordPendingBroadcast(req),
+    markPendingBroadcastSent: async (req) => core.markPendingBroadcastSent(req),
     cancelPendingBroadcast: async (req) => core.cancelPendingBroadcast(req),
     listPendingBroadcasts: async () => core.listPendingBroadcasts(),
     settlePendingBroadcast: async (req) => core.settlePendingBroadcast(req),
@@ -153,8 +158,9 @@ export function makeValidTransactPayload({
   payerB58,
   programId = DEFAULT_AUDREN_PROGRAM_ID_STR,
   poolId = 0,
-  outLaneId = 0,
+  vkId = 0,
   outputMask = 0x03,
+  kemMask = 0,
   assetMode = ASSET_MODE_PRIVATE,
   flags = 0,
   nf0Byte = 11,
@@ -168,23 +174,26 @@ export function makeValidTransactPayload({
   extraAccounts = [],
 }) {
   const outputCount = (outputMask & 1) + ((outputMask >> 1) & 1) + ((outputMask >> 2) & 1)
-  const ixData = new Uint8Array(380 + outputCount * MEMO_ENTRY_WIRE_LEN)
+  const kemCount = (kemMask & 1) + ((kemMask >> 1) & 1) + ((kemMask >> 2) & 1)
+  const ixData = new Uint8Array(
+    412 + outputCount * MEMO_ENTRY_WIRE_LEN + kemCount * XWING_CT_LEN,
+  )
   const dv = new DataView(ixData.buffer)
   ixData[0] = TAG_TRANSACT
   dv.setUint32(1, poolId, true)
-  ixData[5] = 0 // vkId
-  ixData[6] = outLaneId
-  ixData[7] = outputMask
-  ixData[8] = assetMode
-  ixData[9] = flags
+  ixData[5] = vkId
+  ixData[6] = outputMask
+  ixData[7] = assetMode
+  ixData[8] = flags
+  ixData[9] = kemMask
   ixData[10] = 0 // ROOT_RING_SLOT
   ixData[11] = 0 // rootRingIdx
   const nf0 = new Uint8Array(32).fill(nf0Byte)
   const nf1 = nf1Byte ? new Uint8Array(32).fill(nf1Byte) : new Uint8Array(32)
   ixData.set(nf0, 204)
   ixData.set(nf1, 236)
-  dv.setBigUint64(364, publicAmountOut, true)
-  dv.setBigUint64(372, relayerFee, true)
+  dv.setBigUint64(396, publicAmountOut, true)
+  dv.setBigUint64(404, relayerFee, true)
 
   const accounts = [
     { pubkey: payerB58, isSigner: true, isWritable: true },
@@ -206,16 +215,17 @@ export function makeValidTransactPayload({
       isSigner: false,
       isWritable: nf1Byte !== 0,
     },
-    { pubkey: base58Encode(deriveLanePda(poolId, outLaneId, programId).address), isSigner: false, isWritable: true },
+    { pubkey: base58Encode(deriveTreePda(poolId, programId).address), isSigner: false, isWritable: true },
     {
-      pubkey: base58Encode(deriveLaneRentVaultPda(poolId, outLaneId, programId).address),
+      pubkey: base58Encode(deriveRentVaultPda(poolId, programId).address),
       isSigner: false,
       isWritable: true,
     },
-    { pubkey: base58Encode(deriveSubtreePda(poolId, outLaneId, 0n, programId).address), isSigner: false, isWritable: true },
-    { pubkey: base58Encode(deriveSubrootPda(poolId, outLaneId, 0n, programId).address), isSigner: false, isWritable: true },
-    { pubkey: base58Encode(deriveMemoPda(poolId, outLaneId, 0n, programId).address), isSigner: false, isWritable: true },
-    { pubkey: base58Encode(deriveNfPagePda(poolId, outLaneId, 0n, programId).address), isSigner: false, isWritable: true },
+    { pubkey: base58Encode(deriveBundlePda(poolId, 0n, programId).address), isSigner: false, isWritable: true },
+    { pubkey: base58Encode(deriveSiblingPda(poolId, 0n, programId).address), isSigner: false, isWritable: true },
+    { pubkey: base58Encode(deriveSubrootPda(poolId, 0n, programId).address), isSigner: false, isWritable: true },
+    { pubkey: base58Encode(deriveMemoPda(poolId, 0n, programId).address), isSigner: false, isWritable: true },
+    { pubkey: base58Encode(deriveNfPagePda(poolId, 0n, programId).address), isSigner: false, isWritable: true },
     { pubkey: SYSTEM_PROGRAM_ID_STR, isSigner: false, isWritable: false },
   ]
 
@@ -255,6 +265,14 @@ export function makeValidTransactPayload({
     }
   }
 
+  if (kemCount > 0) {
+    accounts.push({
+      pubkey: base58Encode(deriveKemPda(poolId, 0n, programId).address),
+      isSigner: false,
+      isWritable: true,
+    })
+  }
+
   for (const a of extraAccounts) accounts.push(a)
 
   return {
@@ -267,10 +285,11 @@ export function makeValidExecEscrowPayload({
   payerB58,
   programId = DEFAULT_AUDREN_PROGRAM_ID_STR,
   poolId = 0,
-  outLaneId = 0,
+  vkId = 0,
   shardId = 0,
   changeMask = 0x01,
   feeOnOutput = false,
+  hasOutKem = false,
   nf0Byte = 21,
   amountIn = 1_000_000n,
   minAmountOut = 900_000n,
@@ -285,25 +304,25 @@ export function makeValidExecEscrowPayload({
 }) {
   const changeCount = (changeMask & 1) + ((changeMask >> 1) & 1)
   const routerIx = new Uint8Array([1, 2, 3, 4])
-  const ixData = new Uint8Array(560 + routerIx.length + changeCount * MEMO_ENTRY_WIRE_LEN)
+  const kemBytes = hasOutKem ? XWING_CT_LEN : 0
+  const ixData = new Uint8Array(623 + routerIx.length + changeCount * MEMO_ENTRY_WIRE_LEN + kemBytes)
   const dv = new DataView(ixData.buffer)
   ixData[0] = TAG_EXEC_VIA_ESCROW
   dv.setUint32(1, poolId, true)
-  ixData[5] = 0
-  ixData[6] = outLaneId
-  ixData[7] = shardId
-  ixData[8] = changeMask
-  ixData[9] = feeOnOutput ? EXEC_FLAG_FEE_ON_OUTPUT : 0
-  ixData[10] = 0
-  ixData[11] = 0
+  ixData[5] = vkId
+  ixData[6] = shardId
+  ixData[7] = changeMask
+  ixData[8] = (feeOnOutput ? EXEC_FLAG_FEE_ON_OUTPUT : 0) | (hasOutKem ? EXEC_FLAG_OUT_KEM_CAPSULE : 0)
+  ixData[9] = 0 // ROOT_RING_SLOT
+  ixData[10] = 0 // rootRingIdx
   const nf0 = new Uint8Array(32).fill(nf0Byte)
-  ixData.set(nf0, 204)
-  dv.setBigUint64(364, amountIn, true)
-  dv.setBigUint64(372, minAmountOut, true)
-  dv.setBigUint64(380, relayerFee, true)
-  ixData.set(new Uint8Array(32).fill(9), 420) // non-zero outBlinding
-  dv.setUint16(558, routerIx.length, true)
-  ixData.set(routerIx, 560)
+  ixData.set(nf0, 203)
+  dv.setBigUint64(427, amountIn, true)
+  dv.setBigUint64(435, minAmountOut, true)
+  dv.setBigUint64(443, relayerFee, true)
+  ixData.set(new Uint8Array(32).fill(9), 483) // non-zero outBlinding
+  dv.setUint16(621, routerIx.length, true)
+  ixData.set(routerIx, 623)
 
   const vaultAuth = deriveVaultAuthPda(poolId, programId).address
   const escrow = deriveEscrowPda(poolId, shardId, programId).address
@@ -322,12 +341,13 @@ export function makeValidExecEscrowPayload({
     { pubkey: base58Encode(deriveRootsPda(poolId, programId).address), isSigner: false, isWritable: true },
     { pubkey: base58Encode(deriveNullifierPda(poolId, nf0, programId).address), isSigner: false, isWritable: true },
     { pubkey: SYSTEM_PROGRAM_ID_STR, isSigner: false, isWritable: false },
-    { pubkey: base58Encode(deriveLanePda(poolId, outLaneId, programId).address), isSigner: false, isWritable: true },
-    { pubkey: base58Encode(deriveLaneRentVaultPda(poolId, outLaneId, programId).address), isSigner: false, isWritable: true },
-    { pubkey: base58Encode(deriveSubtreePda(poolId, outLaneId, 0n, programId).address), isSigner: false, isWritable: true },
-    { pubkey: base58Encode(deriveSubrootPda(poolId, outLaneId, 0n, programId).address), isSigner: false, isWritable: true },
-    { pubkey: base58Encode(deriveMemoPda(poolId, outLaneId, 0n, programId).address), isSigner: false, isWritable: true },
-    { pubkey: base58Encode(deriveNfPagePda(poolId, outLaneId, 0n, programId).address), isSigner: false, isWritable: true },
+    { pubkey: base58Encode(deriveTreePda(poolId, programId).address), isSigner: false, isWritable: true },
+    { pubkey: base58Encode(deriveRentVaultPda(poolId, programId).address), isSigner: false, isWritable: true },
+    { pubkey: base58Encode(deriveBundlePda(poolId, 0n, programId).address), isSigner: false, isWritable: true },
+    { pubkey: base58Encode(deriveSiblingPda(poolId, 0n, programId).address), isSigner: false, isWritable: true },
+    { pubkey: base58Encode(deriveSubrootPda(poolId, 0n, programId).address), isSigner: false, isWritable: true },
+    { pubkey: base58Encode(deriveMemoPda(poolId, 0n, programId).address), isSigner: false, isWritable: true },
+    { pubkey: base58Encode(deriveNfPagePda(poolId, 0n, programId).address), isSigner: false, isWritable: true },
     { pubkey: base58Encode(escrow), isSigner: false, isWritable: true },
     { pubkey: targetProgramId, isSigner: false, isWritable: false },
     { pubkey: SYSTEM_PROGRAM_ID_STR, isSigner: false, isWritable: false },
@@ -364,6 +384,14 @@ export function makeValidExecEscrowPayload({
     accounts.push({
       pubkey:
         feeRecipientB58 ?? base58Encode(deriveAta(base58Decode(payerB58), tpOutBytes, mintOutBytes)),
+      isSigner: false,
+      isWritable: true,
+    })
+  }
+
+  if (hasOutKem) {
+    accounts.push({
+      pubkey: base58Encode(deriveKemPda(poolId, 0n, programId).address),
       isSigner: false,
       isWritable: true,
     })

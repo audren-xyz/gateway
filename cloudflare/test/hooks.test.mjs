@@ -1,19 +1,24 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  ROOT_ENTRY_LEN,
+  EPOCH_ENTRY_LEN,
+  PROTOCOL_VERSION,
+  ROOTS_MAGIC,
   ROOT_HISTORY_LEN,
   RT_OFF_BUMP,
   RT_OFF_EPOCH_COUNT,
   RT_OFF_EPOCH_CURSOR,
   RT_OFF_EPOCH_INTERVAL,
   RT_OFF_EPOCH_RING,
+  RT_OFF_LATEST_SHA256_ROOT,
   RT_OFF_LATEST_SLOT,
   RT_OFF_POOL_ID,
   RT_OFF_SLOT_COUNT,
   RT_OFF_SLOT_CURSOR,
   RT_OFF_SLOT_RING,
   RT_OFF_VERSION,
+  RT_OFF_VK_ID,
+  SLOT_ENTRY_LEN,
 } from '@audren-xyz/sdk'
 import { ed25519 } from '@noble/curves/ed25519.js'
 import { sha256 } from '@noble/hashes/sha2.js'
@@ -457,6 +462,7 @@ test('Audit record strictly excludes clientIp, ipHash, and nullifiers; example r
   // x402 returns 402 + PAYMENT-REQUIRED when header absent
   const x402 = createX402MicropaymentHook({
     facilitatorVerifyUrl: 'https://x402.example.com/verify',
+    facilitatorSettleUrl: 'https://x402.example.com/settle',
     assetMint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
     payToAddress: makePubkey(3).b58,
     amountBaseUnits: '10000',
@@ -467,6 +473,11 @@ test('Audit record strictly excludes clientIp, ipHash, and nullifiers; example r
   assert.equal(x402Res.status, 402)
   assert.equal(x402Res.code, 'PAYMENT_REQUIRED')
   assert.ok(x402Res.headers?.['payment-required'])
+  const x402Challenge = JSON.parse(atob(x402Res.headers['payment-required']))
+  assert.equal(x402Challenge.x402Version, 2)
+  assert.ok(Array.isArray(x402Challenge.accepts) && x402Challenge.accepts.length === 1)
+  assert.equal(x402Challenge.accepts[0].amount, '10000')
+  assert.equal(x402Challenge.accepts[0].scheme, 'exact')
 
   // KYC hook enforces tier and amount cap
   const kyc = createKycAttestationHook({
@@ -590,38 +601,65 @@ test('Config validation rejects incomplete screening config, non-alpha2 countrie
   assert.equal(mainnetBlank.sponsoredCooldownSec, 15)
 })
 
-function buildMockGlobalRootHistory(poolId, ringKind, ringIdx, superRootHex, latestSlot = 1_000n) {
+function buildMockGlobalRootHistory(
+  poolId,
+  ringKind,
+  ringIdx,
+  aGlobalHex,
+  sha256RootHex,
+  latestSlot = 1_000n,
+) {
   const buf = new Uint8Array(ROOT_HISTORY_LEN)
   const dv = new DataView(buf.buffer)
-  // Magic "AUD1RT01"
-  buf.set([65, 85, 68, 49, 82, 84, 48, 49], 0)
-  buf[RT_OFF_VERSION] = 1
+  buf.set(new TextEncoder().encode(ROOTS_MAGIC), 0)
+  buf[RT_OFF_VERSION] = PROTOCOL_VERSION
   buf[RT_OFF_BUMP] = 254
-  dv.setUint16(RT_OFF_SLOT_CURSOR, 0, true)
+  buf[RT_OFF_VK_ID] = 0
   dv.setUint32(RT_OFF_POOL_ID, poolId, true)
-  dv.setUint16(RT_OFF_EPOCH_CURSOR, 0, true)
+  dv.setUint16(RT_OFF_SLOT_CURSOR, ringKind === 0 ? ringIdx : 0, true)
+  dv.setUint16(RT_OFF_EPOCH_CURSOR, ringKind === 1 ? ringIdx : 0, true)
   dv.setUint16(RT_OFF_SLOT_COUNT, 1, true)
   dv.setUint16(RT_OFF_EPOCH_COUNT, 1, true)
   dv.setBigUint64(RT_OFF_LATEST_SLOT, latestSlot, true)
   dv.setBigUint64(RT_OFF_EPOCH_INTERVAL, 32n, true)
-  // Ring entry (40 B): [superRoot(32), slot(8)]
-  const ringBase = ringKind === 0 ? RT_OFF_SLOT_RING : RT_OFF_EPOCH_RING
-  const off = ringBase + ringIdx * ROOT_ENTRY_LEN
   for (let i = 0; i < 32; i++) {
-    buf[off + i] = parseInt(superRootHex.slice(i * 2, i * 2 + 2), 16)
+    buf[RT_OFF_LATEST_SHA256_ROOT + i] = parseInt(sha256RootHex.slice(i * 2, i * 2 + 2), 16)
   }
-  dv.setBigUint64(off + 32, latestSlot, true)
+  // Always set valid compressed G1 infinity marker on both cursor slots before populating target ring
+  buf[RT_OFF_SLOT_RING] = 0xc0
+  buf[RT_OFF_EPOCH_RING] = 0xc0
+  if (ringKind === 0) {
+    // Slot entry (56 B): [aGlobal(48), slot(8)]
+    const off = RT_OFF_SLOT_RING + ringIdx * SLOT_ENTRY_LEN
+    for (let i = 0; i < 48; i++) {
+      buf[off + i] = parseInt(aGlobalHex.slice(i * 2, i * 2 + 2), 16)
+    }
+    dv.setBigUint64(off + 48, latestSlot, true)
+  } else {
+    // Epoch entry (96 B): [aGlobal(48), sha256Root(32), slot(8), pad(8)]
+    const off = RT_OFF_EPOCH_RING + ringIdx * EPOCH_ENTRY_LEN
+    for (let i = 0; i < 48; i++) {
+      buf[off + i] = parseInt(aGlobalHex.slice(i * 2, i * 2 + 2), 16)
+    }
+    for (let i = 0; i < 32; i++) {
+      buf[off + 48 + i] = parseInt(sha256RootHex.slice(i * 2, i * 2 + 2), 16)
+    }
+    dv.setBigUint64(off + 80, latestSlot, true)
+  }
   return buf
 }
 
-test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero WASM), resists dust griefing, rejects spent/expired/tampered fail-closed', async () => {
-  // Canonical Mode 3 Groth16 proof vector from audren spec/test-vectors.json (real vk_id=0 proof).
+test('HoldingsThresholdGate hook verifies live Mode 3 BLS12-381 Groth16 proofs (zero WASM), resists dust griefing, rejects spent/expired/tampered fail-closed', async () => {
+  // Canonical Mode 3 BLS12-381 Groth16 proof vector from audren spec/test-vectors.json (real frozen vk_id=0 proof).
   const HEADER_B64URL =
-    'eyJzY2hlbWEiOiJhdWRyZW4tYmFsYW5jZS1wcm9vZi92MSIsInByb2dyYW1JZCI6IkFVRFJCSzZrVmtRb0VHbTNFQjdzd2QzNFNVUHFySFplTkVrQjV2WldWU3YzIiwicG9vbElkIjowLCJ2a0lkIjowLCJtaW50IjoiU28xMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMiIsIm1pblRocmVzaG9sZCI6IjEwMDAwMDAiLCJ2ZXJpZmllckRvbWFpbiI6ImF1ZHJlbi54eXoiLCJjaGFsbGVuZ2VIZXgiOiJjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzIiwiZXhwaXJlc0F0VW5peCI6MjAwMDAwMDAwMCwicHJvb2ZzIjpbeyJzdWJUaHJlc2hvbGQiOiIxMDAwMDAwIiwic3VwZXJSb290SGV4IjoiMDVlMDkzNjZiMWI5NjYxOGRjNjEwNzMzNzdmYzQ0NDUzZmZlMWRhZjRhYTA3MTJkYWZlNjAwMzhhNGQ5NTNlZCIsInJvb3RSaW5nS2luZCI6MSwicm9vdFJpbmdJZHgiOjAsIm51bGxpZmllcnNIZXgiOlsiMmVmNWYzNmZhYmViYmU3YTY3ZGVhMGEwZDhiOWZkM2Y3ZGVmM2QzZDUxNmI3MDlmMzM1ZWExMDA5ODMyZmVkOSIsIjEzZGU4ZGUwOGE2MzJiMjk3YjJjYmNkNzk5MTE5OWZkNzJiM2UyNzliNGEwYTAwZDU5ZGZlZDA0Mjc2YzhhYzIiXSwib3V0Q29tbWl0bWVudHNIZXgiOlsiMGJmYzFhMWJjMDliYmZiZDkxMzIxMjczZmE4NjMyZTMzZDRhNjlmZDFhNmZiYjM5ZTc2OWRkN2RiZDMwODliOSIsIjFhODMyMTM1OGM5MGIwY2QwNGEwNzNjODA5MWRhNGEyY2ZmZGY3ODVlN2YzNThiZTg0NDk0ZDdmMmQxNGY5NDciLCIxOTU2YTkyZmNmZmRhYzNmZmY2MmFlNmZhZGY4Y2FiZGY2Y2MyNDMxZDNkMDA5MDY4NzJlNWQwOTA4MzE0ZDMyIl0sInByb29mSGV4IjoiOWE2M2NlZjZhMDViZGJiYzgzOTc4NDc1NWJiM2RkMDZjNDAxYWI5NmU1MTYwNjM1NWE0NTQxMDA5ZTdmZGY3NzBjMTliMzliYzRmOWU3YTlhODIzYjk2NzUzMjY5Njc3YzVhZWQ1NGVhNjAzZmI3M2RmYjE1YmU3ZDQxOWE1YmYwYzZlZmFjNDY3NzBhNDgxYTY5ZmM5MTg4OTBjOGY1YjllY2M0ZGFjZGIwZjBmYmIxNDY2OTM4YmYwOWNkMTYxMDAyYjFiYWY0N2FjZjE2OTE5NzE5ODAxOGM5N2YxMjJlMGZmYzEwMGQxMzMwYWFhODUwNGQ5NjhmNTM2MTY1YzI1MDFjOTkxZmU3Mzc4NzUwNzY3ZGJmMWY1OTIzNDA0NzJhZDEzMzkyZjU2ODZlOTczNzU4N2MxYjFlZTcwZTkwNDZlZGQ4YzA0M2Q0ZjAxN2ExYzFlNjI0MjM4NWRmZmQ5YWEyNTY3YmM3YWZhMTE0MDYwNzU2YWZhMmY1YjMyIn1dfQ'
+    'eyJzY2hlbWEiOiJhdWRyZW4tYmFsYW5jZS1wcm9vZi92MiIsInByb2dyYW1JZCI6IkFVRFJCSzZrVmtRb0VHbTNFQjdzd2QzNFNVUHFySFplTkVrQjV2WldWU3YzIiwicG9vbElkIjowLCJ2a0lkIjowLCJtaW50IjoiU28xMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMiIsIm1pblRocmVzaG9sZCI6IjEwMDAwMDAwIiwidmVyaWZpZXJEb21haW4iOiJnYXRld2F5LmF1ZHJlbi54eXoiLCJjaGFsbGVuZ2VIZXgiOiI2NWVjZmJlMzM2MzE1ZjZhYjMxOGM2OWQ2NzEzM2RiYjFlZTAyOGMwZjlkMmZjODBkZjJlMjExOTA4NDI2MDFlIiwiZXhwaXJlc0F0VW5peCI6MTkwMDAwMDAwMCwicHJvb2ZzIjpbeyJzdWJUaHJlc2hvbGQiOiIxMDAwMDAwMCIsImFHbG9iYWxIZXgiOiI5NGU1YjIyNTQzYWQzY2M4NDM2M2U1ODlmYThkOTQ0OTM1MGNhNWU2ZTVlNzBlMTM0YTFhNTk4MTEwOTJjZWJlNWY2N2FlMjhhNzE0ODU0OTI1YmVhMmIwOTllNmNlNGIiLCJzaGEyNTZSb290SGV4IjoiY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjYyIsInJvb3RSaW5nS2luZCI6MCwicm9vdFJpbmdJZHgiOjAsIm51bGxpZmllcnNIZXgiOlsiMzY4YTBjNDAzODNhYWRlMzg0MGFhOWE5NmJkZGY4ZTVkMjRmYjM5MDgwNjQ4M2UzNGU5YjFiMTViN2RlYWJkYSIsIjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwib3V0Q29tbWl0bWVudHNIZXgiOlsiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCIsIjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiLCIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwIl0sImJJbm5lckhleCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiLCJwcm9vZkhleCI6ImE3YTlhY2MwNzYwOTI3YjFlYmQyY2E5MGIyY2JmOTk5ZjA1NTlmNDk5MDgyOTc4YmEyMWU3MjZhZDMwOTI3NDA3ODRjOWRjYmY2YTFlZThiN2VmM2RmYTgwZmFhNzJkZDgwMTNjYjMzMWI4ZjQ5MmEwNTI0OTcyZWFlYTRmNmQxYzE0YmQ5NzAzZDI3YTU3ZmRmYWE1NjZiMjg5YWRhMDkzMTJlNTRmNDVlYTU2ODRmZmQ3NzhjM2NkMGE1NzFmZDE0NGI4MGEzODU0OTNhNmUzNWYwZjlmZjNiY2RjYWNmZjMwYjNjYjkzOGQ2YzIzOTQ4YzFhMDcyNzNhMmY3MWQyNmQwODYxN2IyZjQwN2Y1MmU3MTYxYjVlYjEwMzI5NTk5ZTE3MjM4MjVkNzhlODQ1YjhkMmViYmUyMDViNzVjMWRjZGVhODU1ZGU0MzU1MGRiZTU4MWE3MjBkZjVjZjU4NzY3NDc4MmZmZDIyNjY2MDAzMTU2ODNhNThjMTEzYSJ9XX0'
   const WSOL_MINT = 'So11111111111111111111111111111111111111112'
-  const CHALLENGE_HEX = 'c3'.repeat(32)
-  const SUPER_ROOT_HEX = '05e09366b1b96618dc61073377fc44453ffe1daf4aa0712dafe60038a4d953ed'
-  const rootHistoryBytes = buildMockGlobalRootHistory(0, 1, 0, SUPER_ROOT_HEX, 1_000n)
+  const VERIFIER_DOMAIN = 'gateway.audren.xyz'
+  const CHALLENGE_HEX = '65ecfbe336315f6ab318c69d67133dbb1ee028c0f9d2fc80df2e21190842601e'
+  const A_GLOBAL_HEX = '94e5b22543ad3cc84363e589fa8d9449350ca5e6e5e70e134a1a59811092cebe5f67ae28a714854925bea2b099e6ce4b'
+  const SHA256_ROOT_HEX = 'cc'.repeat(32)
+  const rootHistoryBytes = buildMockGlobalRootHistory(0, 0, 0, A_GLOBAL_HEX, SHA256_ROOT_HEX, 1_000n)
+  const emptyRootHistoryBytes = buildMockGlobalRootHistory(0, 0, 0, 'c0' + '00'.repeat(47), '00'.repeat(32), 1_000n)
 
   // Stateless challenge helper is domain-, mint-, and bucket-separated
   const c1 = toHex(deriveGatewayHoldingsChallenge('relay.a.example', WSOL_MINT, 100n))
@@ -632,11 +670,11 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
   assert.notEqual(c1, c3)
 
   let rpcCalls = 0
-  let nullifierState = [null, null]
+  let nullifierState = [null]
   const hook = createHoldingsThresholdGateHook({
     mint: WSOL_MINT,
-    minThreshold: 1_000_000n,
-    verifierDomain: 'audren.xyz',
+    minThreshold: 10_000_000n,
+    verifierDomain: VERIFIER_DOMAIN,
     mode: 'sponsor_if_proven',
     tierLabel: 'vip_sol',
     maxSimulatedCostLamports: 10_000_000n,
@@ -645,7 +683,7 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
     fetchMultipleAccounts: async (addrs, commit) => {
       rpcCalls += 1
       assert.equal(commit, 'finalized', 'default commitment must be finalized')
-      assert.equal(addrs.length, 4) // [GlobalRootHistory, RootCheckpoint PDA, nf0 PDA, nf1 PDA]
+      assert.equal(addrs.length, 3) // [GlobalRootHistory, RootCheckpoint PDA, nf0 PDA]
       return [rootHistoryBytes, null, ...nullifierState]
     },
   })
@@ -675,7 +713,7 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
   assert.equal(ok.metadata?.holdingsVerified, 'true')
   assert.equal(ok.metadata?.holdingsTier, 'vip_sol')
   assert.equal(hook.holdingsGateInfo?.mint, WSOL_MINT)
-  assert.equal(hook.holdingsGateInfo?.minThreshold, '1000000')
+  assert.equal(hook.holdingsGateInfo?.minThreshold, '10000000')
   assert.equal(rpcCalls, 1)
 
   // Zero-PII audit record MUST emit callerId=null & country=null for anonymous Mode 3 holder
@@ -721,16 +759,16 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
   assert.match(okOtherIp.rateLimitKey ?? '', /^holdings:vip_sol:[0-9a-f]{24}$/)
   assert.equal(ok.rateLimitKey, okOtherIp.rateLimitKey)
 
-  // Pre-pairing IP throttle blocks pure-JS BN254 pairing CPU DoS with 429 RATE_LIMITED
+  // Pre-pairing IP throttle blocks pure-JS BLS12-381 pairing CPU DoS with 429 RATE_LIMITED
   const tightThrottleHook = createHoldingsThresholdGateHook({
     mint: WSOL_MINT,
-    minThreshold: 1_000_000n,
-    verifierDomain: 'audren.xyz',
+    minThreshold: 10_000_000n,
+    verifierDomain: VERIFIER_DOMAIN,
     mode: 'require_proof',
     maxVerifyAttemptsPerIpPerMin: 1,
     expectedChallenge: () => CHALLENGE_HEX,
     nowUnix: () => 1_750_000_000,
-    fetchMultipleAccounts: async () => [rootHistoryBytes, null, null, null],
+    fetchMultipleAccounts: async () => [rootHistoryBytes, null, null],
   })
   const firstAttempt = await tightThrottleHook.onRequest(
     makeCtx({
@@ -758,8 +796,8 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
   // Optional maxProofAgeSec rejects far-future proof expiry before pairings/RPC
   const boundedAgeHook = createHoldingsThresholdGateHook({
     mint: WSOL_MINT,
-    minThreshold: 1_000_000n,
-    verifierDomain: 'audren.xyz',
+    minThreshold: 10_000_000n,
+    verifierDomain: VERIFIER_DOMAIN,
     mode: 'require_proof',
     maxProofAgeSec: 3600,
     expectedChallenge: () => CHALLENGE_HEX,
@@ -840,7 +878,6 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
               { owner: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', data: [rhB64, 'base64'] },
               null,
               { owner: '11111111111111111111111111111111', data: ['', 'base64'] },
-              null,
             ],
           },
         }),
@@ -849,8 +886,8 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
     }
     const rpcHook = createHoldingsThresholdGateHook({
       mint: WSOL_MINT,
-      minThreshold: 1_000_000n,
-      verifierDomain: 'audren.xyz',
+      minThreshold: 10_000_000n,
+      verifierDomain: VERIFIER_DOMAIN,
       mode: 'sponsor_if_proven',
       // Also verify 0x-prefixed custom challenge normalizes cleanly
       expectedChallenge: () => `0x${CHALLENGE_HEX}`,
@@ -878,7 +915,6 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
               { owner: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', data: [rhB64, 'base64'] },
               null,
               { owner: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', data: ['', 'base64'] },
-              null,
             ],
           },
         }),
@@ -900,7 +936,7 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
   }
 
   // 5. Custom fetcher returning 0-byte program-owned spent NullifierPDA rejects 403 INVALID_HOLDINGS_PROOF
-  nullifierState = [new Uint8Array(0), null]
+  nullifierState = [new Uint8Array(0)]
   const spent = await hook.onRequest(
     makeCtx({
       request: new Request('https://gateway.example/v1/relay/submit', {
@@ -914,17 +950,17 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
   assert.equal(spent.code, 'INVALID_HOLDINGS_PROOF')
 
   // 6. Expired proof fails fast BEFORE RPC (0 extra RPC calls)
-  nullifierState = [null, null]
+  nullifierState = [null]
   const prevCalls = rpcCalls
   const expiredHook = createHoldingsThresholdGateHook({
     mint: WSOL_MINT,
-    minThreshold: 1_000_000n,
-    verifierDomain: 'audren.xyz',
+    minThreshold: 10_000_000n,
+    verifierDomain: VERIFIER_DOMAIN,
     expectedChallenge: () => CHALLENGE_HEX,
     nowUnix: () => 2_000_000_001,
     fetchMultipleAccounts: async () => {
       rpcCalls += 1
-      return [rootHistoryBytes, null, null, null]
+      return [rootHistoryBytes, null, null]
     },
   })
   const expRes = await expiredHook.onRequest(
@@ -942,11 +978,11 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
   // 7. require_proof mode rejects missing header with 403 HOLDINGS_PROOF_REQUIRED + challenge header
   const strictHook = createHoldingsThresholdGateHook({
     mint: WSOL_MINT,
-    minThreshold: 1_000_000n,
-    verifierDomain: 'audren.xyz',
+    minThreshold: 10_000_000n,
+    verifierDomain: VERIFIER_DOMAIN,
     mode: 'require_proof',
     nowUnix: () => 1_750_000_000,
-    fetchMultipleAccounts: async () => [rootHistoryBytes, null, null, null],
+    fetchMultipleAccounts: async () => [rootHistoryBytes, null, null],
   })
   const missingStrict = await strictHook.onRequest(makeCtx())
   assert.equal(missingStrict.allow, false)
@@ -957,8 +993,8 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
   // 8. RPC failure fails closed with 503 HOLDINGS_VERIFICATION_UNAVAILABLE
   const outageHook = createHoldingsThresholdGateHook({
     mint: WSOL_MINT,
-    minThreshold: 1_000_000n,
-    verifierDomain: 'audren.xyz',
+    minThreshold: 10_000_000n,
+    verifierDomain: VERIFIER_DOMAIN,
     expectedChallenge: () => CHALLENGE_HEX,
     nowUnix: () => 1_750_000_000,
     fetchMultipleAccounts: async () => {
@@ -1016,15 +1052,14 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
   // 11. fetchMultipleAccountsWithOwner enforces owner filtering inside SDK (defeats SystemProgram dust)
   const ownerHook = createHoldingsThresholdGateHook({
     mint: WSOL_MINT,
-    minThreshold: 1_000_000n,
-    verifierDomain: 'audren.xyz',
+    minThreshold: 10_000_000n,
+    verifierDomain: VERIFIER_DOMAIN,
     expectedChallenge: () => CHALLENGE_HEX,
     nowUnix: () => 1_750_000_000,
     fetchMultipleAccountsWithOwner: async () => [
       { owner: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', data: rootHistoryBytes },
       null,
       { owner: '11111111111111111111111111111111', data: new Uint8Array(0) },
-      null,
     ],
   })
   const ownerDustOk = await ownerHook.onRequest(
@@ -1041,19 +1076,18 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
   let observedCtxCommit = null
   const ctxFreshHook = createHoldingsThresholdGateHook({
     mint: WSOL_MINT,
-    minThreshold: 1_000_000n,
-    verifierDomain: 'audren.xyz',
+    minThreshold: 10_000_000n,
+    verifierDomain: VERIFIER_DOMAIN,
     expectedChallenge: () => CHALLENGE_HEX,
     nowUnix: () => 1_750_000_000,
     maxRootAgeSlots: 100n,
     fetchMultipleAccountsWithContext: async (addrs, commit) => {
       observedCtxCommit = commit
-      assert.equal(addrs.length, 4)
+      assert.equal(addrs.length, 3)
       return {
         contextSlot: 1_050n,
         accounts: [
           { owner: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', data: rootHistoryBytes },
-          null,
           null,
           null,
         ],
@@ -1073,8 +1107,8 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
 
   const ctxStaleHook = createHoldingsThresholdGateHook({
     mint: WSOL_MINT,
-    minThreshold: 1_000_000n,
-    verifierDomain: 'audren.xyz',
+    minThreshold: 10_000_000n,
+    verifierDomain: VERIFIER_DOMAIN,
     expectedChallenge: () => CHALLENGE_HEX,
     nowUnix: () => 1_750_000_000,
     maxRootAgeSlots: 100n,
@@ -1082,7 +1116,6 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
       contextSlot: 50_000n,
       accounts: [
         { owner: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', data: rootHistoryBytes },
-        null,
         null,
         null,
       ],
@@ -1101,14 +1134,18 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
   assert.equal(ctxStaleRej.code, 'INVALID_HOLDINGS_PROOF')
   assert.equal(ctxStaleRej.error.includes('’'), false, 'Error message must use ASCII apostrophe')
 
-  // Missing root hint mentions RootCheckpoint / ArchiveRoot (Tag 10)
+  // Missing root hint mentions RootCheckpoint / ArchiveRoot (0x19)
   const missingRootHook = createHoldingsThresholdGateHook({
     mint: WSOL_MINT,
-    minThreshold: 1_000_000n,
-    verifierDomain: 'audren.xyz',
+    minThreshold: 10_000_000n,
+    verifierDomain: VERIFIER_DOMAIN,
     expectedChallenge: () => CHALLENGE_HEX,
     nowUnix: () => 1_750_000_000,
-    fetchMultipleAccountsWithOwner: async () => [null, null, null, null],
+    fetchMultipleAccountsWithOwner: async () => [
+      { owner: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', data: emptyRootHistoryBytes },
+      null,
+      null,
+    ],
   })
   const missingRootRej = await missingRootHook.onRequest(
     makeCtx({
@@ -1140,8 +1177,8 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
   // 12. ENVIRONMENT=local permits loopback http://127.0.0.1 RPC_URL (blocked in production)
   const localRpcHook = createHoldingsThresholdGateHook({
     mint: WSOL_MINT,
-    minThreshold: 1_000_000n,
-    verifierDomain: 'audren.xyz',
+    minThreshold: 10_000_000n,
+    verifierDomain: VERIFIER_DOMAIN,
     expectedChallenge: () => CHALLENGE_HEX,
     nowUnix: () => 1_750_000_000,
     rpcUrl: 'http://127.0.0.1:8899',
@@ -1157,7 +1194,6 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BN254 Groth16 proofs (zero
             context: { slot: 779 },
             value: [
               { owner: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', data: rhB64 ? [rhB64, 'base64'] : ['', 'base64'] },
-              null,
               null,
               null,
             ],
@@ -1309,15 +1345,22 @@ test('x402 micropayment hook blocks concurrent in-flight replay races and settle
     releaseVerify = r
   })
   try {
-    globalThis.fetch = async (url) => {
+    globalThis.fetch = async (url, init) => {
       const s = String(url)
+      const parsedBody = init?.body ? JSON.parse(String(init.body)) : null
       if (s.includes('/verify')) {
         verifyCalls++
+        assert.equal(parsedBody?.x402Version, 2)
+        assert.ok(parsedBody?.paymentPayload && typeof parsedBody.paymentPayload === 'object')
+        assert.equal(parsedBody?.paymentRequirements?.amount, '1000')
         await verifyBarrier
-        return new Response(JSON.stringify({ valid: true, payer: 'payer-1' }), { status: 200 })
+        return new Response(JSON.stringify({ isValid: true, payer: 'payer-1' }), { status: 200 })
       }
       if (s.includes('/settle')) {
         settleCalls++
+        assert.equal(parsedBody?.x402Version, 2)
+        assert.ok(parsedBody?.paymentPayload && typeof parsedBody.paymentPayload === 'object')
+        assert.equal(parsedBody?.paymentRequirements?.amount, '1000')
         return new Response(JSON.stringify({ success: true }), { status: 200 })
       }
       return new Response('not found', { status: 404 })
@@ -1376,7 +1419,7 @@ test('x402 inFlightPaymentSigs is released immediately on later onRequest reject
     globalThis.fetch = async (url) => {
       if (String(url).includes('/verify')) {
         verifyCalls++
-        return new Response(JSON.stringify({ valid: true, payer: 'payer-retry' }), { status: 200 })
+        return new Response(JSON.stringify({ isValid: true, payer: 'payer-retry' }), { status: 200 })
       }
       return new Response(
         JSON.stringify({
@@ -1675,16 +1718,37 @@ test('Wave 4: HoldingsThresholdGate IPv6 /64 throttle, factory guards, upfront R
 
   const x402 = createX402MicropaymentHook({
     facilitatorVerifyUrl: 'https://facilitator.example/verify',
+    facilitatorSettleUrl: 'https://facilitator.example/settle',
     network: 'solana:mainnet',
     assetMint: WSOL_MINT,
     amountBaseUnits: '1000',
     payToAddress: '11111111111111111111111111111111',
   })
   assert.deepEqual(x402.corsAllowHeaders, ['payment-signature'])
+  // Missing facilitatorSettleUrl must fail closed with 503 POLICY_ERROR (zero free-relay bypass)
+  const x402NoSettle = createX402MicropaymentHook({
+    facilitatorVerifyUrl: 'https://facilitator.example/verify',
+    facilitatorSettleUrl: '',
+    network: 'solana:mainnet',
+    assetMint: WSOL_MINT,
+    amountBaseUnits: '1000',
+    payToAddress: '11111111111111111111111111111111',
+  })
+  const noSettleRes = await x402NoSettle.onRequest(
+    makeCtx({
+      request: new Request('https://gateway.example/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'payment-signature': 'sig-no-settle-test' },
+      }),
+    }),
+  )
+  assert.equal(noSettleRes.allow, false)
+  assert.equal(noSettleRes.status, 503)
+  assert.equal(noSettleRes.code, 'POLICY_ERROR')
 
   // Construct a synthetic header that passes challenge & structure checks (corrupted proof bytes)
   const bogusHeader = encodeBalanceProofHeader({
-    schema: 'audren-balance-proof/v1',
+    schema: 'audren-balance-proof/v2',
     programId: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3',
     poolId: 0,
     vkId: 0,
@@ -1696,11 +1760,13 @@ test('Wave 4: HoldingsThresholdGate IPv6 /64 throttle, factory guards, upfront R
     proofs: [
       {
         subThreshold: '1',
-        superRootHex: '11'.repeat(32),
-        rootRingKind: 1,
+        aGlobalHex: 'c0' + '00'.repeat(47),
+        sha256RootHex: '11'.repeat(32),
+        rootRingKind: 0,
         rootRingIdx: 0,
         nullifiersHex: ['22'.repeat(32), '00'.repeat(32)],
-        outCommitmentsHex: ['33'.repeat(32), '44'.repeat(32), '55'.repeat(32)],
+        outCommitmentsHex: ['00'.repeat(32), '00'.repeat(32), '00'.repeat(32)],
+        bInnerHex: '00'.repeat(32),
         proofHex: 'aa'.repeat(192),
       },
     ],
@@ -1762,4 +1828,194 @@ test('Wave 4: HoldingsThresholdGate IPv6 /64 throttle, factory guards, upfront R
   assert.equal(thirdRotatedIpv6.allow, false)
   assert.equal(thirdRotatedIpv6.status, 429)
   assert.equal(thirdRotatedIpv6.code, 'RATE_LIMITED')
+})
+
+test('Round 8: WAL prepared state returns 409 (not 202) until broadcast, x402 settles after veto hooks, and 422 grants one-shot credit', async () => {
+  const { createSqliteGuard } = await import('./helpers.mjs')
+  const { core } = createSqliteGuard()
+  const now = 1_750_000_000_000
+  const nf = 'ab'.repeat(32)
+  const hash = 'cd'.repeat(32)
+  const b1 = core.begin(
+    {
+      clientIp: '198.51.100.10',
+      nullifiers: [nf],
+      payloadHash: hash,
+      isSelfPaying: false,
+      dailyBudgetLamports: 1_000_000_000n,
+      dailyExemptBudgetLamports: 1_000_000_000n,
+      dailyRevertBurnCapLamports: 500_000_000n,
+      perIpHourlyCap: 10,
+      perIpDailyCap: 20,
+      cooldownSec: 0,
+      selfPayPer10mCap: 50,
+    },
+    now,
+  )
+  assert.equal(b1.allowed, true)
+  core.recordPendingBroadcast(
+    {
+      signature: '2'.repeat(88),
+      payerPubkey: makePubkey(9).b58,
+      ipHash: b1.ipHash,
+      opKind: 'transfer',
+      selfPaying: false,
+      sponsoredLamports: 5_000,
+      burnedFeeLamports: 5_000,
+      lastValidBlockHeight: 500,
+      reservationId: b1.reservationId,
+      nullifiers: [nf],
+      lockOwner: b1.lockOwner,
+      payloadHash: hash,
+      initialStatus: 'prepared',
+    },
+    now + 10,
+  )
+  // Concurrent identical submit while WAL is still 'prepared' MUST return 409 (never 202 sent_unconfirmed!)
+  const concurrentPrepared = core.begin(
+    {
+      clientIp: '198.51.100.10',
+      nullifiers: [nf],
+      payloadHash: hash,
+      isSelfPaying: false,
+      dailyBudgetLamports: 1_000_000_000n,
+      dailyExemptBudgetLamports: 1_000_000_000n,
+      dailyRevertBurnCapLamports: 500_000_000n,
+      perIpHourlyCap: 10,
+      perIpDailyCap: 20,
+      cooldownSec: 0,
+      selfPayPer10mCap: 50,
+    },
+    now + 20,
+  )
+  assert.equal(concurrentPrepared.allowed, false)
+  assert.equal(concurrentPrepared.status, 409)
+  assert.equal(concurrentPrepared.code, 'NULLIFIER_IN_FLIGHT')
+
+  // Once markPendingBroadcastSent promotes 'prepared' -> 'broadcast', exact retry gets 202 IDEMPOTENT_REPLAY
+  core.markPendingBroadcastSent(
+    { signature: '2'.repeat(88), nullifiers: [nf], lockOwner: b1.lockOwner },
+    now + 30,
+  )
+  const replayBroadcast = core.begin(
+    {
+      clientIp: '198.51.100.10',
+      nullifiers: [nf],
+      payloadHash: hash,
+      isSelfPaying: false,
+      dailyBudgetLamports: 1_000_000_000n,
+      dailyExemptBudgetLamports: 1_000_000_000n,
+      dailyRevertBurnCapLamports: 500_000_000n,
+      perIpHourlyCap: 10,
+      perIpDailyCap: 20,
+      cooldownSec: 0,
+      selfPayPer10mCap: 50,
+    },
+    now + 40,
+  )
+  assert.equal(replayBroadcast.allowed, false)
+  assert.equal(replayBroadcast.status, 202)
+  assert.equal(replayBroadcast.code, 'IDEMPOTENT_REPLAY')
+
+  // x402 two-phase veto vs settle + onBroadcastAborted one-shot retry credit
+  const origFetch = globalThis.fetch
+  let settleCalls = 0
+  try {
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/verify')) {
+        return new Response(JSON.stringify({ isValid: true, payer: 'payer-r8' }), { status: 200 })
+      }
+      if (String(url).includes('/settle')) {
+        settleCalls++
+        return new Response(JSON.stringify({ success: true }), { status: 200 })
+      }
+      return new Response('not found', { status: 404 })
+    }
+    const x402 = createX402MicropaymentHook({
+      facilitatorVerifyUrl: 'https://facilitator.example/verify',
+      facilitatorSettleUrl: 'https://facilitator.example/settle',
+      network: 'solana:mainnet',
+      assetMint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+      amountBaseUnits: '1000',
+      payToAddress: '11111111111111111111111111111111',
+    })
+    const txSummary = {
+      op: 'transfer',
+      tag: 'transact_private',
+      poolId: 0,
+      instructionCount: 1,
+      isSelfPaying: false,
+      simulatedCostLamports: 1_000_000n,
+      feeMint: null,
+      feePaidUnits: 0n,
+      recipientAccount: null,
+      targetProgramId: null,
+      mintIn: null,
+      mintOut: null,
+      publicAmountOut: null,
+      involvedAddresses: [],
+      innocenceProof: null,
+    }
+    const baseCtx = makeCtx({
+      requestId: 'r8-req-1',
+      route: 'submit',
+      request: new Request('https://gateway.example/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'payment-signature': 'sig-r8-abort' },
+      }),
+      metadata: { submitPayloadSha256: 'ee'.repeat(32) },
+    })
+    const reqDec = await x402.onRequest(baseCtx)
+    assert.equal(reqDec.allow, true)
+    const mergedCtx = makeCtx({
+      ...baseCtx,
+      metadata: { ...baseCtx.metadata, ...reqDec.metadata },
+    })
+    // Phase 1 veto-only: does NOT call /settle!
+    const preDec = await x402.onBeforeBroadcast(mergedCtx, txSummary)
+    assert.equal(preDec.allow, true)
+    assert.equal(settleCalls, 0)
+    // Phase 2 post-veto settlement: calls /settle once
+    const setDec = await x402.onSettleBeforeBroadcast(mergedCtx, txSummary)
+    assert.equal(setDec.allow, true)
+    assert.equal(settleCalls, 1)
+    // Preflight 422 aborts broadcast -> grants one-shot retry credit for exact payload
+    x402.onBroadcastAborted(mergedCtx, txSummary)
+    // Different payload with same paymentSig MUST still be denied 402
+    const diffPayloadRes = await x402.onRequest(
+      makeCtx({
+        requestId: 'r8-req-diff',
+        route: 'submit',
+        request: new Request('https://gateway.example/v1/relay/submit', {
+          method: 'POST',
+          headers: { 'payment-signature': 'sig-r8-abort' },
+        }),
+        metadata: { submitPayloadSha256: 'ff'.repeat(32) },
+      }),
+    )
+    assert.equal(diffPayloadRes.allow, false)
+    assert.equal(diffPayloadRes.status, 402)
+    // Same payload retries cleanly WITHOUT hitting /settle a second time
+    const retryReq = await x402.onRequest(
+      makeCtx({
+        requestId: 'r8-req-2',
+        route: 'submit',
+        request: new Request('https://gateway.example/v1/relay/submit', {
+          method: 'POST',
+          headers: { 'payment-signature': 'sig-r8-abort' },
+        }),
+        metadata: { submitPayloadSha256: 'ee'.repeat(32) },
+      }),
+    )
+    assert.equal(retryReq.allow, true)
+    const retryMerged = makeCtx({
+      requestId: 'r8-req-2',
+      route: 'submit',
+      metadata: { submitPayloadSha256: 'ee'.repeat(32), ...retryReq.metadata },
+    })
+    assert.equal((await x402.onSettleBeforeBroadcast(retryMerged, txSummary)).allow, true)
+    assert.equal(settleCalls, 1, 'One-shot retry credit must not settle payment a second time')
+  } finally {
+    globalThis.fetch = origFetch
+  }
 })

@@ -21,8 +21,8 @@ RELAYER_SECRETS_JSON=
 # SEND_RPC_HEADERS_JSON={"x-api-key":"your-sender-key"}
 # Optional comma-separated ExecViaEscrow shard allowlist (0..15; omit to allow all 16 shards)
 # ALLOWED_ESCROW_SHARDS=0,1,2,3
-# Optional read-only Mode 2 FullViewingKey JSON for shielded cm2 transfer fees
-# RELAYER_FVK_JSON={"spendPkHex":"...","nkHex":"...","viewSkHex":"...","viewPkHex":"..."}
+# Optional read-only Mode 2 v2 FullViewingKey JSON for shielded X-Wing cm2 transfer fees
+# RELAYER_FVK_JSON={"spendPkHex":"...","nkHex":"...","xwingSeedHex":"..."}
 # Optional API keys JSON array: [{"keySha256Hex":"...","callerId":"partner-1","feeExempt":true}]
 # API_KEYS_JSON=[]
 # Optional API key for opt-in PRICE_FEED_URL

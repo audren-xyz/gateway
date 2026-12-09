@@ -1,14 +1,15 @@
 import {
   AUDREN_PROGRAM_ID,
   AudrenBalanceProofError,
-  BALANCE_PROOF_CHALLENGE_HTTP_HEADER,
   BALANCE_PROOF_HTTP_HEADER,
   decodeBalanceProofHeader,
+  deriveBalanceProofRpcAccounts,
   deriveGatewayHoldingsChallenge,
+  fetchMultipleAccountsRpc,
   toPubkeyBytes,
   validateVerifierDomain,
-  verifyThresholdBalanceProofOnChain,
-  type OwnedRpcAccountEntry,
+  verifyBalanceProofOnChainState,
+  verifyThresholdBalanceProofCrypto,
   type ThresholdBalanceProof,
 } from '@audren-xyz/sdk'
 import { sha256 } from '@noble/hashes/sha2.js'
@@ -21,6 +22,13 @@ import type {
   GatewayRequestContext,
   HookDecision,
 } from '../../types'
+
+export const BALANCE_PROOF_CHALLENGE_HTTP_HEADER = 'X-Audren-Holdings-Challenge'
+
+export interface OwnedRpcAccountEntry {
+  owner: string
+  data: Uint8Array
+}
 
 export { deriveGatewayHoldingsChallenge }
 
@@ -92,10 +100,10 @@ export interface HoldingsThresholdGateOptions {
   feeOverride?: CallerFeeOverride
   /** Optional elevated per-minute rate limit per proof nullifier set (default `30` / min). */
   rateLimitPerMin?: number
-  /** Maximum sub-proofs accepted per Mode 3 header before invoking BN254 pairings (default `4`, max `8`). */
+  /** Maximum sub-proofs accepted per Mode 3 header before invoking BLS12-381 pairings (default `4`, max `8`). */
   maxSubProofs?: number
   /**
-   * Maximum pure-JS BN254 pairing verification attempts per IP per 60s window before returning
+   * Maximum pure-JS BLS12-381 pairing verification attempts per IP per 60s window before returning
    * `429 RATE_LIMITED` (default `Math.max(60, rateLimitPerMin * 2)`; pass `0` to disable local pre-pairing throttle).
    */
   maxVerifyAttemptsPerIpPerMin?: number
@@ -160,10 +168,10 @@ export interface HoldingsThresholdGateOptions {
 /**
  * Example `onRequest` + `onBeforeBroadcast` recipe: Mode 3 Live ZK Proof of Holdings & Threshold Gate.
  *
- * Verifies an Audren `audren-balance-proof/v1` proof sent in the `X-Audren-Holdings-Proof` HTTP header
- * using pure-JS `@noble/curves/bn254` pairing verification (ZERO WASM, ZERO 3.93 MB proving key)
+ * Verifies an Audren `audren-balance-proof/v2` proof sent in the `X-Audren-Holdings-Proof` HTTP header
+ * using pure-JS `@noble/curves/bls12-381` pairing verification (ZERO WASM, ZERO proving key, ZERO BN254)
  * plus a single batched `getMultipleAccounts` RPC call confirming both `GlobalRootHistory`
- * (or optional `RootCheckpoint` / `Tag 10 ArchiveRoot`) membership and live `NullifierPDA` unspentness.
+ * (or optional `RootCheckpoint` / `ArchiveRoot 0x19`) membership and live `NullifierPDA` unspentness.
  *
  * Gateways registering this hook automatically include `"x-audren-holdings-proof"` in CORS
  * `Access-Control-Allow-Headers` on `OPTIONS` preflight and HTTP responses (and operators may also
@@ -453,7 +461,7 @@ export function createHoldingsThresholdGateHook(
         }
       }
 
-      // Enforce sub-proof ceiling and optional maxProofAgeSec BEFORE expensive BN254 pairings.
+      // Enforce sub-proof ceiling and optional maxProofAgeSec BEFORE expensive BLS12-381 pairings.
       if (!Array.isArray(proof.proofs) || proof.proofs.length < 1 || proof.proofs.length > maxSubProofs) {
         return {
           allow: false,
@@ -485,7 +493,7 @@ export function createHoldingsThresholdGateHook(
         }
       }
 
-      // Pre-pairing IP throttle to prevent pure-JS BN254 pairing CPU DoS on unauthenticated endpoints.
+      // Pre-pairing IP throttle to prevent pure-JS BLS12-381 pairing CPU DoS on unauthenticated endpoints.
       if (maxVerifyAttemptsPerIpPerMin > 0) {
         const ipKey = hashIpForLocalThrottle(ctx.clientIp)
         const existing = localVerifyBuckets.get(ipKey)
@@ -509,7 +517,7 @@ export function createHoldingsThresholdGateHook(
         }
       }
 
-      // Step 2: Validate RPC configuration BEFORE running expensive pure-JS BN254 Groth16 pairings,
+      // Step 2: Validate RPC configuration BEFORE running expensive pure-JS BLS12-381 Groth16 pairings,
       // then verify pairings (fail-fast BEFORE any RPC call) followed by 1 batched `getMultipleAccounts`
       // call for GlobalRootHistory + RootCheckpoint + NullifierPDAs.
       const rpcUrl = options.rpcUrl?.trim() || ctx.env.RPC_URL?.trim() || ''
@@ -537,29 +545,107 @@ export function createHoldingsThresholdGateHook(
         : undefined
 
       try {
-        await verifyThresholdBalanceProofOnChain(
-          proof,
-          {
-            programId: expectedProgramId,
-            poolId,
-            mint: mintTrimmed,
-            minThreshold: options.minThreshold,
-            verifierDomain: domainTrimmed,
-            challenge: matchedChallenge,
-            nowUnix: nowSec,
-            requireExpiry,
-          },
-          {
-            rpcUrl: hasCustomFetcher ? undefined : rpcUrl,
-            fetchMultipleAccountsWithContext: options.fetchMultipleAccountsWithContext,
-            fetchMultipleAccountsWithOwner: options.fetchMultipleAccountsWithOwner,
-            fetchMultipleAccounts: options.fetchMultipleAccounts,
-            fetchImpl: wrappedFetchImpl,
-            timeoutMs: 4_000,
+        const summary = verifyThresholdBalanceProofCrypto(proof, {
+          programId: expectedProgramId,
+          poolId,
+          mint: mintTrimmed,
+          minThreshold: options.minThreshold,
+          verifierDomain: domainTrimmed,
+          challenge: matchedChallenge,
+          nowUnix: nowSec,
+          requireExpiry,
+          maxSubProofs,
+        })
+        const rpcAccounts = deriveBalanceProofRpcAccounts(summary)
+        const addrs = [
+          rpcAccounts.rootsPda,
+          ...rpcAccounts.checkpointPdas.map((c) => c.pda),
+          ...rpcAccounts.nullifierPdas.map((n) => n.pda),
+        ]
+
+        let contextSlot: bigint | null = null
+        let rootsRaw: Uint8Array | null = null
+        let checkpointsRaw: Array<Uint8Array | null> = []
+        let nullifiersOwnedByProgram: boolean[] = []
+        const cpCount = rpcAccounts.checkpointPdas.length
+
+        if (options.fetchMultipleAccountsWithContext) {
+          const fetched = await options.fetchMultipleAccountsWithContext(addrs, commitment)
+          contextSlot = BigInt(fetched.contextSlot)
+          const rootsAcc = fetched.accounts[0] ?? null
+          rootsRaw = rootsAcc && rootsAcc.owner === summary.programId ? rootsAcc.data : null
+          checkpointsRaw = fetched.accounts
+            .slice(1, 1 + cpCount)
+            .map((a) => (a && a.owner === summary.programId ? a.data : null))
+          nullifiersOwnedByProgram = fetched.accounts
+            .slice(1 + cpCount)
+            .map((a) => a !== null && a.owner === summary.programId)
+        } else if (options.fetchMultipleAccountsWithOwner) {
+          const accounts = await options.fetchMultipleAccountsWithOwner(addrs, commitment)
+          const rootsAcc = accounts[0] ?? null
+          rootsRaw = rootsAcc && rootsAcc.owner === summary.programId ? rootsAcc.data : null
+          checkpointsRaw = accounts
+            .slice(1, 1 + cpCount)
+            .map((a) => (a && a.owner === summary.programId ? a.data : null))
+          nullifiersOwnedByProgram = accounts
+            .slice(1 + cpCount)
+            .map((a) => a !== null && a.owner === summary.programId)
+        } else if (options.fetchMultipleAccounts) {
+          const accounts = await options.fetchMultipleAccounts(addrs, commitment)
+          rootsRaw = accounts[0] ?? null
+          checkpointsRaw = accounts.slice(1, 1 + cpCount).map((a) => a ?? null)
+          nullifiersOwnedByProgram = accounts.slice(1 + cpCount).map((a) => a !== null)
+        } else {
+          const fetched = await fetchMultipleAccountsRpc(rpcUrl, addrs, {
             commitment,
-            maxRootAgeSlots: options.maxRootAgeSlots,
-          },
-        )
+            fetchImpl: wrappedFetchImpl,
+          })
+          contextSlot = fetched.contextSlot
+          const rootsAcc = fetched.accounts[0] ?? null
+          rootsRaw = rootsAcc && rootsAcc.owner === summary.programId ? rootsAcc.data : null
+          checkpointsRaw = fetched.accounts
+            .slice(1, 1 + cpCount)
+            .map((a) => (a && a.owner === summary.programId ? a.data : null))
+          nullifiersOwnedByProgram = fetched.accounts
+            .slice(1 + cpCount)
+            .map((a) => a !== null && a.owner === summary.programId)
+        }
+
+        if (!rootsRaw) {
+          throw new AudrenBalanceProofError('RPC_ERROR', 'GlobalRootHistory account missing on-chain')
+        }
+
+        const onChain = verifyBalanceProofOnChainState({
+          summary,
+          rootsRaw,
+          checkpointsRaw,
+          nullifiersOwnedByProgram,
+          verifiedAtSlot: contextSlot,
+        })
+
+        if (options.maxRootAgeSlots !== undefined) {
+          if (contextSlot === null) {
+            throw new AudrenBalanceProofError(
+              'RPC_ERROR',
+              'Solana RPC omitted context.slot required for maxRootAgeSlots check',
+            )
+          }
+          const maxAge = BigInt(options.maxRootAgeSlots)
+          for (const r of onChain.roots) {
+            if (contextSlot < r.rootSlot) {
+              throw new AudrenBalanceProofError(
+                'ROOT_NOT_FOUND',
+                `Solana RPC context.slot (${contextSlot}) precedes proof rootSlot (${r.rootSlot})`,
+              )
+            }
+            if (contextSlot - r.rootSlot > maxAge) {
+              throw new AudrenBalanceProofError(
+                'ROOT_NOT_FOUND',
+                `Proof rootSlot (${r.rootSlot}) exceeds maxRootAgeSlots (${maxAge}) at slot ${contextSlot}`,
+              )
+            }
+          }
+        }
       } catch (err) {
         if (err instanceof AudrenBalanceProofError) {
           if (err.code === 'RPC_ERROR') {
@@ -575,12 +661,12 @@ export function createHoldingsThresholdGateHook(
               ? 'Holdings proof has expired or lacks a required expiry timestamp. Generate a fresh proof and retry.'
               : err.code === 'NOTE_SPENT'
                 ? 'One or more notes backing this holdings proof are already spent on-chain. Re-sync your wallet and generate a fresh proof.'
-                : err.code === 'ROOT_MISMATCH'
+                : err.code === 'ROOT_NOT_FOUND'
                   ? /maxRootAgeSlots/i.test(err.message)
-                    ? "Holdings proof Merkle root is older than this gateway's maxRootAgeSlots freshness window. Generate a fresher proof and retry."
+                    ? "Holdings proof accumulator root is older than this gateway's maxRootAgeSlots freshness window. Generate a fresher proof and retry."
                     : /precedes proof rootSlot/i.test(err.message)
                       ? 'Solana RPC context slot lags behind the holdings proof root slot. Retry shortly.'
-                      : 'Holdings proof Merkle root was not found in GlobalRootHistory or an archived RootCheckpoint (ArchiveRoot, Tag 10) on this gateway cluster. Verify cluster parity, archive the historical root if needed, or regenerate from a settled note.'
+                      : 'Holdings proof accumulator root was not found in GlobalRootHistory or an archived RootCheckpoint (ArchiveRoot, 0x19) on this gateway cluster. Verify cluster parity, archive the historical root if needed, or regenerate from a settled note.'
                   : `Holdings proof failed verification (${requirementSummary}).`
           return {
             allow: false,

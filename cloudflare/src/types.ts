@@ -85,6 +85,7 @@ export type HookDecision =
       rateLimitPerMin?: number
       feeOverride?: CallerFeeOverride
       metadata?: Readonly<Record<string, string>>
+      headers?: Readonly<Record<string, string>>
     }
   | {
       allow: false
@@ -202,6 +203,27 @@ export interface GatewayHooks {
     ctx: GatewayRequestContext,
     tx: PreBroadcastTxSummary,
   ): Promise<HookDecision> | HookDecision
+  /**
+   * Optional payment-settlement hook executed strictly AFTER every veto-capable `onBeforeBroadcast`
+   * policy hook (screening, KYC, PoI, risk) has allowed the transaction and the durable WAL entry
+   * has been prepared, immediately before `sendTransaction`. Prevents charging a payer when a later
+   * policy hook denies submission.
+   */
+  onSettleBeforeBroadcast?(
+    ctx: GatewayRequestContext,
+    tx: PreBroadcastTxSummary,
+  ): Promise<HookDecision> | HookDecision
+  /**
+   * Optional compensation hook invoked for already-settled hooks when a later `onSettleBeforeBroadcast`
+   * hook denies/throws, WAL promotion fails before broadcast, or `sendTransaction` fails with a
+   * definite preflight rejection (422) after `onSettleBeforeBroadcast` settled payment (e.g.,
+   * blockhash expired during facilitator settlement). Allows payment rails such as x402 to grant a
+   * one-shot retry credit bound to `(paymentSig, submitPayloadSha256)` or initiate a facilitator refund.
+   */
+  onBroadcastAborted?(
+    ctx: GatewayRequestContext,
+    tx: PreBroadcastTxSummary,
+  ): Promise<void> | void
   onAfterSubmit?(ctx: GatewayRequestContext, outcome: SubmitOutcome): Promise<void> | void
   /**
    * Optional synchronous cleanup callback invoked when `/v1/relay/submit` short-circuits on a

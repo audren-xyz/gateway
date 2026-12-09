@@ -11,8 +11,9 @@ import {
 import {
   ASSET_MODE_PUBLIC,
   DEFAULT_AUDREN_PROGRAM_ID_STR,
+  TAG_ARCHIVE_ROOT,
   TAG_DEPOSIT,
-  TAG_INIT_ROOT_HISTORY,
+  TAG_REGISTER_KEM_KEY,
   WITHDRAW_FLAG_UNWRAP_WSOL,
   parseMintSafetyInfo,
 } from '../src/solana/audren.ts'
@@ -55,23 +56,18 @@ test('Firewall accepts valid private Transact and clamps tight CU ceiling', () =
   assert.equal(cu.baseCu, MAX_CU_SINGLE_PRIVATE)
 })
 
-test('Firewall rejects Deposit (Tag 3), InitRootHistory (Tag 4), and extra signers', () => {
+test('Firewall rejects Deposit (0x12), RegisterKemKey (0x13), ArchiveRoot (0x19), legacy v1 tags, and extra signers', () => {
   const cfg = baseCfg()
   const base = makeValidTransactPayload({ payerB58: signer.pubkeyB58 })
 
-  const depData = new Uint8Array(400)
-  depData[0] = TAG_DEPOSIT
-  assert.throws(
-    () => validateGatewaySubmission({ instructionDataB64: toBase64(depData), accounts: base.accounts }, signer.pubkey, cfg),
-    FirewallError,
-  )
-
-  const initData = new Uint8Array(400)
-  initData[0] = TAG_INIT_ROOT_HISTORY
-  assert.throws(
-    () => validateGatewaySubmission({ instructionDataB64: toBase64(initData), accounts: base.accounts }, signer.pubkey, cfg),
-    FirewallError,
-  )
+  for (const tag of [TAG_DEPOSIT, TAG_REGISTER_KEM_KEY, TAG_ARCHIVE_ROOT, 0x05, 0x06]) {
+    const data = new Uint8Array(420)
+    data[0] = tag
+    assert.throws(
+      () => validateGatewaySubmission({ instructionDataB64: toBase64(data), accounts: base.accounts }, signer.pubkey, cfg),
+      FirewallError,
+    )
+  }
 
   const extraSignerAccounts = base.accounts.map((a, i) => (i === 5 ? { ...a, isSigner: true } : a))
   assert.throws(
@@ -271,8 +267,8 @@ test('Firewall permits writable intermediate-hop escrow setupAtas (<=2) and bloc
     mintInB58: usdcMint,
     mintOutB58: jlpMint,
   })
-  const escrowPda = probe.accounts[11].pubkey
-  const vaultAuthPda = probe.accounts[14].pubkey
+  const escrowPda = probe.accounts[12].pubkey
+  const vaultAuthPda = probe.accounts[15].pubkey
   const escrowBytes = base58Decode(escrowPda)
   const classicTp = base58Decode(CLASSIC_TOKEN_PROGRAM_ID_STR)
   const escrowWsolAta = base58Encode(deriveAta(escrowBytes, classicTp, base58Decode(WSOL_MINT_STR)))
@@ -399,18 +395,18 @@ test('v1.5.1 Gateway Hardening: protocol-neutral ExecViaEscrow flags, S-5 custod
     mintOutB58: WSOL_MINT_STR,
   })
   const raw = new Uint8Array(Buffer.from(base.instructionDataB64, 'base64'))
-  const nf0 = raw.subarray(204, 236)
-  const escrowPda = base.accounts[11].pubkey
+  const nf0 = raw.subarray(203, 235)
+  const escrowPda = base.accounts[12].pubkey
   const unwrapPda = base58Encode(deriveUnwrapPda(0, nf0, cfg.programId).address)
 
   // 1. ZERO_OUTPUT with changeMask=0, zero outBlinding & read-only GlobalRootHistory passes
-  const routerIxLen = new DataView(raw.buffer).getUint16(558, true)
-  const zeroData = new Uint8Array(560 + routerIxLen)
-  zeroData.set(raw.subarray(0, 560 + routerIxLen), 0)
-  zeroData[8] = 0 // changeMask = 0
-  zeroData[9] = EXEC_FLAG_ZERO_OUTPUT
-  zeroData.fill(0, 420, 452)
-  new DataView(zeroData.buffer).setBigUint64(372, 0n, true)
+  const routerIxLen = new DataView(raw.buffer).getUint16(621, true)
+  const zeroData = new Uint8Array(623 + routerIxLen)
+  zeroData.set(raw.subarray(0, 623 + routerIxLen), 0)
+  zeroData[7] = 0 // changeMask = 0
+  zeroData[8] = EXEC_FLAG_ZERO_OUTPUT
+  zeroData.fill(0, 483, 515)
+  new DataView(zeroData.buffer).setBigUint64(435, 0n, true)
   const zeroAccs = base.accounts.map((a, i) => (i === 2 ? { ...a, isWritable: false } : a))
   const vZero = validateGatewaySubmission(
     { instructionDataB64: toBase64(zeroData), accounts: zeroAccs },
@@ -422,12 +418,12 @@ test('v1.5.1 Gateway Hardening: protocol-neutral ExecViaEscrow flags, S-5 custod
   assert.equal(vZero.execMeta?.outputCount, 0)
 
   // 1b. ZERO_OUTPUT + NATIVE_SOL_IN same-mint WSOL accepts escrowPda or unwrapPda in out_leg[3]
-  const zeroNativeData = new Uint8Array(560 + routerIxLen)
+  const zeroNativeData = new Uint8Array(623 + routerIxLen)
   zeroNativeData.set(zeroData, 0)
-  zeroNativeData[9] = EXEC_FLAG_ZERO_OUTPUT | EXEC_FLAG_NATIVE_SOL_IN
+  zeroNativeData[8] = EXEC_FLAG_ZERO_OUTPUT | EXEC_FLAG_NATIVE_SOL_IN
   for (const outSlot of [escrowPda, unwrapPda]) {
     const znAccs = zeroAccs.map((a, i) =>
-      i === 17 ? { ...a, pubkey: unwrapPda } : i === 23 ? { ...a, pubkey: outSlot } : a,
+      i === 18 ? { ...a, pubkey: unwrapPda } : i === 24 ? { ...a, pubkey: outSlot } : a,
     )
     const vZn = validateGatewaySubmission(
       { instructionDataB64: toBase64(zeroNativeData), accounts: znAccs },
@@ -447,17 +443,17 @@ test('v1.5.1 Gateway Hardening: protocol-neutral ExecViaEscrow flags, S-5 custod
     mintOutB58: usdcMint,
   })
   const swapRaw = new Uint8Array(Buffer.from(swapBase.instructionDataB64, 'base64'))
-  const swapRouterIxLen = new DataView(swapRaw.buffer).getUint16(558, true)
-  const swapUnwrapPda = base58Encode(deriveUnwrapPda(0, swapRaw.subarray(204, 236), cfg.programId).address)
-  const extData = new Uint8Array(562 + swapRouterIxLen)
-  extData.set(swapRaw.subarray(0, 560), 0)
-  extData[8] = 0 // changeMask = 0
-  extData[9] = EXEC_FLAG_REFUND_LEFTOVER | EXEC_FLAG_NATIVE_SOL_IN | EXEC_FLAG_EXTENDED
-  extData[560] = EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS
-  extData[561] = 1
-  extData.set(swapRaw.subarray(560, 560 + swapRouterIxLen), 562)
+  const swapRouterIxLen = new DataView(swapRaw.buffer).getUint16(621, true)
+  const swapUnwrapPda = base58Encode(deriveUnwrapPda(0, swapRaw.subarray(203, 235), cfg.programId).address)
+  const extData = new Uint8Array(625 + swapRouterIxLen)
+  extData.set(swapRaw.subarray(0, 623), 0)
+  extData[7] = 0 // changeMask = 0
+  extData[8] = EXEC_FLAG_REFUND_LEFTOVER | EXEC_FLAG_NATIVE_SOL_IN | EXEC_FLAG_EXTENDED
+  extData[623] = EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS
+  extData[624] = 1
+  extData.set(swapRaw.subarray(623, 623 + swapRouterIxLen), 625)
   const extAccs = swapBase.accounts.map((a, i) =>
-    i === 17 ? { ...a, pubkey: swapUnwrapPda } : a,
+    i === 18 ? { ...a, pubkey: swapUnwrapPda } : a,
   )
   extAccs.push({ pubkey: makePubkey(88).b58, isSigner: false, isWritable: false })
   const vExt = validateGatewaySubmission(
@@ -480,14 +476,14 @@ test('v1.5.1 Gateway Hardening: protocol-neutral ExecViaEscrow flags, S-5 custod
     mintOutB58: WSOL_MINT_STR,
   })
   const revRaw = new Uint8Array(Buffer.from(revBase.instructionDataB64, 'base64'))
-  const revRouterIxLen = new DataView(revRaw.buffer).getUint16(558, true)
-  const revData = new Uint8Array(561 + revRouterIxLen)
-  revData.set(revRaw.subarray(0, 560), 0)
-  revData[8] = 0
-  revData[9] = EXEC_FLAG_EXTENDED
-  revData[560] = EXEC_EXT_FLAG_NATIVE_SOL_OUT
-  revData.set(revRaw.subarray(560, 560 + revRouterIxLen), 561)
-  const revAccs = revBase.accounts.map((a, i) => (i === 23 ? { ...a, pubkey: escrowPda } : a))
+  const revRouterIxLen = new DataView(revRaw.buffer).getUint16(621, true)
+  const revData = new Uint8Array(624 + revRouterIxLen)
+  revData.set(revRaw.subarray(0, 623), 0)
+  revData[7] = 0
+  revData[8] = EXEC_FLAG_EXTENDED
+  revData[623] = EXEC_EXT_FLAG_NATIVE_SOL_OUT
+  revData.set(revRaw.subarray(623, 623 + revRouterIxLen), 624)
+  const revAccs = revBase.accounts.map((a, i) => (i === 24 ? { ...a, pubkey: escrowPda } : a))
   const vRev = validateGatewaySubmission(
     { instructionDataB64: toBase64(revData), accounts: revAccs },
     signer.pubkey,
@@ -496,14 +492,14 @@ test('v1.5.1 Gateway Hardening: protocol-neutral ExecViaEscrow flags, S-5 custod
   assert.equal(vRev.execMeta?.nativeSolOut, true)
 
   // 2c. Reject escrowAliases && !zeroOutput && refundLeftover AND unwrapPda inside router_accounts
-  const aliasedData = new Uint8Array(561 + routerIxLen)
-  aliasedData.set(raw.subarray(0, 560), 0)
-  aliasedData[8] = 0
-  aliasedData[9] = EXEC_FLAG_REFUND_LEFTOVER | EXEC_FLAG_NATIVE_SOL_IN | EXEC_FLAG_EXTENDED
-  aliasedData[560] = EXEC_EXT_FLAG_NATIVE_SOL_OUT
-  aliasedData.set(raw.subarray(560, 560 + routerIxLen), 561)
+  const aliasedData = new Uint8Array(624 + routerIxLen)
+  aliasedData.set(raw.subarray(0, 623), 0)
+  aliasedData[7] = 0
+  aliasedData[8] = EXEC_FLAG_REFUND_LEFTOVER | EXEC_FLAG_NATIVE_SOL_IN | EXEC_FLAG_EXTENDED
+  aliasedData[623] = EXEC_EXT_FLAG_NATIVE_SOL_OUT
+  aliasedData.set(raw.subarray(623, 623 + routerIxLen), 624)
   const aliasedAccs = base.accounts.map((a, i) =>
-    i === 17 ? { ...a, pubkey: unwrapPda } : i === 23 ? { ...a, pubkey: escrowPda } : a,
+    i === 18 ? { ...a, pubkey: unwrapPda } : i === 24 ? { ...a, pubkey: escrowPda } : a,
   )
   assert.throws(
     () =>
@@ -514,12 +510,12 @@ test('v1.5.1 Gateway Hardening: protocol-neutral ExecViaEscrow flags, S-5 custod
       ),
     FirewallError,
   )
-  const unwrapInRouterData = new Uint8Array(560 + swapRouterIxLen)
-  unwrapInRouterData.set(swapRaw.subarray(0, 560 + swapRouterIxLen), 0)
-  unwrapInRouterData[8] = 0
-  unwrapInRouterData[9] = EXEC_FLAG_NATIVE_SOL_IN
+  const unwrapInRouterData = new Uint8Array(623 + swapRouterIxLen)
+  unwrapInRouterData.set(swapRaw.subarray(0, 623 + swapRouterIxLen), 0)
+  unwrapInRouterData[7] = 0
+  unwrapInRouterData[8] = EXEC_FLAG_NATIVE_SOL_IN
   const unwrapInRouterAccs = swapBase.accounts.map((a, i) =>
-    i === 17 ? { ...a, pubkey: swapUnwrapPda } : a,
+    i === 18 ? { ...a, pubkey: swapUnwrapPda } : a,
   )
   unwrapInRouterAccs.push({ pubkey: swapUnwrapPda, isSigner: false, isWritable: true })
   assert.throws(
@@ -538,7 +534,7 @@ test('v1.5.1 Gateway Hardening: protocol-neutral ExecViaEscrow flags, S-5 custod
     shardId: 0,
     mintInB58: WSOL_MINT_STR,
     mintOutB58: WSOL_MINT_STR,
-    routerAccounts: [{ pubkey: base.accounts[16].pubkey, isSigner: false, isWritable: true }],
+    routerAccounts: [{ pubkey: base.accounts[17].pubkey, isSigner: false, isWritable: true }],
   })
   assert.throws(
     () => validateGatewaySubmission(badCustody, signer.pubkey, cfg),
@@ -561,6 +557,17 @@ test('v1.5.1 Gateway Hardening: protocol-neutral ExecViaEscrow flags, S-5 custod
       }
       stmt.run(...binds)
       return { toArray: () => [], one: () => ({}) }
+    },
+    transaction(fn) {
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        const res = fn()
+        db.exec('COMMIT')
+        return res
+      } catch (err) {
+        try { db.exec('ROLLBACK') } catch {}
+        throw err
+      }
     },
   }
   const core = new RelayGuardCore(sql)
@@ -589,12 +596,14 @@ test('v1.5.1 Gateway Hardening: protocol-neutral ExecViaEscrow flags, S-5 custod
   assert.equal(auth.allowed, true)
 })
 
-test('v1.6.0 Blast-Radius & PQ Self-Memo Firewall: VaultGuard, PoolGuardian, Tag 9, and X25519-only cm2', async () => {
+test('v2.0.0 Blast-Radius & Hybrid X-Wing Firewall: VaultGuard, PoolGuardian, Tag 0x18, and 1/2-capsule X-Wing cm2', async () => {
   const {
     ASSET_MODE_PRIVATE,
     ASSET_MODE_PUBLIC,
+    MEMO_ENTRY_WIRE_LEN,
     TAG_TRIP_SOUNDNESS_CANARY,
     WITHDRAW_FLAG_UNWRAP_WSOL,
+    XWING_CT_LEN,
     deriveGuardianPda,
     deriveVaultGuardPda,
     verifyShieldedCm2RelayerFee,
@@ -606,8 +615,10 @@ test('v1.6.0 Blast-Radius & PQ Self-Memo Firewall: VaultGuard, PoolGuardian, Tag
     encryptNoteMemo,
     encryptSelfNoteMemo,
     computeNoteCommitment,
+    computeTransactEffBlinding,
     deriveAssetId,
     deriveStealthOwner,
+    frFromBeBytesStrict,
     frToBeBytes,
   } = await import('@audren-xyz/sdk')
 
@@ -616,10 +627,10 @@ test('v1.6.0 Blast-Radius & PQ Self-Memo Firewall: VaultGuard, PoolGuardian, Tag
   const guardianPdaB58 = base58Encode(deriveGuardianPda(0, cfg.programId).address)
   const wsolVaultGuardB58 = base58Encode(deriveVaultGuardPda(0, WSOL_MINT_STR, cfg.programId).address)
 
-  // 1. Tag 9 (TripSoundnessCanary) is rejected explicitly
-  const canaryData = new Uint8Array(400)
+  // 1. Tag 0x18 (TripSoundnessCanary) is rejected explicitly
+  const canaryData = new Uint8Array(420)
   canaryData[0] = TAG_TRIP_SOUNDNESS_CANARY
-  const canaryAccounts = Array.from({ length: 12 }, (_, idx) => ({
+  const canaryAccounts = Array.from({ length: 13 }, (_, idx) => ({
     pubkey: idx === 0 ? signer.pubkeyB58 : makePubkey(idx + 1).b58,
     isSigner: idx === 0,
     isWritable: idx === 0,
@@ -631,10 +642,10 @@ test('v1.6.0 Blast-Radius & PQ Self-Memo Firewall: VaultGuard, PoolGuardian, Tag
         signer.pubkey,
         cfg,
       ),
-    /TripSoundnessCanary \(Tag 9\)/,
+    /TripSoundnessCanary \(Tag 0x18\)/,
   )
 
-  // 2. Transact(PUBLIC) requires canonical writable VaultGuard at accounts[18]
+  // 2. Transact(PUBLIC) requires canonical writable VaultGuard at accounts[19]
   const wd = makeValidTransactPayload({
     payerB58: signer.pubkeyB58,
     assetMode: ASSET_MODE_PUBLIC,
@@ -645,21 +656,21 @@ test('v1.6.0 Blast-Radius & PQ Self-Memo Firewall: VaultGuard, PoolGuardian, Tag
   assert.equal(validateGatewaySubmission(wd, signer.pubkey, cfg).transactMeta?.vaultGuard, wsolVaultGuardB58)
   const wdRoVg = {
     ...wd,
-    accounts: wd.accounts.map((a, i) => (i === 18 ? { ...a, isWritable: false } : a)),
+    accounts: wd.accounts.map((a, i) => (i === 19 ? { ...a, isWritable: false } : a)),
   }
   assert.throws(() => validateGatewaySubmission(wdRoVg, signer.pubkey, cfg), FirewallError)
   const wdBadVg = {
     ...wd,
-    accounts: wd.accounts.map((a, i) => (i === 18 ? { ...a, pubkey: makePubkey(99).b58 } : a)),
+    accounts: wd.accounts.map((a, i) => (i === 19 ? { ...a, pubkey: makePubkey(99).b58 } : a)),
   }
   assert.throws(() => validateGatewaySubmission(wdBadVg, signer.pubkey, cfg), FirewallError)
 
-  // 3. ExecViaEscrow requires canonical writable VaultGuard at accounts[19] and blocks PoolGuardian/VaultGuard in router_accounts
+  // 3. ExecViaEscrow requires canonical writable VaultGuard at accounts[20] and blocks PoolGuardian/VaultGuard in router_accounts
   const ex = makeValidExecEscrowPayload({ payerB58: signer.pubkeyB58 })
   assert.equal(validateGatewaySubmission(ex, signer.pubkey, cfg).execMeta?.vaultGuardIn, wsolVaultGuardB58)
   const exRoVg = {
     ...ex,
-    accounts: ex.accounts.map((a, i) => (i === 19 ? { ...a, isWritable: false } : a)),
+    accounts: ex.accounts.map((a, i) => (i === 20 ? { ...a, isWritable: false } : a)),
   }
   assert.throws(() => validateGatewaySubmission(exRoVg, signer.pubkey, cfg), FirewallError)
   for (const forbidden of [guardianPdaB58, wsolVaultGuardB58]) {
@@ -673,58 +684,75 @@ test('v1.6.0 Blast-Radius & PQ Self-Memo Firewall: VaultGuard, PoolGuardian, Tag
     )
   }
 
-  // 4. Shielded cm2 relayer fee accepts X25519 static memos and rejects PQ symmetric nk self-memos
+  // 4. Shielded cm2 relayer fee verifies 1-capsule AND 2-capsule X-Wing memos and rejects PQ symmetric self-memos
   const relayerKeys = deriveKeysFromSeed(new Uint8Array(32).fill(42))
   const relayerFvk = exportFullViewingKey(relayerKeys)
+  const bobKeys = deriveKeysFromSeed(new Uint8Array(32).fill(99))
   const wsolBytes = base58Decode(WSOL_MINT_STR)
   const assetId = deriveAssetId(wsolBytes)
-  const ephemSeed = new Uint8Array(32).fill(19)
-  const x25519Enc = encryptNoteMemo(relayerKeys.viewPk, ephemSeed, 500_000n, wsolBytes)
-  const x25519Cm = frToBeBytes(
-    computeNoteCommitment(
-      deriveStealthOwner(relayerKeys.spendPk, x25519Enc.tweak),
-      assetId,
-      500_000n,
-      x25519Enc.blinding,
-    ),
-  )
-  const privBase = makeValidTransactPayload({
+  const recipientEnc = encryptNoteMemo(bobKeys.fullAddress, 2_000_000n, wsolBytes)
+  const feeEnc = encryptNoteMemo(relayerKeys.fullAddress, 500_000n, wsolBytes)
+
+  // 2-capsule transfer: cm0 -> bob (kem bit 0), cm1 -> change (self), cm2 -> relayer fee (kem bit 2)
+  const privTwoCap = makeValidTransactPayload({
     payerB58: signer.pubkeyB58,
     assetMode: ASSET_MODE_PRIVATE,
-    outputMask: 0x04,
+    outputMask: 0x07,
+    kemMask: 0x05,
+    nf0Byte: 17,
   })
-  const x25519Data = new Uint8Array(Buffer.from(privBase.instructionDataB64, 'base64'))
-  x25519Data.set(x25519Cm, 332)
-  x25519Data.set(x25519Enc.memo, 380)
-  const x25519Meta = parseTransactMeta(
-    x25519Data,
-    privBase.accounts.map((a) => ({
+  const twoCapData = new Uint8Array(Buffer.from(privTwoCap.instructionDataB64, 'base64'))
+  const nf0Fr = frFromBeBytesStrict(twoCapData.subarray(204, 236))
+  const feeCm2 = frToBeBytes(
+    computeNoteCommitment(
+      deriveStealthOwner(relayerKeys.spendPk, frFromBeBytesStrict(feeEnc.tweak)),
+      assetId,
+      500_000n,
+      computeTransactEffBlinding(nf0Fr, 2, frFromBeBytesStrict(feeEnc.blinding)),
+    ),
+  )
+  twoCapData.set(feeCm2, 332)
+  twoCapData.set(recipientEnc.memoEntry, 412)
+  twoCapData.set(feeEnc.memoEntry, 412 + 2 * MEMO_ENTRY_WIRE_LEN)
+  twoCapData.set(recipientEnc.kemCt, 412 + 3 * MEMO_ENTRY_WIRE_LEN)
+  twoCapData.set(feeEnc.kemCt, 412 + 3 * MEMO_ENTRY_WIRE_LEN + XWING_CT_LEN)
+  const twoCapMeta = parseTransactMeta(
+    twoCapData,
+    privTwoCap.accounts.map((a) => ({
       pubkey: base58Decode(a.pubkey),
       isSigner: a.isSigner,
       isWritable: a.isWritable,
     })),
     cfg.programId,
   )
-  assert.ok(x25519Meta)
-  const verifiedX25519 = verifyShieldedCm2RelayerFee(relayerFvk, x25519Meta)
-  assert.deepEqual(verifiedX25519, { mint: WSOL_MINT_STR, amount: 500_000n })
+  assert.ok(twoCapMeta)
+  assert.equal(twoCapMeta.kemCount, 2)
+  const verifiedXWing = verifyShieldedCm2RelayerFee(relayerFvk, twoCapMeta)
+  assert.deepEqual(verifiedXWing, { mint: WSOL_MINT_STR, amount: 500_000n })
 
   // Even using the relayer's own nk, PQ symmetric self-memo MUST be rejected on cm2
-  const pqSelfEnc = encryptSelfNoteMemo(relayerKeys.nkBytes, ephemSeed, 500_000n, wsolBytes)
+  const pqSelfEnc = encryptSelfNoteMemo(relayerFvk, 500_000n, wsolBytes)
   const pqSelfCm = frToBeBytes(
     computeNoteCommitment(
-      deriveStealthOwner(relayerKeys.spendPk, pqSelfEnc.tweak),
+      deriveStealthOwner(relayerKeys.spendPk, frFromBeBytesStrict(pqSelfEnc.tweak)),
       assetId,
       500_000n,
-      pqSelfEnc.blinding,
+      computeTransactEffBlinding(nf0Fr, 2, frFromBeBytesStrict(pqSelfEnc.blinding)),
     ),
   )
-  const pqSelfData = new Uint8Array(Buffer.from(privBase.instructionDataB64, 'base64'))
+  const privSelfBase = makeValidTransactPayload({
+    payerB58: signer.pubkeyB58,
+    assetMode: ASSET_MODE_PRIVATE,
+    outputMask: 0x04,
+    kemMask: 0x00,
+    nf0Byte: 17,
+  })
+  const pqSelfData = new Uint8Array(Buffer.from(privSelfBase.instructionDataB64, 'base64'))
   pqSelfData.set(pqSelfCm, 332)
-  pqSelfData.set(pqSelfEnc.memo, 380)
+  pqSelfData.set(pqSelfEnc.memoEntry, 412)
   const pqSelfMeta = parseTransactMeta(
     pqSelfData,
-    privBase.accounts.map((a) => ({
+    privSelfBase.accounts.map((a) => ({
       pubkey: base58Decode(a.pubkey),
       isSigner: a.isSigner,
       isWritable: a.isWritable,
@@ -735,7 +763,7 @@ test('v1.6.0 Blast-Radius & PQ Self-Memo Firewall: VaultGuard, PoolGuardian, Tag
   assert.equal(
     verifyShieldedCm2RelayerFee(relayerFvk, pqSelfMeta),
     null,
-    'PQ symmetric self-memo MUST NOT pass X25519-only cm2 fee verification',
+    'PQ symmetric self-memo MUST NOT pass X-Wing cm2 fee verification',
   )
 
   // 5. Economy 1-input (nf1==0) Token-2022 TransferHook withdraw allows SYSTEM_PROGRAM_ID in trailingHookAccounts
@@ -760,7 +788,7 @@ test('v1.6.0 Blast-Radius & PQ Self-Memo Firewall: VaultGuard, PoolGuardian, Tag
   })
   assert.doesNotThrow(() => validateGatewaySubmission(hookWithdraw, signer.pubkey, cfg))
 
-  // 6. WITHDRAW_FLAG_UNWRAP_WSOL rejects read-only unwrap PDA at accounts[19]
+  // 6. WITHDRAW_FLAG_UNWRAP_WSOL rejects read-only unwrap PDA at accounts[20]
   const unwrapRo = makeValidTransactPayload({
     payerB58: signer.pubkeyB58,
     assetMode: ASSET_MODE_PUBLIC,
@@ -769,35 +797,32 @@ test('v1.6.0 Blast-Radius & PQ Self-Memo Firewall: VaultGuard, PoolGuardian, Tag
     publicAmountOut: 1_000_000n,
     nf0Byte: 72,
   })
-  unwrapRo.accounts[19] = { ...unwrapRo.accounts[19], isWritable: false }
+  unwrapRo.accounts[20] = { ...unwrapRo.accounts[20], isWritable: false }
   assert.throws(() => validateGatewaySubmission(unwrapRo, signer.pubkey, cfg))
 
-  // 7. loadRelayerFvk rejects mismatched viewSk/viewPk
+  // 7. loadRelayerFvk loads v2 FVK ({ spendPkHex, nkHex, xwingSeedHex }) and rejects invalid nk/seed
   const { loadRelayerFvk } = await import('../src/config.ts')
-  const badViewPk = new Uint8Array(relayerKeys.viewPk)
-  badViewPk[0] ^= 0xff
   const toHex = (b) => Buffer.from(b).toString('hex')
   assert.equal(
     loadRelayerFvk({
       RELAYER_FVK_JSON: JSON.stringify({
         spendPkHex: toHex(relayerKeys.spendPkBytes),
-        nkHex: toHex(relayerKeys.nkBytes),
-        viewSkHex: toHex(relayerKeys.viewSk),
-        viewPkHex: toHex(badViewPk),
+        nkHex: '00'.repeat(32), // all-zero nk invalid
+        xwingSeedHex: toHex(relayerKeys.xwingSeed),
       }),
     }),
     null,
   )
-  assert.ok(
-    loadRelayerFvk({
-      RELAYER_FVK_JSON: JSON.stringify({
-        spendPkHex: toHex(relayerKeys.spendPkBytes),
-        nkHex: toHex(relayerKeys.nkBytes),
-        viewSkHex: toHex(relayerKeys.viewSk),
-        viewPkHex: toHex(relayerKeys.viewPk),
-      }),
+  const loaded = loadRelayerFvk({
+    RELAYER_FVK_JSON: JSON.stringify({
+      spendPkHex: toHex(relayerKeys.spendPkBytes),
+      nkHex: toHex(relayerKeys.nkBytes),
+      xwingSeedHex: toHex(relayerKeys.xwingSeed),
     }),
-  )
+  })
+  assert.ok(loaded)
+  assert.ok(loaded.shieldedAddress.startsWith('audpq1'))
+  assert.ok(loaded.shortShieldedAddress.startsWith('aud1'))
 
   // 8. preInstructions rejects ELGAMAL_REGISTRY_PROGRAM_ID, programId, and nf0 PDA inside pre.accounts
   const preProg = makePubkey(190).b58
@@ -833,70 +858,101 @@ test('v1.6.0 Blast-Radius & PQ Self-Memo Firewall: VaultGuard, PoolGuardian, Tag
   }
 })
 
-test('OpenPage rollover lookahead thresholds match audren-core (230/256 subtree, 540/600 nullifier)', async () => {
+test('OpenPage rollover lookahead thresholds match audren-core v2 (bundle, sibling, memo, kem, nullifier)', async () => {
   const { planMissingOpenPageIxs } = await import('../src/solana/open-page.ts')
   const {
     listReferencedPageSlots,
-    deriveSubtreePda,
+    deriveBundlePda,
+    deriveSiblingPda,
     deriveSubrootPda,
     deriveMemoPda,
+    deriveKemPda,
     deriveNfPagePda,
   } = await import('../src/solana/audren.ts')
   const {
     AUDREN_PROGRAM_ID,
-    OPEN_PAGE_SUBTREE_LOOKAHEAD_SLOT,
+    OPEN_PAGE_BUNDLE_LOOKAHEAD_SLOT,
+    OPEN_PAGE_SIBLING_LOOKAHEAD_SLOT,
+    OPEN_PAGE_MEMO_LOOKAHEAD_SLOT,
+    OPEN_PAGE_KEM_LOOKAHEAD_SLOT,
     OPEN_PAGE_NF_LOOKAHEAD_SLOT,
   } = await import('@audren-xyz/sdk')
 
-  assert.equal(OPEN_PAGE_SUBTREE_LOOKAHEAD_SLOT, 230n)
+  assert.equal(OPEN_PAGE_BUNDLE_LOOKAHEAD_SLOT, 286n)
+  assert.equal(OPEN_PAGE_SIBLING_LOOKAHEAD_SLOT, 47n)
+  assert.equal(OPEN_PAGE_MEMO_LOOKAHEAD_SLOT, 72n)
+  assert.equal(OPEN_PAGE_KEM_LOOKAHEAD_SLOT, 6n)
   assert.equal(OPEN_PAGE_NF_LOOKAHEAD_SLOT, 540n)
 
   const payerB58 = signer.pubkeyB58
-  const outSub = base58Encode(deriveSubtreePda(0, 0, 0n, AUDREN_PROGRAM_ID).address)
-  const outRoot = base58Encode(deriveSubrootPda(0, 0, 0n, AUDREN_PROGRAM_ID).address)
-  const outMemo = base58Encode(deriveMemoPda(0, 0, 0n, AUDREN_PROGRAM_ID).address)
-  const nfPage = base58Encode(deriveNfPagePda(0, 0, 0n, AUDREN_PROGRAM_ID).address)
-  const nextSub = base58Encode(deriveSubtreePda(0, 0, 1n, AUDREN_PROGRAM_ID).address)
-  const nextNf = base58Encode(deriveNfPagePda(0, 0, 1n, AUDREN_PROGRAM_ID).address)
+  const bundlePage = base58Encode(deriveBundlePda(0, 0n, AUDREN_PROGRAM_ID).address)
+  const siblingPage = base58Encode(deriveSiblingPda(0, 0n, AUDREN_PROGRAM_ID).address)
+  const subrootPage = base58Encode(deriveSubrootPda(0, 0n, AUDREN_PROGRAM_ID).address)
+  const memoPage = base58Encode(deriveMemoPda(0, 0n, AUDREN_PROGRAM_ID).address)
+  const kemPage = base58Encode(deriveKemPda(0, 0n, AUDREN_PROGRAM_ID).address)
+  const nfPage = base58Encode(deriveNfPagePda(0, 0n, AUDREN_PROGRAM_ID).address)
+  const nextBundle = base58Encode(deriveBundlePda(0, 1n, AUDREN_PROGRAM_ID).address)
+  const nextKem = base58Encode(deriveKemPda(0, 1n, AUDREN_PROGRAM_ID).address)
+  const nextNf = base58Encode(deriveNfPagePda(0, 1n, AUDREN_PROGRAM_ID).address)
   const initAcc = { owner: AUDREN_PROGRAM_ID, bytes: new Uint8Array(64) }
+  const zeroCounters = {
+    nextBundleIndex: 0n,
+    nextSiblingIndex: 0n,
+    subrootCount: 0n,
+    nextMemoIndex: 0n,
+    nextKemIndex: 0n,
+    nfCount: 0n,
+  }
 
-  // 1. Subtree at 229/256 -> premature rejected; at 230/256 -> accepted
-  const pagesSub = { outSub, outRoot, outMemo, nfPage, nextSub }
-  const slotsSub = listReferencedPageSlots(pagesSub)
-  const accsSub = slotsSub.map((s) => (s.pda === nextSub ? null : initAcc))
-  for (const [leaf, ok] of [
-    [229n, false],
-    [230n, true],
-  ]) {
+  // 1. Bundle page at 285 -> rejected; at 286 -> accepted
+  const pagesBundle = { bundlePage, siblingPage, subrootPage, memoPage, nfPage, kemPage: null, nextBundle, nextSibling: null, nextMemo: null, nextKem: null, nextNf: null }
+  const slotsBundle = listReferencedPageSlots(pagesBundle)
+  const accsBundle = slotsBundle.map((s) => (s.pda === nextBundle ? null : initAcc))
+  for (const [b, ok] of [[285n, false], [286n, true]]) {
     const plan = planMissingOpenPageIxs({
       payerB58,
       poolId: 0,
-      outLaneId: 0,
-      laneAcc: null,
-      laneCounters: { nextLeaf: leaf, nfCount: 0n },
-      pages: pagesSub,
-      pageSlots: slotsSub,
-      pageAccs: accsSub,
+      treeAcc: null,
+      treeCounters: { ...zeroCounters, nextBundleIndex: b },
+      pages: pagesBundle,
+      pageSlots: slotsBundle,
+      pageAccs: accsBundle,
       programId: AUDREN_PROGRAM_ID,
       outputCount: 1,
     })
-    assert.equal(plan.ok, ok, `nextSub at ${leaf}/256 expected ok=${ok}`)
+    assert.equal(plan.ok, ok, `nextBundle at ${b} expected ok=${ok}`)
   }
 
-  // 2. Nullifier page at 539/600 -> premature rejected; at 540/600 -> accepted
-  const pagesNf = { outSub, outRoot, outMemo, nfPage, nextNf }
-  const slotsNf = listReferencedPageSlots(pagesNf)
-  const accsNf = slotsNf.map((s) => (s.pda === nextNf ? null : initAcc))
-  for (const [nf, ok] of [
-    [539n, false],
-    [540n, true],
-  ]) {
+  // 2. KEM page at 5/9 -> rejected; at 6/9 -> accepted
+  const pagesKem = { bundlePage, siblingPage, subrootPage, memoPage, nfPage, kemPage, nextBundle: null, nextSibling: null, nextMemo: null, nextKem, nextNf: null }
+  const slotsKem = listReferencedPageSlots(pagesKem)
+  const accsKem = slotsKem.map((s) => (s.pda === nextKem ? null : initAcc))
+  for (const [k, ok] of [[5n, false], [6n, true]]) {
     const plan = planMissingOpenPageIxs({
       payerB58,
       poolId: 0,
-      outLaneId: 0,
-      laneAcc: null,
-      laneCounters: { nextLeaf: 0n, nfCount: nf },
+      treeAcc: null,
+      treeCounters: { ...zeroCounters, nextKemIndex: k },
+      pages: pagesKem,
+      pageSlots: slotsKem,
+      pageAccs: accsKem,
+      programId: AUDREN_PROGRAM_ID,
+      outputCount: 1,
+      kemCount: 1,
+    })
+    assert.equal(plan.ok, ok, `nextKem at ${k} expected ok=${ok}`)
+  }
+
+  // 3. Nullifier page at 539/600 -> rejected; at 540/600 -> accepted
+  const pagesNf = { bundlePage, siblingPage, subrootPage, memoPage, nfPage, kemPage: null, nextBundle: null, nextSibling: null, nextMemo: null, nextKem: null, nextNf }
+  const slotsNf = listReferencedPageSlots(pagesNf)
+  const accsNf = slotsNf.map((s) => (s.pda === nextNf ? null : initAcc))
+  for (const [nf, ok] of [[539n, false], [540n, true]]) {
+    const plan = planMissingOpenPageIxs({
+      payerB58,
+      poolId: 0,
+      treeAcc: null,
+      treeCounters: { ...zeroCounters, nfCount: nf },
       pages: pagesNf,
       pageSlots: slotsNf,
       pageAccs: accsNf,

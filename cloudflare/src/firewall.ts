@@ -12,9 +12,10 @@ import {
   CU_LIMIT_TRANSACT_PRIVATE,
   CU_LIMIT_TRANSACT_WITHDRAW,
   CU_LIMIT_TRANSACT_WITHDRAW_HOOK,
+  TAG_ARCHIVE_ROOT,
   TAG_DEPOSIT,
   TAG_EXEC_VIA_ESCROW,
-  TAG_INIT_ROOT_HISTORY,
+  TAG_REGISTER_KEM_KEY,
   TAG_TRANSACT,
   TAG_TRIP_SOUNDNESS_CANARY,
   VK_ID_DEFAULT,
@@ -88,12 +89,16 @@ export interface ShieldedCm2Fee {
 export interface ValidatedAudrenInstruction {
   opKind: AudrenOpKind
   tag: number
+  vkId: number
   ixData: Uint8Array
   decodedAccounts: SolanaAccountMeta[]
   nullifiers: string[]
   poolId: number
   outLaneId: number
   outputCount: number
+  /** Mandatory outputs unconditionally emitted on-chain (excludes conditional `REFUND_LEFTOVER` note). */
+  minOutputCount: number
+  kemCount: number
   pages: ParsedPageAccounts
   transactMeta: ParsedTransactMeta | null
   execMeta: ParsedExecEscrowMeta | null
@@ -124,7 +129,7 @@ export interface FirewallVerdict {
   hasUntrustedCpiTarget: boolean
 }
 
-export const MAX_BATCH_INSTRUCTIONS = 4
+export const MAX_BATCH_INSTRUCTIONS = 2
 export const MAX_BATCH_OUTPUTS_PER_IX = 2
 export const MAX_SETUP_ATAS = 5
 export const MAX_INTERMEDIATE_ESCROW_SETUP_ATAS = 2
@@ -133,10 +138,10 @@ const MAX_PRE_IX_DATA_BYTES = 512
 const MAX_PRE_IX_DATA_B64_CHARS = 700
 const MAX_PRE_IX_ACCOUNTS = 24
 
-export const MAX_CU_SINGLE_PRIVATE = 280_000
-export const MAX_CU_FULL_EXIT = 210_000
-export const MAX_CU_WITHDRAW = 300_000
-export const MAX_CU_WITHDRAW_T22_HOOK = 450_000
+export const MAX_CU_SINGLE_PRIVATE = 850_000
+export const MAX_CU_FULL_EXIT = 280_000
+export const MAX_CU_WITHDRAW = 900_000
+export const MAX_CU_WITHDRAW_T22_HOOK = 1_000_000
 export const MAX_CU_TX_CEILING = 1_400_000
 export const CU_LIMIT_SETUP_ATA_CLASSIC = 30_000
 export const CU_LIMIT_SETUP_ATA_TOKEN_2022 = 45_000
@@ -171,7 +176,7 @@ export function computeCalibratedAudrenCu(
   let maxCap: number
 
   if (verdict.isBatch && verdict.audrenInstructions.length > 1) {
-    minFloor = verdict.audrenInstructions.length * CU_LIMIT_TRANSACT_PRIVATE
+    minFloor = Math.min(MAX_CU_TX_CEILING, verdict.audrenInstructions.length * CU_LIMIT_TRANSACT_PRIVATE)
     maxCap = Math.min(MAX_CU_TX_CEILING, verdict.audrenInstructions.length * MAX_CU_SINGLE_PRIVATE)
   } else if (verdict.execMeta) {
     const em = verdict.execMeta
@@ -205,7 +210,7 @@ export function computeCalibratedAudrenCu(
     maxCap = MAX_CU_SINGLE_PRIVATE
   }
 
-  const defaultCu = verdict.execMeta ? Math.min(maxCap, minFloor + 165_000) : minFloor
+  const defaultCu = verdict.execMeta ? Math.min(maxCap, minFloor + 200_000) : minFloor
   const parsed =
     typeof requestedRawCu === 'number' && Number.isFinite(requestedRawCu) && requestedRawCu > 0
       ? Math.trunc(requestedRawCu)
@@ -240,6 +245,7 @@ function validateSingleAudrenPayload(
   relayerFvk: FullViewingKey | null,
   requirePrivateTransact: boolean,
   maxOutputCount: number,
+  deferVkIdCheck: boolean,
   labelPrefix = '',
 ): ValidatedAudrenInstruction {
   if (
@@ -250,7 +256,7 @@ function validateSingleAudrenPayload(
   ) {
     throw new FirewallError(`${labelPrefix}Invalid or missing instructionDataB64`)
   }
-  if (!Array.isArray(payload.accounts) || payload.accounts.length < 12 || payload.accounts.length > 96) {
+  if (!Array.isArray(payload.accounts) || payload.accounts.length < 13 || payload.accounts.length > 96) {
     throw new FirewallError(`${labelPrefix}Invalid Audren account count (${payload.accounts?.length ?? 0})`)
   }
 
@@ -265,29 +271,34 @@ function validateSingleAudrenPayload(
   const tag = ixData[0]!
   if (tag === TAG_DEPOSIT) {
     throw new FirewallError(
-      `${labelPrefix}Deposits (Tag 3) are public and must be signed directly by the depositor.`,
+      `${labelPrefix}Deposits (Tag 0x12) are public and must be signed directly by the depositor.`,
     )
   }
-  if (tag === TAG_INIT_ROOT_HISTORY) {
-    throw new FirewallError(`${labelPrefix}InitRootHistory (Tag 4) is not permitted on this gateway.`)
+  if (tag === TAG_REGISTER_KEM_KEY) {
+    throw new FirewallError(
+      `${labelPrefix}RegisterKemKey (Tag 0x13) must be signed directly by the recipient.`,
+    )
   }
   if (tag === TAG_TRIP_SOUNDNESS_CANARY) {
     throw new FirewallError(
-      `${labelPrefix}TripSoundnessCanary (Tag 9) is a permissionless emergency instruction and is not permitted on this gateway.`,
+      `${labelPrefix}TripSoundnessCanary (Tag 0x18) is a permissionless emergency instruction and is not permitted on this gateway.`,
     )
+  }
+  if (tag === TAG_ARCHIVE_ROOT) {
+    throw new FirewallError(`${labelPrefix}ArchiveRoot (Tag 0x19) is not permitted on this gateway.`)
   }
   if (requirePrivateTransact) {
     if (tag !== TAG_TRANSACT) {
       throw new FirewallError(
-        `${labelPrefix}Multi-instruction batches permit ONLY private Transact (Tag 5); got tag ${tag}.`,
+        `${labelPrefix}Multi-instruction batches permit ONLY private Transact (Tag 0x14); got tag 0x${tag.toString(16)}.`,
       )
     }
   } else if (tag !== TAG_TRANSACT && tag !== TAG_EXEC_VIA_ESCROW) {
     throw new FirewallError(
-      `${labelPrefix}Instruction tag ${tag} is not permitted. Allowed: Transact (5), ExecViaEscrow (6).`,
+      `${labelPrefix}Instruction tag 0x${tag.toString(16)} is not permitted. Allowed: Transact (0x14), ExecViaEscrow (0x15).`,
     )
   }
-  if (ixData.length < 380) {
+  if (ixData.length < 412) {
     throw new FirewallError(`${labelPrefix}Audren instruction payload too short`)
   }
 
@@ -328,13 +339,13 @@ function validateSingleAudrenPayload(
 
   const transactMeta = tag === TAG_TRANSACT ? parseTransactMeta(ixData, decodedAccounts, cfg.programId) : null
   if (tag === TAG_TRANSACT && !transactMeta) {
-    throw new FirewallError(`${labelPrefix}Malformed Transact (Tag 5) instruction or accounts`)
+    throw new FirewallError(`${labelPrefix}Malformed Transact (Tag 0x14) instruction or accounts`)
   }
 
   const execMeta =
     tag === TAG_EXEC_VIA_ESCROW ? parseExecEscrowMeta(ixData, decodedAccounts, cfg.programId) : null
   if (tag === TAG_EXEC_VIA_ESCROW && !execMeta) {
-    throw new FirewallError(`${labelPrefix}Malformed ExecViaEscrow (Tag 6) instruction or accounts`)
+    throw new FirewallError(`${labelPrefix}Malformed ExecViaEscrow (Tag 0x15) instruction or accounts`)
   }
 
   const poolId = execMeta ? execMeta.poolId : transactMeta!.poolId
@@ -351,7 +362,7 @@ function validateSingleAudrenPayload(
   }
 
   if (transactMeta) {
-    if (transactMeta.vkId !== VK_ID_DEFAULT) {
+    if (!deferVkIdCheck && transactMeta.vkId !== VK_ID_DEFAULT) {
       throw new FirewallError(`${labelPrefix}Unsupported vk_id ${transactMeta.vkId} (expected 0)`)
     }
     if (transactMeta.outputMask === 0) {
@@ -403,7 +414,7 @@ function validateSingleAudrenPayload(
   }
 
   if (execMeta) {
-    if (execMeta.vkId !== VK_ID_DEFAULT) {
+    if (!deferVkIdCheck && execMeta.vkId !== VK_ID_DEFAULT) {
       throw new FirewallError(`${labelPrefix}Unsupported vk_id ${execMeta.vkId} (expected 0)`)
     }
     if (!cfg.allowedEscrowShards.has(execMeta.shardId)) {
@@ -460,8 +471,11 @@ function validateSingleAudrenPayload(
       vaultGuardInBytes,
       vaultGuardOutBytes,
     ]
-    if (execMeta.nextSub) forbiddenRouterAccounts.push(base58Decode(execMeta.nextSub))
+    if (execMeta.kemPage) forbiddenRouterAccounts.push(base58Decode(execMeta.kemPage))
+    if (execMeta.nextBundle) forbiddenRouterAccounts.push(base58Decode(execMeta.nextBundle))
+    if (execMeta.nextSibling) forbiddenRouterAccounts.push(base58Decode(execMeta.nextSibling))
     if (execMeta.nextMemo) forbiddenRouterAccounts.push(base58Decode(execMeta.nextMemo))
+    if (execMeta.nextKem) forbiddenRouterAccounts.push(base58Decode(execMeta.nextKem))
     if (execMeta.nextNf) forbiddenRouterAccounts.push(base58Decode(execMeta.nextNf))
     if (execMeta.nativeSolIn) {
       forbiddenRouterAccounts.push(base58Decode(execMeta.escrowIn))
@@ -469,7 +483,7 @@ function validateSingleAudrenPayload(
     if (execMeta.relayerFee > 0n && execMeta.feeRecipient) {
       forbiddenRouterAccounts.push(base58Decode(execMeta.feeRecipient))
     }
-    for (let k = 3; k <= 10; k++) {
+    for (let k = 3; k <= 11; k++) {
       const corePk = decodedAccounts[k]!.pubkey
       if (k === 4 && bytesEqual(corePk, SYSTEM_PROGRAM_ID)) continue
       forbiddenRouterAccounts.push(corePk)
@@ -497,16 +511,23 @@ function validateSingleAudrenPayload(
   }
 
   const opKind: AudrenOpKind = execMeta ? 'exec_escrow' : transactMeta!.opKind
+  const vkId = execMeta ? execMeta.vkId : transactMeta!.vkId
   const outLaneId = execMeta ? execMeta.outLaneId : transactMeta!.outLaneId
   const outputCount = execMeta ? execMeta.outputCount : transactMeta!.outputCount
+  const minOutputCount = execMeta ? execMeta.minOutputCount : transactMeta!.outputCount
+  const kemCount = execMeta ? execMeta.kemCount : transactMeta!.kemCount
   const pageSrc = execMeta ?? transactMeta!
   const pages: ParsedPageAccounts = {
-    outSub: pageSrc.outSub,
-    outRoot: pageSrc.outRoot,
-    outMemo: pageSrc.outMemo,
+    bundlePage: pageSrc.bundlePage,
+    siblingPage: pageSrc.siblingPage,
+    subrootPage: pageSrc.subrootPage,
+    memoPage: pageSrc.memoPage,
     nfPage: pageSrc.nfPage,
-    nextSub: pageSrc.nextSub,
+    kemPage: pageSrc.kemPage,
+    nextBundle: pageSrc.nextBundle,
+    nextSibling: pageSrc.nextSibling,
     nextMemo: pageSrc.nextMemo,
+    nextKem: pageSrc.nextKem,
     nextNf: pageSrc.nextNf,
   }
 
@@ -518,12 +539,15 @@ function validateSingleAudrenPayload(
   return {
     opKind,
     tag,
+    vkId,
     ixData,
     decodedAccounts,
     nullifiers,
     poolId,
     outLaneId,
     outputCount,
+    minOutputCount,
+    kemCount,
     pages,
     transactMeta,
     execMeta,
@@ -534,6 +558,7 @@ function validateSingleAudrenPayload(
 export interface FirewallOptions {
   relayerPoolPubkeys?: readonly Uint8Array[]
   deferCm2Verification?: boolean
+  deferVkIdCheck?: boolean
 }
 
 /**
@@ -579,8 +604,9 @@ export function validateGatewaySubmission(
   )
 
   const activeFvk = options?.deferCm2Verification ? null : relayerFvk
+  const deferVkIdCheck = Boolean(options?.deferVkIdCheck)
 
-  // Batch path: 1..=4 private `Transact` merge instructions
+  // Batch path: 1..=2 private `Transact` merge instructions
   if (body.instructions !== undefined) {
     if (body.instructionDataB64 !== undefined || body.accounts !== undefined) {
       throw new FirewallError(
@@ -588,7 +614,9 @@ export function validateGatewaySubmission(
       )
     }
     if (!Array.isArray(body.instructions) || body.instructions.length === 0) {
-      throw new FirewallError('instructions batch must contain 1 to 4 private Transact instructions')
+      throw new FirewallError(
+        `instructions batch must contain 1 to ${MAX_BATCH_INSTRUCTIONS} private Transact instructions`,
+      )
     }
     if (body.instructions.length > MAX_BATCH_INSTRUCTIONS) {
       throw new FirewallError(
@@ -617,6 +645,7 @@ export function validateGatewaySubmission(
         activeFvk,
         true,
         maxOutputsForBatch,
+        deferVkIdCheck,
         `instructions[${i}]: `,
       )
       for (const nf of validated.nullifiers) {
@@ -677,6 +706,7 @@ export function validateGatewaySubmission(
     activeFvk,
     false,
     3,
+    deferVkIdCheck,
   )
 
   const { tag, transactMeta, execMeta, poolId } = single
@@ -742,11 +772,14 @@ export function validateGatewaySubmission(
       ...(transactMeta.relayerFee > 0n && transactMeta.feeRecipient
         ? [base58Decode(transactMeta.feeRecipient)]
         : []),
-      ...(transactMeta.nextSub ? [base58Decode(transactMeta.nextSub)] : []),
+      ...(transactMeta.kemPage ? [base58Decode(transactMeta.kemPage)] : []),
+      ...(transactMeta.nextBundle ? [base58Decode(transactMeta.nextBundle)] : []),
+      ...(transactMeta.nextSibling ? [base58Decode(transactMeta.nextSibling)] : []),
       ...(transactMeta.nextMemo ? [base58Decode(transactMeta.nextMemo)] : []),
+      ...(transactMeta.nextKem ? [base58Decode(transactMeta.nextKem)] : []),
       ...(transactMeta.nextNf ? [base58Decode(transactMeta.nextNf)] : []),
     ]
-    for (let k = 3; k <= 10 && k < single.decodedAccounts.length; k++) {
+    for (let k = 3; k <= 11 && k < single.decodedAccounts.length; k++) {
       const corePk = single.decodedAccounts[k]!.pubkey
       if (k === 4 && bytesEqual(corePk, SYSTEM_PROGRAM_ID)) continue
       fixedProtocolPdas.push(corePk)
@@ -795,7 +828,7 @@ export function validateGatewaySubmission(
   const preInstructions: SolanaInstruction[] = []
   if (Array.isArray(body.preInstructions) && body.preInstructions.length > 0) {
     if (tag !== TAG_EXEC_VIA_ESCROW) {
-      throw new FirewallError('preInstructions are only permitted immediately before ExecViaEscrow (Tag 6)')
+      throw new FirewallError('preInstructions are only permitted immediately before ExecViaEscrow (Tag 0x15)')
     }
     if (body.preInstructions.length > MAX_PRE_INSTRUCTIONS) {
       throw new FirewallError(`At most ${MAX_PRE_INSTRUCTIONS} preInstructions are permitted`)
@@ -862,15 +895,18 @@ export function validateGatewaySubmission(
           ...(execVaultOutBytes !== null ? [execVaultOutBytes] : []),
           ...(execVaultGuardInBytes !== null ? [execVaultGuardInBytes] : []),
           ...(execVaultGuardOutBytes !== null ? [execVaultGuardOutBytes] : []),
-          ...(execMeta?.nextSub ? [base58Decode(execMeta.nextSub)] : []),
+          ...(execMeta?.kemPage ? [base58Decode(execMeta.kemPage)] : []),
+          ...(execMeta?.nextBundle ? [base58Decode(execMeta.nextBundle)] : []),
+          ...(execMeta?.nextSibling ? [base58Decode(execMeta.nextSibling)] : []),
           ...(execMeta?.nextMemo ? [base58Decode(execMeta.nextMemo)] : []),
+          ...(execMeta?.nextKem ? [base58Decode(execMeta.nextKem)] : []),
           ...(execMeta?.nextNf ? [base58Decode(execMeta.nextNf)] : []),
           ...(execMeta?.nativeSolIn ? [base58Decode(execMeta.escrowIn)] : []),
           ...(execMeta && execMeta.relayerFee > 0n && execMeta.feeRecipient
             ? [base58Decode(execMeta.feeRecipient)]
             : []),
         ]
-        for (let k = 3; k <= 10 && k < single.decodedAccounts.length; k++) {
+        for (let k = 3; k <= 11 && k < single.decodedAccounts.length; k++) {
           const corePk = single.decodedAccounts[k]!.pubkey
           if (k === 4 && bytesEqual(corePk, SYSTEM_PROGRAM_ID)) continue
           preForbiddenProtocolPdas.push(corePk)
@@ -903,7 +939,7 @@ export function validateGatewaySubmission(
       transactMeta !== null && transactMeta.assetMode === ASSET_MODE_PUBLIC && !transactMeta.unwrapWsol
     if (!isTokenWithdraw && !execMeta) {
       throw new FirewallError(
-        'setupAtas are only permitted for ExecViaEscrow (Tag 6) or SPL/Token-2022 Withdraw (Tag 5)',
+        'setupAtas are only permitted for ExecViaEscrow (Tag 0x15) or SPL/Token-2022 Withdraw (Tag 0x14)',
       )
     }
     const writableExecRouterPubkeys = new Set<string>()

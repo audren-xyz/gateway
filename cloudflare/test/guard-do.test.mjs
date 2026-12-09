@@ -626,10 +626,32 @@ test('Wave 4: WAL vs inline commit settlement is atomically idempotent in both o
   assert.equal(st.sponsoredLamports, '45000')
   assert.equal(st.sponsoredTxs, 2)
 
-  // settled_signatures rows older than 24h are pruned alongside pending_broadcasts
+  // settled_signatures rows survive 25h (7-day safety retention) and are pruned past 7d,
+  // while unresolved pending_broadcasts rows MUST survive past 8d until reconciliation settles them.
   assert.equal(db.prepare('SELECT COUNT(*) AS cnt FROM settled_signatures').get().cnt, 2)
+  core.recordPendingBroadcast(
+    {
+      signature: 'sig-unsettled-survives-8d',
+      payerPubkey: 'payer-1',
+      ipHash: 'ip-1',
+      opKind: 'transfer',
+      selfPaying: false,
+      sponsoredLamports: 12_000,
+      burnedFeeLamports: 5_000,
+      lastValidBlockHeight: 999_999,
+      nullifiers: [],
+    },
+    now,
+  )
   core.prune(now + 25 * 60 * 60 * 1000)
+  assert.equal(db.prepare('SELECT COUNT(*) AS cnt FROM settled_signatures').get().cnt, 2)
+  core.prune(now + 8 * 24 * 60 * 60 * 1000)
   assert.equal(db.prepare('SELECT COUNT(*) AS cnt FROM settled_signatures').get().cnt, 0)
+  assert.equal(
+    db.prepare('SELECT COUNT(*) AS cnt FROM pending_broadcasts').get().cnt,
+    1,
+    'Unresolved pending_broadcasts MUST NOT be deleted purely by age before reconciliation settles them',
+  )
 })
 
 test('Wave 4: Per-IP replay_1m throttle caps repeated idempotent replay hammering at 429 RATE_LIMITED', async () => {
@@ -760,4 +782,199 @@ test('Wave 4: RelayGuardCore atomic transaction rolls back partial writes on err
   assert.equal(db.prepare('SELECT COUNT(*) AS cnt FROM settled_signatures').get().cnt, 0)
   const nfRow = db.prepare('SELECT tx_status FROM inflight_nullifiers WHERE nf_hex = ?').get('nf-tx-rb')
   assert.equal(nfRow.tx_status, 'inflight')
+})
+
+test('Unsettled pending_broadcasts keep daily sponsored/exempt/revert-burn budgets held past reservation pruning', () => {
+  const { core, db } = createSqliteGuard()
+  const now = 1_760_000_000_000
+  const limits = {
+    maxDailySponsoredLamports: 100_000,
+    maxDailyExemptLamports: 100_000,
+    maxDailyRevertBurnLamports: 50_000,
+    ipMaxSponsoredPerHour: 10,
+    ipMaxSponsoredPerDay: 20,
+    ipCooldownSec: 0,
+    selfPayPerIpPer10m: 20,
+  }
+
+  // 1. Authorize + record a sponsored broadcast using 80k of the 100k daily sponsored cap
+  const b1 = core.begin({ clientIp: '198.51.100.1', nullifiers: ['nf-unsettled-1'], limits }, now)
+  assert.equal(b1.allowed, true)
+  const a1 = core.authorizeSpend(
+    {
+      ipHash: b1.ipHash,
+      opKind: 'transfer',
+      nullifiers: ['nf-unsettled-1'],
+      lockOwner: b1.lockOwner,
+      selfPaying: false,
+      sponsoredLamports: 80_000,
+      maxRevertBurnLamports: 10_000,
+      limits,
+    },
+    now + 10,
+  )
+  assert.equal(a1.allowed, true)
+  core.recordPendingBroadcast(
+    {
+      signature: 'sig-unsettled-1',
+      payerPubkey: 'payer-1',
+      opKind: 'transfer',
+      ipHash: b1.ipHash,
+      reservationId: a1.reservationId,
+      selfPaying: false,
+      sponsoredLamports: 80_000,
+      burnedFeeLamports: 10_000,
+      lastValidBlockHeight: 1000,
+      nullifiers: ['nf-unsettled-1'],
+      lockOwner: b1.lockOwner,
+    },
+    now + 20,
+  )
+
+  // Verify no double counting while reservation still exists (80k held + 20k request == 100k <= cap -> allowed!)
+  const bSmall = core.begin({ clientIp: '198.51.100.2', nullifiers: ['nf-unsettled-small'], limits }, now + 30)
+  assert.equal(bSmall.allowed, true)
+  const aSmall = core.authorizeSpend(
+    {
+      ipHash: bSmall.ipHash,
+      opKind: 'transfer',
+      nullifiers: ['nf-unsettled-small'],
+      lockOwner: bSmall.lockOwner,
+      selfPaying: false,
+      sponsoredLamports: 20_000,
+      maxRevertBurnLamports: 5_000,
+      limits,
+    },
+    now + 40,
+  )
+  assert.equal(aSmall.allowed, true, 'must not double-count reservation + pending_broadcasts')
+  core.release({ reservationId: aSmall.reservationId, lockOwner: bSmall.lockOwner, ipHash: bSmall.ipHash, nullifiers: ['nf-unsettled-small'] }, now + 50)
+
+  // 2. Advance past the 180s pending_reservations TTL so pending_reservations is pruned
+  const afterResPrune = now + 200_000
+  core.prune(afterResPrune)
+  assert.equal(db.prepare('SELECT COUNT(*) AS cnt FROM pending_reservations').get().cnt, 0)
+  assert.equal(db.prepare('SELECT COUNT(*) AS cnt FROM pending_broadcasts').get().cnt, 1)
+
+  // A second 30k request MUST still be denied (80k unsettled + 30k > 100k cap)!
+  const b2 = core.begin({ clientIp: '198.51.100.3', nullifiers: ['nf-unsettled-2'], limits }, afterResPrune + 10)
+  assert.equal(b2.allowed, true)
+  const a2 = core.authorizeSpend(
+    {
+      ipHash: b2.ipHash,
+      opKind: 'transfer',
+      nullifiers: ['nf-unsettled-2'],
+      lockOwner: b2.lockOwner,
+      selfPaying: false,
+      sponsoredLamports: 30_000,
+      maxRevertBurnLamports: 5_000,
+      limits,
+    },
+    afterResPrune + 20,
+  )
+  assert.equal(a2.allowed, false)
+  assert.equal(a2.status, 429)
+  assert.equal(a2.code, 'RATE_LIMITED')
+
+  // 3. Once the pending broadcast settles as expired (0 lamports spent), budget frees up cleanly
+  assert.equal(core.settlePendingBroadcast({ signature: 'sig-unsettled-1', outcome: 'expired' }, afterResPrune + 30), true)
+  const b3 = core.begin({ clientIp: '198.51.100.4', nullifiers: ['nf-unsettled-3'], limits }, afterResPrune + 40)
+  assert.equal(b3.allowed, true)
+  const a3 = core.authorizeSpend(
+    {
+      ipHash: b3.ipHash,
+      opKind: 'transfer',
+      nullifiers: ['nf-unsettled-3'],
+      lockOwner: b3.lockOwner,
+      selfPaying: false,
+      sponsoredLamports: 90_000,
+      maxRevertBurnLamports: 5_000,
+      limits,
+    },
+    afterResPrune + 50,
+  )
+  assert.equal(a3.allowed, true)
+})
+
+test('Round 4: UTC midnight rollover debits authorization day consistently without breaking next-day or previous-day caps', () => {
+  const { core } = createSqliteGuard()
+  const day1Late = Date.UTC(2026, 11, 9, 23, 59, 50) // 2026-12-09T23:59:50Z
+  const day2Early = Date.UTC(2026, 11, 10, 0, 0, 10) // 2026-12-10T00:00:10Z
+  const limits = {
+    maxDailySponsoredLamports: 100,
+    maxDailyRevertBurnLamports: 100,
+    ipMaxSponsoredPerHour: 10,
+    ipMaxSponsoredPerDay: 20,
+    ipCooldownSec: 0,
+    selfPayPerIpPer10m: 20,
+  }
+
+  // Authorize 100 lamports on day1 and record pending broadcast before midnight
+  const b1 = core.begin({ clientIp: '198.51.100.1', nullifiers: ['nf-mid-1'], limits }, day1Late)
+  assert.equal(b1.allowed, true)
+  const a1 = core.authorizeSpend(
+    {
+      ipHash: b1.ipHash,
+      opKind: 'transfer',
+      nullifiers: ['nf-mid-1'],
+      lockOwner: b1.lockOwner,
+      selfPaying: false,
+      sponsoredLamports: 100,
+      maxRevertBurnLamports: 10,
+      limits,
+    },
+    day1Late + 1,
+  )
+  assert.equal(a1.allowed, true)
+  core.recordPendingBroadcast(
+    {
+      signature: 'sig-mid-1',
+      payerPubkey: 'payer-1',
+      opKind: 'transfer',
+      ipHash: b1.ipHash,
+      reservationId: a1.reservationId,
+      selfPaying: false,
+      sponsoredLamports: 100,
+      burnedFeeLamports: 10,
+      lastValidBlockHeight: 1000,
+      nullifiers: ['nf-mid-1'],
+      lockOwner: b1.lockOwner,
+    },
+    day1Late + 2,
+  )
+
+  // Confirm after UTC midnight (day2Early): MUST debit day1 (2026-12-09), NOT day2 (2026-12-10)!
+  core.commit(
+    {
+      reservationId: a1.reservationId,
+      lockOwner: b1.lockOwner,
+      ipHash: b1.ipHash,
+      opKind: 'transfer',
+      nullifiers: ['nf-mid-1'],
+      signature: 'sig-mid-1',
+      sponsoredLamports: 100,
+      selfPaying: false,
+    },
+    day2Early,
+  )
+  assert.equal(core.getDailySponsoredLamports('2026-12-09'), 100n)
+  assert.equal(core.getDailySponsoredLamports('2026-12-10'), 0n)
+
+  // A full 100-lamport request on day2 is still permitted (cap = 100, day2 spent = 0)
+  const b2 = core.begin({ clientIp: '198.51.100.2', nullifiers: ['nf-mid-2'], limits }, day2Early + 5)
+  assert.equal(b2.allowed, true)
+  const a2 = core.authorizeSpend(
+    {
+      ipHash: b2.ipHash,
+      opKind: 'transfer',
+      nullifiers: ['nf-mid-2'],
+      lockOwner: b2.lockOwner,
+      selfPaying: false,
+      sponsoredLamports: 100,
+      maxRevertBurnLamports: 10,
+      limits,
+    },
+    day2Early + 6,
+  )
+  assert.equal(a2.allowed, true)
 })
