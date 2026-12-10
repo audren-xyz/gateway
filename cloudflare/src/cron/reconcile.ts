@@ -20,9 +20,19 @@ const RECONCILE_MAX_PAGES_PER_TICK = 16
 // > 1,024 unresolved pending broadcasts without starving later rows.
 const fallbackCursorByGuard = new WeakMap<RelayGuardRpc, ReconcileCursor | null>()
 
+// Codex R12 #21: Use custom guard cursor methods ONLY when BOTH getter and setter are provided;
+// if a custom guard implements only one, route both reads and writes to `fallbackCursorByGuard`
+// so cursor state never splits across two stores.
+function hasPersistentCursorPair(guard: RelayGuardRpc): boolean {
+  return (
+    typeof guard.getReconcileCursor === 'function' &&
+    typeof guard.setReconcileCursor === 'function'
+  )
+}
+
 async function loadReconcileCursor(guard: RelayGuardRpc): Promise<ReconcileCursor | null> {
-  if (typeof guard.getReconcileCursor === 'function') {
-    return (await guard.getReconcileCursor()) ?? null
+  if (hasPersistentCursorPair(guard)) {
+    return (await guard.getReconcileCursor!()) ?? null
   }
   return fallbackCursorByGuard.get(guard) ?? null
 }
@@ -31,8 +41,8 @@ async function saveReconcileCursor(
   guard: RelayGuardRpc,
   cursor: ReconcileCursor | null,
 ): Promise<void> {
-  if (typeof guard.setReconcileCursor === 'function') {
-    await guard.setReconcileCursor(cursor)
+  if (hasPersistentCursorPair(guard)) {
+    await guard.setReconcileCursor!(cursor)
   } else {
     fallbackCursorByGuard.set(guard, cursor)
   }

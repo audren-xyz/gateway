@@ -10,7 +10,7 @@ export const SCREENING_SIGNING_DOMAIN = `${SCREENING_SCHEMA}\n`
 export const OFAC_SDN_PRIMARY_URL =
   'https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/SDN.XML'
 export const OFAC_SDN_FALLBACK_URL = 'https://www.treasury.gov/ofac/downloads/sdn.xml'
-export const PUBLISHER_USER_AGENT = 'audren-gateway-screening-publisher/2.0.11'
+export const PUBLISHER_USER_AGENT = 'audren-gateway-screening-publisher/2.0.12'
 export const MAX_REMOTE_FEED_BYTES = 50 * 1024 * 1024
 
 function isPrivateOrReservedIpv4Octets(a: number, b: number, c: number, d: number): boolean {

@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@audren-xyz/sdk':
-        specifier: ^2.0.12
-        version: 2.0.12
+        specifier: ^2.0.13
+        version: 2.0.13
     devDependencies:
       '@types/node':
         specifier: ^22.15.0
@@ -24,8 +24,8 @@ importers:
 
 packages:
 
-  '@audren-xyz/sdk@2.0.12':
-    resolution: {integrity: sha512-oMQ2iOzFNRXO/lgO3Pw+tyE0hZFYTRUWgsvx5fHFEiOOlydhgyr4cbitjZPJhlHoj+7hesyzjWQAKK7BpieBVg==}
+  '@audren-xyz/sdk@2.0.13':
+    resolution: {integrity: sha512-AXSCJz53zcz9LO0qCyDEcwuyqhUPfvyhmeaxpwM0m+GwlrX716YLDMLyFLcrFGfDRWYuJIRYiCe0vucrfQiDhg==}
     engines: {node: '>=22'}
 
   '@esbuild/aix-ppc64@0.28.2':
@@ -224,7 +224,7 @@ packages:
 
 snapshots:
 
-  '@audren-xyz/sdk@2.0.12':
+  '@audren-xyz/sdk@2.0.13':
     dependencies:
       '@noble/curves': 2.5.0
       '@noble/hashes': 2.5.0

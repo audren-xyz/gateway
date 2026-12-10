@@ -474,7 +474,9 @@ export function computeOpenPageDeficits(params: {
   }
   let proactiveDeficitFloor = 0n
   for (const ix of proactiveIxs) {
-    proactiveDeficitFloor += consumeOpenIx(ix, false)
+    // Codex R12 #18: Subtract existing lamports on prefunded proactive page PDAs just like exact
+    // pages and on-chain `program/src/lib.rs:661` so fundable proactive pages are never dropped.
+    proactiveDeficitFloor += consumeOpenIx(ix, true)
   }
   return {
     exactDeficitFloor,

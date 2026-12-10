@@ -1114,4 +1114,101 @@ test('R9 #15: conformance checks 13-15 reject empty 200 {} and non-JSON 422 subm
   } finally {
     await new Promise((resolve) => replayAndLimitsServer.close(resolve))
   }
+
+  // Codex R12 #22 & #23: Reject u64 overflow (> 2^64-1), missing auth/policy fields on Check #2,
+  // and missing fresh confirmation `slot` or non-boolean `idempotentReplay` on Check #24.
+  const r12StrictServer = http.createServer((req, res) => {
+    const u = new URL(req.url || '/', 'http://127.0.0.1')
+    const writeJson = (status, body) => {
+      res.writeHead(status, {
+        'content-type': 'application/json',
+        'x-content-type-options': 'nosniff',
+        'cache-control': 'no-store',
+        'referrer-policy': 'no-referrer',
+      })
+      res.end(JSON.stringify(body))
+    }
+    if (req.method === 'GET' && u.pathname === '/health') return writeJson(200, { ok: true })
+    if (req.method === 'GET' && u.pathname === '/v1/info') {
+      return writeJson(200, {
+        spec: 'audren-gateway/v1',
+        configured: true,
+        protocolVersion: 2,
+        cluster: 'devnet',
+        programId: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3',
+        allowedPoolIds: [0],
+        escrowShards: [0, 1],
+        rootsPda: 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY',
+        rootHistory: { poolId: 0, pda: 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY', rootsPda: 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY', vkId: 0 },
+        relayerPubkey: '11111111111111111111111111111111',
+        relayerPubkeys: ['11111111111111111111111111111111'],
+        feeOwner: '11111111111111111111111111111111',
+        feeModel: 'free',
+        acceptedFeeMints: [],
+        balanceSol: null,
+        lowBalance: false,
+        auth: { mode: 'none', required: false }, // missing infoRequiresAuth
+        limits: {
+          maxBodyBytes: 65536,
+          maxTxOutflowLamports: '18446744073709551616', // u64::MAX + 1!
+          maxPriorityFeeLamports: '1000000',
+          sponsoredPerIpPerHour: 10,
+          sponsoredPerIpPerDay: 50,
+          sponsoredCooldownSec: 5,
+          selfPayPerIpPer10m: 40,
+        },
+        policy: {
+          geoRestricted: false,
+          screeningEnabled: true,
+          allowPublicOnboardingSubsidy: false,
+          allowMicroSubsidy: false,
+          allowedTargetPrograms: [],
+        },
+        capabilities: ['fee-quote', 'v1-tx'],
+      })
+    }
+    if (req.method === 'POST' && u.pathname === '/v1/relay/submit') {
+      const chunks = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        const accounts = Array.isArray(body.accounts) ? body.accounts : []
+        const isBlocked = accounts.some((a) => a.pubkey === '22222222222222222222222222222222')
+        if (isBlocked) {
+          return writeJson(403, { ok: false, code: 'POLICY_DENIED', error: 'Blocked' })
+        }
+        // Fresh 200 receipt omitting `slot` and supplying non-boolean `idempotentReplay`
+        return writeJson(200, {
+          ok: true,
+          cluster: 'devnet',
+          status: 'confirmed',
+          signature: '1'.repeat(64),
+          relayerPubkey: '11111111111111111111111111111111',
+          openedPagesCount: 0,
+          feeMode: 'sponsored',
+          idempotentReplay: 'false',
+        })
+      })
+      return
+    }
+    writeJson(404, { ok: false, code: 'NOT_FOUND', error: 'Not found' })
+  })
+  await new Promise((resolve) => r12StrictServer.listen(0, '127.0.0.1', resolve))
+  const port5 = r12StrictServer.address().port
+  try {
+    const report5 = await runConformanceSuite({
+      url: `http://127.0.0.1:${port5}`,
+      cluster: 'devnet',
+      expectSyntheticConfirm: false,
+      testBlockedAddress: '22222222222222222222222222222222',
+    })
+    const c2 = report5.results.find((r) => r.id === 2)
+    assert.ok(c2, 'missing check 2')
+    assert.equal(c2.passed, false, 'Codex R12 #22: Check #2 MUST reject u64::MAX+1 and missing auth.infoRequiresAuth')
+    const c24 = report5.results.find((r) => r.id === 24)
+    assert.ok(c24, 'missing check 24')
+    assert.equal(c24.passed, false, 'Codex R12 #23: Check #24 MUST reject fresh 200 missing slot or non-boolean idempotentReplay')
+  } finally {
+    await new Promise((resolve) => r12StrictServer.close(resolve))
+  }
 })

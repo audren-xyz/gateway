@@ -595,8 +595,27 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       !capabilities.includes('checkpoint')
     const isNonNegInt = (v: unknown): boolean =>
       typeof v === 'number' && Number.isSafeInteger(v) && v >= 0
+    // Codex R12 #22: Enforce exact u64 upper bound (matching SDK relayer.ts:1137) and all required
+    // `auth` and `policy` members per openapi.yaml:744-762.
+    const U64_MAX = 18_446_744_073_709_551_615n
     const isU64DecStr = (v: unknown): boolean =>
-      typeof v === 'string' && /^(?:0|[1-9]\d*)$/.test(v)
+      typeof v === 'string' && /^(?:0|[1-9]\d*)$/.test(v) && BigInt(v) <= U64_MAX
+    const validAuthModes = new Set(['none', 'apikey', 'jwt', 'either'])
+    const authOk =
+      authObj !== null &&
+      typeof authObj.mode === 'string' &&
+      validAuthModes.has(authObj.mode) &&
+      typeof authObj.required === 'boolean' &&
+      typeof authObj.infoRequiresAuth === 'boolean'
+    const policyOk =
+      pol !== null &&
+      typeof pol.geoRestricted === 'boolean' &&
+      typeof pol.screeningEnabled === 'boolean' &&
+      typeof pol.allowPublicOnboardingSubsidy === 'boolean' &&
+      typeof pol.allowMicroSubsidy === 'boolean' &&
+      (pol.allowedTargetPrograms === null ||
+        (Array.isArray(pol.allowedTargetPrograms) &&
+          pol.allowedTargetPrograms.every((p) => typeof p === 'string')))
     // Codex R11 #14: Validate all required GatewayInfo.limits fields matching openapi.yaml:751 & SDK relayer.ts:1163.
     const limitsOk =
       limitsObj !== null &&
@@ -627,9 +646,9 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       feeOwner.length >= 32 &&
       json.balanceSol === null &&
       Array.isArray(json.acceptedFeeMints) &&
-      authObj !== null &&
+      authOk &&
       limitsOk &&
-      pol !== null &&
+      policyOk &&
       holdingsGateOk &&
       capabilitiesOk
     record(
@@ -1742,6 +1761,18 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
             typeof j.openedPagesCount !== 'number' ||
             !Number.isInteger(j.openedPagesCount) ||
             j.openedPagesCount < 0
+          ) {
+            return false
+          }
+          // Codex R12 #23: Enforce fresh confirmation `slot` on HTTP 200 (gateway-v1.md:93) and
+          // strict boolean typing of `idempotentReplay` (openapi.yaml:699).
+          if (j.idempotentReplay !== undefined && typeof j.idempotentReplay !== 'boolean') {
+            return false
+          }
+          if (
+            resp.status === 200 &&
+            j.idempotentReplay !== true &&
+            (typeof j.slot !== 'number' || !Number.isSafeInteger(j.slot) || j.slot < 0)
           ) {
             return false
           }

@@ -658,28 +658,37 @@ export class RelayGuardCore {
       this.sql.exec('DELETE FROM open_page_locks WHERE expires_at_ms <= ?', nowMs)
       this.sql.exec('DELETE FROM refill_locks WHERE expires_at_ms <= ?', nowMs)
       this.sql.exec('DELETE FROM rate_buckets WHERE last_at_ms < ?', nowMs - DAY_MS - HOUR_MS)
-      // Codex R11 #11: Prune only the bounded set of keys actually tracked in this isolate's
-      // `ephemeralPendingMeta` map (in <= 64-signature SQL batches) instead of loading the entire
-      // `pending_broadcasts` table into memory on every submit or prune tick.
+      // Codex R11 #11 + R12 #20: Bound ephemeral pending-meta reconciliation to at most ONE
+      // <= 64-signature SQL batch per `prune()` call (`O(1)` per submit regardless of backlog size)
+      // and rotate still-pending entries to the back of the Map for fair round-robin sweeps.
       if (this.ephemeralPendingMeta.size > 0) {
-        const trackedSigs = Array.from(this.ephemeralPendingMeta.keys())
-        const stillPending = new Set<string>()
         const CHUNK = 64
-        for (let i = 0; i < trackedSigs.length; i += CHUNK) {
-          const chunk = trackedSigs.slice(i, i + CHUNK)
-          const placeholders = chunk.map(() => '?').join(', ')
-          const rows = this.sql
-            .exec(
-              `SELECT signature FROM pending_broadcasts WHERE signature IN (${placeholders})`,
-              ...chunk,
-            )
-            .toArray()
-          for (const r of rows) {
-            stillPending.add(String(r.signature))
-          }
+        const chunk: string[] = []
+        for (const sig of this.ephemeralPendingMeta.keys()) {
+          chunk.push(sig)
+          if (chunk.length >= CHUNK) break
         }
-        for (const sig of trackedSigs) {
-          if (!stillPending.has(sig)) staleEphemeralSigs.push(sig)
+        const stillPending = new Set<string>()
+        const placeholders = chunk.map(() => '?').join(', ')
+        const rows = this.sql
+          .exec(
+            `SELECT signature FROM pending_broadcasts WHERE signature IN (${placeholders})`,
+            ...chunk,
+          )
+          .toArray()
+        for (const r of rows) {
+          stillPending.add(String(r.signature))
+        }
+        for (const sig of chunk) {
+          if (!stillPending.has(sig)) {
+            staleEphemeralSigs.push(sig)
+          } else {
+            const meta = this.ephemeralPendingMeta.get(sig)
+            if (meta) {
+              this.ephemeralPendingMeta.delete(sig)
+              this.ephemeralPendingMeta.set(sig, meta)
+            }
+          }
         }
       }
     })
@@ -2071,19 +2080,52 @@ export class RelayGuardCore {
   }
 
   /**
-   * Roll back a pre-broadcast WAL entry ONLY when `sendTransaction` returned a definite preflight
+   * Roll back a pre-broadcast WAL entry BEFORE network dispatch (policy veto, settlement failure,
+   * or pre-dispatch promotion failure) or ONLY when `sendTransaction` returned a definite preflight
    * rejection (meaning the transaction never entered Solana's broadcast pipeline).
    */
   cancelPendingBroadcast(req: CancelPendingBroadcastRequest, nowMs = Date.now()): void {
+    let deletedPending = false
     this.runInTransaction(() => {
-      // Codex R11 #12: Check whether this cancellation actually removed the pending WAL row so a
-      // router retry after a lost ack never records a second caller failure strike.
+      // Codex R11 #12 + R12 #19: Gate WAL deletion strictly on current `lockOwner` ownership of the
+      // transaction's in-flight nullifier lock(s) so a retried cancellation after a lost ack can
+      // NEVER record a second caller strike OR delete a newer reservation for the same signature.
       const existing = this.sql
         .exec('SELECT signature FROM pending_broadcasts WHERE signature = ?', req.signature)
         .toArray()
-      const hadPending = existing.length > 0
-      if (hadPending) {
+      let ownsPending = existing.length > 0
+      if (ownsPending && req.lockOwner) {
+        if (Array.isArray(req.nullifiers) && req.nullifiers.length > 0) {
+          let matchedOwned = 0
+          for (const nf of req.nullifiers) {
+            const nfRows = this.sql
+              .exec(
+                'SELECT owner_token, tx_signature FROM inflight_nullifiers WHERE nf_hex = ?',
+                nf,
+              )
+              .toArray()
+            const nfRow = nfRows[0]
+            if (nfRow && String(nfRow.tx_signature ?? '') === req.signature) {
+              if (String(nfRow.owner_token ?? '') !== req.lockOwner) {
+                ownsPending = false
+                break
+              }
+              matchedOwned += 1
+            }
+          }
+          if (matchedOwned === 0) {
+            ownsPending = false
+          }
+        } else if (req.reservationId) {
+          const curMeta = this.ephemeralPendingMeta.get(req.signature)
+          if (curMeta?.reservationId && curMeta.reservationId !== req.reservationId) {
+            ownsPending = false
+          }
+        }
+      }
+      if (ownsPending) {
         this.sql.exec('DELETE FROM pending_broadcasts WHERE signature = ?', req.signature)
+        deletedPending = true
       }
       this.release(
         {
@@ -2091,12 +2133,17 @@ export class RelayGuardCore {
           lockOwner: req.lockOwner,
           ipHash: req.ipHash,
           nullifiers: req.nullifiers,
-          recordFailure: Boolean(req.recordFailure && hadPending),
+          recordFailure: Boolean(req.recordFailure && deletedPending),
         },
         nowMs,
       )
     })
-    this.ephemeralPendingMeta.delete(req.signature)
+    if (deletedPending) {
+      const curMeta = this.ephemeralPendingMeta.get(req.signature)
+      if (!curMeta || !req.reservationId || !curMeta.reservationId || curMeta.reservationId === req.reservationId) {
+        this.ephemeralPendingMeta.delete(req.signature)
+      }
+    }
   }
 
   listPendingBroadcasts(opts?: ListPendingBroadcastsOptions): PendingBroadcastRecord[] {

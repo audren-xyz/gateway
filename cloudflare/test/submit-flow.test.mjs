@@ -6233,4 +6233,141 @@ test('Round 11 Gateway regressions: #10 submit genesis before cache, #11 custom-
   } finally {
     laMock.restore()
   }
+
+  // R12 #18: computeOpenPageDeficits must subtract prefunded lamports on PROACTIVE pages too
+  const { computeOpenPageDeficits } = await import('../src/solana/open-page.ts')
+  const { buildOpenPageInstruction, OPEN_PAGE_KIND_KEM } = await import('@audren-xyz/sdk')
+  const proactiveKemIx = buildOpenPageInstruction({
+    programId: DEFAULT_AUDREN_PROGRAM_ID_STR,
+    payer: laSigner.pubkeyB58,
+    poolId: 0,
+    pageKind: OPEN_PAGE_KIND_KEM,
+    pageSeq: 1n,
+    maxPayerDeficit: 0n,
+  })
+  const proactiveWireIx = {
+    programId: base58Decode(proactiveKemIx.programId),
+    accounts: proactiveKemIx.accounts.map((a) => ({
+      pubkey: base58Decode(a.pubkey),
+      isSigner: a.isSigner,
+      isWritable: a.isWritable,
+    })),
+    data: proactiveKemIx.data,
+  }
+  const preMap = new Map([
+    [laRvPda, { bytes: new Uint8Array(16), lamports: BigInt(rvReserve + 2_000_000), owner: DEFAULT_AUDREN_PROGRAM_ID_STR }],
+    [laKem1Pda, { bytes: new Uint8Array(0), lamports: BigInt(prefundAmt), owner: '11111111111111111111111111111111' }],
+  ])
+  const detDef = computeOpenPageDeficits({
+    exactIxs: [],
+    proactiveIxs: [proactiveWireIx],
+    preAccountInfoMap: preMap,
+    floors: {
+      rentVaultReserveFloor: BigInt(rvReserve),
+      bundleRentFloor: BigInt((10_240 + 128) * 2575),
+      siblingRentFloor: BigInt((10_240 + 128) * 2575),
+      subrootRentFloor: BigInt((10_240 + 128) * 2575),
+      memoRentFloor: BigInt((9_824 + 128) * 2575),
+      kemRentFloor: BigInt(kemFullRent),
+      nfPageRentFloor: BigInt((9_664 + 128) * 2575),
+    },
+    programId: DEFAULT_AUDREN_PROGRAM_ID_STR,
+  })
+  assert.equal(detDef.proactiveDeficitFloor, 0n, 'R12 #18: prefunded proactive page covered by RentVault must have 0 deficit')
+
+  // R12 #19: Stale retried cancelPendingBroadcast from owner 1 MUST NOT delete a newer reservation's WAL for the same signature
+  const { core: ownCore, db: ownDb } = createSqliteGuard()
+  const tOwn = 1_730_000_000_000
+  const b1 = ownCore.begin({ clientIp: '198.51.100.182', nullifiers: ['nf-own-race'], limits: cancelLimits }, tOwn)
+  const a1 = ownCore.authorizeSpend(
+    { ipHash: b1.ipHash, opKind: 'transfer', nullifiers: ['nf-own-race'], lockOwner: b1.lockOwner, selfPaying: false, sponsoredLamports: 10_000, maxRevertBurnLamports: 5_000, limits: cancelLimits },
+    tOwn + 1,
+  )
+  ownCore.recordPendingBroadcast(
+    { signature: 'sig-reused-owner-race', payerPubkey: makePubkey(24).b58, opKind: 'transfer', ipHash: b1.ipHash, reservationId: a1.reservationId, selfPaying: false, sponsoredLamports: 10_000, burnedFeeLamports: 5_000, lastValidBlockHeight: 1000, nullifiers: ['nf-own-race'], lockOwner: b1.lockOwner, initialStatus: 'prepared' },
+    tOwn + 2,
+  )
+  ownCore.cancelPendingBroadcast(
+    { signature: 'sig-reused-owner-race', reservationId: a1.reservationId, lockOwner: b1.lockOwner, ipHash: b1.ipHash, nullifiers: ['nf-own-race'], recordFailure: true },
+    tOwn + 3,
+  )
+  // A newer request acquires the same nullifier & produces the identical deterministic signature
+  const b2 = ownCore.begin({ clientIp: '198.51.100.183', nullifiers: ['nf-own-race'], limits: cancelLimits }, tOwn + 10)
+  const a2 = ownCore.authorizeSpend(
+    { ipHash: b2.ipHash, opKind: 'transfer', nullifiers: ['nf-own-race'], lockOwner: b2.lockOwner, selfPaying: false, sponsoredLamports: 10_000, maxRevertBurnLamports: 5_000, limits: cancelLimits },
+    tOwn + 11,
+  )
+  ownCore.recordPendingBroadcast(
+    { signature: 'sig-reused-owner-race', payerPubkey: makePubkey(24).b58, opKind: 'transfer', ipHash: b2.ipHash, reservationId: a2.reservationId, selfPaying: false, sponsoredLamports: 10_000, burnedFeeLamports: 5_000, lastValidBlockHeight: 1000, nullifiers: ['nf-own-race'], lockOwner: b2.lockOwner, initialStatus: 'prepared' },
+    tOwn + 12,
+  )
+  // Owner 1 retries its earlier cancel after a lost ack -> MUST be a strict no-op against owner 2!
+  ownCore.cancelPendingBroadcast(
+    { signature: 'sig-reused-owner-race', reservationId: a1.reservationId, lockOwner: b1.lockOwner, ipHash: b1.ipHash, nullifiers: ['nf-own-race'], recordFailure: true },
+    tOwn + 13,
+  )
+  const survivingWal = ownDb.prepare('SELECT signature FROM pending_broadcasts WHERE signature = ?').get('sig-reused-owner-race')
+  assert.ok(survivingWal, 'R12 #19: stale owner-1 cancel retry MUST NOT delete owner-2 WAL row')
+
+  // R12 #20: prune() runs O(1) (at most 1 SQL query on pending_broadcasts) even with 1,030 ephemeralPendingMeta entries
+  const { core: pruneCore, db: pruneDb } = createSqliteGuard()
+  const tPrune = 1_740_000_000_000
+  for (let i = 0; i < 1030; i++) {
+    pruneCore.recordPendingBroadcast(
+      { signature: `pr_sig_${String(i).padStart(4, '0')}`, payerPubkey: makePubkey(25).b58, opKind: 'transfer', ipHash: `iph_${i}`, selfPaying: false, sponsoredLamports: 1000, burnedFeeLamports: 5000, lastValidBlockHeight: 9_999_999 },
+      tPrune + i,
+    )
+  }
+  let pendingSelectCount = 0
+  const origPrepare = pruneDb.prepare.bind(pruneDb)
+  pruneDb.prepare = (sql) => {
+    if (typeof sql === 'string' && sql.includes('SELECT signature FROM pending_broadcasts WHERE signature IN')) pendingSelectCount++
+    return origPrepare(sql)
+  }
+  pruneCore.runUtcRolloverMaintenance(tPrune + 2000)
+  assert.equal(pendingSelectCount, 1, `R12 #20: prune() must execute at most 1 bounded SQL batch per call (saw ${pendingSelectCount})`)
+
+  // R12 #21: Half-implemented custom guard (only getReconcileCursor, no setReconcileCursor) still sweeps > 1,024 rows
+  const { core: halfCore, rpc: halfBase } = createSqliteGuard()
+  for (let i = 0; i < 1030; i++) {
+    halfCore.recordPendingBroadcast(
+      { signature: `hf_sig_${String(i).padStart(4, '0')}`, payerPubkey: makePubkey(26).b58, opKind: 'transfer', selfPaying: false, feeExempt: false, sponsoredLamports: 1000, exemptLamports: 0, burnedFeeLamports: 5000, lastValidBlockHeight: 9_999_999 },
+      cgBaseT + i,
+    )
+  }
+  const halfGuard = { ...halfBase }
+  delete halfGuard.setReconcileCursor
+  let halfChecked1029 = false
+  const halfMock = installMockRpc((method, params) => {
+    if (method === 'getGenesisHash') return DEVNET_GENESIS
+    if (method === 'getEpochInfo') return { absoluteSlot: 900, blockHeight: 800 }
+    if (method === 'getSignatureStatuses') {
+      return {
+        context: { slot: 900 },
+        value: params[0].map((s) => {
+          if (s === 'hf_sig_1029') {
+            halfChecked1029 = true
+            return { confirmationStatus: 'confirmed', err: null, slot: 900 }
+          }
+          return null
+        }),
+      }
+    }
+    return null
+  })
+  try {
+    const cfgHf = loadGatewayConfig({
+      CLUSTER: 'devnet',
+      RPC_URL,
+      RELAYER_SECRETS_JSON: JSON.stringify([makeSigner(82).secretB64]),
+      FEE_MODEL: 'free',
+    })
+    await reconcilePendingBroadcasts(cfgHf, halfGuard, cgBaseT + 60_000)
+    assert.equal(halfChecked1029, false)
+    const hfTick2 = await reconcilePendingBroadcasts(cfgHf, halfGuard, cgBaseT + 65_000)
+    assert.equal(halfChecked1029, true, 'R12 #21: half-implemented custom guard must still sweep past row 1,024')
+    assert.equal(hfTick2.confirmed, 1)
+  } finally {
+    halfMock.restore()
+  }
 })
