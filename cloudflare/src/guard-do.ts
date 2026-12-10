@@ -30,9 +30,7 @@ export class RelayGuard extends DurableObject<GatewayEnv> {
         exec: (query: string, ...bindings: unknown[]) => ctx.storage.sql.exec(query, ...bindings),
         transaction: <T>(fn: () => T): T => ctx.storage.transactionSync(fn),
       }
-      this.core = new RelayGuardCore(sqlAdapter, async (tsMs) => {
-        await ctx.storage.setAlarm(tsMs).catch(() => {})
-      })
+      this.core = new RelayGuardCore(sqlAdapter, (tsMs) => ctx.storage.setAlarm(tsMs))
       this.core.runUtcRolloverMaintenance(Date.now())
     })
   }

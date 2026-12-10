@@ -1700,6 +1700,7 @@ async function handleFeeQuote(
   // creating a withdraw recipient ATA requires verified on-chain self-pay across ALL fee models.
   const requiresWithdrawRecipientAta = op === 'withdraw' && !unwrapWsol && effectiveMissingAtaCount > 0
 
+  const hasCustomQuoteFeeHook = hooks.some((h) => Boolean(h.onQuoteFee))
   const draftRes = computeFeeQuoteDraft({
     cfg,
     op,
@@ -1715,6 +1716,7 @@ async function handleFeeQuote(
     solPriceUsd: pricesUsd[WSOL_MINT_STR] ?? null,
     feeTokenPriceUsd: pricesUsd[rawMint] ?? null,
     requiresWithdrawRecipientAta,
+    deferAffordabilityCheck: hasCustomQuoteFeeHook,
   })
   if (!draftRes.ok) {
     return respondQuote(errorResponse(request, cfg, draftRes.status, draftRes.code, draftRes.error))
@@ -1768,19 +1770,16 @@ async function handleFeeQuote(
   let relayerFee = effectiveBillingMode === 'sponsored' ? 0n : finalDraft.requiredNetUnits
   const rawMinFlatFeeUnits = finalDraft.minFlatFeeUnits
   let minFlatFeeUnits = rawMinFlatFeeUnits
-  if (
-    effectiveBillingMode === 'self_paying' &&
-    feeTokenProg === TOKEN_2022_PROGRAM_ID_STR &&
-    feeMintEntry?.rawBytes
-  ) {
-    const activeFee = parseWorstCaseToken2022TransferFee(feeMintEntry.rawBytes, currentEpoch)
-    if (activeFee && activeFee.bps > 0n) {
-      if (relayerFee > 0n) {
-        relayerFee = grossUpToken2022Amount(relayerFee, activeFee, 2)
-      }
-      if (minFlatFeeUnits > 0n) {
-        minFlatFeeUnits = grossUpToken2022Amount(minFlatFeeUnits, activeFee, 2)
-      }
+  const activeFeeMintTransferFee =
+    feeTokenProg === TOKEN_2022_PROGRAM_ID_STR && feeMintEntry?.rawBytes
+      ? parseWorstCaseToken2022TransferFee(feeMintEntry.rawBytes, currentEpoch)
+      : null
+  if (effectiveBillingMode === 'self_paying' && activeFeeMintTransferFee && activeFeeMintTransferFee.bps > 0n) {
+    if (relayerFee > 0n) {
+      relayerFee = grossUpToken2022Amount(relayerFee, activeFeeMintTransferFee, 2)
+    }
+    if (minFlatFeeUnits > 0n) {
+      minFlatFeeUnits = grossUpToken2022Amount(minFlatFeeUnits, activeFeeMintTransferFee, 2)
     }
   }
 
@@ -1960,6 +1959,12 @@ async function handleFeeQuote(
     maxFeeBps: effectiveMaxFeeBps,
     estimatedRelayCostLamports: finalEstimatedCostLamports.toString(),
     estimatedRelayCostUsd,
+    feeMintTransferFee: activeFeeMintTransferFee
+      ? {
+          bps: Number(activeFeeMintTransferFee.bps),
+          maxFee: activeFeeMintTransferFee.maxFee.toString(),
+        }
+      : null,
     validUntilUnix: Math.floor(Date.now() / 1000) + QUOTE_TTL_SEC,
     reason: effectiveReason,
   })
@@ -2442,8 +2447,23 @@ async function handleSubmit(
     const setupT22Mints = verdict.setupAtas
       .filter((s) => base58Encode(s.tokenProgram) === TOKEN_2022_PROGRAM_ID_STR)
       .map((s) => base58Encode(s.mint))
+    // Codex R7 #2: For zero-fee non-zeroOutput ExecViaEscrow, also fetch mintOut metadata/price
+    // so submit-time pricing matches an output-side sponsored quote even when both mintIn and
+    // mintOut are self-pay-eligible.
+    const zeroFeeExecAltOutMint =
+      verdict.opKind === 'exec_escrow' &&
+      verdict.execMeta &&
+      verdict.execMeta.relayerFee === 0n &&
+      !verdict.execMeta.feeOnOutput &&
+      !verdict.execMeta.zeroOutput
+        ? verdict.execMeta.mintOut
+        : null
     const uniqueMintsToFetch = Array.from(
-      new Set([feeMintCandidate, WSOL_MINT_STR, ...setupT22Mints].filter((m): m is string => Boolean(m))),
+      new Set(
+        [feeMintCandidate, zeroFeeExecAltOutMint, WSOL_MINT_STR, ...setupT22Mints].filter(
+          (m): m is string => Boolean(m),
+        ),
+      ),
     )
 
     // Build initial pre-fetch set (pool, vaultGuard, tree, rentVault, referenced page PDAs, setupAtas, fee ATA, payer)
@@ -3458,6 +3478,22 @@ async function handleSubmit(
     const pricingDecimals =
       pricingMint === WSOL_MINT_STR ? 9 : (pricingMintEntry?.meta.decimals ?? 6)
 
+    const computeExecSimGrossOutBasis = (): bigint => {
+      if (!verdict.execMeta) return 0n
+      const preVaultOut = readSplTokenAccountAmount(finalPreMap.get(verdict.execMeta.vaultOut)?.bytes)
+      const postVaultOut = readSplTokenAccountAmount(postSimMap.get(verdict.execMeta.vaultOut)?.bytes)
+      const vaultOutDelta = postVaultOut > preVaultOut ? postVaultOut - preVaultOut : 0n
+      const simFeeDelta = verdict.watchedRelayerFeeAta
+        ? (() => {
+            const preF = readSplTokenAccountAmount(finalPreMap.get(verdict.watchedRelayerFeeAta)?.bytes)
+            const postF = readSplTokenAccountAmount(postSimMap.get(verdict.watchedRelayerFeeAta)?.bytes)
+            return postF > preF ? postF - preF : 0n
+          })()
+        : 0n
+      const simGrossOut = vaultOutDelta + simFeeDelta
+      return simGrossOut > verdict.execMeta.minAmountOut ? simGrossOut : verdict.execMeta.minAmountOut
+    }
+
     // For ExecViaEscrow with feeOnOutput=true, use max(minAmountOut, simulatedGrossOut) to block
     // minAmountOut=0/1 bps toll evasion and allowMicroSubsidy whale abuse.
     let basisAmount: bigint | null = null
@@ -3465,141 +3501,189 @@ async function handleSubmit(
       basisAmount = verdict.transactMeta?.publicAmountOut ?? null
     } else if (verdict.opKind === 'exec_escrow' && verdict.execMeta) {
       if (verdict.execMeta.feeOnOutput || fallbackToOutputFeeMint) {
-        const preVaultOut = readSplTokenAccountAmount(finalPreMap.get(verdict.execMeta.vaultOut)?.bytes)
-        const postVaultOut = readSplTokenAccountAmount(postSimMap.get(verdict.execMeta.vaultOut)?.bytes)
-        const vaultOutDelta = postVaultOut > preVaultOut ? postVaultOut - preVaultOut : 0n
-        const simFeeDelta = verdict.watchedRelayerFeeAta
-          ? (() => {
-              const preF = readSplTokenAccountAmount(finalPreMap.get(verdict.watchedRelayerFeeAta)?.bytes)
-              const postF = readSplTokenAccountAmount(postSimMap.get(verdict.watchedRelayerFeeAta)?.bytes)
-              return postF > preF ? postF - preF : 0n
-            })()
-          : 0n
-        const simGrossOut = vaultOutDelta + simFeeDelta
-        basisAmount =
-          simGrossOut > verdict.execMeta.minAmountOut ? simGrossOut : verdict.execMeta.minAmountOut
+        basisAmount = computeExecSimGrossOutBasis()
       } else {
         basisAmount = verdict.execMeta.amountIn
       }
     }
 
     const hasActiveWithdrawRecipientAta = activeSetupAtas.some((s) => s.isWithdrawRecipientAta === true)
-    const draftRes = computeFeeQuoteDraft({
-      cfg,
-      op: verdict.opKind,
-      feeMint: pricingMint,
-      feeDecimals: pricingDecimals,
-      basisAmount,
-      estimatedCostLamports: grossCostLamports,
-      missingAtaCount: activeSetupAtas.length,
-      instructionCount: verdict.audrenInstructions.length,
-      feeExempt: reqCtx.feeExempt,
-      mintSafeForSelfPay: pricingMintSafe,
-      hasShieldedFvk: Boolean(fvkBundle),
-      callerOverride: reqCtx.feeOverride,
-      solPriceUsd: pricesUsd[WSOL_MINT_STR] ?? null,
-      feeTokenPriceUsd: pricesUsd[pricingMint] ?? null,
-      requiresWithdrawRecipientAta: hasActiveWithdrawRecipientAta,
-      applySubmitJitterTolerance: true,
-    })
-
     const hasCustomOnQuoteFee = hooks.some((h) => Boolean(h.onQuoteFee))
-    let effectiveDraft: FeeQuoteDraft
-    if (!draftRes.ok) {
-      await releaseAll(true)
-      emitRejectedOutcome(draftRes.status, draftRes.code)
-      return errorResponse(request, cfg, draftRes.status, draftRes.code, draftRes.error)
-    } else {
+
+    type SubmitSideEval =
+      | { ok: true; draft: FeeQuoteDraft; mint: string }
+      | {
+          ok: false
+          strike: boolean
+          status: number
+          code: string
+          error: string
+          retryAfterSec?: number
+          headers?: Record<string, string>
+        }
+
+    const evaluateSubmitSide = async (
+      sideMint: string,
+      sideBasisAmount: bigint | null,
+      sideFeeOnOutput: boolean,
+    ): Promise<SubmitSideEval> => {
+      const sideMintEntry = mintMetas[sideMint]
+      const sideMintSafe =
+        sideMint === WSOL_MINT_STR ||
+        Boolean(sideMintEntry?.meta.isValidMint && !sideMintEntry.meta.hasUnsafeSelfPayExt)
+      const sideDecimals = sideMint === WSOL_MINT_STR ? 9 : (sideMintEntry?.meta.decimals ?? 6)
+      const sideDraftRes = computeFeeQuoteDraft({
+        cfg,
+        op: verdict.opKind,
+        feeMint: sideMint,
+        feeDecimals: sideDecimals,
+        basisAmount: sideBasisAmount,
+        estimatedCostLamports: grossCostLamports,
+        missingAtaCount: activeSetupAtas.length,
+        instructionCount: verdict.audrenInstructions.length,
+        feeExempt: reqCtx.feeExempt,
+        mintSafeForSelfPay: sideMintSafe,
+        hasShieldedFvk: Boolean(fvkBundle),
+        callerOverride: reqCtx.feeOverride,
+        solPriceUsd: pricesUsd[WSOL_MINT_STR] ?? null,
+        feeTokenPriceUsd: pricesUsd[sideMint] ?? null,
+        requiresWithdrawRecipientAta: hasActiveWithdrawRecipientAta,
+        applySubmitJitterTolerance: true,
+        deferAffordabilityCheck: hasCustomOnQuoteFee,
+      })
+      if (!sideDraftRes.ok) {
+        return {
+          ok: false,
+          strike: true,
+          status: sideDraftRes.status,
+          code: sideDraftRes.code,
+          error: sideDraftRes.error,
+        }
+      }
       const submitQuoteCtx: GatewayFeeQuoteContext = {
         ...reqCtx,
         op: verdict.opKind,
-        feeMint: pricingMint,
-        amount: basisAmount,
-        feeOnOutput: Boolean(verdict.execMeta?.feeOnOutput || fallbackToOutputFeeMint),
+        feeMint: sideMint,
+        amount: sideBasisAmount,
+        feeOnOutput: sideFeeOnOutput,
         unwrapWsol: verdict.transactMeta?.unwrapWsol ?? false,
         targetProgramId: verdict.execMeta?.targetProgramId ?? null,
         outputCount: verdict.audrenInstructions[0]?.outputCount ?? 0,
         instructionCount: verdict.audrenInstructions.length,
         missingAtaCount: activeSetupAtas.length,
       }
-      const hooked = await runOnQuoteFeeHooks(hooks, submitQuoteCtx, draftRes.draft)
+      const hooked = await runOnQuoteFeeHooks(hooks, submitQuoteCtx, sideDraftRes.draft)
       if (!hooked.ok) {
-        await releaseAll(false)
-        emitRejectedOutcome(hooked.decision.status, hooked.decision.code)
-        return errorResponse(
-          request,
-          cfg,
-          hooked.decision.status,
-          hooked.decision.code,
-          hooked.decision.error ?? 'Submission denied by fee hook.',
-          { retryAfterSec: hooked.decision.retryAfterSec, headers: hooked.decision.headers },
-        )
+        return {
+          ok: false,
+          strike: false,
+          status: hooked.decision.status,
+          code: hooked.decision.code,
+          error: hooked.decision.error ?? 'Submission denied by fee hook.',
+          retryAfterSec: hooked.decision.retryAfterSec,
+          headers: hooked.decision.headers,
+        }
       }
-      effectiveDraft = hooked.draft
+      let draft = hooked.draft
       // Claude R5 M1: Match /v1/fee-quote post-hook anti-siphon parity so an onQuoteFee hook
       // sponsoring a withdrawal that creates a recipient ATA rejects identically at submit time.
-      if (hasActiveWithdrawRecipientAta && effectiveDraft.billingMode !== 'self_paying') {
-        await releaseAll(true)
-        emitRejectedOutcome(402, 'FEE_REQUIRED')
-        return errorResponse(
-          request,
-          cfg,
-          402,
-          'FEE_REQUIRED',
-          'Creating a withdraw recipient ATA requires verified on-chain self-pay fee coverage.',
-        )
+      if (hasActiveWithdrawRecipientAta && draft.billingMode !== 'self_paying') {
+        return {
+          ok: false,
+          strike: true,
+          status: 402,
+          code: 'FEE_REQUIRED',
+          error: 'Creating a withdraw recipient ATA requires verified on-chain self-pay fee coverage.',
+        }
+      }
+      // Re-validate grossed-up fee (including Token-2022 2-hop transfer-fee gross-up and hook adjustments)
+      // against basisAmount and maxFeeBps so submit-time policy matches /v1/fee-quote 100%.
+      if (
+        draft.billingMode === 'self_paying' &&
+        verdict.opKind !== 'transfer' &&
+        sideBasisAmount !== null &&
+        sideBasisAmount > 0n
+      ) {
+        let grossRequiredFee = draft.requiredNetUnits
+        if (
+          sideMintEntry?.meta.tokenProgram === TOKEN_2022_PROGRAM_ID_STR &&
+          sideMintEntry.rawBytes &&
+          grossRequiredFee > 0n
+        ) {
+          const activeFee = parseWorstCaseToken2022TransferFee(sideMintEntry.rawBytes, currentEpoch)
+          if (activeFee && activeFee.bps > 0n) {
+            grossRequiredFee = grossUpToken2022Amount(grossRequiredFee, activeFee, 2)
+          }
+        }
+        const exceedsMaxFeeBps =
+          draft.maxFeeBps !== null &&
+          grossRequiredFee > (sideBasisAmount * BigInt(draft.maxFeeBps)) / 10_000n
+        const exceedsBasisAmount = grossRequiredFee >= sideBasisAmount
+        if (exceedsMaxFeeBps || exceedsBasisAmount) {
+          if (cfg.feeModel === 'hybrid' && cfg.allowMicroSubsidy && !hasActiveWithdrawRecipientAta) {
+            draft = {
+              ...draft,
+              billingMode: 'sponsored',
+              requiredNetUnits: 0n,
+              feeBps: 0,
+              flatTollUnits: 0n,
+              subsidyKind: 'micro',
+              reason: 'Small amount sponsored under micro-subsidy rate limits.',
+            }
+          } else {
+            return {
+              ok: false,
+              strike: true,
+              status: 400,
+              code: 'AMOUNT_TOO_SMALL',
+              error: exceedsMaxFeeBps
+                ? `Amount is too small to satisfy grossed-up fee floor under maxFeeBps (${draft.maxFeeBps}).`
+                : 'Amount is too small to cover the grossed-up on-chain fee.',
+            }
+          }
+        }
+      }
+      return { ok: true, draft, mint: sideMint }
+    }
+
+    let sideEval = await evaluateSubmitSide(
+      pricingMint,
+      basisAmount,
+      Boolean(verdict.execMeta?.feeOnOutput || fallbackToOutputFeeMint),
+    )
+
+    // Codex R7 #2: When a zero-fee ExecViaEscrow has both mintIn and mintOut eligible, the wire
+    // protocol forbids EXEC_FLAG_FEE_ON_OUTPUT on relayerFee=0. If input-side pricing requires a fee
+    // (or fails AMOUNT_TOO_SMALL) while output-side pricing qualifies for sponsorship (e.g. hybrid
+    // micro-subsidy or output-side onQuoteFee hook), honor the sponsored output-side quote.
+    if (
+      !fallbackToOutputFeeMint &&
+      zeroFeeExecAltOutMint !== null &&
+      zeroFeeExecAltOutMint !== pricingMint &&
+      verifiedNetFeeUnits === 0n &&
+      isMintSelfPayEligibleForOp(cfg, zeroFeeExecAltOutMint, 'exec_escrow', reqCtx.feeOverride) &&
+      (!sideEval.ok ||
+        (sideEval.draft.billingMode === 'self_paying' && sideEval.draft.requiredNetUnits > 0n))
+    ) {
+      const outSideEval = await evaluateSubmitSide(
+        zeroFeeExecAltOutMint,
+        computeExecSimGrossOutBasis(),
+        true,
+      )
+      if (outSideEval.ok && outSideEval.draft.billingMode === 'sponsored') {
+        sideEval = outSideEval
       }
     }
 
-    // Re-validate grossed-up fee (including Token-2022 2-hop transfer-fee gross-up and hook adjustments)
-    // against basisAmount and maxFeeBps so submit-time policy matches /v1/fee-quote 100%.
-    if (
-      effectiveDraft.billingMode === 'self_paying' &&
-      verdict.opKind !== 'transfer' &&
-      basisAmount !== null &&
-      basisAmount > 0n
-    ) {
-      let grossRequiredFee = effectiveDraft.requiredNetUnits
-      if (
-        pricingMintEntry?.meta.tokenProgram === TOKEN_2022_PROGRAM_ID_STR &&
-        pricingMintEntry.rawBytes &&
-        grossRequiredFee > 0n
-      ) {
-        const activeFee = parseWorstCaseToken2022TransferFee(pricingMintEntry.rawBytes, currentEpoch)
-        if (activeFee && activeFee.bps > 0n) {
-          grossRequiredFee = grossUpToken2022Amount(grossRequiredFee, activeFee, 2)
-        }
-      }
-      const exceedsMaxFeeBps =
-        effectiveDraft.maxFeeBps !== null &&
-        grossRequiredFee > (basisAmount * BigInt(effectiveDraft.maxFeeBps)) / 10_000n
-      const exceedsBasisAmount = grossRequiredFee >= basisAmount
-      if (exceedsMaxFeeBps || exceedsBasisAmount) {
-        if (cfg.feeModel === 'hybrid' && cfg.allowMicroSubsidy && !hasActiveWithdrawRecipientAta) {
-          effectiveDraft = {
-            ...effectiveDraft,
-            billingMode: 'sponsored',
-            requiredNetUnits: 0n,
-            feeBps: 0,
-            flatTollUnits: 0n,
-            subsidyKind: 'micro',
-            reason: 'Small amount sponsored under micro-subsidy rate limits.',
-          }
-        } else {
-          await releaseAll(true)
-          emitRejectedOutcome(400, 'AMOUNT_TOO_SMALL')
-          return errorResponse(
-            request,
-            cfg,
-            400,
-            'AMOUNT_TOO_SMALL',
-            exceedsMaxFeeBps
-              ? `Amount is too small to satisfy grossed-up fee floor under maxFeeBps (${effectiveDraft.maxFeeBps}).`
-              : 'Amount is too small to cover the grossed-up on-chain fee.',
-          )
-        }
-      }
+    if (!sideEval.ok) {
+      await releaseAll(sideEval.strike)
+      emitRejectedOutcome(sideEval.status, sideEval.code)
+      return errorResponse(request, cfg, sideEval.status, sideEval.code, sideEval.error, {
+        ...(sideEval.retryAfterSec !== undefined ? { retryAfterSec: sideEval.retryAfterSec } : {}),
+        ...(sideEval.headers ? { headers: sideEval.headers } : {}),
+      })
     }
+    let effectiveDraft: FeeQuoteDraft = sideEval.draft
 
     let isSelfPaying = false
     let feeMode: SubmitOutcome['feeMode'] = 'sponsored'
@@ -4349,6 +4433,7 @@ export async function handleGatewayRequest(
     new Set([...baseCfg.corsExtraAllowHeaders, ...hookCorsAllowHeaders]),
   )
   const cfg: GatewayConfig =
+    hookCorsAllowHeaders.length > 0 ||
     mergedCorsAllowHeaders.length !== baseCfg.corsExtraAllowHeaders.length
       ? {
           ...baseCfg,

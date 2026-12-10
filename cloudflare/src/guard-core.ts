@@ -550,9 +550,14 @@ export class RelayGuardCore {
     if (this.scheduledAlarmAt === target) return
     this.scheduledAlarmAt = target
     try {
-      void this.scheduleAlarm(target)
+      const maybePromise = this.scheduleAlarm(target)
+      if (maybePromise && typeof (maybePromise as Promise<void>).catch === 'function') {
+        void (maybePromise as Promise<void>).catch(() => {
+          if (this.scheduledAlarmAt === target) this.scheduledAlarmAt = 0
+        })
+      }
     } catch {
-      this.scheduledAlarmAt = 0
+      if (this.scheduledAlarmAt === target) this.scheduledAlarmAt = 0
     }
   }
 
@@ -570,7 +575,10 @@ export class RelayGuardCore {
     const day = utcDayKey(nowMs)
     this.purgeStaleSalts(day)
     const existing = this.dailySalts.get(day)
-    if (existing && existing.length === 64) return existing
+    if (existing && existing.length === 64) {
+      this.maybeScheduleMidnightAlarm(nowMs)
+      return existing
+    }
     const rand = new Uint8Array(32)
     crypto.getRandomValues(rand)
     const saltHex = toHex(rand)

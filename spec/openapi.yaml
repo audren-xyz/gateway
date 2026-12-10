@@ -172,9 +172,13 @@ paths:
       summary: Optional fee quote endpoint for on-chain/hybrid billing models
       description: >-
         Computes current fee pricing for the requested operation. In `hybrid` mode, when read-only
-        `checkSponsorEligibility` reports exhausted sponsored quota, automatically falls back from
+        `checkSponsorEligibility` reports exhausted sponsored quota, falls back from
         `billingMode: "sponsored"` to `billingMode: "self_paying"` at the flat cost floor
-        (`relayerFee = minFlatFeeUnits`, `feeBps: 0`, `maxFeeBps: null`).
+        (`relayerFee = minFlatFeeUnits`, `feeBps: 0`, `maxFeeBps: null`) ONLY when the requested
+        mint and operation are self-pay-eligible (for private `transfer`, requires a configured
+        Gateway viewing key `RELAYER_FVK_JSON`; for `withdraw`/`exec_escrow`, requires a basis
+        amount exceeding the grossed-up floor); otherwise returns `429 RATE_LIMITED` with
+        `Retry-After`.
       operationId: getFeeQuote
       security:
         - {}
@@ -812,7 +816,7 @@ components:
         billingMode:
           type: string
           enum: [self_paying, sponsored]
-          description: Active billing mode for this quote; in `hybrid` mode falls back automatically to `self_paying` when sponsored quota is exhausted
+          description: Active billing mode for this quote; in `hybrid` mode falls back to `self_paying` on sponsored-quota exhaustion when the mint/op is self-pay-eligible (requires `RELAYER_FVK_JSON` for private transfers and coverable basis amount for public exits/swaps), otherwise returning `429 RATE_LIMITED`
         feeSide: { type: string, enum: [in, out, shielded_cm2] }
         feeMint: { type: string }
         feeTokenProgram: { type: [string, 'null'] }
@@ -832,6 +836,18 @@ components:
           description: Maximum percentage fee cap in basis points, or `null` for uncapped flat-floor quotes (such as `hybrid` sponsored-quota fallback)
         estimatedRelayCostLamports: { type: string }
         estimatedRelayCostUsd: { type: [number, 'null'] }
+        feeMintTransferFee:
+          type: [object, 'null']
+          description: Worst-case Token-2022 transfer fee config for `feeMint` (when `feeMint` is a Token-2022 mint with a TransferFeeConfig extension, `null` otherwise) so relayed wallets never need pinpoint RPC lookups
+          required: [bps, maxFee]
+          properties:
+            bps:
+              type: integer
+              minimum: 0
+              maximum: 10000
+            maxFee:
+              type: string
+              pattern: '^(0|[1-9]\d*)$'
         validUntilUnix: { type: integer }
         reason: { type: string }
     ErrorResponse:

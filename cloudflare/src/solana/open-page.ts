@@ -17,7 +17,6 @@ import {
   OPEN_PAGE_MEMO_LOOKAHEAD_SLOT,
   OPEN_PAGE_NF_LOOKAHEAD_SLOT,
   OPEN_PAGE_SIBLING_LOOKAHEAD_SLOT,
-  OPEN_PAGE_SUBROOT_LOOKAHEAD_SLOT,
   OPEN_PAGE_WIRE_LEN,
   SIBLINGS_PER_PAGE,
   SUBROOTS_PER_PAGE,
@@ -298,14 +297,6 @@ export function planMissingOpenPageIxs(params: {
         return {
           ok: false,
           error: `Premature rollover OpenPage rejected for nextNf (offset ${slotOff}/${NF_PER_PAGE})`,
-        }
-      }
-    } else if (pageKind === OPEN_PAGE_KIND_SUBROOT && expectedSeq > curSubroot) {
-      const slotOff = Number(counters.subrootCount % BigInt(SUBROOTS_PER_PAGE))
-      if (slotOff < Number(OPEN_PAGE_SUBROOT_LOOKAHEAD_SLOT)) {
-        return {
-          ok: false,
-          error: `Premature rollover OpenPage rejected for subrootPage (offset ${slotOff}/${SUBROOTS_PER_PAGE})`,
         }
       }
     }

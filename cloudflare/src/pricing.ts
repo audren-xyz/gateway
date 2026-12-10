@@ -412,6 +412,11 @@ export function computeFeeQuoteDraft(params: {
   requiresWithdrawRecipientAta?: boolean
   /** True at submit time to apply 10% downward dynamic fee/rent jitter tolerance. */
   applySubmitJitterTolerance?: boolean
+  /**
+   * True when custom `onQuoteFee` hooks are registered so affordability / `maxFeeBps` checks
+   * run post-hook (after toll waivers / tier discounts) on both `/v1/fee-quote` and `/v1/relay/submit`.
+   */
+  deferAffordabilityCheck?: boolean
 }): ComputedFeeDraftResult | FeeDraftRejected {
   const {
     cfg,
@@ -607,7 +612,7 @@ export function computeFeeQuoteDraft(params: {
     }
   }
 
-  if (op !== 'transfer' && basisAmount !== null && basisAmount > 0n) {
+  if (!params.deferAffordabilityCheck && op !== 'transfer' && basisAmount !== null && basisAmount > 0n) {
     const exceedsMaxFeeBps =
       rules.maxFeeBps !== null &&
       requiredNetUnits > (basisAmount * BigInt(rules.maxFeeBps)) / 10_000n

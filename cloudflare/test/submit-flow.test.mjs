@@ -4844,3 +4844,223 @@ test('Round 6 parity: Codex M4 sponsored quote fee ATA rent, M5 per-op floor dis
     globalThis.fetch = origFetch
   }
 })
+
+test('Round 7 regressions: #2 output-side sponsored swap submit, #3 pre-hook discount waiver, #8 truncated RPC batch, #21 duplicate CORS + holdings hook, #22 alarm retry, #23 lossless scalar rent', async () => {
+  clearGatewayRuntimeCaches()
+  const { fetchMultipleAccounts, fetchLiveRentSchedule } = await import('../src/solana/rpc.ts')
+  const { RelayGuardCore } = await import('../src/guard-core.ts')
+  const { DatabaseSync } = await import('node:sqlite')
+
+  // #21: Duplicate CORS_EXTRA_ALLOW_HEADERS entries must never suppress hook corsAllowHeaders
+  const { rpc: corsGuard } = createSqliteGuard()
+  const corsRes = await handleGatewayRequest(
+    new Request('https://gw.test/v1/relay/submit', {
+      method: 'OPTIONS',
+      headers: { origin: 'https://app.example' },
+    }),
+    {
+      CLUSTER: 'devnet',
+      RPC_URL,
+      RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+      CORS_ORIGINS: 'https://app.example',
+      CORS_EXTRA_ALLOW_HEADERS: 'x-tenant,X-Tenant',
+    },
+    makeMockExecCtx(),
+    {
+      guardOverride: corsGuard,
+      extraHooks: [{ corsAllowHeaders: ['x-audren-holdings-proof'] }],
+    },
+  )
+  assert.equal(corsRes.status, 204)
+  const allowHdrs = (corsRes.headers.get('access-control-allow-headers') ?? '').toLowerCase()
+  assert.ok(allowHdrs.includes('x-audren-holdings-proof'), `#21: holdings header must be preserved: ${allowHdrs}`)
+  assert.ok(allowHdrs.includes('x-tenant'))
+
+  // #22: Transient setAlarm rejection clears marker and retries on next hashClientIp while keeping daily salt
+  const db = new DatabaseSync(':memory:')
+  const sqlLike = {
+    exec(q, ...b) {
+      const stmt = db.prepare(q)
+      if (/^\s*SELECT/i.test(q)) return { toArray: () => stmt.all(...b) }
+      stmt.run(...b)
+      return { toArray: () => [] }
+    },
+    transaction(fn) {
+      return fn()
+    },
+  }
+  let alarmAttempts = 0
+  const guardCore = new RelayGuardCore(sqlLike, async () => {
+    alarmAttempts++
+    if (alarmAttempts === 1) throw new Error('transient alarm failure')
+  })
+  const h1 = guardCore.hashClientIp('203.0.113.1', 1_700_000_000_000)
+  await new Promise((r) => setTimeout(r, 10))
+  const h2 = guardCore.hashClientIp('203.0.113.1', 1_700_000_005_000)
+  assert.equal(h1, h2, '#22: daily salt reused')
+  assert.equal(alarmAttempts, 2, '#22: alarm retried after transient failure')
+
+  // #8 & #23: Truncated getMultipleAccounts throws & scalar getMinimumBalanceForRentExemption preserves u64 > 2^53
+  const origFetch = globalThis.fetch
+  try {
+    globalThis.fetch = async (url, init) => {
+      if (String(url) === 'https://rpc.r7.test') {
+        const body = JSON.parse(String(init?.body ?? '{}'))
+        if (body.method === 'getMultipleAccounts') {
+          return new Response(
+            `{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":1},"value":[]}}`,
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        if (body.method === 'getMinimumBalanceForRentExemption') {
+          return new Response(
+            `{"jsonrpc":"2.0","id":1,"result":9007199254740993}`,
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+      }
+      return origFetch(url, init)
+    }
+    await assert.rejects(
+      () => fetchMultipleAccounts('https://rpc.r7.test', [makePubkey(231).b58]),
+      /mismatched account count/,
+      '#8: truncated getMultipleAccounts array must throw',
+    )
+    const rent = await fetchLiveRentSchedule('https://rpc.r7.test', DEFAULT_AUDREN_PROGRAM_ID_STR, 99)
+    assert.equal(rent.nullifierRentLamports, 9007199254740993n, '#23: scalar rent preserved > 2^53')
+  } finally {
+    globalThis.fetch = origFetch
+  }
+
+  // #3: Custom onQuoteFee toll waiver runs BEFORE AMOUNT_TOO_SMALL rejects on /v1/fee-quote
+  const r7MintBytes = makePubkey(232).bytes
+  const r7Mint = makePubkey(232).b58
+  const r7VaultGuardB58 = base58Encode(deriveVaultGuardPda(0, r7MintBytes, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const r7MintData = new Uint8Array(82)
+  r7MintData[44] = 6
+  r7MintData[45] = 1
+  const r7FeeAta = base58Encode(deriveAta(base58Decode(coldFeeOwner.b58), base58Decode(CLASSIC_TOKEN_PROGRAM_ID_STR), r7MintBytes))
+  const r7Mock = installMockRpc((method, params) => {
+    if (method === 'getMultipleAccounts') {
+      const base = buildStandardRpcHandler({ slot: 510 })(method, params)
+      return {
+        ...base,
+        value: params[0].map((a, idx) => {
+          if (a === r7VaultGuardB58) return null
+          if (a === r7Mint) {
+            return { lamports: 1_500_000, owner: CLASSIC_TOKEN_PROGRAM_ID_STR, data: [Buffer.from(r7MintData).toString('base64'), 'base64'] }
+          }
+          if (a === r7FeeAta) {
+            return {
+              lamports: 2_039_280,
+              owner: CLASSIC_TOKEN_PROGRAM_ID_STR,
+              data: [
+                Buffer.from(
+                  makeSplTokenAccountBytes({ mintB58: r7Mint, ownerB58: coldFeeOwner.b58, amount: 0n }),
+                ).toString('base64'),
+                'base64',
+              ],
+            }
+          }
+          return base.value[idx]
+        }),
+      }
+    }
+    return buildStandardRpcHandler({ slot: 510 })(method, params)
+  })
+  try {
+    const { rpc: r7Guard } = createSqliteGuard()
+    const waiveHook = createTieredTollHook({
+      partnerRouterProgramIds: [],
+      tierFlatTollOverrides: { vip: 0n },
+    })
+    const vipAuthHook = {
+      onRequest() {
+        return { allow: true, callerId: 'vip-1', metadata: { tier: 'vip' } }
+      },
+    }
+    const r7Env = {
+      CLUSTER: 'mainnet',
+      RPC_URL,
+      RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+      FEE_OWNER_PUBKEY: coldFeeOwner.b58,
+      FEE_MODEL: 'onchain',
+      SELF_PAY_FEE_MINTS: r7Mint,
+      FEE_SCHEDULE_JSON: JSON.stringify({
+        [r7Mint]: { minFeeBaseUnits: '25000', flatTollBaseUnits: '1000000', bps: 0, maxFeeBps: 1000 },
+      }),
+    }
+    const qWaived = await handleGatewayRequest(
+      new Request(`https://gw.test/v1/fee-quote?op=withdraw&mint=${r7Mint}&amount=500000&outputCount=0`, {
+        headers: { 'cf-connecting-ip': '198.51.100.99' },
+      }),
+      r7Env,
+      makeMockExecCtx(),
+      { guardOverride: r7Guard, extraHooks: [vipAuthHook, waiveHook] },
+    )
+    const qWaivedJson = await qWaived.json()
+    assert.equal(qWaived.status, 200, `#3: VIP toll waiver must succeed instead of pre-hook 400: ${JSON.stringify(qWaivedJson)}`)
+    assert.equal(qWaivedJson.relayerFee, '25000')
+    assert.equal(qWaivedJson.feeMintTransferFee, null)
+
+    // #2: Hybrid zero-fee ExecViaEscrow where BOTH mintIn (WSOL) and mintOut (r7Mint) are eligible,
+    // input side requires self-pay, output side qualifies for micro-subsidy -> submit MUST succeed (200) instead of 402!
+    const r7FeeOwner = makePubkey(188).b58
+    const bothEligibleEnv = {
+      CLUSTER: 'mainnet',
+      RPC_URL,
+      SEND_RPC_URL: RPC_URL,
+      RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+      FEE_OWNER_PUBKEY: r7FeeOwner,
+      FEE_MODEL: 'hybrid',
+      ALLOW_MICRO_SUBSIDY: 'true',
+      SPONSORED_COOLDOWN_SEC: '0',
+      SELF_PAY_FEE_MINTS: `${WSOL_MINT_STR},${r7Mint}`,
+      FEE_SCHEDULE_JSON: JSON.stringify({
+        [WSOL_MINT_STR]: { minFeeBaseUnits: '1000000', bps: 25, maxFeeBps: 450 },
+        [r7Mint]: { minFeeBaseUnits: '1000000', bps: 25, maxFeeBps: 450 },
+      }),
+    }
+    const qOutSponsor = await handleGatewayRequest(
+      new Request(
+        `https://gw.test/v1/fee-quote?op=exec_escrow&mint=${r7Mint}&amount=5000000&feeOnOutput=true`,
+        { headers: { 'cf-connecting-ip': '198.51.100.100' } },
+      ),
+      bothEligibleEnv,
+      makeMockExecCtx(),
+      { guardOverride: r7Guard },
+    )
+    const qOutSponsorJson = await qOutSponsor.json()
+    assert.equal(qOutSponsor.status, 200)
+    assert.equal(qOutSponsorJson.billingMode, 'sponsored', '#2: output-side micro-subsidy quote is sponsored')
+
+    const execPayload = makeValidExecEscrowPayload({
+      payerB58: signer.pubkeyB58,
+      mintInB58: WSOL_MINT_STR,
+      mintOutB58: r7Mint,
+      amountIn: 500_000_000n, // input side easily fits self-pay (1M <= 4.5% of 500M)
+      minAmountOut: 5_000_000n, // output side qualifies for micro-subsidy (1M > 4.5% of 5M = 225k)
+      relayerFee: 0n,
+      feeOnOutput: false, // on-chain forbids feeOnOutput=true when relayerFee=0
+      nf0Byte: 251,
+    })
+    const subOutSponsor = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.100' },
+        body: JSON.stringify({ cluster: 'mainnet', ...execPayload }),
+      }),
+      bothEligibleEnv,
+      makeMockExecCtx(),
+      { guardOverride: r7Guard },
+    )
+    const subOutSponsorJson = await subOutSponsor.json()
+    assert.equal(
+      subOutSponsor.status,
+      200,
+      `#2: zero-fee ExecViaEscrow matching sponsored output quote must succeed (not 402), got ${subOutSponsor.status}: ${JSON.stringify(subOutSponsorJson)}`,
+    )
+  } finally {
+    r7Mock.restore()
+  }
+})

@@ -1380,7 +1380,6 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       const candidateMints = Array.from(
         new Set([...(acceptedFeeMints.length > 0 ? acceptedFeeMints : [WSOL_MINT]), WSOL_MINT]),
       )
-      const quoteMint = candidateMints[0]!
       const probeAmount = '1000000000000000'
       const pickOpQuote = async (
         pathForMint: (mint: string) => string,
@@ -1425,6 +1424,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
         j: Record<string, unknown>,
         expectedOp: 'transfer' | 'withdraw' | 'exec_escrow',
         reqAmt: bigint | null,
+        expectedMint: string | null,
       ) => {
         if (
           j.ok !== true ||
@@ -1438,6 +1438,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
           (j.feeSide !== 'in' && j.feeSide !== 'out' && j.feeSide !== 'shielded_cm2') ||
           typeof j.feeMint !== 'string' ||
           j.feeMint.length < 32 ||
+          (expectedMint !== null && j.feeMint !== expectedMint) ||
           !('feeTokenProgram' in j) ||
           (j.feeTokenProgram !== null && typeof j.feeTokenProgram !== 'string') ||
           typeof j.feeDecimals !== 'number' ||
@@ -1514,8 +1515,8 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       const transferValid200 =
         qTransfer.status === 200 &&
         qTransferWithAmt.status === 200 &&
-        hasRequiredQuoteFields(qtJson, 'transfer', null) &&
-        hasRequiredQuoteFields(qtAmtJson, 'transfer', null) &&
+        hasRequiredQuoteFields(qtJson, 'transfer', null, qTransferPick.mint) &&
+        hasRequiredQuoteFields(qtAmtJson, 'transfer', null, qTransferPick.mint) &&
         qtJson.billingMode === qtAmtJson.billingMode &&
         qtJson.relayerFee === qtAmtJson.relayerFee &&
         qtJson.minFlatFeeUnits === qtAmtJson.minFlatFeeUnits &&
@@ -1533,7 +1534,10 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
             transferValid200 &&
             qtJson.billingMode === 'sponsored' &&
             qtJson.relayerFee === '0')
-        : transferValid200 || transferQuota429 || (feeModel === 'onchain' && transferFeeReq402)
+        : transferValid200 ||
+          transferQuota429 ||
+          ((feeModel === 'onchain' || (feeModel === 'hybrid' && !allowPublicOnboardingSubsidy)) &&
+            transferFeeReq402)
       // Codex M14 + Codex R6 L1: Never allow 429 RATE_LIMITED to satisfy withdraw/exec_escrow on
       // self-paying (`onchain`/`hybrid`) gateways, require at least one positive 200 quote overall,
       // and allow documented 402 FEE_REQUIRED when a per-op schedule intentionally prices only a
@@ -1543,14 +1547,14 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
         res.status === 402 &&
         body.code === 'FEE_REQUIRED'
       const withdrawOk =
-        (qWithdraw.status === 200 && hasRequiredQuoteFields(qwJson, 'withdraw', probeAmtBig)) ||
+        (qWithdraw.status === 200 && hasRequiredQuoteFields(qwJson, 'withdraw', probeAmtBig, qWithdrawPick.mint)) ||
         (allowSponsoredQuota429 && isValidQuotaExhausted429(qWithdraw, qwJson)) ||
         isPerOpUnpriced402(qWithdraw, qwJson)
       const swapDenyAll = Array.isArray(allowedTargetPrograms) && allowedTargetPrograms.length === 0
       const swapOk =
         (swapDenyAll && qSwap.status === 403 && qsJson.code === 'POLICY_DENIED') ||
         (!swapDenyAll &&
-          ((qSwap.status === 200 && hasRequiredQuoteFields(qsJson, 'exec_escrow', probeAmtBig)) ||
+          ((qSwap.status === 200 && hasRequiredQuoteFields(qsJson, 'exec_escrow', probeAmtBig, qSwapPick.mint)) ||
             (allowSponsoredQuota429 && isValidQuotaExhausted429(qSwap, qsJson)) ||
             isPerOpUnpriced402(qSwap, qsJson)))
       const observedAnyValid200 =
@@ -1562,7 +1566,11 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
         swapOk &&
         qBadOp.status === 400 &&
         qBadJson.code === 'INVALID_REQUEST'
-      detail = `quote=${qTransfer.status}/${qWithdraw.status}/${qSwap.status} badOp=${qBadOp.status} mint=${quoteMint.slice(0, 6)}...${!observedAnyValid200 ? ' (all quotes rate-limited — re-run from fresh IP or with auth)' : ''}`
+      const mintSummary =
+        qTransferPick.mint === qWithdrawPick.mint && qWithdrawPick.mint === qSwapPick.mint
+          ? `mint=${qTransferPick.mint.slice(0, 6)}...`
+          : `mints=${qTransferPick.mint.slice(0, 6)}/${qWithdrawPick.mint.slice(0, 6)}/${qSwapPick.mint.slice(0, 6)}`
+      detail = `quote=${qTransfer.status}/${qWithdraw.status}/${qSwap.status} badOp=${qBadOp.status} ${mintSummary}${!observedAnyValid200 ? ' (all quotes rate-limited — re-run from fresh IP or with auth)' : ''}`
     } else {
       detail = 'fee-quote not advertised'
     }

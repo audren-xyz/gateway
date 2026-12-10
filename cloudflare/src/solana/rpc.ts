@@ -94,7 +94,7 @@ const RPC_U64_MAX = 0xffff_ffff_ffff_ffffn
  * (including unicode-escaped keys) as decimal strings so values above `Number.MAX_SAFE_INTEGER`
  * (`2^53 - 1`, e.g. `9007199254740993`) NEVER lose precision before BigInt conversion.
  */
-function parseRpcJsonLosslessLamports(rawText: string): unknown {
+function parseRpcJsonLosslessLamports(rawText: string, preserveScalarResult = false): unknown {
   // Validate strict RFC 8259 JSON syntax first before lexical rewriting.
   JSON.parse(rawText)
   let out = ''
@@ -126,7 +126,7 @@ function parseRpcJsonLosslessLamports(rawText: string): unknown {
         const decodedKey = keyToken.includes('\\')
           ? (JSON.parse(keyToken) as string)
           : keyToken.slice(1, -1)
-        if (decodedKey === 'lamports') {
+        if (decodedKey === 'lamports' || (preserveScalarResult && decodedKey === 'result')) {
           j++
           while (j < n && (rawText[j] === ' ' || rawText[j] === '\t' || rawText[j] === '\n' || rawText[j] === '\r')) {
             j++
@@ -215,7 +215,10 @@ export async function rpcCall<T>(
     throw new Error(`Solana RPC HTTP ${res.status}`)
   }
   const rawText = await res.text()
-  const body = parseRpcJsonLosslessLamports(rawText) as {
+  const body = parseRpcJsonLosslessLamports(
+    rawText,
+    method === 'getMinimumBalanceForRentExemption',
+  ) as {
     result?: T
     error?: { message?: string; code?: number; data?: unknown }
   }
@@ -329,16 +332,28 @@ export async function fetchMultipleAccountsWithContext(
         : null
     if (offset === 0) contextSlot = chunkSlot
     else if (chunkSlot !== contextSlot) slotMismatch = true
-    for (const acc of res.value ?? []) {
-      out.push(
-        acc
-          ? {
-              bytes: fromBase64(acc.data[0]),
-              lamports: parseRpcU64Lamports(acc.lamports),
-              owner: acc.owner,
-            }
-          : null,
-      )
+    if (!Array.isArray(res.value) || res.value.length !== chunk.length) {
+      throw new Error('Solana RPC getMultipleAccounts returned mismatched account count')
+    }
+    for (const acc of res.value) {
+      if (acc === null) {
+        out.push(null)
+      } else {
+        if (
+          typeof acc !== 'object' ||
+          Array.isArray(acc) ||
+          !Array.isArray(acc.data) ||
+          typeof acc.data[0] !== 'string' ||
+          typeof acc.owner !== 'string'
+        ) {
+          throw new Error('Solana RPC getMultipleAccounts returned malformed account row')
+        }
+        out.push({
+          bytes: fromBase64(acc.data[0]),
+          lamports: parseRpcU64Lamports(acc.lamports),
+          owner: acc.owner,
+        })
+      }
     }
   }
   return { slot: slotMismatch ? null : contextSlot, accounts: out }
@@ -576,7 +591,7 @@ export function getCachedLiveRentSchedule(
 function computeSysvarRentMinBalance(
   rentAcc: RpcAccountInfo | null,
   dataLen: number,
-): number | null {
+): bigint | null {
   if (!rentAcc || rentAcc.owner !== SYSVAR_OWNER_STR || rentAcc.bytes.byteLength !== 17) return null
   const dv = new DataView(rentAcc.bytes.buffer, rentAcc.bytes.byteOffset, rentAcc.bytes.byteLength)
   const lamportsPerByteYear = dv.getBigUint64(0, true)
@@ -589,7 +604,7 @@ function computeSysvarRentMinBalance(
   if (!Number.isFinite(scaled) || scaled < 0) return null
   const floored = Math.trunc(scaled)
   if (!Number.isSafeInteger(floored)) return null
-  return floored
+  return BigInt(floored)
 }
 
 export function applyPoolStateToRentSchedule(
@@ -667,15 +682,15 @@ export async function fetchLiveRentSchedule(
     // Fall back to getMinimumBalanceForRentExemption below
   }
 
-  let nfRent: number | null = computeSysvarRentMinBalance(rentAcc, 0)
-  let ataRent: number | null = computeSysvarRentMinBalance(rentAcc, CLASSIC_SPL_ATA_LEN)
-  let sentinelRent: number | null = computeSysvarRentMinBalance(rentAcc, 16)
-  let bundleRent: number | null = computeSysvarRentMinBalance(rentAcc, BUNDLE_PAGE_LEN)
-  let siblingRent: number | null = computeSysvarRentMinBalance(rentAcc, SIBLING_PAGE_LEN)
-  let srRent: number | null = computeSysvarRentMinBalance(rentAcc, SUBROOT_PAGE_LEN)
-  let memoRent: number | null = computeSysvarRentMinBalance(rentAcc, MEMO_PAGE_LEN)
-  let kemRent: number | null = computeSysvarRentMinBalance(rentAcc, KEM_PAGE_LEN)
-  let nfPageRent: number | null = computeSysvarRentMinBalance(rentAcc, NF_PAGE_LEN)
+  let nfRent: bigint | null = computeSysvarRentMinBalance(rentAcc, 0)
+  let ataRent: bigint | null = computeSysvarRentMinBalance(rentAcc, CLASSIC_SPL_ATA_LEN)
+  let sentinelRent: bigint | null = computeSysvarRentMinBalance(rentAcc, 16)
+  let bundleRent: bigint | null = computeSysvarRentMinBalance(rentAcc, BUNDLE_PAGE_LEN)
+  let siblingRent: bigint | null = computeSysvarRentMinBalance(rentAcc, SIBLING_PAGE_LEN)
+  let srRent: bigint | null = computeSysvarRentMinBalance(rentAcc, SUBROOT_PAGE_LEN)
+  let memoRent: bigint | null = computeSysvarRentMinBalance(rentAcc, MEMO_PAGE_LEN)
+  let kemRent: bigint | null = computeSysvarRentMinBalance(rentAcc, KEM_PAGE_LEN)
+  let nfPageRent: bigint | null = computeSysvarRentMinBalance(rentAcc, NF_PAGE_LEN)
 
   if (
     nfRent === null ||
@@ -690,31 +705,28 @@ export async function fetchLiveRentSchedule(
   ) {
     // Fallback for mock RPCs or clusters where SysvarRent wasn't returned; chunked <= 4 concurrent calls.
     const [r0, r1, r2, r3] = await Promise.all([
-      rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [0]),
-      rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [CLASSIC_SPL_ATA_LEN]),
-      rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [16]),
-      rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [BUNDLE_PAGE_LEN]),
+      rpcCall<string | number>(rpcUrl, 'getMinimumBalanceForRentExemption', [0]),
+      rpcCall<string | number>(rpcUrl, 'getMinimumBalanceForRentExemption', [CLASSIC_SPL_ATA_LEN]),
+      rpcCall<string | number>(rpcUrl, 'getMinimumBalanceForRentExemption', [16]),
+      rpcCall<string | number>(rpcUrl, 'getMinimumBalanceForRentExemption', [BUNDLE_PAGE_LEN]),
     ])
     const [r4, r5, r6] = await Promise.all([
-      rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [MEMO_PAGE_LEN]),
-      rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [KEM_PAGE_LEN]),
-      rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [NF_PAGE_LEN]),
+      rpcCall<string | number>(rpcUrl, 'getMinimumBalanceForRentExemption', [MEMO_PAGE_LEN]),
+      rpcCall<string | number>(rpcUrl, 'getMinimumBalanceForRentExemption', [KEM_PAGE_LEN]),
+      rpcCall<string | number>(rpcUrl, 'getMinimumBalanceForRentExemption', [NF_PAGE_LEN]),
     ])
-    nfRent = r0
-    ataRent = r1
-    sentinelRent = r2
-    bundleRent = r3
-    siblingRent = r3 // BundlePage, SiblingPage, and SubrootPage are all 10,240 B
-    srRent = r3
-    memoRent = r4
-    kemRent = r5
-    nfPageRent = r6
+    nfRent = parseRpcU64Lamports(r0)
+    ataRent = parseRpcU64Lamports(r1)
+    sentinelRent = parseRpcU64Lamports(r2)
+    bundleRent = parseRpcU64Lamports(r3)
+    siblingRent = bundleRent // BundlePage, SiblingPage, and SubrootPage are all 10,240 B
+    srRent = bundleRent
+    memoRent = parseRpcU64Lamports(r4)
+    kemRent = parseRpcU64Lamports(r5)
+    nfPageRent = parseRpcU64Lamports(r6)
   }
 
-  const clamp1 = (n: number) => {
-    const v = BigInt(Math.max(0, Math.trunc(n)))
-    return v > 0n ? v : 1n
-  }
+  const clamp1 = (v: bigint) => (v > 0n ? v : 1n)
   const nullifierRentLamports = clamp1(nfRent)
   const ataRentLamports = clamp1(ataRent)
   const rentVaultReserveLamports = clamp1(sentinelRent)

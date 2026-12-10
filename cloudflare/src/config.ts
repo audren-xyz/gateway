@@ -1014,7 +1014,9 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
       )
       continue
     }
-    corsExtraAllowHeaders.push(lower)
+    if (!corsExtraAllowHeaders.includes(lower)) {
+      corsExtraAllowHeaders.push(lower)
+    }
   }
 
   return {
