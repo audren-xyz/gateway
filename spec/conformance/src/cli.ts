@@ -474,6 +474,14 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
   let allowPublicOnboardingSubsidy = false
   let allowedTargetPrograms: string[] | null = null
   let holdingsGate: Record<string, unknown> | null = null
+  const isValidPubkeyStr = (v: unknown): v is string => {
+    if (typeof v !== 'string' || v.length < 32 || v.length > 44) return false
+    try {
+      return base58Decode(v, 64).length === 32
+    } catch {
+      return false
+    }
+  }
   try {
     // Codex R4 M10: forward X-Audren-Holdings-Proof on /v1/info when --holdings-proof is supplied
     // so require_proof gateways protecting discovery can complete Check #2.
@@ -485,11 +493,12 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     const json = (await res.json()) as Record<string, unknown>
     relayerPubkey = typeof json.relayerPubkey === 'string' ? json.relayerPubkey : ''
     feeOwner = typeof json.feeOwner === 'string' ? json.feeOwner : ''
-    const allowedPools = Array.isArray(json.allowedPoolIds) ? (json.allowedPoolIds as number[]) : [0]
-    poolId = allowedPools[0] ?? 0
-    allowedPoolSet = new Set(
-      allowedPools.filter((p): p is number => typeof p === 'number' && Number.isInteger(p) && p >= 0),
+    const allowedPools = Array.isArray(json.allowedPoolIds) ? (json.allowedPoolIds as unknown[]) : [0]
+    const validU32Pools = allowedPools.filter(
+      (p): p is number => typeof p === 'number' && Number.isInteger(p) && p >= 0 && p <= 0xffff_ffff,
     )
+    poolId = validU32Pools[0] ?? 0
+    allowedPoolSet = new Set(validU32Pools)
     const advertisedShards = Array.isArray(json.escrowShards)
       ? (json.escrowShards as unknown[]).filter(
           (s): s is number => typeof s === 'number' && Number.isInteger(s) && s >= 0 && s < 16,
@@ -510,7 +519,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     authMode = typeof authObj?.mode === 'string' ? authObj.mode : 'none'
     feeModel = typeof json.feeModel === 'string' ? json.feeModel : ''
     acceptedFeeMints = Array.isArray(json.acceptedFeeMints)
-      ? (json.acceptedFeeMints as string[]).filter((m): m is string => typeof m === 'string' && m.length >= 32)
+      ? (json.acceptedFeeMints as unknown[]).filter((m): m is string => isValidPubkeyStr(m))
       : []
     relayerShieldedAddress =
       typeof json.relayerShieldedAddress === 'string' && json.relayerShieldedAddress.length > 0
@@ -626,16 +635,8 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       isNonNegInt(limitsObj.sponsoredPerIpPerDay) &&
       isNonNegInt(limitsObj.sponsoredCooldownSec) &&
       isNonNegInt(limitsObj.selfPayPerIpPer10m)
-      const isValidPubkeyStr = (v: unknown): boolean => {
-        if (typeof v !== 'string' || v.length < 32 || v.length > 44) return false
-        try {
-          return base58Decode(v, 64).length === 32
-        } catch {
-          return false
-        }
-      }
-      // Codex R13 #10: Validate array element types/bounds per spec/openapi.yaml & @audren-xyz/sdk
-      // (`allowedPoolIds`: non-negative uint32 integers; `acceptedFeeMints`: valid 32-byte base58 pubkeys).
+      // Codex R13 #10 + R14 #7: Validate all discovery pubkeys (incl. relayerPubkey, feeOwner,
+      // relayerPubkeys[], acceptedFeeMints[]) and uint32 allowedPoolIds per openapi.yaml & SDK.
       const allowedPoolIdsOk =
         Array.isArray(json.allowedPoolIds) &&
         json.allowedPoolIds.length > 0 &&
@@ -645,6 +646,9 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       const acceptedFeeMintsOk =
         Array.isArray(json.acceptedFeeMints) &&
         json.acceptedFeeMints.every((m) => isValidPubkeyStr(m))
+      const relayerPubkeysOk =
+        json.relayerPubkeys === undefined ||
+        (Array.isArray(json.relayerPubkeys) && json.relayerPubkeys.every((k) => isValidPubkeyStr(k)))
     const ok =
       res.status === 200 &&
       res.headers.get('x-content-type-options') === 'nosniff' &&
@@ -660,8 +664,9 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       allowedPoolIdsOk &&
       escrowShardsOk &&
       validFeeModels.has(feeModel) &&
-      relayerPubkey.length >= 32 &&
-      feeOwner.length >= 32 &&
+      isValidPubkeyStr(relayerPubkey) &&
+      relayerPubkeysOk &&
+      isValidPubkeyStr(feeOwner) &&
       json.balanceSol === null &&
       acceptedFeeMintsOk &&
       authOk &&
@@ -681,8 +686,9 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     record(2, 'GET /v1/info schema, security headers, capabilities & balanceSol:null privacy', false, String(err))
   }
 
-  const safePayer = relayerPubkey || makeDummyPubkey(1)
-  const safeProg = programId || AUDREN_PROGRAM_ID
+  const safePayer = isValidPubkeyStr(relayerPubkey) ? relayerPubkey : makeDummyPubkey(1)
+  const safeFeeOwner = isValidPubkeyStr(feeOwner) ? feeOwner : safePayer
+  const safeProg = isValidPubkeyStr(programId) ? programId : AUDREN_PROGRAM_ID
   const targetProg = allowedTargetPrograms?.[0] ?? JUPITER_V6_PROGRAM_ID
 
   // Check 3: Mismatched cluster -> 400 CLUSTER_MISMATCH (submit + info + fee-quote)
@@ -965,7 +971,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
         vkId: activeVkId,
         shardId: allowedShard,
         targetProgramId: targetProg,
-        routerAccounts: [{ pubkey: feeOwner || safePayer, isSigner: false, isWritable: true }],
+        routerAccounts: [{ pubkey: safeFeeOwner, isSigner: false, isWritable: true }],
       }),
     })
     const rElgRouter = await postSubmit({
@@ -1154,6 +1160,20 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     ) {
       return false
     }
+    // Codex R14 #4: Enforce exact receipt contract parity with @audren-xyz/sdk (`relayer.ts:1832-1855`):
+    // `idempotentReplay` must be boolean when present, `slot` must be a non-negative safe integer
+    // when present, AND fresh HTTP 200 `confirmed` receipts MUST include a valid `slot`.
+    if (r.json.idempotentReplay !== undefined && typeof r.json.idempotentReplay !== 'boolean') {
+      return false
+    }
+    const isValidSlot =
+      typeof r.json.slot === 'number' && Number.isSafeInteger(r.json.slot) && r.json.slot >= 0
+    if (r.json.slot !== undefined && !isValidSlot) {
+      return false
+    }
+    if (r.json.status === 'confirmed' && r.json.idempotentReplay !== true && !isValidSlot) {
+      return false
+    }
     return (
       r.json.feeMode === 'self_paying' ||
       r.json.feeMode === 'sponsored' ||
@@ -1208,7 +1228,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       flags: 0,
       publicAmountOut: 1_000_000n,
       relayerFee: 0n,
-      feeRecipientB58: deriveAtaB58(feeOwner || safePayer, WSOL_MINT),
+      feeRecipientB58: deriveAtaB58(safeFeeOwner, WSOL_MINT),
     })
     const unwrapExit = buildTransactPayload({
       payerB58: safePayer,
@@ -1221,7 +1241,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       flags: WITHDRAW_FLAG_UNWRAP_WSOL,
       publicAmountOut: 1_000_000n,
       relayerFee: 0n,
-      feeRecipientB58: feeOwner || safePayer,
+      feeRecipientB58: safeFeeOwner,
     })
     const rSpl = await postSubmit({ cluster: options.cluster, ...splExit })
     const rUnwrap = await postSubmit({ cluster: options.cluster, ...unwrapExit })
@@ -1245,7 +1265,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       targetProgramId: targetProg,
       feeOnOutput: false,
       relayerFee: 0n,
-      feeOwnerB58: feeOwner || safePayer,
+      feeOwnerB58: safeFeeOwner,
     })
     const exOut = buildExecEscrowPayload({
       payerB58: safePayer,
@@ -1257,7 +1277,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       targetProgramId: targetProg,
       feeOnOutput: true,
       relayerFee: 10_000n,
-      feeOwnerB58: feeOwner || safePayer,
+      feeOwnerB58: safeFeeOwner,
     })
     const r1 = await postSubmit({ cluster: options.cluster, ...exIn })
     const r2 = await postSubmit({ cluster: options.cluster, ...exOut })

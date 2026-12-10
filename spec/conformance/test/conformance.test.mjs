@@ -1212,12 +1212,20 @@ test('R9 #15: conformance checks 13-15 reject empty 200 {} and non-JSON 422 subm
     await new Promise((resolve) => r12StrictServer.close(resolve))
   }
 
-  // Codex R13 #10: Check #2 MUST reject invalid array element types/bounds in allowedPoolIds and acceptedFeeMints
-  for (const [label, patch] of [
-    ['negative allowedPoolIds', { allowedPoolIds: [0, -1] }],
-    ['non-string acceptedFeeMints', { acceptedFeeMints: [42] }],
+  // Codex R13 #10 + R14 #4/#7/#9: Valid control MUST pass Check #2, malformed discovery fields
+  // MUST fail Check #2 cleanly without crashing subsequent checks, and fresh HTTP 200 confirmations
+  // missing `slot` (or with negative `slot`) MUST fail Check #13.
+  for (const [label, patch, expectCheck2Pass] of [
+    ['valid control discovery', {}, true],
+    ['negative allowedPoolIds', { allowedPoolIds: [0, -1] }, false],
+    ['overflow allowedPoolIds (> u32::MAX)', { allowedPoolIds: [4294967296] }, false],
+    ['empty allowedPoolIds', { allowedPoolIds: [] }, false],
+    ['non-string acceptedFeeMints', { acceptedFeeMints: [42] }, false],
+    ['malformed relayerPubkeys entry', { relayerPubkeys: ['bad'] }, false],
+    ['invalid base58 feeOwner (32 ASCII zeroes)', { feeOwner: '0'.repeat(32) }, false],
+    ['invalid base58 relayerPubkey (32 ASCII zeroes)', { relayerPubkey: '0'.repeat(32) }, false],
   ]) {
-    const r13InfoServer = http.createServer((req, res) => {
+    const r14InfoServer = http.createServer((req, res) => {
       const u = new URL(req.url ?? '/', 'http://127.0.0.1')
       const writeJson = (status, body) => {
         res.statusCode = status
@@ -1229,7 +1237,14 @@ test('R9 #15: conformance checks 13-15 reject empty 200 {} and non-JSON 422 subm
         res.end(JSON.stringify(body))
       }
       if (req.method === 'GET' && u.pathname === '/health') {
-        return writeJson(200, { ok: true, spec: 'audren-gateway/v1', cluster: 'devnet' })
+        return writeJson(200, {
+          ok: true,
+          configured: true,
+          spec: 'audren-gateway/v1',
+          cluster: 'devnet',
+          programId: AUDREN_PROGRAM_ID,
+          rootsPda: 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY',
+        })
       }
       if (req.method === 'GET' && u.pathname === '/v1/info') {
         return writeJson(200, {
@@ -1271,26 +1286,138 @@ test('R9 #15: conformance checks 13-15 reject empty 200 {} and non-JSON 422 subm
             allowMicroSubsidy: false,
             allowedTargetPrograms: [],
           },
-          capabilities: ['fee-quote', 'v1-tx'],
+          capabilities: ['fee-quote', 'v1-tx', 'auto-open-page'],
           ...patch,
         })
       }
       writeJson(404, { ok: false, code: 'NOT_FOUND', error: 'Not found' })
     })
-    await new Promise((resolve) => r13InfoServer.listen(0, '127.0.0.1', resolve))
-    const p13 = r13InfoServer.address().port
+    await new Promise((resolve) => r14InfoServer.listen(0, '127.0.0.1', resolve))
+    const p14 = r14InfoServer.address().port
     try {
-      const rep13 = await runConformanceSuite({
-        url: `http://127.0.0.1:${p13}`,
+      const rep14 = await runConformanceSuite({
+        url: `http://127.0.0.1:${p14}`,
         cluster: 'devnet',
         expectSyntheticConfirm: false,
       })
-      const c2 = rep13.results.find((r) => r.id === 2)
+      assert.equal(rep14.results.length, 24, `R14 #7: suite MUST complete all 24 checks for ${label}`)
+      const c2 = rep14.results.find((r) => r.id === 2)
       assert.ok(c2, 'missing check 2')
-      assert.equal(c2.passed, false, `Codex R13 #10: Check #2 MUST reject ${label}`)
+      assert.equal(
+        c2.passed,
+        expectCheck2Pass,
+        `R14 #7/#9: Check #2 expected ${expectCheck2Pass} for ${label}, got ${c2.passed} (${c2.detail})`,
+      )
     } finally {
-      r13InfoServer.closeAllConnections?.()
-      await new Promise((resolve) => r13InfoServer.close(resolve))
+      r14InfoServer.closeAllConnections?.()
+      await new Promise((resolve) => r14InfoServer.close(resolve))
+    }
+  }
+
+  // Codex R14 #4: Fresh HTTP 200 confirmed receipts omitting `slot` or returning negative `slot`
+  // MUST fail Check #13 (and #14/#15), matching @audren-xyz/sdk `submitRelayedInstruction`.
+  for (const [label, receiptPatch] of [
+    ['omitted slot on fresh 200 confirmed', {}],
+    ['negative slot on fresh 200 confirmed', { slot: -1 }],
+  ]) {
+    const missingSlotServer = http.createServer((req, res) => {
+      const u = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const writeJson = (status, body) => {
+        res.statusCode = status
+        res.setHeader('connection', 'close')
+        res.setHeader('content-type', 'application/json')
+        res.setHeader('x-content-type-options', 'nosniff')
+        res.setHeader('cache-control', 'no-store')
+        res.setHeader('referrer-policy', 'no-referrer')
+        res.end(JSON.stringify(body))
+      }
+      if (req.method === 'GET' && u.pathname === '/health') {
+        return writeJson(200, {
+          ok: true,
+          configured: true,
+          spec: 'audren-gateway/v1',
+          cluster: 'devnet',
+          programId: AUDREN_PROGRAM_ID,
+          rootsPda: 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY',
+        })
+      }
+      if (req.method === 'GET' && u.pathname === '/v1/info') {
+        return writeJson(200, {
+          spec: 'audren-gateway/v1',
+          cluster: 'devnet',
+          configured: true,
+          protocolVersion: 2,
+          programId: AUDREN_PROGRAM_ID,
+          rootsPda: 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY',
+          rootHistory: {
+            poolId: 0,
+            pda: 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY',
+            rootsPda: 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY',
+            vkId: 0,
+          },
+          allowedPoolIds: [0],
+          escrowShards: [0, 1],
+          relayerPubkey: '11111111111111111111111111111111',
+          relayerPubkeys: ['11111111111111111111111111111111'],
+          feeOwner: '11111111111111111111111111111111',
+          feeModel: 'free',
+          acceptedFeeMints: [],
+          balanceSol: null,
+          lowBalance: false,
+          auth: { mode: 'none', required: false, infoRequiresAuth: false },
+          limits: {
+            maxBodyBytes: 65536,
+            maxTxOutflowLamports: '1000000000',
+            maxPriorityFeeLamports: '1000000',
+            sponsoredPerIpPerHour: 10,
+            sponsoredPerIpPerDay: 50,
+            sponsoredCooldownSec: 5,
+            selfPayPerIpPer10m: 40,
+          },
+          policy: {
+            geoRestricted: false,
+            screeningEnabled: false,
+            allowPublicOnboardingSubsidy: false,
+            allowMicroSubsidy: false,
+            allowedTargetPrograms: [],
+          },
+          capabilities: ['fee-quote', 'v1-tx', 'auto-open-page'],
+        })
+      }
+      if (req.method === 'POST' && u.pathname === '/v1/relay/submit') {
+        req.resume()
+        req.on('end', () => {
+          writeJson(200, {
+            ok: true,
+            cluster: 'devnet',
+            status: 'confirmed',
+            signature: base58Encode(new Uint8Array(64).fill(95)),
+            relayerPubkey: '11111111111111111111111111111111',
+            openedPagesCount: 0,
+            feeMode: 'sponsored',
+            ...receiptPatch,
+          })
+        })
+        return
+      }
+      writeJson(404, { ok: false, code: 'NOT_FOUND', error: 'Not found' })
+    })
+    await new Promise((resolve) => missingSlotServer.listen(0, '127.0.0.1', resolve))
+    const pSlot = missingSlotServer.address().port
+    try {
+      const repSlot = await runConformanceSuite({
+        url: `http://127.0.0.1:${pSlot}`,
+        cluster: 'devnet',
+        expectSyntheticConfirm: false,
+      })
+      for (const checkId of [13, 14, 15]) {
+        const c = repSlot.results.find((r) => r.id === checkId)
+        assert.ok(c, `missing check ${checkId}`)
+        assert.equal(c.passed, false, `R14 #4: Check #${checkId} MUST reject ${label}`)
+      }
+    } finally {
+      missingSlotServer.closeAllConnections?.()
+      await new Promise((resolve) => missingSlotServer.close(resolve))
     }
   }
 })

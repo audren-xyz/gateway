@@ -693,13 +693,24 @@ components:
         signature: { type: string }
         cluster: { type: string, enum: [mainnet, devnet] }
         relayerPubkey: { type: string }
-        slot: { type: integer }
-        openedPagesCount: { type: integer }
+        slot: { type: integer, minimum: 0 }
+        openedPagesCount: { type: integer, minimum: 0 }
         feeMode: { type: string, enum: [self_paying, sponsored, exempt] }
         idempotentReplay:
           description: True when returned deterministically from an existing payload-matched broadcast/confirmed in-flight nullifier entry without re-broadcasting.
           type: boolean
         warning: { type: string }
+      allOf:
+        - if:
+            required: [status]
+            properties:
+              status: { const: confirmed }
+            not:
+              properties:
+                idempotentReplay: { const: true }
+              required: [idempotentReplay]
+          then:
+            required: [slot]
     InfoResponse:
       type: object
       required:
@@ -712,7 +723,8 @@ components:
         programId: { type: string }
         allowedPoolIds:
           type: array
-          items: { type: integer, minimum: 0 }
+          minItems: 1
+          items: { type: integer, minimum: 0, maximum: 4294967295 }
         escrowShards:
           description: Permitted ExecViaEscrow shard IDs (0..=15; defaults to all 16 shards unless restricted via ALLOWED_ESCROW_SHARDS).
           type: array
@@ -723,7 +735,7 @@ components:
           description: Active GlobalRootHistory PDA and PoolState verifying-key ID (`vk_id`; `null` if PoolState is currently unreachable) for the first configured allowed pool (default Pool #0).
           required: [poolId, pda, rootsPda, vkId]
           properties:
-            poolId: { type: integer, minimum: 0 }
+            poolId: { type: integer, minimum: 0, maximum: 4294967295 }
             pda: { type: string }
             rootsPda: { type: string }
             vkId: { type: [integer, 'null'], minimum: 0, maximum: 255 }
