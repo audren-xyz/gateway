@@ -87,6 +87,96 @@ export function isDefiniteSendPreflightRejection(err: unknown): boolean {
 
 const SYSVAR_RENT_PUBKEY_STR = 'SysvarRent111111111111111111111111111111111'
 const SYSVAR_OWNER_STR = 'Sysvar1111111111111111111111111111111111111'
+const RPC_U64_MAX = 0xffff_ffff_ffff_ffffn
+
+/**
+ * Parse a Solana JSON-RPC response while preserving bare JSON integer literals under `"lamports"`
+ * (including unicode-escaped keys) as decimal strings so values above `Number.MAX_SAFE_INTEGER`
+ * (`2^53 - 1`, e.g. `9007199254740993`) NEVER lose precision before BigInt conversion.
+ */
+function parseRpcJsonLosslessLamports(rawText: string): unknown {
+  // Validate strict RFC 8259 JSON syntax first before lexical rewriting.
+  JSON.parse(rawText)
+  let out = ''
+  let i = 0
+  const n = rawText.length
+  while (i < n) {
+    const ch = rawText[i]!
+    if (ch === '"') {
+      const start = i
+      i++
+      while (i < n) {
+        const c = rawText[i]!
+        if (c === '\\') {
+          i += 2
+        } else if (c === '"') {
+          i++
+          break
+        } else {
+          i++
+        }
+      }
+      const keyToken = rawText.slice(start, i)
+      out += keyToken
+      let j = i
+      while (j < n && (rawText[j] === ' ' || rawText[j] === '\t' || rawText[j] === '\n' || rawText[j] === '\r')) {
+        j++
+      }
+      if (j < n && rawText[j] === ':') {
+        const decodedKey = keyToken.includes('\\')
+          ? (JSON.parse(keyToken) as string)
+          : keyToken.slice(1, -1)
+        if (decodedKey === 'lamports') {
+          j++
+          while (j < n && (rawText[j] === ' ' || rawText[j] === '\t' || rawText[j] === '\n' || rawText[j] === '\r')) {
+            j++
+          }
+          const numStart = j
+          if (j < n && (rawText[j] === '-' || (rawText[j]! >= '0' && rawText[j]! <= '9'))) {
+            if (rawText[j] === '-') j++
+            while (j < n && rawText[j]! >= '0' && rawText[j]! <= '9') j++
+            if (j < n && rawText[j] === '.') {
+              j++
+              while (j < n && rawText[j]! >= '0' && rawText[j]! <= '9') j++
+            }
+            if (j < n && (rawText[j] === 'e' || rawText[j] === 'E')) {
+              j++
+              if (j < n && (rawText[j] === '+' || rawText[j] === '-')) j++
+              while (j < n && rawText[j]! >= '0' && rawText[j]! <= '9') j++
+            }
+            out += rawText.slice(i, numStart) + '"' + rawText.slice(numStart, j) + '"'
+            i = j
+          }
+        }
+      }
+    } else {
+      out += ch
+      i++
+    }
+  }
+  return JSON.parse(out) as unknown
+}
+
+function parseRpcU64Lamports(raw: unknown): bigint {
+  let bi: bigint
+  if (typeof raw === 'string') {
+    if (!/^(?:0|[1-9]\d*)$/.test(raw)) {
+      throw new Error('Solana RPC returned malformed lamports value')
+    }
+    bi = BigInt(raw)
+  } else if (typeof raw === 'number') {
+    if (!Number.isSafeInteger(raw) || raw < 0) {
+      throw new Error('Solana RPC returned unsafe or non-integer lamports value')
+    }
+    bi = BigInt(raw)
+  } else {
+    throw new Error('Solana RPC returned missing or malformed lamports value')
+  }
+  if (bi > RPC_U64_MAX) {
+    throw new Error('Solana RPC returned out-of-range u64 lamports value')
+  }
+  return bi
+}
 
 export async function rpcCall<T>(
   rpcUrl: string,
@@ -124,7 +214,8 @@ export async function rpcCall<T>(
     await res.body?.cancel?.().catch(() => {})
     throw new Error(`Solana RPC HTTP ${res.status}`)
   }
-  const body = (await res.json()) as {
+  const rawText = await res.text()
+  const body = parseRpcJsonLosslessLamports(rawText) as {
     result?: T
     error?: { message?: string; code?: number; data?: unknown }
   }
@@ -199,7 +290,7 @@ export async function verifyRpcGenesisHash(
 
 export interface RpcAccountInfo {
   bytes: Uint8Array
-  lamports: number
+  lamports: bigint
   owner: string
 }
 
@@ -221,7 +312,7 @@ export async function fetchMultipleAccountsWithContext(
     const chunk = addresses.slice(offset, offset + 100)
     const res = await rpcCall<{
       context?: { slot?: number }
-      value: Array<{ data: [string, string]; lamports: number; owner: string } | null>
+      value: Array<{ data: [string, string]; lamports: string | number; owner: string } | null>
     }>(rpcUrl, 'getMultipleAccounts', [
       chunk,
       {
@@ -243,7 +334,7 @@ export async function fetchMultipleAccountsWithContext(
         acc
           ? {
               bytes: fromBase64(acc.data[0]),
-              lamports: acc.lamports,
+              lamports: parseRpcU64Lamports(acc.lamports),
               owner: acc.owner,
             }
           : null,
@@ -710,7 +801,7 @@ export async function fetchLiveRentSchedule(
 }
 
 export interface SimulationAccountState {
-  lamports: number
+  lamports: bigint
   owner: string
   bytes: Uint8Array
 }
@@ -736,7 +827,7 @@ export async function simulateV1Transaction(
       logs?: string[] | null
       unitsConsumed?: number | null
       accounts?: Array<{
-        lamports: number
+        lamports: string | number
         owner: string
         data: [string, string]
       } | null> | null
@@ -762,7 +853,7 @@ export async function simulateV1Transaction(
   const accounts = (val.accounts ?? []).map((a) =>
     a
       ? {
-          lamports: a.lamports,
+          lamports: parseRpcU64Lamports(a.lamports),
           owner: a.owner,
           bytes: a.data?.[0] ? fromBase64(a.data[0]) : new Uint8Array(0),
         }

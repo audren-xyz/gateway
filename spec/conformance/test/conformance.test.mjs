@@ -621,3 +621,166 @@ test('Conformance suite passes 24/24 on deny-all gateway advertising allowedTarg
     await new Promise((resolve) => server.close(resolve))
   }
 })
+
+test('Check #24 passes on non-SOL withdraw-only per-op FEE_SCHEDULE_JSON gateway (Round 6 L1 + M5)', async () => {
+  clearGatewayRuntimeCaches()
+  clearScreeningCache()
+  const { rpc } = createSqliteGuard()
+  const signer = makeSigner(59)
+  const coldFeeOwner = makePubkey(69)
+  const customMint = makePubkey(241).b58
+  const rpcUrl = 'https://conformance-perop-rpc.audren.test'
+
+  const pool0Pda = derivePoolPdaSync(0, AUDREN_PROGRAM_ID).address
+  const wsolVgPda = deriveVaultGuardPdaSync(0, WSOL_MINT, AUDREN_PROGRAM_ID).address
+  const pool0Bytes = makeFreshPoolStateBytes(0)
+  const tree0Pda = deriveTreePdaSync(0, AUDREN_PROGRAM_ID).address
+  const nextBundlePda = deriveBundlePdaSync(0, 999_999n, AUDREN_PROGRAM_ID).address
+  const tree0Bytes = makeFreshTreeStateBytes(0)
+  const mintBytes = new Uint8Array(82)
+  mintBytes[44] = 6
+  mintBytes[45] = 1
+  let lastObserved = null
+
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    if (String(url) === rpcUrl) {
+      const req = JSON.parse(String(init?.body ?? '{}'))
+      const { method, params, id } = req
+      const ok = (result) =>
+        new Response(JSON.stringify({ jsonrpc: '2.0', id, result }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      if (method === 'getMinimumBalanceForRentExemption') {
+        const len = params[0] ?? 0
+        return ok(Math.max(890_880, (len + 128) * 6_960))
+      }
+      if (method === 'getGenesisHash') return ok('EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG')
+      if (method === 'getEpochInfo') return ok({ epoch: 800 })
+      if (method === 'getLatestBlockhash') {
+        return ok({ value: { blockhash: base58Encode(new Uint8Array(32).fill(49)), lastValidBlockHeight: 50_000 } })
+      }
+      if (method === 'getMultipleAccounts') {
+        const addrs = params[0]
+        return ok({
+          context: { slot: 782 },
+          value: addrs.map((a) => {
+            if (a === signer.pubkeyB58) {
+              return { lamports: 5_000_000_000, owner: '11111111111111111111111111111111', data: ['', 'base64'] }
+            }
+            if (a === pool0Pda) {
+              return { lamports: 2_000_000, owner: AUDREN_PROGRAM_ID, data: [Buffer.from(pool0Bytes).toString('base64'), 'base64'] }
+            }
+            if (a === customMint) {
+              return {
+                lamports: 1_500_000,
+                owner: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+                data: [Buffer.from(mintBytes).toString('base64'), 'base64'],
+              }
+            }
+            if (a === wsolVgPda || a === nextBundlePda) return null
+            if (a === tree0Pda) {
+              return { lamports: 5_000_000, owner: AUDREN_PROGRAM_ID, data: [Buffer.from(tree0Bytes).toString('base64'), 'base64'] }
+            }
+            return {
+              lamports: 10_000_000,
+              owner: AUDREN_PROGRAM_ID,
+              data: [Buffer.from(new Uint8Array(64).fill(1)).toString('base64'), 'base64'],
+            }
+          }),
+        })
+      }
+      if (method === 'simulateTransaction') {
+        await new Promise((r) => setTimeout(r, 15))
+        const wireBytes = new Uint8Array(Buffer.from(params[0], 'base64'))
+        lastObserved = parseV1TxHeader(wireBytes)
+        const wireAscii = Buffer.from(wireBytes).toString('latin1')
+        if (wireAscii.includes('CORRUPT_PROOF')) {
+          return ok({ context: { slot: 782 }, value: { err: { InstructionError: [0, { Custom: 6010 }] }, logs: [], accounts: [] } })
+        }
+        const watch = params[1]?.accounts?.addresses ?? []
+        return ok({
+          context: { slot: 782 },
+          value: {
+            err: null,
+            logs: [],
+            unitsConsumed: 120_000,
+            accounts: watch.map((a) =>
+              a === signer.pubkeyB58
+                ? { lamports: 4_998_000_000, owner: '11111111111111111111111111111111', data: ['', 'base64'] }
+                : { lamports: 10_000_000, owner: AUDREN_PROGRAM_ID, data: [Buffer.from(new Uint8Array(64).fill(1)).toString('base64'), 'base64'] },
+            ),
+          },
+        })
+      }
+      if (method === 'sendTransaction') return ok(base58Encode(new Uint8Array(64).fill(94)))
+      if (method === 'getSignatureStatuses') return ok({ value: [{ confirmationStatus: 'confirmed', err: null, slot: 783 }] })
+      throw new Error(`Unhandled RPC ${method}`)
+    }
+    return origFetch(url, init)
+  }
+
+  const env = {
+    CLUSTER: 'devnet',
+    RPC_URL: rpcUrl,
+    RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+    FEE_OWNER_PUBKEY: coldFeeOwner.b58,
+    FEE_MODEL: 'onchain',
+    SELF_PAY_FEE_MINTS: customMint,
+    FEE_SCHEDULE_JSON: JSON.stringify({
+      [customMint]: {
+        minFeeBaseUnits: '0',
+        bps: 0,
+        ops: {
+          withdraw: { minFeeBaseUnits: '25000', bps: 25 },
+        },
+      },
+    }),
+  }
+
+  const server = http.createServer(async (req, res) => {
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    const bodyBuf = Buffer.concat(chunks)
+    const url = `http://127.0.0.1:${server.address().port}${req.url}`
+    const headers = new Headers()
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (typeof v === 'string') headers.set(k, v)
+    }
+    if (!headers.has('cf-connecting-ip')) headers.set('cf-connecting-ip', '198.51.100.81')
+    const webReq = new Request(url, {
+      method: req.method,
+      headers,
+      body: req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS' ? undefined : bodyBuf,
+    })
+    const execCtx = makeMockExecCtx()
+    const webRes = await handleGatewayRequest(webReq, env, execCtx, { guardOverride: rpc })
+    await execCtx.flush()
+    res.statusCode = webRes.status
+    webRes.headers.forEach((v, k) => res.setHeader(k, v))
+    res.end(Buffer.from(await webRes.arrayBuffer()))
+  })
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = server.address().port
+  try {
+    const report = await runConformanceSuite({
+      url: `http://127.0.0.1:${port}`,
+      cluster: 'devnet',
+      expectSyntheticConfirm: false,
+      inspectLastObservedTx: () => lastObserved,
+    })
+    const failures = report.results.filter((r) => !r.passed)
+    assert.equal(
+      report.passed,
+      24,
+      `Expected 24/24 conformance checks on withdraw-only custom-mint gateway, failed: ${JSON.stringify(failures, null, 2)}`,
+    )
+    const check24 = report.results.find((r) => r.id === 24)
+    assert.match(check24?.detail ?? '', /quote=402\/200\/402/)
+  } finally {
+    globalThis.fetch = origFetch
+    await new Promise((resolve) => server.close(resolve))
+  }
+})

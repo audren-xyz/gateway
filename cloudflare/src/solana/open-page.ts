@@ -439,7 +439,7 @@ export function pageRentForKind(pageKind: number, floors: RentFloors): bigint {
 export function computeOpenPageDeficits(params: {
   exactIxs: SolanaInstruction[]
   proactiveIxs: SolanaInstruction[]
-  preAccountInfoMap: Map<string, { bytes: Uint8Array; lamports: number; owner: string } | null>
+  preAccountInfoMap: Map<string, { bytes: Uint8Array; lamports: bigint; owner: string } | null>
   floors: RentFloors
   programId?: string
 }): {
@@ -507,7 +507,7 @@ export async function planRolloverOpenPages(params: {
     pages: ParsedPageAccounts
   }>
   fetchedAccounts: Map<string, FetchedAccountMeta | null>
-  preAccountInfoMap: Map<string, { bytes: Uint8Array; lamports: number; owner: string } | null>
+  preAccountInfoMap: Map<string, { bytes: Uint8Array; lamports: bigint; owner: string } | null>
   rentFloors: RentFloors
   exactPlan: Extract<MissingPagePlanResult, { ok: true }>
   allowProactive: boolean

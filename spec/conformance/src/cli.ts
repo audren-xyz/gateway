@@ -1377,33 +1377,49 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     let quoteOk = true
     let detail = ''
     if (capabilities.includes('fee-quote')) {
-      const quoteMint = acceptedFeeMints[0] ?? WSOL_MINT
+      const candidateMints = Array.from(
+        new Set([...(acceptedFeeMints.length > 0 ? acceptedFeeMints : [WSOL_MINT]), WSOL_MINT]),
+      )
+      const quoteMint = candidateMints[0]!
       const probeAmount = '1000000000000000'
-      const qTransfer = await safeFetch(`${baseUrl}/v1/fee-quote?op=transfer&mint=${quoteMint}`, {
-        headers: submitAuthHeaders,
-      }, hasCredentials)
+      const pickOpQuote = async (
+        pathForMint: (mint: string) => string,
+      ): Promise<{ mint: string; res: Response; json: Record<string, unknown> }> => {
+        let first: { mint: string; res: Response; json: Record<string, unknown> } | null = null
+        for (const m of candidateMints) {
+          const res = await safeFetch(pathForMint(m), { headers: submitAuthHeaders }, hasCredentials)
+          const json = (await res.json().catch(() => ({}))) as Record<string, unknown>
+          if (!first) first = { mint: m, res, json }
+          if (res.status === 200) return { mint: m, res, json }
+          if (res.status !== 402 || json.code !== 'FEE_REQUIRED') {
+            return { mint: m, res, json }
+          }
+        }
+        return first!
+      }
+      const qTransferPick = await pickOpQuote((m) => `${baseUrl}/v1/fee-quote?op=transfer&mint=${m}`)
+      const qTransfer = qTransferPick.res
+      const qtJson = qTransferPick.json
       const qTransferWithAmt = await safeFetch(
-        `${baseUrl}/v1/fee-quote?op=transfer&mint=${quoteMint}&amount=999000000000`,
+        `${baseUrl}/v1/fee-quote?op=transfer&mint=${qTransferPick.mint}&amount=999000000000`,
         { headers: submitAuthHeaders },
         hasCredentials,
       )
-      const qWithdraw = await safeFetch(
-        `${baseUrl}/v1/fee-quote?op=withdraw&mint=${quoteMint}&amount=${probeAmount}`,
-        { headers: submitAuthHeaders },
-        hasCredentials,
+      const qtAmtJson = (await qTransferWithAmt.json().catch(() => ({}))) as Record<string, unknown>
+      const qWithdrawPick = await pickOpQuote(
+        (m) => `${baseUrl}/v1/fee-quote?op=withdraw&mint=${m}&amount=${probeAmount}`,
       )
-      const qSwap = await safeFetch(
-        `${baseUrl}/v1/fee-quote?op=exec_escrow&mint=${quoteMint}&amount=${probeAmount}&targetProgramId=${targetProg}`,
-        { headers: submitAuthHeaders },
-        hasCredentials,
+      const qWithdraw = qWithdrawPick.res
+      const qwJson = qWithdrawPick.json
+      const qSwapPick = await pickOpQuote(
+        (m) =>
+          `${baseUrl}/v1/fee-quote?op=exec_escrow&mint=${m}&amount=${probeAmount}&targetProgramId=${targetProg}`,
       )
+      const qSwap = qSwapPick.res
+      const qsJson = qSwapPick.json
       const qBadOp = await safeFetch(`${baseUrl}/v1/fee-quote?op=invalid_op`, {
         headers: submitAuthHeaders,
       }, hasCredentials)
-      const qtJson = (await qTransfer.json().catch(() => ({}))) as Record<string, unknown>
-      const qtAmtJson = (await qTransferWithAmt.json().catch(() => ({}))) as Record<string, unknown>
-      const qwJson = (await qWithdraw.json().catch(() => ({}))) as Record<string, unknown>
-      const qsJson = (await qSwap.json().catch(() => ({}))) as Record<string, unknown>
       const qBadJson = (await qBadOp.json().catch(() => ({}))) as Record<string, unknown>
       const hasRequiredQuoteFields = (
         j: Record<string, unknown>,
@@ -1506,28 +1522,37 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
         qtJson.maxFeeBps === qtAmtJson.maxFeeBps &&
         qtJson.feeBps === 0 &&
         qtAmtJson.feeBps === 0
+      const transferFeeReq402 =
+        qTransfer.status === 402 &&
+        qTransferWithAmt.status === 402 &&
+        qtJson.code === 'FEE_REQUIRED' &&
+        qtAmtJson.code === 'FEE_REQUIRED'
       const transferPrivacyOk = transferRequiresFvk
-        ? (qTransfer.status === 402 &&
-            qTransferWithAmt.status === 402 &&
-            qtJson.code === 'FEE_REQUIRED' &&
-            qtAmtJson.code === 'FEE_REQUIRED') ||
+        ? transferFeeReq402 ||
           (hasAuthCredentials &&
             transferValid200 &&
             qtJson.billingMode === 'sponsored' &&
             qtJson.relayerFee === '0')
-        : transferValid200 || transferQuota429
-      // Codex M14: Never allow 429 RATE_LIMITED to satisfy withdraw/exec_escrow on self-paying
-      // (`onchain`/`hybrid`) gateways, and require at least one positive 200 quote overall so
-      // an all-429 rate-limited run cannot falsely pass pricing/privacy verification.
+        : transferValid200 || transferQuota429 || (feeModel === 'onchain' && transferFeeReq402)
+      // Codex M14 + Codex R6 L1: Never allow 429 RATE_LIMITED to satisfy withdraw/exec_escrow on
+      // self-paying (`onchain`/`hybrid`) gateways, require at least one positive 200 quote overall,
+      // and allow documented 402 FEE_REQUIRED when a per-op schedule intentionally prices only a
+      // subset of operations (e.g. withdraw-only non-WSOL mint).
+      const isPerOpUnpriced402 = (res: Response, body: Record<string, unknown>): boolean =>
+        (feeModel === 'onchain' || feeModel === 'hybrid') &&
+        res.status === 402 &&
+        body.code === 'FEE_REQUIRED'
       const withdrawOk =
         (qWithdraw.status === 200 && hasRequiredQuoteFields(qwJson, 'withdraw', probeAmtBig)) ||
-        (allowSponsoredQuota429 && isValidQuotaExhausted429(qWithdraw, qwJson))
+        (allowSponsoredQuota429 && isValidQuotaExhausted429(qWithdraw, qwJson)) ||
+        isPerOpUnpriced402(qWithdraw, qwJson)
       const swapDenyAll = Array.isArray(allowedTargetPrograms) && allowedTargetPrograms.length === 0
       const swapOk =
         (swapDenyAll && qSwap.status === 403 && qsJson.code === 'POLICY_DENIED') ||
         (!swapDenyAll &&
           ((qSwap.status === 200 && hasRequiredQuoteFields(qsJson, 'exec_escrow', probeAmtBig)) ||
-            (allowSponsoredQuota429 && isValidQuotaExhausted429(qSwap, qsJson))))
+            (allowSponsoredQuota429 && isValidQuotaExhausted429(qSwap, qsJson)) ||
+            isPerOpUnpriced402(qSwap, qsJson)))
       const observedAnyValid200 =
         transferValid200 || qWithdraw.status === 200 || qSwap.status === 200
       quoteOk =

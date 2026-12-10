@@ -637,19 +637,20 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
   }
 
   const feeSchedule = parseFeeSchedule(env.FEE_SCHEDULE_JSON, configErrors)
-  const hasPositiveConfiguredFloor = (entry: MintFeeScheduleEntry | undefined): boolean => {
+  const ALL_FEE_OPS: readonly AudrenOpKind[] = ['transfer', 'withdraw', 'exec_escrow']
+  const hasAnyEffectivePositiveFloor = (entry: MintFeeScheduleEntry | undefined): boolean => {
     if (!entry) return false
-    if (entry.minFeeBaseUnits > 0n) return true
-    for (const opOv of Object.values(entry.ops)) {
-      if ((opOv?.minFeeBaseUnits ?? 0n) > 0n) return true
-    }
-    return false
+    return ALL_FEE_OPS.some((op) => {
+      const ov = entry.ops[op]
+      const effFloor = ov?.minFeeBaseUnits !== undefined ? ov.minFeeBaseUnits : entry.minFeeBaseUnits
+      return effFloor > 0n
+    })
   }
   const acceptedFeeMints = new Set<string>()
   for (const [m, entry] of feeSchedule.entries()) {
-    // Non-WSOL mints require either a live PRICE_FEED_URL or an explicit non-zero static floor
-    // (at mint level OR on at least one per-operation override — Codex R5 M07).
-    if (m === WSOL_MINT || priceFeedUrl !== null || hasPositiveConfiguredFloor(entry)) {
+    // Non-WSOL mints require either a live PRICE_FEED_URL or an effective non-zero static floor
+    // on at least one operation after applying per-operation overrides (Codex R5 M07 + R6 M5).
+    if (m === WSOL_MINT || priceFeedUrl !== null || hasAnyEffectivePositiveFloor(entry)) {
       acceptedFeeMints.add(m)
     }
   }
@@ -658,7 +659,7 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
       configErrors.push(`Invalid SELF_PAY_FEE_MINTS entry "${m}"`)
       continue
     }
-    if (m === WSOL_MINT || priceFeedUrl !== null || hasPositiveConfiguredFloor(feeSchedule.get(m))) {
+    if (m === WSOL_MINT || priceFeedUrl !== null || hasAnyEffectivePositiveFloor(feeSchedule.get(m))) {
       acceptedFeeMints.add(m)
     }
   }

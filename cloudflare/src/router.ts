@@ -42,6 +42,7 @@ import {
   estimateTxCostLamports,
   fetchOptInMintPricesUsd,
   grossUpToken2022Amount,
+  isMintSelfPayEligibleForOp,
 } from './pricing'
 import {
   ASSET_MODE_PUBLIC,
@@ -1663,7 +1664,7 @@ async function handleFeeQuote(
     feeMintEntry?.meta.safety.ataByteLen ?? 165,
   )
 
-  const estimatedCostLamports = estimateTxCostLamports({
+  const estimatedCostLamportsSelfPay = estimateTxCostLamports({
     rentSchedule,
     op,
     omitNf1,
@@ -1674,6 +1675,22 @@ async function handleFeeQuote(
     feeAtaRentLamports,
     needsFeeAtaSetup,
   })
+  // Codex R6 M4: Sponsored transactions carry `relayerFee = 0` and NEVER create the operator's
+  // fee-recipient ATA, so sponsored budget checks & sponsored quotes exclude `feeAtaRentLamports`.
+  const estimatedCostLamportsSponsored = needsFeeAtaSetup
+    ? estimateTxCostLamports({
+        rentSchedule,
+        op,
+        omitNf1,
+        outputCount,
+        kemCount,
+        missingAtaCount: effectiveMissingAtaCount,
+        extraAtaRentLamports,
+        feeAtaRentLamports,
+        needsFeeAtaSetup: false,
+      })
+    : estimatedCostLamportsSelfPay
+  const estimatedCostLamports = estimatedCostLamportsSelfPay
 
   // Codex M08: Include the missing fee-recipient ATA in the commercial per-missing-ATA surcharge count
   // to match submit-time pricing (`activeSetupAtas.length`), so paying the exact quote never 402s.
@@ -1845,7 +1862,7 @@ async function handleFeeQuote(
       try {
         const res = await guardStub.checkSponsorEligibility({
           clientIp: reqCtx.clientIp,
-          sponsoredLamports: Number(estimatedCostLamports),
+          sponsoredLamports: Number(estimatedCostLamportsSponsored),
           limits: {
             maxDailySponsoredLamports: Number(cfg.maxDailySponsoredLamports),
             ipMaxSponsoredPerHour: cfg.sponsoredPerIpPerHour,
@@ -1871,7 +1888,7 @@ async function handleFeeQuote(
         grossFlatFloor > 0n &&
         grossFlatFloor <= U64_MAX &&
         mintSafeForSelfPay &&
-        cfg.acceptedFeeMints.has(rawMint) &&
+        isMintSelfPayEligibleForOp(cfg, rawMint, op, reqCtx.feeOverride) &&
         (op === 'transfer'
           ? Boolean(fvkBundle)
           : basisAmount === null || basisAmount <= 0n || grossFlatFloor < basisAmount)
@@ -1910,11 +1927,16 @@ async function handleFeeQuote(
     }
   }
 
+  const finalEstimatedCostLamports =
+    effectiveBillingMode === 'sponsored'
+      ? estimatedCostLamportsSponsored
+      : estimatedCostLamportsSelfPay
+  const finalNeedsFeeAtaSetup = effectiveBillingMode === 'sponsored' ? false : needsFeeAtaSetup
   const solUsdRaw = pricesUsd[WSOL_MINT_STR] ?? null
   const solUsdNum = solUsdRaw !== null ? Number(solUsdRaw) : null
   const estimatedRelayCostUsd =
     solUsdNum !== null && Number.isFinite(solUsdNum)
-      ? Number(((Number(estimatedCostLamports) / 1e9) * solUsdNum).toFixed(6))
+      ? Number(((Number(finalEstimatedCostLamports) / 1e9) * solUsdNum).toFixed(6))
       : null
 
   const quoteOkRes = jsonResponse(request, cfg, {
@@ -1931,12 +1953,12 @@ async function handleFeeQuote(
     feeRecipient,
     feeShieldedAddress: op === 'transfer' ? (fvkBundle?.shieldedAddress ?? null) : null,
     feeRecipientExists,
-    needsFeeAtaSetup,
+    needsFeeAtaSetup: finalNeedsFeeAtaSetup,
     relayerFee: relayerFee.toString(),
     minFlatFeeUnits: minFlatFeeUnits.toString(),
     feeBps: effectiveFeeBps,
     maxFeeBps: effectiveMaxFeeBps,
-    estimatedRelayCostLamports: estimatedCostLamports.toString(),
+    estimatedRelayCostLamports: finalEstimatedCostLamports.toString(),
     estimatedRelayCostUsd,
     validUntilUnix: Math.floor(Date.now() / 1000) + QUOTE_TTL_SEC,
     reason: effectiveReason,
@@ -2403,8 +2425,8 @@ async function handleSubmit(
         verdict.execMeta.relayerFee === 0n &&
         !verdict.execMeta.feeOnOutput &&
         !verdict.execMeta.zeroOutput &&
-        !cfg.acceptedFeeMints.has(verdict.execMeta.mintIn) &&
-        cfg.acceptedFeeMints.has(verdict.execMeta.mintOut),
+        !isMintSelfPayEligibleForOp(cfg, verdict.execMeta.mintIn, 'exec_escrow', reqCtx.feeOverride) &&
+        isMintSelfPayEligibleForOp(cfg, verdict.execMeta.mintOut, 'exec_escrow', reqCtx.feeOverride),
     )
 
     const feeMintCandidate =
@@ -3170,7 +3192,7 @@ async function handleSubmit(
     }
 
     // Measure exact simulated lamport outflow and fee receipts (fail closed if RPC omitted watched state)
-    const postSimMap = new Map<string, { lamports: number; owner: string; bytes: Uint8Array } | null>()
+    const postSimMap = new Map<string, { lamports: bigint; owner: string; bytes: Uint8Array } | null>()
     finalWatchAddresses.forEach((addr, idx) => {
       postSimMap.set(addr, finalSim!.accounts[idx] ?? null)
     })

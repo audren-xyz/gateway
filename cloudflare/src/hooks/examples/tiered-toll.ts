@@ -76,9 +76,10 @@ export function createTieredTollHook(options: TieredTollOptions): GatewayHooks {
       const prevToll = draft.flatTollUnits
       // Use the exact underlying cost/flat floor from `draft.minFlatFeeUnits` (never drops to 0n on large swaps)
       const baseFloor = draft.minFlatFeeUnits > prevToll ? draft.minFlatFeeUnits - prevToll : 0n
+      // Match base pricing (`pricing.ts:536`) floor bps division so discounted tiers never cost more.
       const newBpsUnits =
         ctx.op !== 'transfer' && ctx.amount && ctx.amount > 0n && feeBps > 0
-          ? (ctx.amount * BigInt(feeBps) + 9_999n) / 10_000n
+          ? (ctx.amount * BigInt(feeBps)) / 10_000n
           : 0n
       const adjustedCore = newBpsUnits > baseFloor ? newBpsUnits : baseFloor
       const requiredNetUnits = adjustedCore + flatTollUnits

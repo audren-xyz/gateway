@@ -115,21 +115,38 @@ export function createX402MicropaymentHook(options: X402MicropaymentOptions): Ga
     },
   }
 
-  const challengePayload = btoa(
-    JSON.stringify({
-      x402Version: 2,
-      resource: {
-        url: options.resourceUrl ?? 'https://gateway.audren.xyz/v1/relay/submit',
-        description: 'Audren Gateway shielded transaction relay',
-        mimeType: 'application/json',
-      },
-      accepts: [paymentRequirements],
-    }),
-  )
+  const encodeJsonBase64 = (value: unknown): string => {
+    const bytes = new TextEncoder().encode(JSON.stringify(value))
+    let bin = ''
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      bin += String.fromCharCode(...bytes.subarray(i, Math.min(bytes.length, i + 0x8000)))
+    }
+    return btoa(bin)
+  }
+
+  const decodeJsonBase64 = (b64: string): unknown => {
+    const bin = atob(b64)
+    const bytes = new Uint8Array(bin.length)
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i) & 0xff
+    }
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+    return JSON.parse(text) as unknown
+  }
+
+  const challengePayload = encodeJsonBase64({
+    x402Version: 2,
+    resource: {
+      url: options.resourceUrl ?? 'https://gateway.audren.xyz/v1/relay/submit',
+      description: 'Audren Gateway shielded transaction relay',
+      mimeType: 'application/json',
+    },
+    accepts: [paymentRequirements],
+  })
 
   const decodePaymentPayload = (paymentSig: string): Record<string, unknown> => {
     try {
-      const decoded = JSON.parse(atob(paymentSig)) as unknown
+      const decoded = decodeJsonBase64(paymentSig)
       if (decoded && typeof decoded === 'object' && !Array.isArray(decoded)) {
         return decoded as Record<string, unknown>
       }
@@ -205,7 +222,7 @@ export function createX402MicropaymentHook(options: X402MicropaymentOptions): Ga
           },
         }
       }
-      return { ok: true, paymentResponseB64: btoa(JSON.stringify(settleBody)) }
+      return { ok: true, paymentResponseB64: encodeJsonBase64(settleBody) }
     } catch {
       return { ok: false, denied: { allow: false, status: 503, code: 'POLICY_ERROR' } }
     }

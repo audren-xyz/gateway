@@ -4646,3 +4646,201 @@ test('Round 5 parity: Codex M04 T22 gross-up missingAtaCount, Claude M1 submit w
     mock.restore()
   }
 })
+
+test('Round 6 parity: Codex M4 sponsored quote fee ATA rent, M5 per-op floor discovery & swap fallback, M6 lossless RPC lamports, M12 x402 UTF-8, L3 tiered-toll floor', async () => {
+  clearGatewayRuntimeCaches()
+  const { loadGatewayConfig } = await import('../src/config.ts')
+  const { isMintSelfPayEligibleForOp } = await import('../src/pricing.ts')
+  const { fetchMultipleAccounts, simulateV1Transaction } = await import('../src/solana/rpc.ts')
+  const { createTieredTollHook } = await import('../src/hooks/examples/tiered-toll.ts')
+  const { createX402MicropaymentHook } = await import('../src/hooks/examples/x402-micropayment.ts')
+
+  // M5 (1): Non-WSOL mint with positive base floor overridden to 0 on all 3 ops must NOT be accepted or suppress WSOL default
+  const zeroedMint = makePubkey(211).b58
+  const cfgAllZero = loadGatewayConfig({
+    CLUSTER: 'devnet',
+    RPC_URL: 'https://rpc.r6.test',
+    FEE_MODEL: 'onchain',
+    FEE_SCHEDULE_JSON: JSON.stringify({
+      [zeroedMint]: {
+        minFeeBaseUnits: '100',
+        ops: {
+          transfer: { minFeeBaseUnits: '0' },
+          withdraw: { minFeeBaseUnits: '0' },
+          exec_escrow: { minFeeBaseUnits: '0' },
+        },
+      },
+    }),
+  })
+  assert.equal(cfgAllZero.acceptedFeeMints.has(zeroedMint), false, 'M5: all-ops-zero mint must not be accepted')
+  assert.equal(cfgAllZero.acceptedFeeMints.has(WSOL_MINT_STR), true, 'M5: WSOL fallback must remain active')
+
+  // M5 (2): Withdraw-only mint is eligible for withdraw, NOT eligible for exec_escrow
+  const withdrawOnlyMint = makePubkey(212).b58
+  const cfgWithdrawOnly = loadGatewayConfig({
+    CLUSTER: 'devnet',
+    RPC_URL: 'https://rpc.r6.test',
+    FEE_MODEL: 'hybrid',
+    FEE_SCHEDULE_JSON: JSON.stringify({
+      [withdrawOnlyMint]: {
+        minFeeBaseUnits: '0',
+        ops: { withdraw: { minFeeBaseUnits: '250000' } },
+      },
+      [WSOL_MINT_STR]: { minFeeBaseUnits: '2000000' },
+    }),
+  })
+  assert.equal(isMintSelfPayEligibleForOp(cfgWithdrawOnly, withdrawOnlyMint, 'withdraw'), true)
+  assert.equal(isMintSelfPayEligibleForOp(cfgWithdrawOnly, withdrawOnlyMint, 'exec_escrow'), false)
+  assert.equal(isMintSelfPayEligibleForOp(cfgWithdrawOnly, WSOL_MINT_STR, 'exec_escrow'), true)
+
+  // L3: Discounted tier hook uses floor bps division matching base pricing (149 * 100 / 10000 = 1, not 2)
+  const tierHook = createTieredTollHook({
+    partnerRouterProgramIds: [],
+    tierBpsOverrides: { vip: 100 },
+  })
+  const baseDraft = {
+    billingMode: 'self_paying',
+    requiredNetUnits: 1n,
+    minFlatFeeUnits: 1n,
+    feeBps: 101,
+    flatTollUnits: 0n,
+    maxFeeBps: 101,
+    subsidyKind: 'none',
+    reason: 'base',
+  }
+  const vipDraft = await tierHook.onQuoteFee({
+    op: 'withdraw',
+    amount: 149n,
+    callerId: 'vip-caller',
+    metadata: { tier: 'vip' },
+  }, baseDraft)
+  assert.equal(vipDraft.requiredNetUnits, 1n, 'L3: discounted 100 bps tier must floor to 1 unit (<= 101 bps base)')
+
+  // M6: Lossless JSON lamports > Number.MAX_SAFE_INTEGER (9007199254740993) across getMultipleAccounts & simulateV1Transaction
+  const origFetch = globalThis.fetch
+  try {
+    globalThis.fetch = async (url, init) => {
+      if (String(url) === 'https://rpc.r6.test') {
+        const body = JSON.parse(String(init?.body ?? '{}'))
+        if (body.method === 'getMultipleAccounts') {
+          return new Response(
+            `{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":1},"value":[{"data":["","base64"],"owner":"11111111111111111111111111111111","lamports":9007199254740992}]}}`,
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        if (body.method === 'simulateTransaction') {
+          return new Response(
+            `{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":2},"value":{"err":null,"logs":[],"unitsConsumed":50000,"accounts":[{"data":["","base64"],"owner":"11111111111111111111111111111111","lamports":9007199254740993}]}}}`,
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+      }
+      if (String(url) === 'https://x402.r6.test/verify') {
+        const payload = JSON.parse(String(init?.body ?? '{}'))
+        assert.equal(payload.paymentPayload?.memo, '東京', 'M12: UTF-8 PAYMENT-SIGNATURE payload decoded losslessly')
+        return new Response(JSON.stringify({ isValid: true }), { status: 200 })
+      }
+      if (String(url) === 'https://x402.r6.test/settle') {
+        return new Response(
+          JSON.stringify({ success: true, extensions: { receipt: { memo: '東京' } } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return origFetch(url, init)
+    }
+
+    const pre = await fetchMultipleAccounts('https://rpc.r6.test', [makePubkey(213).b58])
+    const sim = await simulateV1Transaction('https://rpc.r6.test', new Uint8Array([0x81]), [makePubkey(213).b58])
+    assert.equal(pre[0].lamports, 9007199254740992n)
+    assert.equal(sim.accounts[0].lamports, 9007199254740993n)
+    assert.equal(sim.accounts[0].lamports - pre[0].lamports, 1n, 'M6: exact 1-lamport delta above 2^53 preserved')
+
+    // M12: x402 hook handles non-ASCII UTF-8 PAYMENT-SIGNATURE & settlement receipts without throwing 503 POLICY_ERROR
+    const x402Hook = createX402MicropaymentHook({
+      payToAddress: makePubkey(214).b58,
+      assetMint: makePubkey(217).b58,
+      amountBaseUnits: '1000',
+      network: 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1',
+      facilitatorVerifyUrl: 'https://x402.r6.test/verify',
+      facilitatorSettleUrl: 'https://x402.r6.test/settle',
+      protectedRoutes: ['submit'],
+    })
+    const utf8Sig = Buffer.from(JSON.stringify({ memo: '東京', sig: 'ok' }), 'utf8').toString('base64')
+    const reqCtx = {
+      requestId: 'req-r6-x402',
+      route: 'submit',
+      request: new Request('https://gateway.r6.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'payment-signature': utf8Sig },
+      }),
+      metadata: { submitPayloadSha256: 'sha256-r6-x402' },
+    }
+    const d1 = await x402Hook.onRequest(reqCtx)
+    assert.equal(d1.allow, true)
+    Object.assign(reqCtx.metadata, d1.metadata ?? {})
+    const d2 = await x402Hook.onSettleBeforeBroadcast(reqCtx)
+    assert.equal(d2.allow, true, 'M12: UTF-8 settlement receipt must succeed instead of 503')
+    const decodedResp = JSON.parse(Buffer.from(d2.headers['payment-response'], 'base64').toString('utf8'))
+    assert.equal(decodedResp.extensions.receipt.memo, '東京')
+
+    // M4: Sponsored withdrawal quote excludes missing operator fee ATA rent from sponsoredLamports & response
+    const { rpc: guardRpc } = createSqliteGuard()
+    const m4MintBytes = makePubkey(215).bytes
+    const m4Mint = makePubkey(215).b58
+    const m4FeeOwner = makePubkey(216).b58
+    const m4FeeAta = base58Encode(deriveAta(base58Decode(m4FeeOwner), base58Decode(CLASSIC_TOKEN_PROGRAM_ID_STR), m4MintBytes))
+    const m4VaultGuardB58 = base58Encode(deriveVaultGuardPda(0, m4MintBytes, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+    const m4MintAccountBytes = new Uint8Array(82)
+    m4MintAccountBytes[44] = 6
+    m4MintAccountBytes[45] = 1
+    const m4Mock = installMockRpc((method, params) => {
+      if (method === 'getMultipleAccounts') {
+        const base = buildStandardRpcHandler({ slot: 500 })(method, params)
+        const addrs = params[0]
+        return {
+          ...base,
+          value: addrs.map((a, idx) => {
+            if (a === m4VaultGuardB58 || a === m4FeeAta) return null
+            if (a === m4Mint) {
+              return {
+                lamports: 1_500_000,
+                owner: CLASSIC_TOKEN_PROGRAM_ID_STR,
+                data: [Buffer.from(m4MintAccountBytes).toString('base64'), 'base64'],
+              }
+            }
+            return base.value[idx]
+          }),
+        }
+      }
+      return buildStandardRpcHandler({ slot: 500 })(method, params)
+    })
+    try {
+      // Daily sponsored cap = 3_500_000 lamports: enough for sponsored withdraw (~3.03M) WITHOUT missing fee ATA (~5.07M)!
+      const m4Env = {
+        CLUSTER: 'devnet',
+        RPC_URL,
+        RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+        FEE_OWNER_PUBKEY: m4FeeOwner,
+        FEE_MODEL: 'free',
+        MAX_DAILY_SPONSORED_SOL: '0.0035',
+      }
+      const qRes = await handleGatewayRequest(
+        new Request(`https://gw.test/v1/fee-quote?op=withdraw&mint=${m4Mint}&amount=1000000&outputCount=0`, {
+          headers: { 'cf-connecting-ip': '198.51.100.94' },
+        }),
+        m4Env,
+        makeMockExecCtx(),
+        { guardOverride: guardRpc },
+      )
+      const qJson = await qRes.json()
+      assert.equal(qRes.status, 200, `M4: sponsored withdraw must not reserve missing fee ATA rent, got ${qRes.status}: ${JSON.stringify(qJson)}`)
+      assert.equal(qJson.billingMode, 'sponsored')
+      assert.equal(qJson.needsFeeAtaSetup, false)
+      assert.ok(BigInt(qJson.estimatedRelayCostLamports) <= 3_500_000n)
+    } finally {
+      m4Mock.restore()
+    }
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})

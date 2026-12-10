@@ -875,9 +875,9 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BLS12-381 Groth16 proofs (
           result: {
             context: { slot: 779 },
             value: [
-              { owner: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', data: [rhB64, 'base64'] },
+              { lamports: 5_000_000, owner: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', data: [rhB64, 'base64'] },
               null,
-              { owner: '11111111111111111111111111111111', data: ['', 'base64'] },
+              { lamports: 1, owner: '11111111111111111111111111111111', data: ['', 'base64'] },
             ],
           },
         }),
@@ -912,9 +912,9 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BLS12-381 Groth16 proofs (
           result: {
             context: { slot: 779 },
             value: [
-              { owner: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', data: [rhB64, 'base64'] },
+              { lamports: 5_000_000, owner: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', data: [rhB64, 'base64'] },
               null,
-              { owner: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', data: ['', 'base64'] },
+              { lamports: 890_880, owner: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', data: ['', 'base64'] },
             ],
           },
         }),
@@ -1193,7 +1193,7 @@ test('HoldingsThresholdGate hook verifies live Mode 3 BLS12-381 Groth16 proofs (
           result: {
             context: { slot: 779 },
             value: [
-              { owner: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', data: rhB64 ? [rhB64, 'base64'] : ['', 'base64'] },
+              { lamports: 5_000_000, owner: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', data: rhB64 ? [rhB64, 'base64'] : ['', 'base64'] },
               null,
               null,
             ],

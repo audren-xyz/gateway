@@ -376,6 +376,22 @@ export interface FeeDraftRejected {
  * (`free`, `offchain`, `onchain`, `hybrid`), respecting `costMultiplierBps`, `flatTollBaseUnits`,
  * `maxFeeBps`, and `transfer` amount-privacy invariants.
  */
+/**
+ * Return true iff `mint` is accepted AND has an active self-pay pricing path for `op`
+ * (either WSOL, a live USD price feed, or a positive effective static floor for that operation).
+ */
+export function isMintSelfPayEligibleForOp(
+  cfg: GatewayConfig,
+  mint: string,
+  op: AudrenOpKind,
+  callerOverride?: CallerFeeOverride | null,
+): boolean {
+  if (!mint || !cfg.acceptedFeeMints.has(mint)) return false
+  if (mint === WSOL_MINT_STR || cfg.priceFeedUrl !== null) return true
+  const rules = resolveEffectiveMintFeeRules(cfg, mint, op, callerOverride ?? null)
+  return rules.minFeeBaseUnits > 0n
+}
+
 export function computeFeeQuoteDraft(params: {
   cfg: GatewayConfig
   op: AudrenOpKind
@@ -496,9 +512,7 @@ export function computeFeeQuoteDraft(params: {
   }
 
   const rules = resolveEffectiveMintFeeRules(cfg, feeMint, op, callerOverride)
-  const mintHasPricingPathForOp =
-    feeMint === WSOL_MINT_STR || cfg.priceFeedUrl !== null || rules.minFeeBaseUnits > 0n
-  if (!feeMint || !cfg.acceptedFeeMints.has(feeMint) || !mintSafeForSelfPay || !mintHasPricingPathForOp) {
+  if (!isMintSelfPayEligibleForOp(cfg, feeMint, op, callerOverride) || !mintSafeForSelfPay) {
     if (cfg.feeModel === 'hybrid' && op === 'transfer' && cfg.allowPublicOnboardingSubsidy) {
       return {
         ok: true,
