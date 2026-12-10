@@ -1182,9 +1182,10 @@ async function handleInfo(
           return mismatchRes
         }
         // Transient RPC failure: fail closed on unverified live RPC queries (never serve
-        // cached PoolState/vkId unless this RPC's cluster genesis was previously verified),
-        // while STILL applying any unexpired cached signer balances so `/v1/info` never fails
-        // open with `lowBalance = false` when cached balances are already known low.
+        // cached PoolState/vkId unless this RPC's cluster genesis is currently verified),
+        // while STILL applying unexpired cached signer balances (every writer to
+        // `PAYER_BALANCE_CACHE` — `/v1/info`, `/v1/fee-quote`, `/v1/relay/submit` — verifies
+        // RPC genesis before populating it) so `/v1/info` never fails open with `lowBalance = false`.
         rentSchedule = hasVerifiedRpcGenesis(cfg.rpcUrl, cfg.cluster)
           ? getCachedLiveRentSchedule(cfg.rpcUrl, cfg.programId, cfg.allowedPoolIdList[0] ?? 0)
           : null
@@ -2471,6 +2472,27 @@ async function handleSubmit(
     }
 
     try {
+    // Codex R11 #10: Verify read RPC cluster genesis BEFORE reading signer balances or pool/rent
+    // state so a misconfigured wrong-cluster endpoint can never populate shared balance/rent caches
+    // or cause misleading early `LOW_BALANCE` / VK rejections. Refund caller 1m quota on operator/RPC error.
+    try {
+      await verifyRpcGenesisHash(cfg.rpcUrl, cfg.cluster)
+    } catch (genesisErr) {
+      await releaseAll(false, false, true)
+      const isMismatch = genesisErr instanceof RpcClusterMismatchError
+      const code = isMismatch ? 'RPC_CLUSTER_MISMATCH' : 'RPC_UNAVAILABLE'
+      emitRejectedOutcome(503, code)
+      return errorResponse(
+        request,
+        cfg,
+        503,
+        code,
+        isMismatch
+          ? 'Configured Solana RPC cluster genesis does not match gateway cluster.'
+          : 'Unable to verify Solana RPC cluster identity; retry.',
+      )
+    }
+
     // Check hot payer balance AFTER `guard.begin` so idempotent retries of an already-submitted
     // transaction still receive their original receipt even if that tx drained the payer below
     // `LOW_BALANCE_LAMPORTS`. Refund caller 1m quota if rejecting on operator LOW_BALANCE.

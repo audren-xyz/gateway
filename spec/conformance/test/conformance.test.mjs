@@ -819,7 +819,7 @@ test('R9 #15: conformance checks 13-15 reject empty 200 {} and non-JSON 422 subm
           balanceSol: null,
           lowBalance: false,
           auth: { mode: 'none', required: false, infoRequiresAuth: false },
-          limits: { maxBodyBytes: 65536, maxTxOutflowLamports: '10000000', maxPriorityFeeLamports: '100000', sponsoredPerIpPerHour: 10, sponsoredPerIpPerDay: 50, sponsoredCooldownSec: 5, selfPayPerIp10m: 30 },
+          limits: { maxBodyBytes: 65536, maxTxOutflowLamports: '10000000', maxPriorityFeeLamports: '100000', sponsoredPerIpPerHour: 10, sponsoredPerIpPerDay: 50, sponsoredCooldownSec: 5, selfPayPerIpPer10m: 30 },
           policy: { geoRestricted: false, screeningEnabled: false, allowPublicOnboardingSubsidy: true, allowMicroSubsidy: true, allowedTargetPrograms: null },
           capabilities: ['auto-open-page', 'v1-tx'],
         }),
@@ -892,7 +892,7 @@ test('R9 #15: conformance checks 13-15 reject empty 200 {} and non-JSON 422 subm
           balanceSol: null,
           lowBalance: false,
           auth: { mode: 'none', required: false, infoRequiresAuth: false },
-          limits: { maxBodyBytes: 65536, maxTxOutflowLamports: '10000000', maxPriorityFeeLamports: '100000', sponsoredPerIpPerHour: 10, sponsoredPerIpPerDay: 50, sponsoredCooldownSec: 5, selfPayPerIp10m: 30 },
+          limits: { maxBodyBytes: 65536, maxTxOutflowLamports: '10000000', maxPriorityFeeLamports: '100000', sponsoredPerIpPerHour: 10, sponsoredPerIpPerDay: 50, sponsoredCooldownSec: 5, selfPayPerIpPer10m: 30 },
           policy: { geoRestricted: false, screeningEnabled: false, allowPublicOnboardingSubsidy: true, allowMicroSubsidy: true, allowedTargetPrograms: null },
           capabilities: ['auto-open-page', 'v1-tx'],
         }),
@@ -959,9 +959,24 @@ test('R9 #15: conformance checks 13-15 reject empty 200 {} and non-JSON 422 subm
         feeModel: 'free',
         acceptedFeeMints: [],
         lowBalance: false,
+        balanceSol: null,
         auth: { mode: 'none', required: false, infoRequiresAuth: false },
-        limits: { maxBodyBytes: 65536, maxTxOutflowLamports: '100000000', maxPriorityFeeLamports: '1000000' },
-        screening: { enabled: true, mode: 'ofac' },
+        limits: {
+          maxBodyBytes: 65536,
+          maxTxOutflowLamports: '100000000',
+          maxPriorityFeeLamports: '1000000',
+          sponsoredPerIpPerHour: 10,
+          sponsoredPerIpPerDay: 50,
+          sponsoredCooldownSec: 5,
+          selfPayPerIpPer10m: 30,
+        },
+        policy: {
+          geoRestricted: false,
+          screeningEnabled: true,
+          allowPublicOnboardingSubsidy: false,
+          allowMicroSubsidy: false,
+          allowedTargetPrograms: [],
+        },
         capabilities: ['fee-quote', 'v1-tx'],
       })
     }
@@ -999,7 +1014,104 @@ test('R9 #15: conformance checks 13-15 reject empty 200 {} and non-JSON 422 subm
     const c24 = report3.results.find((r) => r.id === 24)
     assert.ok(c24, 'missing check 24')
     assert.equal(c24.passed, false, 'Codex #13: Check #24 MUST reject control receipt missing relayerPubkey/openedPagesCount/feeMode')
+    assert.match(c24.detail, /non-conforming/i, 'Codex R11 #13: Check #24 must exercise the missing-fields non-conforming receipt branch')
   } finally {
     await new Promise((resolve) => missingFieldsServer.close(resolve))
+  }
+
+  // Codex R11 #13 & #14: Reject idempotentReplay=true on Check #24 control and missing selfPayPerIpPer10m on Check #2
+  const replayAndLimitsServer = http.createServer((req, res) => {
+    const u = new URL(req.url || '/', 'http://127.0.0.1')
+    const writeJson = (status, body) => {
+      res.writeHead(status, {
+        'content-type': 'application/json',
+        'x-content-type-options': 'nosniff',
+        'cache-control': 'no-store',
+        'referrer-policy': 'no-referrer',
+      })
+      res.end(JSON.stringify(body))
+    }
+    if (req.method === 'GET' && u.pathname === '/health') return writeJson(200, { ok: true })
+    if (req.method === 'GET' && u.pathname === '/v1/info') {
+      return writeJson(200, {
+        spec: 'audren-gateway/v1',
+        configured: true,
+        protocolVersion: 2,
+        cluster: 'devnet',
+        programId: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3',
+        allowedPoolIds: [0],
+        escrowShards: [0, 1],
+        rootsPda: 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY',
+        rootHistory: { poolId: 0, pda: 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY', rootsPda: 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY', vkId: 0 },
+        relayerPubkey: '11111111111111111111111111111111',
+        relayerPubkeys: ['11111111111111111111111111111111'],
+        feeOwner: '11111111111111111111111111111111',
+        feeModel: 'free',
+        acceptedFeeMints: [],
+        balanceSol: null,
+        lowBalance: false,
+        auth: { mode: 'none', required: false, infoRequiresAuth: false },
+        // Intentionally omit selfPayPerIpPer10m
+        limits: {
+          maxBodyBytes: 65536,
+          maxTxOutflowLamports: '100000000',
+          maxPriorityFeeLamports: '1000000',
+          sponsoredPerIpPerHour: 10,
+          sponsoredPerIpPerDay: 50,
+          sponsoredCooldownSec: 5,
+        },
+        policy: {
+          geoRestricted: false,
+          screeningEnabled: true,
+          allowPublicOnboardingSubsidy: false,
+          allowMicroSubsidy: false,
+          allowedTargetPrograms: [],
+        },
+        capabilities: ['fee-quote', 'v1-tx'],
+      })
+    }
+    if (req.method === 'POST' && u.pathname === '/v1/relay/submit') {
+      const chunks = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        const accounts = Array.isArray(body.accounts) ? body.accounts : []
+        const isBlocked = accounts.some((a) => a.pubkey === '22222222222222222222222222222222')
+        if (isBlocked) {
+          return writeJson(403, { ok: false, code: 'POLICY_DENIED', error: 'Blocked' })
+        }
+        return writeJson(200, {
+          ok: true,
+          cluster: 'devnet',
+          status: 'confirmed',
+          signature: '1'.repeat(64),
+          relayerPubkey: '11111111111111111111111111111111',
+          openedPagesCount: 0,
+          feeMode: 'sponsored',
+          idempotentReplay: true,
+        })
+      })
+      return
+    }
+    writeJson(404, { ok: false, code: 'NOT_FOUND', error: 'Not found' })
+  })
+  await new Promise((resolve) => replayAndLimitsServer.listen(0, '127.0.0.1', resolve))
+  const port4 = replayAndLimitsServer.address().port
+  try {
+    const report4 = await runConformanceSuite({
+      url: `http://127.0.0.1:${port4}`,
+      cluster: 'devnet',
+      expectSyntheticConfirm: false,
+      testBlockedAddress: '22222222222222222222222222222222',
+    })
+    const c2 = report4.results.find((r) => r.id === 2)
+    assert.ok(c2, 'missing check 2')
+    assert.equal(c2.passed, false, 'Codex R11 #14: Check #2 MUST reject /v1/info missing limits.selfPayPerIpPer10m')
+    const c24 = report4.results.find((r) => r.id === 24)
+    assert.ok(c24, 'missing check 24')
+    assert.equal(c24.passed, false, 'Codex R11 #13: Check #24 MUST reject idempotentReplay control receipt')
+    assert.match(c24.detail, /idempotentReplay/i)
+  } finally {
+    await new Promise((resolve) => replayAndLimitsServer.close(resolve))
   }
 })

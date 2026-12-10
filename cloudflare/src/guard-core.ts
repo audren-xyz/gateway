@@ -633,13 +633,11 @@ export class RelayGuardCore {
     const day = utcDayKey(nowMs)
     this.purgeStaleSalts(day)
     const settledCutoff = nowMs - PENDING_BROADCAST_PRUNE_AGE_MS
-    let activePending = new Set<string>()
+    const staleEphemeralSigs: string[] = []
     this.runInTransaction(() => {
       // Never delete unresolved `pending_broadcasts` purely by age before reconciliation observes a
       // terminal on-chain outcome or block-height expiry. Only age-prune `settled_signatures`.
       this.sql.exec('DELETE FROM settled_signatures WHERE settled_at_ms < ?', settledCutoff)
-      const pendingRows = this.sql.exec('SELECT signature FROM pending_broadcasts').toArray()
-      activePending = new Set(pendingRows.map((r) => String(r.signature)))
       // Never prune an inflight_nullifiers row whose tx_signature is still present in pending_broadcasts.
       this.sql.exec(
         "DELETE FROM inflight_nullifiers WHERE expires_at_ms < ? AND (tx_signature = '' OR tx_signature NOT IN (SELECT signature FROM pending_broadcasts))",
@@ -660,11 +658,33 @@ export class RelayGuardCore {
       this.sql.exec('DELETE FROM open_page_locks WHERE expires_at_ms <= ?', nowMs)
       this.sql.exec('DELETE FROM refill_locks WHERE expires_at_ms <= ?', nowMs)
       this.sql.exec('DELETE FROM rate_buckets WHERE last_at_ms < ?', nowMs - DAY_MS - HOUR_MS)
-    })
-    for (const [sig] of this.ephemeralPendingMeta) {
-      if (!activePending.has(sig)) {
-        this.ephemeralPendingMeta.delete(sig)
+      // Codex R11 #11: Prune only the bounded set of keys actually tracked in this isolate's
+      // `ephemeralPendingMeta` map (in <= 64-signature SQL batches) instead of loading the entire
+      // `pending_broadcasts` table into memory on every submit or prune tick.
+      if (this.ephemeralPendingMeta.size > 0) {
+        const trackedSigs = Array.from(this.ephemeralPendingMeta.keys())
+        const stillPending = new Set<string>()
+        const CHUNK = 64
+        for (let i = 0; i < trackedSigs.length; i += CHUNK) {
+          const chunk = trackedSigs.slice(i, i + CHUNK)
+          const placeholders = chunk.map(() => '?').join(', ')
+          const rows = this.sql
+            .exec(
+              `SELECT signature FROM pending_broadcasts WHERE signature IN (${placeholders})`,
+              ...chunk,
+            )
+            .toArray()
+          for (const r of rows) {
+            stillPending.add(String(r.signature))
+          }
+        }
+        for (const sig of trackedSigs) {
+          if (!stillPending.has(sig)) staleEphemeralSigs.push(sig)
+        }
       }
+    })
+    for (const sig of staleEphemeralSigs) {
+      this.ephemeralPendingMeta.delete(sig)
     }
     for (const [k, ts] of this.ephemeralIpLastSponsoredMs) {
       if (nowMs - ts > DAY_MS) this.ephemeralIpLastSponsoredMs.delete(k)
@@ -2056,14 +2076,22 @@ export class RelayGuardCore {
    */
   cancelPendingBroadcast(req: CancelPendingBroadcastRequest, nowMs = Date.now()): void {
     this.runInTransaction(() => {
-      this.sql.exec('DELETE FROM pending_broadcasts WHERE signature = ?', req.signature)
+      // Codex R11 #12: Check whether this cancellation actually removed the pending WAL row so a
+      // router retry after a lost ack never records a second caller failure strike.
+      const existing = this.sql
+        .exec('SELECT signature FROM pending_broadcasts WHERE signature = ?', req.signature)
+        .toArray()
+      const hadPending = existing.length > 0
+      if (hadPending) {
+        this.sql.exec('DELETE FROM pending_broadcasts WHERE signature = ?', req.signature)
+      }
       this.release(
         {
           reservationId: req.reservationId,
           lockOwner: req.lockOwner,
           ipHash: req.ipHash,
           nullifiers: req.nullifiers,
-          recordFailure: req.recordFailure,
+          recordFailure: Boolean(req.recordFailure && hadPending),
         },
         nowMs,
       )

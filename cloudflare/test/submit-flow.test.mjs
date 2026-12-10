@@ -564,7 +564,13 @@ test('Slot skew returns 503 SLOT_SKEW, revert returns 422 TRANSACTION_REVERTED, 
   }
 
   // Slot skew -> 503 SLOT_SKEW
-  mock = installMockRpc(buildStandardRpcHandler({ preSlot: 100, simSlot: 101 }))
+  mock = installMockRpc(
+    buildStandardRpcHandler({
+      genesisHash: 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG',
+      preSlot: 100,
+      simSlot: 101,
+    }),
+  )
   try {
     const env = {
       CLUSTER: 'devnet',
@@ -718,6 +724,7 @@ test('Security regressions: recipient ATA siphon blocked in free mode, hybrid ju
   )
   const mock = installMockRpc(
     buildStandardRpcHandler({
+      genesisHash: 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG',
       accounts: {
         [recipAta]: null,
       },
@@ -1346,6 +1353,7 @@ test('Security hardening: auto-CORS for Mode 3 holdings gate, dust-prefunded wit
   // 3. Missing post-simulation payer account fails closed with 502 SIMULATION_INCOMPLETE
   mock = installMockRpc(
     buildStandardRpcHandler({
+      genesisHash: 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG',
       postAccounts: {
         [signer.pubkeyB58]: null,
       },
@@ -5191,7 +5199,7 @@ test('Round 8 Gateway regressions: #2 output-vault watched on both-eligible zero
   r8MintData[44] = 6
   r8MintData[45] = 1
   const r8Mock = installMockRpc((method, params) => {
-    if (method === 'getGenesisHash') return MAINNET_GENESIS
+    if (method === 'getGenesisHash') return '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d'
     if (method === 'getMultipleAccounts') {
       const addrs = params[0]
       const base = buildStandardRpcHandler({ slot: 520 })(method, params)
@@ -5972,5 +5980,257 @@ test('Round 10 Gateway regressions: #19 >1024 cross-tick reconcile cursor, #20 /
     assert.equal(t3.confirmed, 1, 'Codex #12: oldest pending row must settle on revisit')
   } finally {
     starvMock.restore()
+  }
+})
+
+test('Round 11 Gateway regressions: #10 submit genesis before cache, #11 custom-guard cursor & bounded prune, #12 idempotent cancel strike, #15 prefunded page deficit', async () => {
+  const DEVNET_GENESIS = 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG'
+  const MAINNET_GENESIS = '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d'
+
+  // R11 #10: Submit with wrong-cluster read RPC MUST fail 503 RPC_CLUSTER_MISMATCH BEFORE reading/caching low payer balance
+  clearGatewayRuntimeCaches()
+  const wrongGenSigner = makeSigner(79)
+  const wrongGenPayload = makeValidTransactPayload({ payerB58: wrongGenSigner.pubkeyB58, nf0Byte: 241 })
+  let sawMultipleAccounts = false
+  let wrongGenPhase = 'wrong'
+  const wrongGenMock = installMockRpc((method) => {
+    if (method === 'getGenesisHash') {
+      if (wrongGenPhase === 'transient') throw new Error('temporary network glitch')
+      return MAINNET_GENESIS // wrong cluster for devnet gateway
+    }
+    if (method === 'getMultipleAccounts') {
+      sawMultipleAccounts = true
+      return {
+        context: { slot: 100 },
+        value: [{ lamports: 1_000, owner: '11111111111111111111111111111111', data: ['', 'base64'] }],
+      }
+    }
+    return null
+  })
+  try {
+    const { rpc: wgGuard } = createSqliteGuard()
+    const wgEnv = {
+      CLUSTER: 'devnet',
+      RPC_URL,
+      RELAYER_SECRETS_JSON: JSON.stringify([wrongGenSigner.secretB64]),
+      FEE_MODEL: 'free',
+    }
+    const subRes = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.179' },
+        body: JSON.stringify({ cluster: 'devnet', ...wrongGenPayload }),
+      }),
+      wgEnv,
+      makeMockExecCtx(),
+      { guardOverride: wgGuard },
+    )
+    const subJson = await subRes.json()
+    assert.equal(subRes.status, 503)
+    assert.equal(subJson.code, 'RPC_CLUSTER_MISMATCH', 'R11 #10: submit must reject wrong-cluster RPC before LOW_BALANCE')
+    assert.equal(sawMultipleAccounts, false, 'R11 #10: submit must NOT query/cache balances on wrong-cluster RPC')
+    wrongGenPhase = 'transient'
+    const infoRes = await handleGatewayRequest(
+      new Request('https://gw.test/v1/info'),
+      wgEnv,
+      makeMockExecCtx(),
+      { guardOverride: wgGuard },
+    )
+    assert.equal(infoRes.status, 200)
+    assert.equal((await infoRes.json()).lowBalance, false, 'R11 #10: wrong-cluster submit must not pollute /v1/info balance cache')
+  } finally {
+    wrongGenMock.restore()
+  }
+
+  // R11 #11a: Custom RelayGuardRpc omitting optional getReconcileCursor/setReconcileCursor still sweeps > 1,024 rows
+  clearGatewayRuntimeCaches()
+  const { core: cgCore, rpc: cgBase } = createSqliteGuard()
+  const cgBaseT = 1_710_000_000_000
+  for (let i = 0; i < 1030; i++) {
+    cgCore.recordPendingBroadcast(
+      {
+        signature: `cg_sig_${String(i).padStart(4, '0')}`,
+        payerPubkey: makePubkey(22).b58,
+        opKind: 'transfer',
+        selfPaying: false,
+        feeExempt: false,
+        sponsoredLamports: 1000,
+        exemptLamports: 0,
+        burnedFeeLamports: 5000,
+        lastValidBlockHeight: 9_999_999,
+      },
+      cgBaseT + i,
+    )
+  }
+  // Strip optional cursor methods to simulate a custom third-party RelayGuardRpc
+  const customGuard = { ...cgBase }
+  delete customGuard.getReconcileCursor
+  delete customGuard.setReconcileCursor
+  let checked1029 = false
+  const cgMock = installMockRpc((method, params) => {
+    if (method === 'getGenesisHash') return DEVNET_GENESIS
+    if (method === 'getEpochInfo') return { absoluteSlot: 900, blockHeight: 800 }
+    if (method === 'getSignatureStatuses') {
+      const sigs = params[0]
+      return {
+        context: { slot: 900 },
+        value: sigs.map((s) => {
+          if (s === 'cg_sig_1029') {
+            checked1029 = true
+            return { confirmationStatus: 'confirmed', err: null, slot: 900 }
+          }
+          return null
+        }),
+      }
+    }
+    return null
+  })
+  try {
+    const cfgCg = loadGatewayConfig({
+      CLUSTER: 'devnet',
+      RPC_URL,
+      RELAYER_SECRETS_JSON: JSON.stringify([makeSigner(80).secretB64]),
+      FEE_MODEL: 'free',
+    })
+    await reconcilePendingBroadcasts(cfgCg, customGuard, cgBaseT + 60_000)
+    assert.equal(checked1029, false, 'Tick 1 covers first 1,024 rows')
+    const tick2 = await reconcilePendingBroadcasts(cfgCg, customGuard, cgBaseT + 65_000)
+    assert.equal(checked1029, true, 'R11 #11: custom guard without cursor methods MUST advance past row 1,024')
+    assert.equal(tick2.confirmed, 1)
+  } finally {
+    cgMock.restore()
+  }
+
+  // R11 #12: Retried cancelPendingBroadcast after lost ack records ONLY ONE caller strike
+  const { core: cancelCore, db: cancelDb } = createSqliteGuard()
+  const tCancel = 1_720_000_000_000
+  const cancelLimits = {
+    maxDailySponsoredLamports: 1_000_000_000,
+    maxDailyRevertBurnLamports: 1_000_000_000,
+    ipMaxSponsoredPerHour: 100,
+    ipMaxSponsoredPerDay: 500,
+    ipCooldownSec: 0,
+    selfPayPerIpPer10m: 100,
+  }
+  const bCancel = cancelCore.begin({ clientIp: '198.51.100.181', nullifiers: ['nf-cancel-retry'], limits: cancelLimits }, tCancel)
+  assert.equal(bCancel.allowed, true)
+  const aCancel = cancelCore.authorizeSpend(
+    {
+      ipHash: bCancel.ipHash,
+      opKind: 'transfer',
+      nullifiers: ['nf-cancel-retry'],
+      lockOwner: bCancel.lockOwner,
+      selfPaying: false,
+      sponsoredLamports: 10_000,
+      maxRevertBurnLamports: 5_000,
+      limits: cancelLimits,
+    },
+    tCancel + 1,
+  )
+  assert.equal(aCancel.allowed, true)
+  cancelCore.recordPendingBroadcast(
+    {
+      signature: 'sig-cancel-idempotent',
+      payerPubkey: makePubkey(23).b58,
+      opKind: 'transfer',
+      ipHash: bCancel.ipHash,
+      reservationId: aCancel.reservationId,
+      selfPaying: false,
+      sponsoredLamports: 10_000,
+      burnedFeeLamports: 5_000,
+      lastValidBlockHeight: 1000,
+      nullifiers: ['nf-cancel-retry'],
+      lockOwner: bCancel.lockOwner,
+      initialStatus: 'prepared',
+    },
+    tCancel + 2,
+  )
+  const cancelReq = {
+    signature: 'sig-cancel-idempotent',
+    reservationId: aCancel.reservationId,
+    lockOwner: bCancel.lockOwner,
+    ipHash: bCancel.ipHash,
+    nullifiers: ['nf-cancel-retry'],
+    recordFailure: true,
+  }
+  cancelCore.cancelPendingBroadcast(cancelReq, tCancel + 3)
+  cancelCore.cancelPendingBroadcast(cancelReq, tCancel + 4) // simulated retry after lost ack
+  const failRow = cancelDb
+    .prepare('SELECT count FROM rate_buckets WHERE bucket_key = ?')
+    .get(`ip:${bCancel.ipHash}:fail_1h`)
+  assert.equal(Number(failRow?.count ?? 0), 1, 'R11 #12: retried cancelPendingBroadcast must record exactly 1 strike')
+
+  // R11 #15a: runOpenPageLookahead opens prefunded page PDA when RentVault covers remaining deficit (< full rent)
+  clearGatewayRuntimeCaches()
+  const { runOpenPageLookahead } = await import('../src/cron/open-page-lookahead.ts')
+  const laSigner = makeSigner(81)
+  const {
+    derivePoolPda,
+    deriveTreePda,
+    deriveRentVaultPda,
+    deriveKemPda,
+  } = await import('../src/solana/audren.ts')
+  const {
+    TREE_STATE_LEN,
+    POOL_STATE_LEN,
+    KEM_PAGE_LEN,
+  } = await import('@audren-xyz/sdk')
+  const laPoolPda = base58Encode(derivePoolPda(0, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const laTreePda = base58Encode(deriveTreePda(0, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const laRvPda = base58Encode(deriveRentVaultPda(0, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const laKem1Pda = base58Encode(deriveKemPda(0, 1n, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const enc = new TextEncoder()
+  const laPoolAccount = makePoolStateMockAccount(0, 0)
+  const laTreeBuf = new Uint8Array(TREE_STATE_LEN)
+  laTreeBuf.set(enc.encode('AUDQTR01'), 0)
+  laTreeBuf[8] = 2 // PROTOCOL_VERSION = 2
+  laTreeBuf[9] = 255
+  laTreeBuf[10] = 254
+  new DataView(laTreeBuf.buffer).setUint32(12, 0, true) // pool_id at offset 12
+  new DataView(laTreeBuf.buffer).setBigUint64(40, 6n, true) // next_kem at offset 40 (triggers seq 1 lookahead)
+  const kemFullRent = (KEM_PAGE_LEN + 128) * 2575 // 26,450,400
+  const prefundAmt = kemFullRent - 1_000_000 // only 1,000,000 deficit remains!
+  const rvReserve = (16 + 128) * 2575 // 370,800
+  let sentLookaheadTx = false
+  const laMock = installMockRpc((method, params) => {
+    if (method === 'getGenesisHash') return DEVNET_GENESIS
+    if (method === 'getMinimumBalanceForRentExemption') return (Number(params[0]) + 128) * 2575
+    if (method === 'getLatestBlockhash') return { context: { slot: 100 }, value: { blockhash: '11111111111111111111111111111111', lastValidBlockHeight: 200 } }
+    if (method === 'simulateTransaction') return { context: { slot: 100 }, value: { err: null, logs: [], unitsConsumed: 12_000, accounts: [] } }
+    if (method === 'sendTransaction') {
+      sentLookaheadTx = true
+      const raw = Buffer.from(params[0], 'base64')
+      const sigStart = raw.length - raw[1] * 64
+      return base58Encode(raw.subarray(sigStart, sigStart + 64))
+    }
+    if (method === 'getMultipleAccounts') {
+      const addrs = params[0]
+      return {
+        context: { slot: 100 },
+        value: addrs.map((a) => {
+          if (a === laSigner.pubkeyB58) return { lamports: 5_000_000_000, owner: '11111111111111111111111111111111', data: ['', 'base64'] }
+          if (a === laPoolPda) return laPoolAccount
+          if (a === laTreePda) return { lamports: 20_000_000, owner: DEFAULT_AUDREN_PROGRAM_ID_STR, data: [Buffer.from(laTreeBuf).toString('base64'), 'base64'] }
+          if (a === laRvPda) return { lamports: rvReserve + 2_000_000, owner: DEFAULT_AUDREN_PROGRAM_ID_STR, data: ['', 'base64'] } // < full rent, >= deficit!
+          if (a === laKem1Pda) return { lamports: prefundAmt, owner: '11111111111111111111111111111111', data: ['', 'base64'] }
+          return null
+        }),
+      }
+    }
+    return null
+  })
+  try {
+    const { rpc: laGuard } = createSqliteGuard()
+    const cfgLa = loadGatewayConfig({
+      CLUSTER: 'devnet',
+      RPC_URL,
+      RELAYER_SECRETS_JSON: JSON.stringify([laSigner.secretB64]),
+      FEE_MODEL: 'free',
+    })
+    const resLa = await runOpenPageLookahead({ cfg: cfgLa, signers: [laSigner], guard: laGuard })
+    assert.equal(sentLookaheadTx, true, 'R11 #15a: lookahead must open prefunded page when RentVault covers remaining deficit')
+    assert.equal(resLa.pagesSubmitted, 1)
+  } finally {
+    laMock.restore()
   }
 })

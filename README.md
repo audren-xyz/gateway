@@ -39,7 +39,7 @@ gateway/
     └── src/
         ├── core.ts                # Pure runtime-agnostic library barrel (zero cloudflare:workers imports)
         ├── firewall.ts            # 15 non-overridable Core Firewall invariants + ALLOWED_ESCROW_SHARDS
-        ├── guard-core.ts          # 9 SQLite tables with zero ip_hash/reservation_id on pending_broadcasts + RAM-only UTC-day IP salt + idempotent retries
+        ├── guard-core.ts          # 10 SQLite tables with zero ip_hash/reservation_id on pending_broadcasts + RAM-only UTC-day IP salt + idempotent retries
         ├── guard-do.ts            # Cloudflare Durable Object wrapper
         ├── pricing.ts             # 4 commercial fee models (free, offchain, onchain, hybrid)
         ├── router.ts              # Pure HTTP router (pre-broadcast WAL, maxValidBlockHeight 408, SEND_RPC_HEADERS_JSON, STATS_TOKEN)

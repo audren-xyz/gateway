@@ -49,7 +49,8 @@ export interface OpenPageLookaheadSummary {
  * Optional proactive `OpenPage` (`0x11`) lookahead cron (`ENABLE_OPEN_PAGE_LOOKAHEAD_CRON="true"`).
  *
  * Scans each unified H = 26 `TreeState` in `ALLOWED_POOL_IDS` and opens upcoming rollover pages
- * (`>= 90%` occupancy across all 6 page kinds) STRICTLY when `RentVault` covers 100% of page rent
+ * (exact on-chain lookahead thresholds: `286/318` bundle/subroot, `47/53` sibling, `72/80` memo,
+ * `540/600` nullifier, `6/9` KEM) STRICTLY when `RentVault` covers 100% of remaining page deficit
  * (`max_payer_deficit = 0n`), so hot fee payers never subsidize page rent from their own SOL.
  */
 export async function runOpenPageLookahead(params: {
@@ -168,9 +169,12 @@ export async function runOpenPageLookahead(params: {
       const acc = targetAccs[i]
       if (acc && acc.owner === cfg.programId) continue
       const rent = pageRentForKind(c.pageKind, floors)
-      if (avail < rent) continue
+      // Codex R11 #15: Charge only the remaining deficit above any lamports already prefunded on the PDA.
+      const existingLamports = BigInt(acc?.lamports ?? 0)
+      const deficit = rent > existingLamports ? rent - existingLamports : 0n
+      if (avail < deficit) continue
       if (poolTargets.length >= LOOKAHEAD_MAX_PAGES_PER_TX) break
-      avail -= rent
+      avail -= deficit
       poolTargets.push({ pageKind: c.pageKind, pageSeq: c.pageSeq })
     }
     if (poolTargets.length === 0) continue

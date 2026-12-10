@@ -15,6 +15,28 @@ const PENDING_FALLBACK_MAX_AGE_MS = 10 * 60_000
 export const RECONCILE_MIN_AGE_MS = 30_000
 const RECONCILE_PAGE_SIZE = 64
 const RECONCILE_MAX_PAGES_PER_TICK = 16
+// Codex R11 #11: Fallback in-memory cursor map for custom `RelayGuardRpc` implementations that
+// omit the optional `getReconcileCursor`/`setReconcileCursor` methods so they still sweep across
+// > 1,024 unresolved pending broadcasts without starving later rows.
+const fallbackCursorByGuard = new WeakMap<RelayGuardRpc, ReconcileCursor | null>()
+
+async function loadReconcileCursor(guard: RelayGuardRpc): Promise<ReconcileCursor | null> {
+  if (typeof guard.getReconcileCursor === 'function') {
+    return (await guard.getReconcileCursor()) ?? null
+  }
+  return fallbackCursorByGuard.get(guard) ?? null
+}
+
+async function saveReconcileCursor(
+  guard: RelayGuardRpc,
+  cursor: ReconcileCursor | null,
+): Promise<void> {
+  if (typeof guard.setReconcileCursor === 'function') {
+    await guard.setReconcileCursor(cursor)
+  } else {
+    fallbackCursorByGuard.set(guard, cursor)
+  }
+}
 
 /**
  * Reconcile ambiguous HTTP `202 sent_unconfirmed` broadcasts tracked in `pending_broadcasts`.
@@ -42,7 +64,7 @@ export async function reconcilePendingBroadcasts(
   // snapshot (`nowMs` at sweep start). Pinning the upper bound ensures a continuous arrival stream
   // of >= 1,024 newer rows/tick can NEVER prevent the cursor from reaching the sweep tail and
   // wrapping back to revisit older unresolved rows, while still counting `<30s` young rows.
-  const savedCursor: ReconcileCursor | null = (await guard.getReconcileCursor?.()) ?? null
+  const savedCursor: ReconcileCursor | null = await loadReconcileCursor(guard)
   let sweepMaxCreatedAtMs =
     savedCursor?.sweepMaxCreatedAtMs && savedCursor.sweepMaxCreatedAtMs > 0
       ? Math.min(savedCursor.sweepMaxCreatedAtMs, nowMs)
@@ -72,7 +94,7 @@ export async function reconcilePendingBroadcasts(
         cursor = undefined
         nextCursorToPersist = null
         sweepMaxCreatedAtMs = nowMs
-        await guard.setReconcileCursor?.(null)
+        await saveReconcileCursor(guard, null)
         page = await guard.listPendingBroadcasts({
           maxCreatedAtMs: sweepMaxCreatedAtMs,
           limit: RECONCILE_PAGE_SIZE,
@@ -126,7 +148,7 @@ export async function reconcilePendingBroadcasts(
       }
     }
     if (savedCursor !== null) {
-      await guard.setReconcileCursor?.(null)
+      await saveReconcileCursor(guard, null)
     }
     return { checked: 0, confirmed: 0, failed: 0, expired: 0, stillPending: skippedYoung }
   }
@@ -292,7 +314,7 @@ export async function reconcilePendingBroadcasts(
   }
 
   // Advance or reset cross-tick reconciliation cursor ONLY after completing this tick's RPC checks.
-  await guard.setReconcileCursor?.(nextCursorToPersist).catch(() => {})
+  await saveReconcileCursor(guard, nextCursorToPersist).catch(() => {})
 
   return {
     checked: eligible.length,

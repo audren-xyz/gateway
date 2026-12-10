@@ -642,7 +642,11 @@ export async function planRolloverOpenPages(params: {
   }
   for (const exactIx of exactOpenPageIxs) {
     const vPda = base58Encode(exactIx.accounts[3]!.pubkey)
-    const need = pageRentForKind(exactIx.data[1]!, rentFloors)
+    const pPda = base58Encode(exactIx.accounts[4]!.pubkey)
+    const existingExact = preAccountInfoMap.get(pPda)
+    const existingExactLamports = BigInt(existingExact?.lamports ?? 0)
+    const fullRent = pageRentForKind(exactIx.data[1]!, rentFloors)
+    const need = fullRent > existingExactLamports ? fullRent - existingExactLamports : 0n
     const cur = getVaultAvail(vPda)
     vaultAvail.set(vPda, cur > need ? cur - need : 0n)
   }
@@ -655,8 +659,12 @@ export async function planRolloverOpenPages(params: {
     const existingAcc = preAccountInfoMap.get(cand.pda)
     if (existingAcc && existingAcc.owner === programId) continue
     const rent = pageRentForKind(cand.pageKind, rentFloors)
+    // Codex R11 #15: On-chain `OpenPage` charges only the remaining rent deficit above any
+    // lamports already held by a prefunded System-owned page PDA (`program/src/lib.rs:659`).
+    const existingLamports = BigInt(existingAcc?.lamports ?? 0)
+    const deficit = rent > existingLamports ? rent - existingLamports : 0n
     const avail = getVaultAvail(cand.rentVaultPda)
-    if (avail < rent) continue
+    if (avail < deficit) continue
     const openIx = buildOpenPageSolanaIx({
       payer: payerB58,
       pageKind: cand.pageKind,
@@ -667,7 +675,7 @@ export async function planRolloverOpenPages(params: {
     })
     const ixCu = computeOpenPageIxCuLimit(openIx, programId)
     if (remAccounts < 1 || remBytes < 1 || remCu < ixCu) continue
-    vaultAvail.set(cand.rentVaultPda, avail - rent)
+    vaultAvail.set(cand.rentVaultPda, avail - deficit)
     remAccounts -= 1
     remBytes -= 1
     remCu -= ixCu

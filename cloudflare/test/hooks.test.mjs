@@ -1436,10 +1436,17 @@ test('x402 inFlightPaymentSigs is released immediately on later onRequest reject
   let verifyCalls = 0
   let payerLamports = 5_000_000_000
   try {
-    globalThis.fetch = async (url) => {
+    globalThis.fetch = async (url, init) => {
       if (String(url).includes('/verify')) {
         verifyCalls++
         return new Response(JSON.stringify({ isValid: true, payer: 'payer-retry' }), { status: 200 })
+      }
+      const rpcBody = init?.body ? JSON.parse(String(init.body)) : {}
+      if (rpcBody.method === 'getGenesisHash') {
+        return new Response(
+          JSON.stringify({ jsonrpc: '2.0', id: 1, result: 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG' }),
+          { status: 200 },
+        )
       }
       return new Response(
         JSON.stringify({

@@ -593,6 +593,20 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       capabilities.includes('auto-open-page') &&
       capabilities.includes('v1-tx') &&
       !capabilities.includes('checkpoint')
+    const isNonNegInt = (v: unknown): boolean =>
+      typeof v === 'number' && Number.isSafeInteger(v) && v >= 0
+    const isU64DecStr = (v: unknown): boolean =>
+      typeof v === 'string' && /^(?:0|[1-9]\d*)$/.test(v)
+    // Codex R11 #14: Validate all required GatewayInfo.limits fields matching openapi.yaml:751 & SDK relayer.ts:1163.
+    const limitsOk =
+      limitsObj !== null &&
+      isNonNegInt(limitsObj.maxBodyBytes) &&
+      isU64DecStr(limitsObj.maxTxOutflowLamports) &&
+      isU64DecStr(limitsObj.maxPriorityFeeLamports) &&
+      isNonNegInt(limitsObj.sponsoredPerIpPerHour) &&
+      isNonNegInt(limitsObj.sponsoredPerIpPerDay) &&
+      isNonNegInt(limitsObj.sponsoredCooldownSec) &&
+      isNonNegInt(limitsObj.selfPayPerIpPer10m)
     const ok =
       res.status === 200 &&
       res.headers.get('x-content-type-options') === 'nosniff' &&
@@ -614,7 +628,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       json.balanceSol === null &&
       Array.isArray(json.acceptedFeeMints) &&
       authObj !== null &&
-      limitsObj !== null &&
+      limitsOk &&
       pol !== null &&
       holdingsGateOk &&
       capabilitiesOk
@@ -1752,7 +1766,13 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
           screenState = 'unverified_opaque_denial'
           detail += ` screen=failed(blanket 403/POLICY_DENIED matched unblocked control too)`
         } else if (ctrl.status === 200 || ctrl.status === 202) {
-          if (isConformingSubmitReceipt(ctrl)) {
+          // Codex R11 #13: An `idempotentReplay` receipt is returned before running current screening
+          // hooks, so it CANNOT certify that the current screening policy accepted the unblocked control.
+          if ((ctrl.json as Record<string, unknown>).idempotentReplay === true) {
+            screenOk = false
+            screenState = 'unverified_inconclusive'
+            detail += ` screen=failed(control ${ctrl.status} returned idempotentReplay receipt; cannot certify current screening policy)`
+          } else if (isConformingSubmitReceipt(ctrl)) {
             screenOk = true
             screenState = 'verified'
             detail += ` screen=verified(403/POLICY_DENIED vs control ${ctrl.status}/${String(ctrl.json.status ?? 'ok')})`
