@@ -11,6 +11,7 @@ import {
   clearScreeningCache,
 } from '../src/hooks/screen.ts'
 import { clearGatewayRuntimeCaches, handleGatewayRequest } from '../src/router.ts'
+import { SolanaRpcJsonError, clearGenesisHashCacheForTests } from '../src/solana/rpc.ts'
 import {
   ASSET_MODE_PUBLIC,
   DEFAULT_AUDREN_PROGRAM_ID_STR,
@@ -213,7 +214,9 @@ function buildStandardRpcHandler(opts = {}) {
 test('GET /health, GET /v1/info, OPTIONS CORS, 413 body cap, unmatched routes 404, and ADMIN_TOKEN isolation', async () => {
   clearGatewayRuntimeCaches()
   const { rpc } = createSqliteGuard()
-  const mock = installMockRpc(buildStandardRpcHandler())
+  const mock = installMockRpc(
+    buildStandardRpcHandler({ genesisHash: 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG' }),
+  )
   try {
     const env = {
       CLUSTER: 'devnet',
@@ -5483,5 +5486,491 @@ test('Round 9 Gateway regressions: #2 >64 pending pagination, #3 quote genesis m
     assert.equal(outcome.status, 'timeout', 'R9 #22: confirmSignature must time out when RPC exceeds deadline')
   } finally {
     globalThis.fetch = origFetch22
+  }
+})
+
+test('Round 10 Gateway regressions: #19 >1024 cross-tick reconcile cursor, #20 /v1/info genesis mismatch 503, #21 BlockhashNotFound 503 no-strike, #22 PRICE_FEED_UNAVAILABLE 503 no-strike', async () => {
+  const DEVNET_GENESIS = 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG'
+  const MAINNET_GENESIS = '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d'
+  // R10 #19: 1,025 pending broadcasts (1..1024 unresolved, #1025 confirmed) — tick 1 checks 1..1024
+  // and persists cursor; tick 2 resumes at #1025 and settles it cleanly!
+  clearGatewayRuntimeCaches()
+  const { core: recCore10, rpc: recRpc10 } = createSqliteGuard()
+  const baseNow10 = 1_760_000_200_000
+  const sigs10 = []
+  for (let i = 0; i < 1_025; i++) {
+    const s = `r10sig${String(i).padStart(4, '0')}`.padEnd(88, 'A')
+    sigs10.push(s)
+    recCore10.recordPendingBroadcast(
+      {
+        signature: s,
+        payerPubkey: makeSigner(1).pubkeyB58,
+        opKind: 'transfer',
+        selfPaying: false,
+        feeExempt: false,
+        sponsoredLamports: 1000,
+        exemptLamports: 0,
+        burnedFeeLamports: 5000,
+        lastValidBlockHeight: 50_000,
+        nullifiers: [],
+      },
+      baseNow10 - 120_000 + i,
+    )
+  }
+  const confirmedSig1025 = sigs10[1_024]
+  const recMock10 = installMockRpc((method, params) => {
+    if (method === 'getGenesisHash') return MAINNET_GENESIS
+    if (method === 'getEpochInfo') return { blockHeight: 10_000, absoluteSlot: 12_000 }
+    if (method === 'getSignatureStatuses') {
+      return {
+        context: { slot: 12_000 },
+        value: params[0].map((s) =>
+          s === confirmedSig1025 ? { confirmationStatus: 'confirmed', err: null, slot: 12_000 } : null,
+        ),
+      }
+    }
+    return null
+  })
+  try {
+    const recCfg10 = loadGatewayConfig({ CLUSTER: 'mainnet', RPC_URL, FEE_MODEL: 'free' })
+    const tick1 = await reconcilePendingBroadcasts(recCfg10, recRpc10, baseNow10)
+    assert.equal(tick1.checked, 1_024)
+    assert.equal(tick1.confirmed, 0)
+    assert.ok((await recRpc10.getReconcileCursor()) !== null, 'R10 #19: tick 1 must persist cursor at page cap')
+    const tick2 = await reconcilePendingBroadcasts(recCfg10, recRpc10, baseNow10 + 1000)
+    assert.equal(tick2.checked, 1, 'R10 #19: tick 2 must resume at row 1,025')
+    assert.equal(tick2.confirmed, 1, 'R10 #19: tick 2 must settle confirmed row 1,025')
+    assert.equal(await recRpc10.getReconcileCursor(), null, 'R10 #19: cursor resets after reaching tail')
+  } finally {
+    recMock10.restore()
+  }
+
+  // R10 #20: /v1/info fails closed with 503 RPC_CLUSTER_MISMATCH when Mainnet gateway talks to Devnet RPC
+  clearGatewayRuntimeCaches()
+  const infoSigner = makeSigner(73)
+  const infoWrongMock = installMockRpc((method, params) => {
+    if (method === 'getGenesisHash') return DEVNET_GENESIS
+    return buildStandardRpcHandler()(method, params)
+  })
+  try {
+    const { rpc: infoGuard } = createSqliteGuard()
+    const infoRes = await handleGatewayRequest(
+      new Request('https://gw.test/v1/info'),
+      {
+        CLUSTER: 'mainnet',
+        RPC_URL,
+        RELAYER_SECRETS_JSON: JSON.stringify([infoSigner.secretB64]),
+        FEE_MODEL: 'free',
+      },
+      makeMockExecCtx(),
+      { guardOverride: infoGuard },
+    )
+    assert.equal(infoRes.status, 503, 'R10 #20: /v1/info must return 503 on RPC cluster mismatch')
+    assert.equal((await infoRes.json()).code, 'RPC_CLUSTER_MISMATCH')
+  } finally {
+    infoWrongMock.restore()
+  }
+
+  // R10 #21: BlockhashNotFound during pre-flight simulation yields 503 RPC_UNAVAILABLE with ZERO caller strike
+  clearGatewayRuntimeCaches()
+  const bhSigner = makeSigner(74)
+  const bhPayload = makeValidTransactPayload({ payerB58: bhSigner.pubkeyB58, nf0Byte: 245 })
+  const stdBh = buildStandardRpcHandler({
+    genesisHash: DEVNET_GENESIS,
+    accounts: {
+      [bhSigner.pubkeyB58]: {
+        lamports: 5_000_000_000,
+        owner: '11111111111111111111111111111111',
+        data: ['', 'base64'],
+      },
+    },
+  })
+  const bhMock = installMockRpc((method, params) => {
+    if (method === 'simulateTransaction') {
+      return { context: { slot: 500 }, value: { err: 'BlockhashNotFound', logs: [], accounts: [] } }
+    }
+    return stdBh(method, params)
+  })
+  try {
+    const { rpc: bhGuard } = createSqliteGuard()
+    let bhStrike = null
+    const trackedBhGuard = {
+      ...bhGuard,
+      release: async (req) => {
+        bhStrike = Boolean(req.recordFailure)
+        return bhGuard.release(req)
+      },
+    }
+    const bhRes = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.174' },
+        body: JSON.stringify({ cluster: 'devnet', ...bhPayload }),
+      }),
+      {
+        CLUSTER: 'devnet',
+        RPC_URL,
+        RELAYER_SECRETS_JSON: JSON.stringify([bhSigner.secretB64]),
+        FEE_MODEL: 'free',
+      },
+      makeMockExecCtx(),
+      { guardOverride: trackedBhGuard },
+    )
+    const bhJson = await bhRes.json()
+    assert.equal(bhRes.status, 503, `R10 #21: expected 503 on BlockhashNotFound, got ${bhRes.status}: ${JSON.stringify(bhJson)}`)
+    assert.equal(bhJson.code, 'RPC_UNAVAILABLE')
+    assert.equal(bhStrike, false, 'R10 #21: BlockhashNotFound must NOT record caller failure strike')
+  } finally {
+    bhMock.restore()
+  }
+
+  // R10 #22: Upstream 503 PRICE_FEED_UNAVAILABLE during submit pricing yields 503 with ZERO caller strike
+  clearGatewayRuntimeCaches()
+  const pfSigner = makeSigner(75)
+  const pfMint = makePubkey(235).b58
+  const pfMintBytes = makePubkey(235).bytes
+  const pfMintData = new Uint8Array(82)
+  pfMintData[44] = 6
+  pfMintData[45] = 1
+  const pfFeeOwner = makePubkey(175).b58
+  const pfFeeAta = base58Encode(deriveAta(base58Decode(pfFeeOwner), base58Decode(CLASSIC_TOKEN_PROGRAM_ID_STR), pfMintBytes))
+  const pfVaultGuardB58 = base58Encode(deriveVaultGuardPda(0, pfMintBytes, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const pfVaultAuthBytes = deriveVaultAuthPda(0, DEFAULT_AUDREN_PROGRAM_ID_STR).address
+  const pfVaultAta = base58Encode(deriveAta(pfVaultAuthBytes, base58Decode(CLASSIC_TOKEN_PROGRAM_ID_STR), pfMintBytes))
+  const pfRecipient = makePubkey(176).b58
+  const pfRecipientAta = base58Encode(deriveAta(base58Decode(pfRecipient), base58Decode(CLASSIC_TOKEN_PROGRAM_ID_STR), pfMintBytes))
+  const pfPayload = makeValidTransactPayload({
+    payerB58: pfSigner.pubkeyB58,
+    assetMode: ASSET_MODE_PUBLIC,
+    outputMask: 0x00,
+    mintB58: pfMint,
+    recipientAccountB58: pfRecipientAta,
+    feeRecipientB58: pfFeeAta,
+    publicAmountOut: 100_000_000n,
+    relayerFee: 1_000_000n,
+    nf0Byte: 246,
+  })
+  const stdPfBase = buildStandardRpcHandler({ genesisHash: MAINNET_GENESIS })
+  const stdPf = (method, params) => {
+    if (method === 'getMultipleAccounts') {
+      const base = stdPfBase(method, params)
+      return {
+        ...base,
+        value: params[0].map((a, idx) => {
+          if (a === pfVaultGuardB58) return null
+          if (a === pfSigner.pubkeyB58) {
+            return { lamports: 5_000_000_000, owner: '11111111111111111111111111111111', data: ['', 'base64'] }
+          }
+          if (a === pfMint) {
+            return { lamports: 1_500_000, owner: CLASSIC_TOKEN_PROGRAM_ID_STR, data: [Buffer.from(pfMintData).toString('base64'), 'base64'] }
+          }
+          if (a === pfVaultAta) {
+            return {
+              lamports: 2_039_280,
+              owner: CLASSIC_TOKEN_PROGRAM_ID_STR,
+              data: [
+                Buffer.from(makeSplTokenAccountBytes({ mintB58: pfMint, ownerB58: base58Encode(pfVaultAuthBytes), amount: 500_000_000n })).toString('base64'),
+                'base64',
+              ],
+            }
+          }
+          if (a === pfRecipientAta) {
+            return {
+              lamports: 2_039_280,
+              owner: CLASSIC_TOKEN_PROGRAM_ID_STR,
+              data: [
+                Buffer.from(makeSplTokenAccountBytes({ mintB58: pfMint, ownerB58: pfRecipient, amount: 0n })).toString('base64'),
+                'base64',
+              ],
+            }
+          }
+          if (a === pfFeeAta) {
+            return {
+              lamports: 2_039_280,
+              owner: CLASSIC_TOKEN_PROGRAM_ID_STR,
+              data: [
+                Buffer.from(makeSplTokenAccountBytes({ mintB58: pfMint, ownerB58: pfFeeOwner, amount: 0n })).toString('base64'),
+                'base64',
+              ],
+            }
+          }
+          return base.value[idx]
+        }),
+      }
+    }
+    if (method === 'simulateTransaction') {
+      const base = stdPfBase(method, params)
+      const watch = params[1]?.accounts?.addresses ?? []
+      return {
+        ...base,
+        value: {
+          ...base.value,
+          accounts: watch.map((a, idx) => {
+            if (a === pfFeeAta) {
+              return {
+                lamports: 2_039_280,
+                owner: CLASSIC_TOKEN_PROGRAM_ID_STR,
+                data: [
+                  Buffer.from(makeSplTokenAccountBytes({ mintB58: pfMint, ownerB58: pfFeeOwner, amount: 1_000_000n })).toString('base64'),
+                  'base64',
+                ],
+              }
+            }
+            return base.value.accounts[idx]
+          }),
+        },
+      }
+    }
+    return stdPfBase(method, params)
+  }
+  const origFetchPf = globalThis.fetch
+  const pfMock = installMockRpc(stdPf)
+  const rpcFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    if (String(url).startsWith(RPC_URL)) return rpcFetch(url, init)
+    // Simulate upstream price feed outage
+    return new Response('price feed unavailable', { status: 503 })
+  }
+  try {
+    const { rpc: pfGuard } = createSqliteGuard()
+    let pfStrike = null
+    const trackedPfGuard = {
+      ...pfGuard,
+      release: async (req) => {
+        pfStrike = Boolean(req.recordFailure)
+        return pfGuard.release(req)
+      },
+    }
+    const pfRes = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.175' },
+        body: JSON.stringify({ cluster: 'mainnet', ...pfPayload }),
+      }),
+      {
+        CLUSTER: 'mainnet',
+        RPC_URL,
+        RELAYER_SECRETS_JSON: JSON.stringify([pfSigner.secretB64]),
+        FEE_OWNER_PUBKEY: pfFeeOwner,
+        FEE_MODEL: 'onchain',
+        SELF_PAY_FEE_MINTS: pfMint,
+        PRICE_FEED_URL: 'https://prices.test/v3',
+        FEE_SCHEDULE_JSON: JSON.stringify({
+          [pfMint]: { minFeeBaseUnits: '0', bps: 25, maxFeeBps: 450 },
+        }),
+      },
+      makeMockExecCtx(),
+      { guardOverride: trackedPfGuard },
+    )
+    const pfJson = await pfRes.json()
+    assert.equal(pfRes.status, 503, `R10 #22: expected 503 PRICE_FEED_UNAVAILABLE, got ${pfRes.status}: ${JSON.stringify(pfJson)}`)
+    assert.equal(pfJson.code, 'PRICE_FEED_UNAVAILABLE')
+    assert.equal(pfStrike, false, 'R10 #22: 503 PRICE_FEED_UNAVAILABLE must NOT record caller failure strike')
+  } finally {
+    globalThis.fetch = origFetchPf
+    pfMock.restore()
+  }
+
+  // R10-fix (Claude #1 + Codex #11): /v1/info transient genesis error applies cached low balances
+  // AND never publishes unverified vkId; open-page-lookahead verifies genesis BEFORE populating RENT_CACHE.
+  clearGatewayRuntimeCaches()
+  const infoLowSigner = makeSigner(76)
+  let infoPhase = 'prime'
+  const stdLow = buildStandardRpcHandler({
+    genesisHash: DEVNET_GENESIS,
+    accounts: {
+      [infoLowSigner.pubkeyB58]: {
+        lamports: 1_000, // strictly below LOW_BALANCE_LAMPORTS
+        owner: '11111111111111111111111111111111',
+        data: ['', 'base64'],
+      },
+    },
+  })
+  const infoLowMock = installMockRpc((method, params) => {
+    if (method === 'getGenesisHash') {
+      if (infoPhase === 'transient_err') {
+        throw new Error('temporary network timeout')
+      }
+      return DEVNET_GENESIS
+    }
+    return stdLow(method, params)
+  })
+  try {
+    const { rpc: lowGuard } = createSqliteGuard()
+    const envLow = {
+      CLUSTER: 'devnet',
+      RPC_URL,
+      RELAYER_SECRETS_JSON: JSON.stringify([infoLowSigner.secretB64]),
+      FEE_MODEL: 'free',
+    }
+    // 1. Prime cached low balance on verified devnet genesis
+    const rPrime = await handleGatewayRequest(
+      new Request('https://gw.test/v1/info'),
+      envLow,
+      makeMockExecCtx(),
+      { guardOverride: lowGuard },
+    )
+    assert.equal(rPrime.status, 200)
+    assert.equal((await rPrime.json()).lowBalance, true, 'primed /v1/info must mark lowBalance=true')
+    // 2. Expire genesis cache while keeping balance cache intact, then fail genesis transiently
+    clearGenesisHashCacheForTests()
+    infoPhase = 'transient_err'
+    const rTransient = await handleGatewayRequest(
+      new Request('https://gw.test/v1/info'),
+      envLow,
+      makeMockExecCtx(),
+      { guardOverride: lowGuard },
+    )
+    assert.equal(rTransient.status, 200)
+    const jTransient = await rTransient.json()
+    assert.equal(
+      jTransient.lowBalance,
+      true,
+      'Claude #1: /v1/info must NOT fail open to lowBalance=false on transient genesis error when cached balance is low',
+    )
+    assert.equal(
+      jTransient.rootHistory.vkId,
+      null,
+      'Codex #11: /v1/info must NOT serve cached vkId when genesis has not been verified',
+    )
+  } finally {
+    infoLowMock.restore()
+  }
+
+  // R10-fix (Codex #10): sendTransaction preflight `-32002 BlockhashNotFound` returns 503 with ZERO caller strike
+  clearGatewayRuntimeCaches()
+  const sendBhSigner = makeSigner(77)
+  const sendBhPayload = makeValidTransactPayload({ payerB58: sendBhSigner.pubkeyB58, nf0Byte: 246 })
+  const stdSendBh = buildStandardRpcHandler({
+    genesisHash: DEVNET_GENESIS,
+    accounts: {
+      [sendBhSigner.pubkeyB58]: {
+        lamports: 5_000_000_000,
+        owner: '11111111111111111111111111111111',
+        data: ['', 'base64'],
+      },
+    },
+  })
+  const sendBhMock = installMockRpc((method, params) => {
+    if (method === 'sendTransaction') {
+      throw new SolanaRpcJsonError(
+        'Transaction simulation failed: Blockhash not found',
+        -32002,
+        { err: 'BlockhashNotFound' },
+      )
+    }
+    return stdSendBh(method, params)
+  })
+  try {
+    const { rpc: sendBhGuard } = createSqliteGuard()
+    let sendBhCancelFailure = null
+    const trackedSendBhGuard = {
+      ...sendBhGuard,
+      cancelPendingBroadcast: async (req) => {
+        sendBhCancelFailure = Boolean(req.recordFailure)
+        return sendBhGuard.cancelPendingBroadcast(req)
+      },
+    }
+    const sRes = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.177' },
+        body: JSON.stringify({ cluster: 'devnet', ...sendBhPayload }),
+      }),
+      {
+        CLUSTER: 'devnet',
+        RPC_URL,
+        RELAYER_SECRETS_JSON: JSON.stringify([sendBhSigner.secretB64]),
+        FEE_MODEL: 'free',
+      },
+      makeMockExecCtx(),
+      { guardOverride: trackedSendBhGuard },
+    )
+    const sJson = await sRes.json()
+    assert.equal(sRes.status, 503, `Codex #10: sendTransaction BlockhashNotFound must return 503, got ${sRes.status}: ${JSON.stringify(sJson)}`)
+    assert.equal(sJson.code, 'RPC_UNAVAILABLE')
+    assert.equal(sendBhCancelFailure, false, 'Codex #10: sendTransaction BlockhashNotFound must NOT record caller failure strike')
+  } finally {
+    sendBhMock.restore()
+  }
+
+  // R10-fix (Codex #12): Bounded-sweep reconciliation revisits oldest unresolved row even under >= 1,024 new rows/tick
+  clearGatewayRuntimeCaches()
+  const { core: starvCore, rpc: starvRpc } = createSqliteGuard()
+  const baseT = 1_700_000_000_000
+  // Row 0 (oldest unresolved) + 1,024 more rows in sweep 1 (total 1,025 at baseT..baseT+1024)
+  for (let i = 0; i < 1025; i++) {
+    starvCore.recordPendingBroadcast(
+      {
+        signature: `starv_s1_${String(i).padStart(4, '0')}`,
+        payerPubkey: makePubkey(21).b58,
+        opKind: 'transfer',
+        selfPaying: false,
+        feeExempt: false,
+        sponsoredLamports: 1000,
+        exemptLamports: 0,
+        burnedFeeLamports: 5000,
+        lastValidBlockHeight: 9_999_999,
+      },
+      baseT + i,
+    )
+  }
+  let row0Checks = 0
+  let row0Confirmed = false
+  const starvMock = installMockRpc((method, params) => {
+    if (method === 'getGenesisHash') return DEVNET_GENESIS
+    if (method === 'getEpochInfo') return { absoluteSlot: 900, blockHeight: 800 }
+    if (method === 'getSignatureStatuses') {
+      const sigs = params[0]
+      return {
+        context: { slot: 900 },
+        value: sigs.map((s) => {
+          if (s === 'starv_s1_0000') {
+            row0Checks++
+            if (row0Confirmed) return { confirmationStatus: 'confirmed', err: null, slot: 900 }
+          }
+          return null
+        }),
+      }
+    }
+    return null
+  })
+  try {
+    const cfgStarv = loadGatewayConfig({
+      CLUSTER: 'devnet',
+      RPC_URL,
+      RELAYER_SECRETS_JSON: JSON.stringify([makeSigner(78).secretB64]),
+      FEE_MODEL: 'free',
+    })
+    // Tick 1: checks rows 0..1023, pins sweepMax = baseT + 50_000
+    await reconcilePendingBroadcasts(cfgStarv, starvRpc, baseT + 80_000)
+    assert.equal(row0Checks, 1, 'Tick 1 must check row 0')
+    // Inject 1,200 NEW eligible rows AFTER sweep 1's sweepMax!
+    for (let j = 0; j < 1200; j++) {
+      starvCore.recordPendingBroadcast(
+        {
+          signature: `starv_s2_${String(j).padStart(4, '0')}`,
+          payerPubkey: makePubkey(21).b58,
+          opKind: 'transfer',
+          selfPaying: false,
+          feeExempt: false,
+          sponsoredLamports: 1000,
+          exemptLamports: 0,
+          burnedFeeLamports: 5000,
+          lastValidBlockHeight: 9_999_999,
+        },
+        baseT + 90_000 + j,
+      )
+    }
+    row0Confirmed = true
+    // Tick 2: finishes row 1,024 of sweep 1 (<= sweepMax1) and resets cursor to null
+    await reconcilePendingBroadcasts(cfgStarv, starvRpc, baseT + 200_000)
+    assert.equal(await starvRpc.getReconcileCursor(), null, 'Tick 2 finishes bounded sweep 1 and resets cursor')
+    // Tick 3: wraps back to row 0 and confirms it (never starved by the 1,200 newer rows!)
+    const t3 = await reconcilePendingBroadcasts(cfgStarv, starvRpc, baseT + 210_000)
+    assert.equal(row0Checks, 2, 'Codex #12: bounded sweep MUST revisit oldest pending row despite >= 1,024 newer rows')
+    assert.equal(t3.confirmed, 1, 'Codex #12: oldest pending row must settle on revisit')
+  } finally {
+    starvMock.restore()
   }
 })

@@ -857,4 +857,149 @@ test('R9 #15: conformance checks 13-15 reject empty 200 {} and non-JSON 422 subm
   } finally {
     await new Promise((resolve) => badServer.close(resolve))
   }
+
+  // R10 #23: Checks 13-15 MUST reject a 32-byte pubkey returned in place of a 64-byte signature
+  const pubkeySigServer = http.createServer(async (req, res) => {
+    for await (const _c of req) {
+      // drain
+    }
+    if (req.url === '/health') {
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'x-content-type-options': 'nosniff',
+        'cache-control': 'no-store',
+        'referrer-policy': 'no-referrer',
+      })
+      res.end(JSON.stringify({ ok: true, configured: true, spec: 'audren-gateway/v1', cluster: 'devnet', programId: AUDREN_PROGRAM_ID, rootsPda: 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY' }))
+      return
+    }
+    if (req.url?.startsWith('/v1/info')) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          spec: 'audren-gateway/v1',
+          configured: true,
+          protocolVersion: 2,
+          cluster: 'devnet',
+          programId: AUDREN_PROGRAM_ID,
+          allowedPoolIds: [0],
+          escrowShards: [0],
+          rootsPda: 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY',
+          relayerPubkey: '11111111111111111111111111111111',
+          feeOwner: '11111111111111111111111111111111',
+          feeModel: 'free',
+          acceptedFeeMints: [],
+          balanceSol: null,
+          lowBalance: false,
+          auth: { mode: 'none', required: false, infoRequiresAuth: false },
+          limits: { maxBodyBytes: 65536, maxTxOutflowLamports: '10000000', maxPriorityFeeLamports: '100000', sponsoredPerIpPerHour: 10, sponsoredPerIpPerDay: 50, sponsoredCooldownSec: 5, selfPayPerIp10m: 30 },
+          policy: { geoRestricted: false, screeningEnabled: false, allowPublicOnboardingSubsidy: true, allowMicroSubsidy: true, allowedTargetPrograms: null },
+          capabilities: ['auto-open-page', 'v1-tx'],
+        }),
+      )
+      return
+    }
+    if (req.method === 'POST' && req.url === '/v1/relay/submit') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          ok: true,
+          status: 'confirmed',
+          cluster: 'devnet',
+          // 32-byte pubkey instead of 64-byte Ed25519 signature!
+          signature: '11111111111111111111111111111111',
+          relayerPubkey: '11111111111111111111111111111111',
+          openedPagesCount: 0,
+          feeMode: 'sponsored',
+        }),
+      )
+      return
+    }
+    res.writeHead(404, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ code: 'NOT_FOUND', error: 'not found' }))
+  })
+  await new Promise((resolve) => pubkeySigServer.listen(0, '127.0.0.1', resolve))
+  const port2 = pubkeySigServer.address().port
+  try {
+    const report2 = await runConformanceSuite({
+      url: `http://127.0.0.1:${port2}`,
+      cluster: 'devnet',
+      expectSyntheticConfirm: false,
+    })
+    for (const checkId of [13, 14, 15]) {
+      const c = report2.results.find((r) => r.id === checkId)
+      assert.ok(c, `missing check ${checkId}`)
+      assert.equal(c.passed, false, `R10 #23: Check #${checkId} MUST reject 32-byte pubkey as signature`)
+    }
+  } finally {
+    await new Promise((resolve) => pubkeySigServer.close(resolve))
+  }
+
+  // R10-fix (Codex #13): Check #24 screening control receipt MUST include relayerPubkey, openedPagesCount, and feeMode
+  const missingFieldsServer = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1')
+    const writeJson = (status, body) => {
+      res.writeHead(status, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(body))
+    }
+    if (req.method === 'GET' && u.pathname === '/v1/info') {
+      return writeJson(200, {
+        spec: 'audren-gateway/v1',
+        configured: true,
+        protocolVersion: 2,
+        cluster: 'devnet',
+        programId: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3',
+        allowedPoolIds: [0],
+        escrowShards: [0, 1],
+        rootsPda: 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY',
+        rootHistory: { poolId: 0, pda: 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY', rootsPda: 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY', vkId: 0 },
+        relayerPubkey: '11111111111111111111111111111111',
+        relayerPubkeys: ['11111111111111111111111111111111'],
+        feeOwner: '11111111111111111111111111111111',
+        feeModel: 'free',
+        acceptedFeeMints: [],
+        lowBalance: false,
+        auth: { mode: 'none', required: false, infoRequiresAuth: false },
+        limits: { maxBodyBytes: 65536, maxTxOutflowLamports: '100000000', maxPriorityFeeLamports: '1000000' },
+        screening: { enabled: true, mode: 'ofac' },
+        capabilities: ['fee-quote', 'v1-tx'],
+      })
+    }
+    if (req.method === 'POST' && u.pathname === '/v1/relay/submit') {
+      const chunks = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        const accounts = Array.isArray(body.accounts) ? body.accounts : []
+        const isBlocked = accounts.some((a) => a.pubkey === '22222222222222222222222222222222')
+        if (isBlocked) {
+          return writeJson(403, { ok: false, code: 'POLICY_DENIED', error: 'Blocked' })
+        }
+        // Intentionally omit relayerPubkey, openedPagesCount, and feeMode
+        return writeJson(200, {
+          ok: true,
+          cluster: 'devnet',
+          status: 'confirmed',
+          signature: '1'.repeat(64),
+        })
+      })
+      return
+    }
+    writeJson(404, { ok: false, code: 'NOT_FOUND', error: 'Not found' })
+  })
+  await new Promise((resolve) => missingFieldsServer.listen(0, '127.0.0.1', resolve))
+  const port3 = missingFieldsServer.address().port
+  try {
+    const report3 = await runConformanceSuite({
+      url: `http://127.0.0.1:${port3}`,
+      cluster: 'devnet',
+      expectSyntheticConfirm: false,
+      testBlockedAddress: '22222222222222222222222222222222',
+    })
+    const c24 = report3.results.find((r) => r.id === 24)
+    assert.ok(c24, 'missing check 24')
+    assert.equal(c24.passed, false, 'Codex #13: Check #24 MUST reject control receipt missing relayerPubkey/openedPagesCount/feeMode')
+  } finally {
+    await new Promise((resolve) => missingFieldsServer.close(resolve))
+  }
 })

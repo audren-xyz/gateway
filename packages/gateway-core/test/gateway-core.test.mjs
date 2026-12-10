@@ -129,6 +129,44 @@ test('createNodeSqliteRelayGuard sets WAL/NORMAL/busy_timeout on file DBs, suppo
       )
       assert.equal(blocked.status, 403)
       assert.equal((await blocked.json()).code, 'GEO_BLOCKED')
+
+      // 4. R10 #18 & #19: createNodeSqliteRelayGuard forwards listPendingBroadcasts pagination opts & reconcile cursor
+      for (let i = 0; i < 65; i++) {
+        core.recordPendingBroadcast(
+          {
+            signature: `nodeSig${String(i).padStart(4, '0')}`.padEnd(88, 'B'),
+            payerPubkey: 'payer-node',
+            opKind: 'transfer',
+            selfPaying: false,
+            feeExempt: false,
+            sponsoredLamports: 1000,
+            exemptLamports: 0,
+            burnedFeeLamports: 5000,
+            lastValidBlockHeight: 50_000,
+            nullifiers: [],
+          },
+          now + i,
+        )
+      }
+      const p1 = await guard.listPendingBroadcasts({ limit: 64 })
+      assert.equal(p1.length, 64)
+      const p2 = await guard.listPendingBroadcasts({
+        afterCreatedAtMs: p1[63].createdAtMs,
+        afterSignature: p1[63].signature,
+        limit: 64,
+      })
+      assert.equal(p2.length, 1)
+      assert.equal(p2[0].signature, `nodeSig0064`.padEnd(88, 'B'))
+      await guard.setReconcileCursor({
+        afterCreatedAtMs: p1[63].createdAtMs,
+        afterSignature: p1[63].signature,
+      })
+      assert.deepEqual(await guard.getReconcileCursor(), {
+        afterCreatedAtMs: p1[63].createdAtMs,
+        afterSignature: p1[63].signature,
+      })
+      await guard.setReconcileCursor(null)
+      assert.equal(await guard.getReconcileCursor(), null)
     } finally {
       close()
       // Double-close must be idempotent and never throw

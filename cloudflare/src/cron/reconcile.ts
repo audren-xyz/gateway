@@ -1,5 +1,5 @@
 import type { GatewayConfig } from '../config'
-import type { RelayGuardRpc } from '../guard-core'
+import type { ReconcileCursor, RelayGuardRpc } from '../guard-core'
 import { rpcCall, verifyRpcGenesisHash } from '../solana/rpc'
 
 export interface ReconcileSummary {
@@ -38,13 +38,50 @@ export async function reconcilePendingBroadcasts(
   const eligible: Awaited<ReturnType<RelayGuardRpc['listPendingBroadcasts']>> = []
   const seenSigs = new Set<string>()
   let skippedYoung = 0
-  let cursor: { afterCreatedAtMs: number; afterSignature: string } | undefined
+  // Codex R10 #12 & #19: Resume bounded cross-tick sweeps pinned to a fixed `sweepMaxCreatedAtMs`
+  // snapshot (`nowMs` at sweep start). Pinning the upper bound ensures a continuous arrival stream
+  // of >= 1,024 newer rows/tick can NEVER prevent the cursor from reaching the sweep tail and
+  // wrapping back to revisit older unresolved rows, while still counting `<30s` young rows.
+  const savedCursor: ReconcileCursor | null = (await guard.getReconcileCursor?.()) ?? null
+  let sweepMaxCreatedAtMs =
+    savedCursor?.sweepMaxCreatedAtMs && savedCursor.sweepMaxCreatedAtMs > 0
+      ? Math.min(savedCursor.sweepMaxCreatedAtMs, nowMs)
+      : nowMs
+  let cursor: ReconcileCursor | undefined = savedCursor
+    ? {
+        afterCreatedAtMs: savedCursor.afterCreatedAtMs,
+        afterSignature: savedCursor.afterSignature,
+        sweepMaxCreatedAtMs,
+      }
+    : undefined
+  let wrappedThisTick = false
+  let nextCursorToPersist: ReconcileCursor | null = null
 
   for (let pageIdx = 0; pageIdx < RECONCILE_MAX_PAGES_PER_TICK; pageIdx++) {
-    const page = await guard.listPendingBroadcasts(
-      cursor ? { ...cursor, limit: RECONCILE_PAGE_SIZE } : { limit: RECONCILE_PAGE_SIZE },
-    )
-    if (page.length === 0) break
+    let page = await guard.listPendingBroadcasts({
+      ...(cursor
+        ? { afterCreatedAtMs: cursor.afterCreatedAtMs, afterSignature: cursor.afterSignature }
+        : {}),
+      maxCreatedAtMs: sweepMaxCreatedAtMs,
+      limit: RECONCILE_PAGE_SIZE,
+    })
+    if (page.length === 0) {
+      if (cursor !== undefined && !wrappedThisTick) {
+        // Bounded sweep drained — wrap immediately back to the oldest pending rows in a fresh sweep.
+        wrappedThisTick = true
+        cursor = undefined
+        nextCursorToPersist = null
+        sweepMaxCreatedAtMs = nowMs
+        await guard.setReconcileCursor?.(null)
+        page = await guard.listPendingBroadcasts({
+          maxCreatedAtMs: sweepMaxCreatedAtMs,
+          limit: RECONCILE_PAGE_SIZE,
+        })
+        if (page.length === 0) break
+      } else {
+        break
+      }
+    }
 
     let addedThisPage = 0
     let hitYoungRow = false
@@ -59,14 +96,38 @@ export async function reconcilePendingBroadcasts(
         eligible.push(rec)
       }
     }
-    if (addedThisPage === 0 || page.length < RECONCILE_PAGE_SIZE || hitYoungRow) {
+    if (addedThisPage === 0 || hitYoungRow) {
+      nextCursorToPersist = null
+      break
+    }
+    if (page.length < RECONCILE_PAGE_SIZE) {
+      // Reached end of the current bounded sweep (`created_at_ms <= sweepMaxCreatedAtMs`).
+      // Reset cursor so the next tick starts cleanly from the oldest pending row (`created_at_ms ASC`).
+      nextCursorToPersist = null
       break
     }
     const last = page[page.length - 1]!
-    cursor = { afterCreatedAtMs: last.createdAtMs, afterSignature: last.signature }
+    cursor = {
+      afterCreatedAtMs: last.createdAtMs,
+      afterSignature: last.signature,
+      sweepMaxCreatedAtMs,
+    }
+    if (pageIdx === RECONCILE_MAX_PAGES_PER_TICK - 1) {
+      nextCursorToPersist = cursor
+    }
   }
 
   if (eligible.length === 0) {
+    // Count young pending rows (created within `RECONCILE_MIN_AGE_MS`) accurately for `stillPending`.
+    if (skippedYoung === 0) {
+      const youngProbe = await guard.listPendingBroadcasts({ limit: RECONCILE_PAGE_SIZE })
+      for (const rec of youngProbe) {
+        if (nowMs - rec.createdAtMs < RECONCILE_MIN_AGE_MS) skippedYoung++
+      }
+    }
+    if (savedCursor !== null) {
+      await guard.setReconcileCursor?.(null)
+    }
     return { checked: 0, confirmed: 0, failed: 0, expired: 0, stillPending: skippedYoung }
   }
 
@@ -229,6 +290,9 @@ export async function reconcilePendingBroadcasts(
   if (allChunksValidHeight && epochBlockHeight !== null) {
     await guard.pruneExpiredNullifiers(epochBlockHeight).catch(() => {})
   }
+
+  // Advance or reset cross-tick reconciliation cursor ONLY after completing this tick's RPC checks.
+  await guard.setReconcileCursor?.(nextCursorToPersist).catch(() => {})
 
   return {
     checked: eligible.length,

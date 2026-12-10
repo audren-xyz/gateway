@@ -1082,9 +1082,20 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     if (!r.jsonOk || r.json.ok !== true) return false
     const expectedStatus = r.status === 200 ? 'confirmed' : r.status === 202 ? 'sent_unconfirmed' : null
     if (!expectedStatus || r.json.status !== expectedStatus) return false
-    if (typeof r.json.signature !== 'string' || r.json.signature.length < 32) return false
+    if (typeof r.json.signature !== 'string') return false
+    try {
+      // Codex R10 #23: Enforce exact 64-byte Ed25519 signature decoding (rejects 32-byte pubkeys).
+      if (base58Decode(r.json.signature).byteLength !== 64) return false
+    } catch {
+      return false
+    }
     if (r.json.cluster !== options.cluster) return false
-    if (typeof r.json.relayerPubkey !== 'string' || r.json.relayerPubkey.length < 32) return false
+    if (typeof r.json.relayerPubkey !== 'string') return false
+    try {
+      if (base58Decode(r.json.relayerPubkey).byteLength !== 32) return false
+    } catch {
+      return false
+    }
     if (
       typeof r.json.openedPagesCount !== 'number' ||
       !Number.isInteger(r.json.openedPagesCount) ||
@@ -1705,8 +1716,33 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
           if (typeof j.signature !== 'string' || j.signature.length === 0 || j.signature.length > 128) {
             return false
           }
+          // Codex R10 #13: Require all mandatory Gateway v1 SubmitResponse fields per openapi.yaml:689.
+          if (
+            typeof j.relayerPubkey !== 'string' ||
+            j.relayerPubkey.length === 0 ||
+            j.relayerPubkey.length > 64
+          ) {
+            return false
+          }
+          if (
+            typeof j.openedPagesCount !== 'number' ||
+            !Number.isInteger(j.openedPagesCount) ||
+            j.openedPagesCount < 0
+          ) {
+            return false
+          }
+          if (
+            j.feeMode !== 'sponsored' &&
+            j.feeMode !== 'self_paying' &&
+            j.feeMode !== 'exempt'
+          ) {
+            return false
+          }
           try {
-            return base58Decode(j.signature).byteLength === 64
+            return (
+              base58Decode(j.signature).byteLength === 64 &&
+              base58Decode(j.relayerPubkey).byteLength === 32
+            )
           } catch {
             return false
           }

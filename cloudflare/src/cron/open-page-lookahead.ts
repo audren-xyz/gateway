@@ -62,6 +62,10 @@ export async function runOpenPageLookahead(params: {
     return { poolsChecked: 0, lanesChecked: 0, pagesSubmitted: 0, signatures: [] }
   }
 
+  // Codex R10 #11: Verify upstream RPC cluster genesis BEFORE reading PoolState / populating
+  // `RENT_CACHE` so a misconfigured RPC can never poison the shared rent/VK cache used by `/v1/info`.
+  await verifyRpcGenesisHash(cfg.rpcUrl, cfg.cluster)
+
   const poolPdas = cfg.allowedPoolIdList.map((id) =>
     base58Encode(derivePoolPda(id, cfg.programId).address),
   )

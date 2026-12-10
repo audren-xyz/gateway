@@ -117,7 +117,9 @@ import {
   fetchMultipleAccounts,
   fetchMultipleAccountsWithContext,
   getCachedLiveRentSchedule,
+  hasVerifiedRpcGenesis,
   isDefiniteSendPreflightRejection,
+  isSendBlockhashNotFoundError,
   parseWorstCaseToken2022TransferFee,
   rpcCall,
   sendSignedTransaction,
@@ -693,6 +695,21 @@ function scheduleAfterSubmitHooks(
   )
 }
 
+function getCachedPayerBalances(
+  rpcUrl: string,
+  signers: readonly RelayerSigner[],
+): Map<string, bigint> {
+  const nowMs = Date.now()
+  const out = new Map<string, bigint>()
+  for (const s of signers) {
+    const cached = PAYER_BALANCE_CACHE.get(`${rpcUrl}|${s.pubkeyB58}`)
+    if (cached && nowMs - cached.fetchedAtMs < INFO_BALANCE_CACHE_TTL_MS) {
+      out.set(s.pubkeyB58, cached.lamports)
+    }
+  }
+  return out
+}
+
 async function fetchPayerBalancesCached(
   rpcUrl: string,
   signers: readonly RelayerSigner[],
@@ -1145,16 +1162,51 @@ async function handleInfo(
     let lowBalance = quotableSigners.length === 0
     let rentSchedule: LiveRentSchedule | null = null
     if (cfg.rpcUrl && quotableSigners.length > 0) {
-      const [balances, liveRent] = await Promise.all([
-        fetchPayerBalancesCached(cfg.rpcUrl, quotableSigners),
-        fetchLiveRentSchedule(cfg.rpcUrl, cfg.programId, cfg.allowedPoolIdList[0] ?? 0).catch(
-          () => getCachedLiveRentSchedule(cfg.rpcUrl!, cfg.programId, cfg.allowedPoolIdList[0] ?? 0),
-        ),
-      ])
-      rentSchedule = liveRent
-      const selected = selectHealthySignersFromBalances(quotableSigners, balances)
-      healthySigners = selected.healthySigners
-      lowBalance = selected.allKnownLow
+      // Codex R10 #20: Verify upstream RPC cluster genesis BEFORE reading live PoolState /
+      // `vkId` / signer balances so a misconfigured RPC (e.g. Devnet RPC on a Mainnet Gateway)
+      // never serves wrong-cluster discovery metadata labeled as the gateway's declared cluster.
+      let genesisVerified = false
+      try {
+        await verifyRpcGenesisHash(cfg.rpcUrl, cfg.cluster)
+        genesisVerified = true
+      } catch (genesisErr) {
+        if (genesisErr instanceof RpcClusterMismatchError) {
+          const mismatchRes = errorResponse(
+            request,
+            cfg,
+            503,
+            'RPC_CLUSTER_MISMATCH',
+            'Configured Solana RPC cluster genesis does not match gateway cluster.',
+          )
+          responseStatus = mismatchRes.status
+          return mismatchRes
+        }
+        // Transient RPC failure: fail closed on unverified live RPC queries (never serve
+        // cached PoolState/vkId unless this RPC's cluster genesis was previously verified),
+        // while STILL applying any unexpired cached signer balances so `/v1/info` never fails
+        // open with `lowBalance = false` when cached balances are already known low.
+        rentSchedule = hasVerifiedRpcGenesis(cfg.rpcUrl, cfg.cluster)
+          ? getCachedLiveRentSchedule(cfg.rpcUrl, cfg.programId, cfg.allowedPoolIdList[0] ?? 0)
+          : null
+        const cachedBalances = getCachedPayerBalances(cfg.rpcUrl, quotableSigners)
+        if (cachedBalances.size > 0) {
+          const selected = selectHealthySignersFromBalances(quotableSigners, cachedBalances)
+          healthySigners = selected.healthySigners
+          lowBalance = selected.allKnownLow
+        }
+      }
+      if (genesisVerified) {
+        const [balances, liveRent] = await Promise.all([
+          fetchPayerBalancesCached(cfg.rpcUrl, quotableSigners),
+          fetchLiveRentSchedule(cfg.rpcUrl, cfg.programId, cfg.allowedPoolIdList[0] ?? 0).catch(
+            () => getCachedLiveRentSchedule(cfg.rpcUrl!, cfg.programId, cfg.allowedPoolIdList[0] ?? 0),
+          ),
+        ])
+        rentSchedule = liveRent
+        const selected = selectHealthySignersFromBalances(quotableSigners, balances)
+        healthySigners = selected.healthySigners
+        lowBalance = selected.allKnownLow
+      }
     }
 
     const activePubkey = healthySigners[0]?.pubkeyB58 ?? quotableSigners[0]?.pubkeyB58 ?? null
@@ -3079,7 +3131,18 @@ async function handleSubmit(
       ])
       if (simRes.status === 'rejected') {
         const reason = simRes.reason
+        const isSimBlockhashErr =
+          reason instanceof SolanaRpcJsonError &&
+          (/blockhash not found|blockhashnotfound/i.test(reason.message) ||
+            (typeof reason.data === 'object' &&
+              reason.data !== null &&
+              ((reason.data as { err?: unknown }).err === 'BlockhashNotFound' ||
+                (typeof (reason.data as { err?: unknown }).err === 'object' &&
+                  (reason.data as { err?: unknown }).err !== null &&
+                  'BlockhashNotFound' in
+                    ((reason.data as { err?: unknown }).err as Record<string, unknown>)))))
         const isDefiniteSimReject =
+          !isSimBlockhashErr &&
           reason instanceof SolanaRpcJsonError &&
           (reason.code === -32002 || reason.code === -32602)
         if (isDefiniteSimReject) {
@@ -3095,7 +3158,16 @@ async function handleSubmit(
         }
         await releaseAll(false)
         emitRejectedOutcome(503, 'RPC_UNAVAILABLE')
-        return errorResponse(request, cfg, 503, 'RPC_UNAVAILABLE', 'Upstream Solana RPC unavailable; retry.')
+        return errorResponse(
+          request,
+          cfg,
+          503,
+          'RPC_UNAVAILABLE',
+          isSimBlockhashErr
+            ? 'Upstream RPC simulation node did not recognize the Gateway-selected blockhash; retry shortly.'
+            : 'Upstream Solana RPC unavailable; retry.',
+          isSimBlockhashErr ? { retryAfterSec: 2 } : undefined,
+        )
       }
       if (preCtxRes.status === 'rejected') {
         await releaseAll(false)
@@ -3106,6 +3178,25 @@ async function handleSubmit(
       const sim = simRes.value
 
       if (sim.err) {
+        // Codex R10 #21: BlockhashNotFound on the Gateway-selected recent blockhash is an upstream
+        // RPC/blockhash skew infrastructure failure — NEVER count it as a caller strike or 422.
+        const isBlockhashNotFound =
+          sim.err === 'BlockhashNotFound' ||
+          (typeof sim.err === 'object' &&
+            sim.err !== null &&
+            'BlockhashNotFound' in (sim.err as Record<string, unknown>))
+        if (isBlockhashNotFound) {
+          await releaseAll(false)
+          emitRejectedOutcome(503, 'RPC_UNAVAILABLE')
+          return errorResponse(
+            request,
+            cfg,
+            503,
+            'RPC_UNAVAILABLE',
+            'Upstream RPC simulation node did not recognize the Gateway-selected blockhash; retry shortly.',
+            { retryAfterSec: 2 },
+          )
+        }
         const decoded = decodeAudrenProgramError(sim.err, {
           logs: sim.logs,
           programId: cfg.programId,
@@ -3588,9 +3679,11 @@ async function handleSubmit(
         deferAffordabilityCheck: hasCustomOnQuoteFee,
       })
       if (!sideDraftRes.ok) {
+        // Codex R10 #22: Upstream 5xx pricing failures (e.g. 503 PRICE_FEED_UNAVAILABLE or
+        // 500 FEE_OVERFLOW) are gateway infrastructure errors and must NEVER burn a caller strike.
         return {
           ok: false,
-          strike: true,
+          strike: sideDraftRes.status < 500,
           status: sideDraftRes.status,
           code: sideDraftRes.code,
           error: sideDraftRes.error,
@@ -4202,6 +4295,22 @@ async function handleSubmit(
         cfg.sendRpcHeaders,
       )
     } catch (err) {
+      // Codex R10 #10: Send-node preflight `-32002 BlockhashNotFound` on the Gateway-selected
+      // recent blockhash is an upstream RPC skew infrastructure failure (tx was definitely NOT
+      // broadcast) — cancel the WAL cleanly with NO caller strike and return 503.
+      if (isSendBlockhashNotFoundError(err)) {
+        await cancelPreparedWalWithRetry(false)
+        await runOnBroadcastAbortedHooks(settleRes.settledHooks, reqCtx, txSummary)
+        emitRejectedOutcome(503, 'RPC_UNAVAILABLE', feeMode)
+        return errorResponse(
+          request,
+          cfg,
+          503,
+          'RPC_UNAVAILABLE',
+          'Upstream send RPC node did not recognize the Gateway-selected blockhash; retry shortly.',
+          { retryAfterSec: 2 },
+        )
+      }
       if (isDefiniteSendPreflightRejection(err)) {
         await cancelPreparedWalWithRetry(true)
         await runOnBroadcastAbortedHooks(settleRes.settledHooks, reqCtx, txSummary)

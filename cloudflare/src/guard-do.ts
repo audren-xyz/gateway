@@ -16,6 +16,7 @@ import {
   type OpenPageLockAcquireResult,
   type OpenPageLockReleaseRequest,
   type PendingBroadcastRecord,
+  type ReconcileCursor,
   type RecordPendingBroadcastRequest,
   type SqlStorageLike,
 } from './guard-core'
@@ -78,6 +79,14 @@ export class RelayGuard extends DurableObject<GatewayEnv> {
 
   async listPendingBroadcasts(opts?: ListPendingBroadcastsOptions): Promise<PendingBroadcastRecord[]> {
     return this.core.listPendingBroadcasts(opts)
+  }
+
+  async getReconcileCursor(): Promise<ReconcileCursor | null> {
+    return this.core.getReconcileCursor()
+  }
+
+  async setReconcileCursor(cursor: ReconcileCursor | null): Promise<void> {
+    this.core.setReconcileCursor(cursor)
   }
 
   async settlePendingBroadcast(req: {

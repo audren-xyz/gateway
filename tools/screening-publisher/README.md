@@ -36,7 +36,7 @@ export SCREENING_KEY_PATH="<path-to-screening-signing-key-file>" # keep outside 
 export SCREENING_SNAPSHOT_PATH="<path-to-screening-snapshot-file>" # keep outside repo
 umask 077 && mkdir -p "$(dirname "$SCREENING_KEY_PATH")" "$(dirname "$SCREENING_SNAPSHOT_PATH")"
 pnpm --dir tools/screening-publisher install --frozen-lockfile
-pnpm --dir tools/screening-publisher publish:snapshot -- --generate-key > "$SCREENING_KEY_PATH"
+pnpm --dir tools/screening-publisher --silent publish:snapshot -- --generate-key > "$SCREENING_KEY_PATH"
 SCREENING_SIGNING_KEY_HEX=$(node -e 'const fs=require("fs"); console.log(JSON.parse(fs.readFileSync(process.env.SCREENING_KEY_PATH,"utf8")).signingKeySeedHex)') \
   pnpm --dir tools/screening-publisher publish:snapshot -- --out "$SCREENING_SNAPSHOT_PATH" --min-addresses 1
 ```

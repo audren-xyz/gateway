@@ -65,6 +65,32 @@ function isAlreadyProcessedData(data: unknown): boolean {
   return false
 }
 
+function isBlockhashNotFoundData(data: unknown): boolean {
+  if (!data) return false
+  if (typeof data === 'string') return /blockhash\s*not\s*found|blockhashnotfound/i.test(data)
+  if (typeof data !== 'object') return false
+  const rec = data as { err?: unknown }
+  if (typeof rec.err === 'string') {
+    return /blockhash\s*not\s*found|blockhashnotfound/i.test(rec.err)
+  }
+  if (rec.err && typeof rec.err === 'object' && 'BlockhashNotFound' in (rec.err as Record<string, unknown>)) {
+    return true
+  }
+  return false
+}
+
+/**
+ * Returns `true` when `sendTransaction` preflight rejected solely because the Gateway-selected
+ * recent blockhash was not recognized by the send RPC node (upstream RPC skew — NOT a caller fault).
+ */
+export function isSendBlockhashNotFoundError(err: unknown): boolean {
+  if (!(err instanceof SolanaRpcJsonError)) return false
+  if (/already been processed|alreadyprocessed/i.test(err.message) || isAlreadyProcessedData(err.data)) {
+    return false
+  }
+  return /blockhash\s*not\s*found|blockhashnotfound/i.test(err.message) || isBlockhashNotFoundData(err.data)
+}
+
 /**
  * Returns `true` ONLY when `sendTransaction` returned a definite JSON-RPC preflight/format rejection
  * meaning the transaction was definitely NOT accepted into the validator/RPC broadcast pipeline.
@@ -245,6 +271,17 @@ export class RpcClusterMismatchError extends Error {
 
 export function clearGenesisHashCacheForTests(): void {
   genesisHashCache.clear()
+}
+
+/**
+ * Returns `true` if `rpcUrl` has a fresh verified genesis-hash match for `cluster`.
+ * Used by `/v1/info` to ensure cached PoolState / `vkId` metadata is NEVER published for an
+ * RPC endpoint whose cluster genesis has not been verified.
+ */
+export function hasVerifiedRpcGenesis(rpcUrl: string, cluster: Cluster): boolean {
+  const cacheKey = `${cluster}|${rpcUrl}|read`
+  const cachedAt = genesisHashCache.get(cacheKey)
+  return cachedAt !== undefined && Date.now() - cachedAt < GENESIS_HASH_CACHE_TTL_MS
 }
 
 export async function verifyRpcGenesisHash(

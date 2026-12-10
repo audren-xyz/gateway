@@ -238,7 +238,14 @@ export interface GuardSponsorEligibility {
 export interface ListPendingBroadcastsOptions {
   afterCreatedAtMs?: number
   afterSignature?: string
+  maxCreatedAtMs?: number
   limit?: number
+}
+
+export interface ReconcileCursor {
+  afterCreatedAtMs: number
+  afterSignature: string
+  sweepMaxCreatedAtMs?: number
 }
 
 export interface RelayGuardRpc {
@@ -252,6 +259,8 @@ export interface RelayGuardRpc {
   markPendingBroadcastSent(req: MarkPendingBroadcastSentRequest): Promise<void>
   cancelPendingBroadcast(req: CancelPendingBroadcastRequest): Promise<void>
   listPendingBroadcasts(opts?: ListPendingBroadcastsOptions): Promise<PendingBroadcastRecord[]>
+  getReconcileCursor?(): Promise<ReconcileCursor | null>
+  setReconcileCursor?(cursor: ReconcileCursor | null): Promise<void>
   settlePendingBroadcast(req: {
     signature: string
     outcome: 'confirmed' | 'failed' | 'expired'
@@ -378,7 +387,7 @@ function quantizeCeil(ms: number, quantum: number): number {
 }
 
 /**
- * Pure SQLite state engine backing `RelayGuard` (9 strictly unjoined tables, RAM-only UTC-day
+ * Pure SQLite state engine backing `RelayGuard` (10 strictly unjoined tables, RAM-only UTC-day
  * CSPRNG IP salt, coarse bucketed per-IP accounting timestamps on disk, zero IP-nullifier and
  * zero IP-to-signature foreign keys or millisecond timestamp joins).
  */
@@ -534,7 +543,24 @@ export class RelayGuardCore {
         lease_id      TEXT NOT NULL,
         expires_at_ms INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS reconcile_state (
+        id                      INTEGER PRIMARY KEY CHECK (id = 1),
+        created_at_ms           INTEGER NOT NULL,
+        signature               TEXT NOT NULL,
+        sweep_max_created_at_ms INTEGER NOT NULL DEFAULT 0
+      );
     `)
+
+    const rsCols = this.sql
+      .exec('PRAGMA table_info(reconcile_state)')
+      .toArray()
+      .map((c) => String(c.name ?? ''))
+    if (rsCols.length > 0 && !rsCols.includes('sweep_max_created_at_ms')) {
+      this.sql.exec(
+        'ALTER TABLE reconcile_state ADD COLUMN sweep_max_created_at_ms INTEGER NOT NULL DEFAULT 0',
+      )
+    }
 
     // Fail-closed privacy invariant: `pending_broadcasts` MUST NEVER contain IP or reservation
     // correlation columns on disk. Refuse startup rather than silently operating on a non-conforming schema.
@@ -2052,25 +2078,27 @@ export class RelayGuardCore {
       Number.isFinite(opts.afterCreatedAtMs) &&
       typeof opts.afterSignature === 'string' &&
       opts.afterSignature.length > 0
-    const rows = hasCursor
-      ? this.sql
-          .exec(
-            `SELECT * FROM pending_broadcasts
-             WHERE (created_at_ms > ? OR (created_at_ms = ? AND signature > ?))
-             ORDER BY created_at_ms ASC, signature ASC
-             LIMIT ?`,
-            Math.trunc(opts!.afterCreatedAtMs!),
-            Math.trunc(opts!.afterCreatedAtMs!),
-            opts!.afterSignature!,
-            limit,
-          )
-          .toArray()
-      : this.sql
-          .exec(
-            'SELECT * FROM pending_broadcasts ORDER BY created_at_ms ASC, signature ASC LIMIT ?',
-            limit,
-          )
-          .toArray()
+    const hasMax =
+      typeof opts?.maxCreatedAtMs === 'number' && Number.isFinite(opts.maxCreatedAtMs)
+    const whereClauses: string[] = []
+    const bindings: unknown[] = []
+    if (hasCursor) {
+      const afterMs = Math.trunc(opts!.afterCreatedAtMs!)
+      whereClauses.push('(created_at_ms > ? OR (created_at_ms = ? AND signature > ?))')
+      bindings.push(afterMs, afterMs, opts!.afterSignature!)
+    }
+    if (hasMax) {
+      whereClauses.push('created_at_ms <= ?')
+      bindings.push(Math.trunc(opts!.maxCreatedAtMs!))
+    }
+    const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : ''
+    bindings.push(limit)
+    const rows = this.sql
+      .exec(
+        `SELECT * FROM pending_broadcasts ${whereSql} ORDER BY created_at_ms ASC, signature ASC LIMIT ?`,
+        ...bindings,
+      )
+      .toArray()
     return rows.map((r) => ({
       signature: String(r.signature),
       payerPubkey: String(r.payer_pubkey),
@@ -2326,6 +2354,53 @@ export class RelayGuardCore {
       req.lockKey,
       req.leaseId,
     )
+    })
+  }
+
+  getReconcileCursor(): ReconcileCursor | null {
+    const row = this.sql
+      .exec('SELECT created_at_ms, signature, sweep_max_created_at_ms FROM reconcile_state WHERE id = 1')
+      .toArray()[0]
+    if (!row) return null
+    const createdAtMs = Number(row.created_at_ms)
+    const signature = String(row.signature ?? '')
+    if (!Number.isSafeInteger(createdAtMs) || createdAtMs < 0 || !signature) {
+      return null
+    }
+    const sweepMax = Number(row.sweep_max_created_at_ms ?? 0)
+    return Number.isSafeInteger(sweepMax) && sweepMax > 0
+      ? { afterCreatedAtMs: createdAtMs, afterSignature: signature, sweepMaxCreatedAtMs: sweepMax }
+      : { afterCreatedAtMs: createdAtMs, afterSignature: signature }
+  }
+
+  setReconcileCursor(cursor: ReconcileCursor | null): void {
+    this.runInTransaction(() => {
+      if (!cursor) {
+        this.sql.exec('DELETE FROM reconcile_state WHERE id = 1')
+        return
+      }
+      const createdAtMs = Math.max(0, Math.trunc(cursor.afterCreatedAtMs))
+      if (!Number.isSafeInteger(createdAtMs) || !cursor.afterSignature) {
+        this.sql.exec('DELETE FROM reconcile_state WHERE id = 1')
+        return
+      }
+      const sweepMax =
+        typeof cursor.sweepMaxCreatedAtMs === 'number' &&
+        Number.isSafeInteger(Math.trunc(cursor.sweepMaxCreatedAtMs)) &&
+        Math.trunc(cursor.sweepMaxCreatedAtMs) > 0
+          ? Math.trunc(cursor.sweepMaxCreatedAtMs)
+          : 0
+      this.sql.exec(
+        `INSERT INTO reconcile_state (id, created_at_ms, signature, sweep_max_created_at_ms)
+         VALUES (1, ?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET
+           created_at_ms = excluded.created_at_ms,
+           signature = excluded.signature,
+           sweep_max_created_at_ms = excluded.sweep_max_created_at_ms`,
+        createdAtMs,
+        cursor.afterSignature,
+        sweepMax,
+      )
     })
   }
 

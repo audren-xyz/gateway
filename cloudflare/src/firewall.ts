@@ -221,9 +221,11 @@ export function computeCalibratedAudrenCu(
     if (m.assetMode === ASSET_MODE_PRIVATE) {
       minFloor = CU_LIMIT_TRANSACT_PRIVATE
       maxCap = MAX_CU_SINGLE_PRIVATE
-    } else if (m.outputMask === 0 && !m.hasTrailingHookAccounts && m.tokenProgram !== TOKEN_2022_PROGRAM_ID_STR) {
+    } else if (m.outputMask === 0 && !m.hasTrailingHookAccounts) {
+      // Match Rust (`instructions.rs:482`) & TypeScript (`instructions.ts:627`): hook-free full
+      // exits (classic SPL, native WSOL unwrap, and hook-free Token-2022) start at 200,000 CU.
       minFloor = CU_LIMIT_TRANSACT_FULL_EXIT
-      maxCap = MAX_CU_FULL_EXIT
+      maxCap = m.tokenProgram === TOKEN_2022_PROGRAM_ID_STR ? MAX_CU_WITHDRAW_T22_HOOK : MAX_CU_FULL_EXIT
     } else if (m.hasTrailingHookAccounts || m.tokenProgram === TOKEN_2022_PROGRAM_ID_STR) {
       minFloor = m.hasTrailingHookAccounts ? CU_LIMIT_TRANSACT_WITHDRAW_HOOK : CU_LIMIT_TRANSACT_WITHDRAW
       maxCap = MAX_CU_WITHDRAW_T22_HOOK
