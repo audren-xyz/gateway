@@ -254,8 +254,8 @@ export interface ComputedFeeDraftResult {
 
 export interface FeeDraftRejected {
   ok: false
-  status: 400 | 402 | 503
-  code: 'AMOUNT_TOO_SMALL' | 'FEE_REQUIRED' | 'PRICE_FEED_UNAVAILABLE'
+  status: 400 | 402 | 500 | 503
+  code: 'AMOUNT_TOO_SMALL' | 'FEE_REQUIRED' | 'FEE_OVERFLOW' | 'PRICE_FEED_UNAVAILABLE'
   error: string
 }
 
@@ -447,9 +447,18 @@ export function computeFeeQuoteDraft(params: {
     }
   }
 
+  const U64_MAX = 0xffff_ffff_ffff_ffffn
   const minFlatFeeUnits = baseFloor + scaledFlatToll
   const coreRequired = bpsFee > baseFloor ? bpsFee : baseFloor
   const requiredNetUnits = coreRequired + scaledFlatToll
+  if (minFlatFeeUnits > U64_MAX || requiredNetUnits > U64_MAX || scaledFlatToll > U64_MAX) {
+    return {
+      ok: false,
+      status: 500,
+      code: 'FEE_OVERFLOW',
+      error: 'Calculated fee exceeds protocol u64 maximum.',
+    }
+  }
 
   if (op !== 'transfer' && basisAmount !== null && basisAmount > 0n) {
     const exceedsMaxFeeBps =

@@ -1396,9 +1396,29 @@ test('x402 micropayment hook blocks concurrent in-flight replay races and settle
     releaseVerify()
     const res1 = await p1
     assert.equal(res1.allow, true)
-    assert.equal(settleCalls, 1, 'Non-submit protected route MUST settle in onRequest')
+    assert.equal(
+      settleCalls,
+      0,
+      'Non-submit protected route MUST defer settlement until onSettleBeforeResponse (2xx)',
+    )
 
-    // 2. Replaying the same signature on /v1/fee-quote after completion is also rejected
+    // 1b. Simulating a 503 error calls onAfterResponse without settling, leaving the payment retryable!
+    hook.onAfterResponse({ ...mkQuoteCtx('req-1', 'sig-concurrent-1'), metadata: res1.metadata }, 503)
+    assert.equal(settleCalls, 0)
+
+    const pRetry = hook.onRequest(mkQuoteCtx('req-1-retry', 'sig-concurrent-1'))
+    releaseVerify()
+    const resRetry = await pRetry
+    assert.equal(resRetry.allow, true)
+    const settleDecision = await hook.onSettleBeforeResponse(
+      { ...mkQuoteCtx('req-1-retry', 'sig-concurrent-1'), metadata: resRetry.metadata },
+      new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    )
+    assert.equal(settleDecision.allow, true)
+    assert.equal(settleCalls, 1, 'onSettleBeforeResponse MUST settle on 2xx and attach payment-response')
+    assert.ok(settleDecision.headers?.['payment-response'])
+
+    // 2. Replaying the same signature on /v1/fee-quote after settlement is rejected
     const res3 = await hook.onRequest(mkQuoteCtx('req-3', 'sig-concurrent-1'))
     assert.equal(res3.allow, false)
     assert.equal(res3.status, 402)

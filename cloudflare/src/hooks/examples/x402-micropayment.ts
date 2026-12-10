@@ -381,16 +381,11 @@ export function createX402MicropaymentHook(options: X402MicropaymentOptions): Ga
         }
         const payerStr = typeof body.payer === 'string' && body.payer.trim() ? body.payer.trim() : null
 
-        // Non-submit protected routes (e.g. `info`, `fee-quote`) never execute `onSettleBeforeBroadcast`,
-        // so settle and mark redeemed right here to prevent infinite replay.
-        if (ctx.route !== 'submit') {
-          const settleRes = await settleWithFacilitator(paymentSig, 402, 'PAYMENT_REQUIRED')
-          if (!settleRes.ok) return settleRes.denied
-          recordRedeemed(paymentSig, '*')
-        } else {
-          // Keep reserved for this submit request until `onSettleBeforeBroadcast` settles or `onAfterSubmit` cleans up.
-          keepReservedForSubmit = true
-        }
+        // Defer settlement for BOTH submit (via `onSettleBeforeBroadcast`) and non-submit routes
+        // like `info` / `fee-quote` (via `onSettleBeforeResponse`), keeping the payment reserved
+        // in `inFlightPaymentSigs` until the route succeeds with a 2xx response or cleans up in
+        // `onAfterResponse` / `onAfterSubmit` on error (e.g. `503 LOW_BALANCE`).
+        keepReservedForSubmit = true
 
         const exposePayer = options.exposePayerWalletInAudit === true
         return {
@@ -540,6 +535,37 @@ export function createX402MicropaymentHook(options: X402MicropaymentOptions): Ga
     },
 
     onIdempotentReplay(ctx): void {
+      if (ctx.metadata.paymentRail !== 'x402') return
+      const paymentSig = ctx.metadata.paymentSig ?? ''
+      if (!paymentSig) return
+      const cur = inFlightPaymentSigs.get(paymentSig)
+      if (cur?.requestId === ctx.requestId) {
+        inFlightPaymentSigs.delete(paymentSig)
+      }
+    },
+
+    async onSettleBeforeResponse(ctx, response): Promise<HookDecision> {
+      if (ctx.metadata.paymentRail !== 'x402' || ctx.route === 'submit') return { allow: true }
+      if (response.status < 200 || response.status >= 300) return { allow: true }
+      const paymentSig = ctx.metadata.paymentSig ?? ''
+      if (!paymentSig) return { allow: true }
+      try {
+        const settleRes = await settleWithFacilitator(paymentSig, 402, 'PAYMENT_REQUIRED')
+        if (!settleRes.ok) return settleRes.denied
+        recordRedeemed(paymentSig, '*', settleRes.paymentResponseB64)
+        return {
+          allow: true,
+          headers: { 'payment-response': settleRes.paymentResponseB64 },
+        }
+      } finally {
+        const cur = inFlightPaymentSigs.get(paymentSig)
+        if (cur?.requestId === ctx.requestId) {
+          inFlightPaymentSigs.delete(paymentSig)
+        }
+      }
+    },
+
+    onAfterResponse(ctx): void {
       if (ctx.metadata.paymentRail !== 'x402') return
       const paymentSig = ctx.metadata.paymentSig ?? ''
       if (!paymentSig) return

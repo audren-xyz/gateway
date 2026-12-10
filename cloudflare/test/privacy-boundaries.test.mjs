@@ -795,3 +795,107 @@ test('STATS_TOKEN vs ADMIN_TOKEN separation, ALLOWED_ESCROW_SHARDS enforcement &
     loadGatewayConfig({ ALLOWED_ESCROW_SHARDS: 'abc' }).configErrors.length > 0,
   )
 })
+
+test('Round 2 Guard regressions: H03 zero shared millisecond timestamp on disk, L20 hourly windowStartMs retryAfterSec, L21 stats counts pending-retained nullifiers', () => {
+  const { db, core } = createSqliteGuard()
+  const limits = {
+    maxDailySponsoredLamports: 100_000_000,
+    maxDailyRevertBurnLamports: 10_000_000,
+    ipMaxSponsoredPerHour: 2,
+    ipMaxSponsoredPerDay: 10,
+    ipCooldownSec: 0,
+    selfPayPerIpPer10m: 40,
+  }
+
+  // H03: Submit at non-minute-aligned millisecond timestamp t1 = 12:00:23.457 UTC
+  const t1 = Date.UTC(2026, 11, 10, 12, 0, 23, 457)
+  const b1 = core.begin({ clientIp: '198.51.100.77', nullifiers: ['nf-h03-1'], limits }, t1)
+  assert.equal(b1.allowed, true)
+  const a1 = core.authorizeSpend(
+    {
+      ipHash: b1.ipHash,
+      opKind: 'transfer',
+      nullifiers: ['nf-h03-1'],
+      lockOwner: b1.lockOwner,
+      selfPaying: false,
+      sponsoredLamports: 10_000,
+      maxRevertBurnLamports: 5_000,
+      limits,
+    },
+    t1,
+  )
+  assert.equal(a1.allowed, true)
+  core.recordPendingBroadcast(
+    {
+      signature: 'SigH03CorrelationCheck1111111111111111111111111111111111111',
+      payerPubkey: '11111111111111111111111111111111',
+      opKind: 'transfer',
+      selfPaying: false,
+      feeExempt: false,
+      sponsoredLamports: 10_000,
+      burnedFeeLamports: 5_000,
+      lastValidBlockHeight: 5_000,
+      reservationId: a1.reservationId,
+      nullifiers: ['nf-h03-1'],
+      lockOwner: b1.lockOwner,
+      ipHash: b1.ipHash,
+    },
+    t1,
+  )
+
+  const pbRow = db.prepare('SELECT created_at_ms FROM pending_broadcasts').get()
+  const resRow = db.prepare('SELECT created_at_ms, expires_at_ms FROM pending_reservations').get()
+  assert.equal(resRow.created_at_ms % 60_000, 0, 'H03: pending_reservations.created_at_ms must be quantized to 1-min bucket')
+  assert.equal(resRow.expires_at_ms % 60_000, 0, 'H03: pending_reservations.expires_at_ms must be quantized to 1-min bucket')
+  assert.notEqual(resRow.created_at_ms, pbRow.created_at_ms, 'H03: must not share millisecond created_at_ms')
+  assert.notEqual(resRow.expires_at_ms, pbRow.created_at_ms + 180_000, 'H03: must not share fixed millisecond offset')
+
+  // L21: Even after 90,001 ms (nullifier expires_at_ms passed), stats() MUST still count the retained lock while pending_broadcasts is unsettled!
+  const tAfter90s = t1 + 90_001
+  const st = core.stats(100_000_000n, tAfter90s)
+  assert.equal(st.pendingBroadcasts, 1)
+  assert.equal(st.activeInflightNullifiers, 1, 'L21: stats() must count retained nullifiers attached to unsettled pending_broadcasts')
+
+  // Settle at t1 + 91_234 ms -> settled_signatures.settled_at_ms is quantized to hourly bucket, rate_buckets to 1-min bucket
+  const tSettle1 = t1 + 91_234
+  core.commit(
+    {
+      signature: 'SigH03CorrelationCheck1111111111111111111111111111111111111',
+      reservationId: a1.reservationId,
+      nullifiers: ['nf-h03-1'],
+      lockOwner: b1.lockOwner,
+      ipHash: b1.ipHash,
+      selfPaying: false,
+      sponsoredLamports: 10_000,
+    },
+    tSettle1,
+  )
+  const settledRow = db.prepare('SELECT settled_at_ms FROM settled_signatures').get()
+  const bucketRow = db.prepare("SELECT window_start_ms, last_at_ms FROM rate_buckets WHERE bucket_key LIKE 'ip:%:subsidy_1h'").get()
+  assert.equal(settledRow.settled_at_ms % 3_600_000, 0, 'H03: settled_signatures.settled_at_ms must be hourly-bucketed')
+  assert.equal(bucketRow.last_at_ms % 60_000, 0, 'H03: rate_buckets.last_at_ms must be minute-bucketed')
+  assert.notEqual(settledRow.settled_at_ms, bucketRow.last_at_ms, 'H03: settled_signatures and rate_buckets must not share identical clock value')
+
+  // L20: Bucket opened at 12:01 (after tSettle1), 2nd use at 12:55, queried at 12:56 -> retryAfterSec ~ 300s (from windowStartMs), NOT ~3540s (from lastAtMs)!
+  const tUse2 = Date.UTC(2026, 11, 10, 12, 55, 10, 0)
+  core.commit(
+    {
+      signature: 'SigL20SecondUse111111111111111111111111111111111111111111111',
+      nullifiers: ['nf-l20-2'],
+      ipHash: b1.ipHash,
+      selfPaying: false,
+      sponsoredLamports: 10_000,
+    },
+    tUse2,
+  )
+  const tQuery = Date.UTC(2026, 11, 10, 12, 56, 0, 0)
+  const elig = core.checkSponsorEligibility(
+    { ipHash: b1.ipHash, sponsoredLamports: 10_000, limits },
+    tQuery,
+  )
+  assert.equal(elig.eligible, false)
+  assert.ok(
+    elig.retryAfterSec >= 240 && elig.retryAfterSec <= 360,
+    `L20: expected retryAfterSec near 300s from windowStartMs, got ${elig.retryAfterSec}`,
+  )
+})

@@ -360,9 +360,21 @@ export function normalizeClientIpForRateLimit(rawIp: string): string {
   return `${prefix}::/64`
 }
 
+const IP_ACCOUNTING_QUANTUM_MS = 60_000
+const SETTLED_SIG_QUANTUM_MS = HOUR_MS
+
+function quantizeFloor(ms: number, quantum: number): number {
+  return Math.floor(ms / quantum) * quantum
+}
+
+function quantizeCeil(ms: number, quantum: number): number {
+  return Math.ceil(ms / quantum) * quantum
+}
+
 /**
  * Pure SQLite state engine backing `RelayGuard` (9 strictly unjoined tables, RAM-only UTC-day
- * CSPRNG IP salt, zero IP-nullifier and zero IP-lane linkage).
+ * CSPRNG IP salt, coarse bucketed per-IP accounting timestamps on disk, zero IP-nullifier and
+ * zero IP-to-signature foreign keys or millisecond timestamp joins).
  */
 export class RelayGuardCore {
   private readonly sql: SqlStorageLike
@@ -376,6 +388,29 @@ export class RelayGuardCore {
     string,
     { ipHash?: string; reservationId?: string; createdAtMs: number }
   >()
+  /** Ephemeral RAM-only per-IP short cooldown timestamps (never persisted to SQLite). */
+  private readonly ephemeralIpLastSponsoredMs = new Map<string, number>()
+  private readonly ephemeralIpLastRevertMs = new Map<string, number>()
+  private readonly ephemeralActiveRes = new Map<
+    string,
+    { ipHash: string; tsMs: number; expiresAtMs: number; sponsored: boolean; untrustedRisk: boolean }
+  >()
+
+  private getEphemeralActiveResMaxTs(
+    ipHash: string,
+    nowMs: number,
+    includeSponsored: boolean,
+    includeUntrustedRisk: boolean,
+  ): number {
+    let best = 0
+    for (const r of this.ephemeralActiveRes.values()) {
+      if (r.ipHash !== ipHash || r.expiresAtMs <= nowMs) continue
+      if ((includeSponsored && r.sponsored) || (includeUntrustedRisk && r.untrustedRisk)) {
+        if (r.tsMs > best) best = r.tsMs
+      }
+    }
+    return best
+  }
   private readonly scheduleAlarm?: (tsMs: number) => Promise<void> | void
   private scheduledAlarmAt = 0
   private txDepth = 0
@@ -591,6 +626,15 @@ export class RelayGuardCore {
         this.ephemeralPendingMeta.delete(sig)
       }
     }
+    for (const [k, ts] of this.ephemeralIpLastSponsoredMs) {
+      if (nowMs - ts > DAY_MS) this.ephemeralIpLastSponsoredMs.delete(k)
+    }
+    for (const [k, ts] of this.ephemeralIpLastRevertMs) {
+      if (nowMs - ts > DAY_MS) this.ephemeralIpLastRevertMs.delete(k)
+    }
+    for (const [id, r] of this.ephemeralActiveRes) {
+      if (r.expiresAtMs <= nowMs) this.ephemeralActiveRes.delete(id)
+    }
   }
 
   pruneExpiredNullifiers(currentBlockHeight: number, nowMs = Date.now()): void {
@@ -603,18 +647,33 @@ export class RelayGuardCore {
     this.maybeScheduleMidnightAlarm(nowMs)
   }
 
-  private readBucket(key: string, windowMs: number, nowMs: number): { count: number; lastAtMs: number } {
+  private readBucket(
+    key: string,
+    windowMs: number,
+    nowMs: number,
+  ): { count: number; windowStartMs: number; lastAtMs: number } {
     const rows = this.sql
       .exec('SELECT window_start_ms, count, last_at_ms FROM rate_buckets WHERE bucket_key = ?', key)
       .toArray()
     const row = rows[0]
-    if (!row) return { count: 0, lastAtMs: 0 }
+    if (!row) return { count: 0, windowStartMs: 0, lastAtMs: 0 }
     const start = Number(row.window_start_ms ?? 0)
-    if (nowMs - start >= windowMs) return { count: 0, lastAtMs: Number(row.last_at_ms ?? 0) }
-    return { count: Number(row.count ?? 0), lastAtMs: Number(row.last_at_ms ?? 0) }
+    if (nowMs - start >= windowMs) {
+      return { count: 0, windowStartMs: 0, lastAtMs: Number(row.last_at_ms ?? 0) }
+    }
+    return {
+      count: Number(row.count ?? 0),
+      windowStartMs: start,
+      lastAtMs: Number(row.last_at_ms ?? 0),
+    }
   }
 
   private incrementBucket(key: string, windowMs: number, nowMs: number): number {
+    // Quantize persisted per-IP bucket timestamps to coarse 1-minute boundaries so SQLite rows
+    // never share a unique per-request millisecond clock with `pending_broadcasts` or `settled_signatures`.
+    const bucketTs = key.startsWith('ip:')
+      ? quantizeFloor(nowMs, IP_ACCOUNTING_QUANTUM_MS)
+      : nowMs
     const rows = this.sql
       .exec('SELECT window_start_ms, count FROM rate_buckets WHERE bucket_key = ?', key)
       .toArray()
@@ -628,8 +687,8 @@ export class RelayGuardCore {
            count = 1,
            last_at_ms = excluded.last_at_ms`,
         key,
-        nowMs,
-        nowMs,
+        bucketTs,
+        bucketTs,
       )
       return 1
     }
@@ -637,7 +696,7 @@ export class RelayGuardCore {
     this.sql.exec(
       'UPDATE rate_buckets SET count = ?, last_at_ms = ? WHERE bucket_key = ?',
       next,
-      nowMs,
+      bucketTs,
       key,
     )
     return next
@@ -775,7 +834,11 @@ export class RelayGuardCore {
               .toArray()[0]?.ts ?? 0,
           )
         : 0
-      const lastTs = Math.max(rev24h.lastAtMs, pendingLastTs)
+      const ephemeralRevertTs = this.ephemeralIpLastRevertMs.get(ipHash) ?? 0
+      const ephemeralResTs = checkPending
+        ? this.getEphemeralActiveResMaxTs(ipHash, nowMs, isBurnRiskCaller, true)
+        : 0
+      const lastTs = Math.max(rev24h.lastAtMs, pendingLastTs, ephemeralRevertTs, ephemeralResTs)
       const cooldownMs = limits.ipCooldownSec * 1000
       if (lastTs > 0 && nowMs - lastTs < cooldownMs) {
         const waitSec = Math.max(1, Math.ceil((cooldownMs - (nowMs - lastTs)) / 1000))
@@ -1242,6 +1305,11 @@ export class RelayGuardCore {
       // non-exempt NAT peers' self-pay concurrency / burst counters (self_paying = 1).
       const reservationKind = req.feeExempt ? 2 : 1
       const reservationId = crypto.randomUUID()
+      const resCreatedBucket = quantizeFloor(nowMs, IP_ACCOUNTING_QUANTUM_MS)
+      const resExpiresBucket = quantizeCeil(
+        nowMs + AUTHORIZED_RESERVATION_TTL_MS,
+        IP_ACCOUNTING_QUANTUM_MS,
+      )
       this.sql.exec(
         'INSERT INTO pending_reservations (id, utc_day, ip_hash, sponsored_lamports, exempt_lamports, burn_risk_lamports, untrusted_risk, self_paying, created_at_ms, expires_at_ms) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?)',
         reservationId,
@@ -1251,9 +1319,18 @@ export class RelayGuardCore {
         effectiveBurnRiskLamports,
         isUntrustedRisk ? 1 : 0,
         reservationKind,
-        nowMs,
-        nowMs + AUTHORIZED_RESERVATION_TTL_MS,
+        resCreatedBucket,
+        resExpiresBucket,
       )
+      if (isUntrustedRisk && req.ipHash) {
+        this.ephemeralActiveRes.set(reservationId, {
+          ipHash: req.ipHash,
+          tsMs: nowMs,
+          expiresAtMs: resExpiresBucket,
+          sponsored: false,
+          untrustedRisk: true,
+        })
+      }
       refreshAuthorizedNullifiers()
       return { allowed: true, reservationId }
     }
@@ -1302,7 +1379,9 @@ export class RelayGuardCore {
           )
           .toArray()[0]?.ts ?? 0,
       )
-      const lastTs = Math.max(sub24h.lastAtMs, pendingLastTs)
+      const ephemeralSponsoredTs = this.ephemeralIpLastSponsoredMs.get(req.ipHash) ?? 0
+      const ephemeralResTs = this.getEphemeralActiveResMaxTs(req.ipHash, nowMs, true, true)
+      const lastTs = Math.max(sub24h.lastAtMs, pendingLastTs, ephemeralSponsoredTs, ephemeralResTs)
       const cooldownMs = req.limits.ipCooldownSec * 1000
       if (lastTs > 0 && nowMs - lastTs < cooldownMs) {
         const waitSec = Math.max(1, Math.ceil((cooldownMs - (nowMs - lastTs)) / 1000))
@@ -1363,6 +1442,11 @@ export class RelayGuardCore {
     if (globalBreaker) return deny(globalBreaker)
 
     const reservationId = crypto.randomUUID()
+    const resCreatedBucket = quantizeFloor(nowMs, IP_ACCOUNTING_QUANTUM_MS)
+    const resExpiresBucket = quantizeCeil(
+      nowMs + AUTHORIZED_RESERVATION_TTL_MS,
+      IP_ACCOUNTING_QUANTUM_MS,
+    )
     this.sql.exec(
       'INSERT INTO pending_reservations (id, utc_day, ip_hash, sponsored_lamports, burn_risk_lamports, untrusted_risk, self_paying, created_at_ms, expires_at_ms) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)',
       reservationId,
@@ -1371,9 +1455,18 @@ export class RelayGuardCore {
       req.sponsoredLamports,
       txBurnRiskLamports,
       req.hasUntrustedCpiTarget ? 1 : 0,
-      nowMs,
-      nowMs + AUTHORIZED_RESERVATION_TTL_MS,
+      resCreatedBucket,
+      resExpiresBucket,
     )
+    if (req.ipHash) {
+      this.ephemeralActiveRes.set(reservationId, {
+        ipHash: req.ipHash,
+        tsMs: nowMs,
+        expiresAtMs: resExpiresBucket,
+        sponsored: true,
+        untrustedRisk: Boolean(req.hasUntrustedCpiTarget),
+      })
+    }
     refreshAuthorizedNullifiers()
     return { allowed: true, reservationId }
     })
@@ -1430,7 +1523,9 @@ export class RelayGuardCore {
           )
           .toArray()[0]?.ts ?? 0,
       )
-      const lastTs = Math.max(sub24h.lastAtMs, pendingLastTs)
+      const ephemeralSponsoredTs = this.ephemeralIpLastSponsoredMs.get(ipHash) ?? 0
+      const ephemeralResTs = this.getEphemeralActiveResMaxTs(ipHash, nowMs, true, true)
+      const lastTs = Math.max(sub24h.lastAtMs, pendingLastTs, ephemeralSponsoredTs, ephemeralResTs)
       const cooldownMs = req.limits.ipCooldownSec * 1000
       if (lastTs > 0 && nowMs - lastTs < cooldownMs) {
         return {
@@ -1441,21 +1536,31 @@ export class RelayGuardCore {
       }
     }
 
-    const pendingHour = Number(
-      this.sql
-        .exec(
-          'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND (self_paying = 0 OR untrusted_risk = 1) AND created_at_ms >= ? AND expires_at_ms > ?',
-          ipHash,
-          nowMs - HOUR_MS,
-          nowMs,
-        )
-        .one().cnt ?? 0,
-    )
+    const pendingHourRow = this.sql
+      .exec(
+        'SELECT COUNT(*) AS cnt, MIN(expires_at_ms) AS earliest_exp FROM pending_reservations WHERE ip_hash = ? AND (self_paying = 0 OR untrusted_risk = 1) AND created_at_ms >= ? AND expires_at_ms > ?',
+        ipHash,
+        quantizeFloor(nowMs - HOUR_MS, IP_ACCOUNTING_QUANTUM_MS),
+        nowMs,
+      )
+      .one()
+    const pendingHour = Number(pendingHourRow.cnt ?? 0)
     if (sub1h.count + pendingHour >= req.limits.ipMaxSponsoredPerHour) {
+      const earliestPendingExp = Number(pendingHourRow.earliest_exp ?? 0)
+      const bucketReleaseMs =
+        sub1h.count > 0 && sub1h.windowStartMs > 0
+          ? sub1h.windowStartMs + HOUR_MS
+          : Number.POSITIVE_INFINITY
+      const pendingReleaseMs =
+        pendingHour > 0 && earliestPendingExp > nowMs
+          ? earliestPendingExp
+          : Number.POSITIVE_INFINITY
+      const nextReleaseMs = Math.min(bucketReleaseMs, pendingReleaseMs)
+      const delayMs = Number.isFinite(nextReleaseMs) ? Math.max(1_000, nextReleaseMs - nowMs) : HOUR_MS
       return {
         eligible: false,
         reason: 'Hourly sponsored IP cap reached; self-paying fee quoted.',
-        retryAfterSec: Math.max(60, Math.ceil(((sub1h.lastAtMs || nowMs) + HOUR_MS - nowMs) / 1000)),
+        retryAfterSec: Math.max(1, Math.ceil(delayMs / 1000)),
       }
     }
 
@@ -1506,6 +1611,7 @@ export class RelayGuardCore {
           if (/^\d{4}-\d{2}-\d{2}$/.test(resDay)) day = resDay
         }
         this.sql.exec('DELETE FROM pending_reservations WHERE id = ?', req.reservationId)
+        this.ephemeralActiveRes.delete(req.reservationId)
       }
       if (!day) day = utcDayKey(nowMs)
       const isFailed = req.recordFailure === true
@@ -1540,6 +1646,7 @@ export class RelayGuardCore {
             if (hasIpHash) {
               this.incrementBucket(`ip:${req.ipHash}:revert_1h`, HOUR_MS, nowMs)
               this.incrementBucket(`ip:${req.ipHash}:revert_24h`, DAY_MS, nowMs)
+              this.ephemeralIpLastRevertMs.set(req.ipHash!, nowMs)
             }
             const prevBurn = this.getDailyBurnedLamports(day)
             this.sql.exec(
@@ -1561,6 +1668,7 @@ export class RelayGuardCore {
           if (hasIpHash) {
             this.incrementBucket(`ip:${req.ipHash}:subsidy_1h`, HOUR_MS, nowMs)
             this.incrementBucket(`ip:${req.ipHash}:subsidy_24h`, DAY_MS, nowMs)
+            this.ephemeralIpLastSponsoredMs.set(req.ipHash!, nowMs)
           }
         }
 
@@ -1604,7 +1712,7 @@ export class RelayGuardCore {
           this.sql.exec(
             'INSERT OR IGNORE INTO settled_signatures (signature, settled_at_ms) VALUES (?, ?)',
             sigKey,
-            nowMs,
+            quantizeFloor(nowMs, SETTLED_SIG_QUANTUM_MS),
           )
         }
         this.sql.exec('DELETE FROM pending_broadcasts WHERE signature = ?', sigKey)
@@ -1687,6 +1795,7 @@ export class RelayGuardCore {
     this.runInTransaction(() => {
       if (req.reservationId) {
         this.sql.exec('DELETE FROM pending_reservations WHERE id = ?', req.reservationId)
+        this.ephemeralActiveRes.delete(req.reservationId)
       }
       for (const nf of req.nullifiers) {
         if (req.lockOwner) {
@@ -1764,11 +1873,16 @@ export class RelayGuardCore {
       if (req.reservationId) {
         // Transfer financial budget holds atomically to `pending_broadcasts` (zeroing reservation
         // lamports to avoid double-counting while retaining the reservation row for per-IP rate limits).
+        // Quantize `expires_at_ms` to coarse 1-minute boundaries so no unique millisecond clock is
+        // shared between `pending_broadcasts` and `pending_reservations` on disk.
+        const extendedResExp = quantizeCeil(nowMs + 180_000, IP_ACCOUNTING_QUANTUM_MS)
         this.sql.exec(
           'UPDATE pending_reservations SET sponsored_lamports = 0, exempt_lamports = 0, burn_risk_lamports = 0, expires_at_ms = ? WHERE id = ?',
-          nowMs + 180_000,
+          extendedResExp,
           req.reservationId,
         )
+        const activeR = this.ephemeralActiveRes.get(req.reservationId)
+        if (activeR) activeR.expiresAtMs = extendedResExp
       }
       if (Array.isArray(req.nullifiers) && req.nullifiers.length > 0) {
         const extendedUntil = nowMs + PENDING_BROADCAST_NULLIFIER_TTL_MS
@@ -2193,7 +2307,10 @@ export class RelayGuardCore {
       .toArray()[0]
     const inflight = Number(
       this.sql
-        .exec('SELECT COUNT(*) AS cnt FROM inflight_nullifiers WHERE expires_at_ms >= ?', nowMs)
+        .exec(
+          "SELECT COUNT(*) AS cnt FROM inflight_nullifiers WHERE expires_at_ms >= ? OR (tx_signature != '' AND tx_signature IN (SELECT signature FROM pending_broadcasts))",
+          nowMs,
+        )
         .one().cnt ?? 0,
     )
     const pending = Number(

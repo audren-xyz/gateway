@@ -10,7 +10,7 @@ export const SCREENING_SIGNING_DOMAIN = `${SCREENING_SCHEMA}\n`
 export const OFAC_SDN_PRIMARY_URL =
   'https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/SDN.XML'
 export const OFAC_SDN_FALLBACK_URL = 'https://www.treasury.gov/ofac/downloads/sdn.xml'
-export const PUBLISHER_USER_AGENT = 'audren-gateway-screening-publisher/2.0.1'
+export const PUBLISHER_USER_AGENT = 'audren-gateway-screening-publisher/2.0.2'
 export const MAX_REMOTE_FEED_BYTES = 50 * 1024 * 1024
 
 function isPrivateOrReservedIpv4Octets(a: number, b: number, c: number, d: number): boolean {
@@ -707,6 +707,11 @@ export async function runCli(argv: string[]): Promise<void> {
       throw new Error('Incomplete or unexpected OFAC SDN XML document (missing <sdnList>...</sdnList>)')
     }
     const parsed = parseOfacSdnSolanaXml(xml)
+    if (parsed.addresses.length === 0) {
+      throw new Error(
+        'Refusing to publish screening snapshot: primary OFAC SDN XML yielded 0 valid Solana addresses (pass --skip-ofac to publish supplemental-only snapshots)',
+      )
+    }
     sources.push('ofac-sdn')
     updatedAt = parsePublishDateToUnixSec(parsed.publishDate, nowSec)
     for (const addr of parsed.addresses) merged.add(addr)

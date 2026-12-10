@@ -1,10 +1,10 @@
 /**
  * Runtime-agnostic core entrypoint for Audren Gateway v1 (`audren-gateway/v1`).
  *
- * Exports the complete 15-invariant Core Firewall, Fee Pricing Engine, SQLite-backed
- * `RelayGuardCore`, HTTP router (`handleGatewayRequest`), cron reconciler, and hook interfaces
- * with ZERO `cloudflare:workers` dependencies so Node.js, Bun, Deno, Fastify, Hono, Express,
- * and custom Cloudflare Workers can embed Audren Gateway directly.
+ * Exports the complete 15-invariant Core Firewall, SQLite-backed `RelayGuardCore`, HTTP router
+ * (`handleGatewayRequest`, which serves fee pricing via `GET /v1/fee-quote`), cron reconciler,
+ * and hook interfaces with ZERO `cloudflare:workers` dependencies so Node.js, Bun, Deno, Fastify,
+ * Hono, Express, and custom Cloudflare Workers can embed Audren Gateway directly.
  */
 
 export {

@@ -55,6 +55,32 @@ import type {
   SolanaInstruction,
 } from './types'
 
+export function validateTargetProgramAdmission(
+  cfg: GatewayConfig,
+  targetProgramId: string,
+): { ok: true } | { ok: false; reason: string } {
+  if (targetProgramId === ELGAMAL_REGISTRY_PROGRAM_ID) {
+    return { ok: false, reason: 'ElGamal Registry Program is unconditionally blocked' }
+  }
+  const FORBIDDEN_TARGET_PROGS = new Set([
+    cfg.programId,
+    SYSTEM_PROGRAM_ID_STR,
+    CLASSIC_TOKEN_PROGRAM_ID_STR,
+    TOKEN_2022_PROGRAM_ID_STR,
+    ASSOCIATED_TOKEN_PROGRAM_ID_STR,
+  ])
+  if (FORBIDDEN_TARGET_PROGS.has(targetProgramId)) {
+    return { ok: false, reason: `Target program ${targetProgramId} is unconditionally blocked` }
+  }
+  if (cfg.allowedTargetPrograms && !cfg.allowedTargetPrograms.has(targetProgramId)) {
+    return {
+      ok: false,
+      reason: `Target program ${targetProgramId} is not in ALLOWED_TARGET_PROGRAMS`,
+    }
+  }
+  return { ok: true }
+}
+
 export class FirewallError extends Error {
   readonly status: number
   readonly code: string
@@ -433,25 +459,9 @@ function validateSingleAudrenPayload(
         `${labelPrefix}ExecViaEscrow with ZERO_OUTPUT, no change, and no refund must mark accounts[2] (GlobalRootHistory) read-only`,
       )
     }
-    if (execMeta.targetProgramId === ELGAMAL_REGISTRY_PROGRAM_ID) {
-      throw new FirewallError(`${labelPrefix}ElGamal Registry Program is unconditionally blocked`)
-    }
-    const FORBIDDEN_TARGET_PROGS = new Set([
-      cfg.programId,
-      SYSTEM_PROGRAM_ID_STR,
-      CLASSIC_TOKEN_PROGRAM_ID_STR,
-      TOKEN_2022_PROGRAM_ID_STR,
-      ASSOCIATED_TOKEN_PROGRAM_ID_STR,
-    ])
-    if (FORBIDDEN_TARGET_PROGS.has(execMeta.targetProgramId)) {
-      throw new FirewallError(
-        `${labelPrefix}Target program ${execMeta.targetProgramId} is unconditionally blocked`,
-      )
-    }
-    if (cfg.allowedTargetPrograms && !cfg.allowedTargetPrograms.has(execMeta.targetProgramId)) {
-      throw new FirewallError(
-        `${labelPrefix}Target program ${execMeta.targetProgramId} is not in ALLOWED_TARGET_PROGRAMS`,
-      )
+    const targetCheck = validateTargetProgramAdmission(cfg, execMeta.targetProgramId)
+    if (!targetCheck.ok) {
+      throw new FirewallError(`${labelPrefix}${targetCheck.reason}`)
     }
     const programIdBytes = base58Decode(cfg.programId)
     const elgamalBytes = base58Decode(ELGAMAL_REGISTRY_PROGRAM_ID)

@@ -232,6 +232,20 @@ export interface GatewayHooks {
    * per-request state in `onRequest`.
    */
   onIdempotentReplay?(ctx: GatewayRequestContext): void
+  /**
+   * Optional settlement hook for non-submit protected routes (such as `info` and `fee-quote`).
+   * Runs strictly AFTER the route validated preconditions and constructed a `2xx` response,
+   * preventing payment rails such as x402 from settling on `503 LOW_BALANCE` or `400` errors.
+   */
+  onSettleBeforeResponse?(
+    ctx: GatewayRequestContext,
+    response: Response,
+  ): Promise<HookDecision> | HookDecision
+  /**
+   * Optional synchronous cleanup hook invoked in `finally` on non-submit routes (`info`,
+   * `fee-quote`) after `onRequest` succeeded, releasing any per-request reservations on error.
+   */
+  onAfterResponse?(ctx: GatewayRequestContext, status: number): void
 }
 
 export interface R2ObjectLike {
@@ -275,6 +289,8 @@ export interface GatewayEnv {
   ALLOWED_ESCROW_SHARDS?: string
   FEE_MODEL?: string
   FEE_OWNER_PUBKEY?: string
+  /** Optional comma-separated list of signer pubkeys in `RELAYER_SECRETS_JSON` that are draining (excluded from `/v1/info` and new `/v1/fee-quote` while still accepted by `/v1/relay/submit`). */
+  DRAINING_RELAYER_PUBKEYS?: string
   FEE_SCHEDULE_JSON?: string
   PRICE_FEED_URL?: string
   SELF_PAY_FEE_MINTS?: string

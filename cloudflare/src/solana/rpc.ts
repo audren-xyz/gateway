@@ -447,6 +447,8 @@ export function applyToken2022FeeHaircut(params: {
 export interface LiveRentSchedule {
   /** Active on-chain `PoolState.vk_id`, or `null` when `PoolState` could not be read/decoded. */
   vkId: number | null
+  /** Active on-chain `PoolState.paused` level (`0 = open`, `1 = soft`, `2 = hard_freeze`), or `null` when unavailable. */
+  paused: number | null
   nullifierRentLamports: bigint
   nfPageRentPerNfLamports: bigint
   noteRentPerLeafLamports: bigint
@@ -594,11 +596,13 @@ export async function fetchLiveRentSchedule(
   let kemRentPerCapsuleLamports = livePerKem
   let nfPageRentPerNfLamports = livePerNf
   let vkId: number | null = null
+  let paused: number | null = null
   let cacheTtlMs = RENT_CACHE_TTL_MS
   if (poolAcc && poolAcc.owner === programId && poolAcc.bytes.length > 0) {
     try {
       const pool = decodePoolState(poolAcc.bytes)
       vkId = pool.vkId
+      paused = pool.paused
       if (pool.paused !== PAUSE_OPEN) {
         // Match on-chain Transact behavior (collect_rent_fee skipped when paused != PAUSE_OPEN)
         // with a short cache TTL so pause -> open transitions refresh promptly.
@@ -633,6 +637,7 @@ export async function fetchLiveRentSchedule(
 
   const schedule: LiveRentSchedule = {
     vkId,
+    paused,
     nullifierRentLamports,
     nfPageRentPerNfLamports,
     noteRentPerLeafLamports,

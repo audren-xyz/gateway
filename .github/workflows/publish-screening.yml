@@ -41,13 +41,17 @@ jobs:
               configured_count=$((configured_count + 1))
             fi
           done
+          screening_intended=false
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "$PUBLISH_ENABLED" = "true" ] || [ "$HAS_SIGNING_KEY" = "true" ] || [ "$HAS_R2_BUCKET" = "true" ]; then
+            screening_intended=true
+          fi
           if [ "$configured_count" -eq 4 ]; then
             echo "ready=true" >> "$GITHUB_OUTPUT"
-          elif [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "$PUBLISH_ENABLED" = "true" ] || [ "$configured_count" -gt 0 ]; then
+          elif [ "$screening_intended" = "true" ]; then
             echo "Incomplete screening publication credentials ($configured_count/4 set): require SCREENING_SIGNING_KEY_HEX, CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, and SCREENING_R2_BUCKET." >&2
             exit 1
           else
-            echo "Screening publication disabled (0/4 secrets set and SCREENING_PUBLISH_ENABLED != true); skipping scheduled run."
+            echo "Screening publication disabled (no screening secrets/flags configured); skipping scheduled run."
             echo "ready=false" >> "$GITHUB_OUTPUT"
           fi
       - if: steps.creds.outputs.ready == 'true'

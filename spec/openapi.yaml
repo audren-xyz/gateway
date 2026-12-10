@@ -812,7 +812,10 @@ components:
         feeSide: { type: string, enum: [in, out, shielded_cm2] }
         feeMint: { type: string }
         feeTokenProgram: { type: [string, 'null'] }
-        feeDecimals: { type: integer }
+        feeDecimals:
+          type: integer
+          minimum: 0
+          maximum: 255
         feeRecipient: { type: [string, 'null'] }
         feeShieldedAddress: { type: [string, 'null'] }
         feeRecipientExists: { type: boolean }

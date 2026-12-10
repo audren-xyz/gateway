@@ -850,8 +850,8 @@ test('Unsettled pending_broadcasts keep daily sponsored/exempt/revert-burn budge
   assert.equal(aSmall.allowed, true, 'must not double-count reservation + pending_broadcasts')
   core.release({ reservationId: aSmall.reservationId, lockOwner: bSmall.lockOwner, ipHash: bSmall.ipHash, nullifiers: ['nf-unsettled-small'] }, now + 50)
 
-  // 2. Advance past the 180s pending_reservations TTL so pending_reservations is pruned
-  const afterResPrune = now + 200_000
+  // 2. Advance past the 180s pending_reservations TTL (+ up to 60s coarse bucket ceiling) so pending_reservations is pruned
+  const afterResPrune = now + 245_000
   core.prune(afterResPrune)
   assert.equal(db.prepare('SELECT COUNT(*) AS cnt FROM pending_reservations').get().cnt, 0)
   assert.equal(db.prepare('SELECT COUNT(*) AS cnt FROM pending_broadcasts').get().cnt, 1)

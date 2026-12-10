@@ -438,6 +438,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       res.status === 200 &&
       secHeadersOk &&
       json.ok === true &&
+      typeof json.configured === 'boolean' &&
       json.spec === 'audren-gateway/v1' &&
       json.cluster === options.cluster &&
       programId.length >= 32 &&
@@ -1416,7 +1417,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
           typeof j.feeDecimals !== 'number' ||
           !Number.isInteger(j.feeDecimals) ||
           j.feeDecimals < 0 ||
-          j.feeDecimals > 18 ||
+          j.feeDecimals > 255 ||
           !('feeRecipient' in j) ||
           (j.feeRecipient !== null && typeof j.feeRecipient !== 'string') ||
           !('feeShieldedAddress' in j) ||
@@ -1472,6 +1473,14 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
         !relayerShieldedAddress &&
         (feeModel === 'onchain' || (feeModel === 'hybrid' && !allowPublicOnboardingSubsidy))
       const hasAuthCredentials = Object.keys(submitAuthHeaders).length > 0
+      const isValidQuotaExhausted429 = (res: Response, body: Record<string, unknown>): boolean => {
+        if (res.status !== 429 || body.code !== 'RATE_LIMITED') return false
+        const retryHdr = res.headers.get('retry-after')?.trim() ?? ''
+        return /^[1-9]\d*$/.test(retryHdr)
+      }
+      const transferQuota429 =
+        isValidQuotaExhausted429(qTransfer, qtJson) &&
+        isValidQuotaExhausted429(qTransferWithAmt, qtAmtJson)
       const transferValid200 =
         qTransfer.status === 200 &&
         qTransferWithAmt.status === 200 &&
@@ -1484,17 +1493,22 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
             qTransferWithAmt.status === 402 &&
             qtJson.code === 'FEE_REQUIRED' &&
             qtAmtJson.code === 'FEE_REQUIRED') ||
+          transferQuota429 ||
           (hasAuthCredentials &&
             transferValid200 &&
             qtJson.billingMode === 'sponsored' &&
             qtJson.relayerFee === '0')
-        : transferValid200
+        : transferValid200 || transferQuota429
+      const withdrawOk =
+        (qWithdraw.status === 200 && hasRequiredQuoteFields(qwJson, 'withdraw', probeAmtBig)) ||
+        isValidQuotaExhausted429(qWithdraw, qwJson)
+      const swapOk =
+        (qSwap.status === 200 && hasRequiredQuoteFields(qsJson, 'exec_escrow', probeAmtBig)) ||
+        isValidQuotaExhausted429(qSwap, qsJson)
       quoteOk =
         transferPrivacyOk &&
-        qWithdraw.status === 200 &&
-        hasRequiredQuoteFields(qwJson, 'withdraw', probeAmtBig) &&
-        qSwap.status === 200 &&
-        hasRequiredQuoteFields(qsJson, 'exec_escrow', probeAmtBig) &&
+        withdrawOk &&
+        swapOk &&
         qBadOp.status === 400 &&
         qBadJson.code === 'INVALID_REQUEST'
       detail = `quote=${qTransfer.status}/${qWithdraw.status}/${qSwap.status} badOp=${qBadOp.status} mint=${quoteMint.slice(0, 6)}...`

@@ -170,8 +170,8 @@ test('CLI merges OFAC XML + extra feed, enforces --min-addresses guard, and writ
   }
 })
 
-test('screening-publisher blocks SSRF URLs, enforces redirect:manual, caps streaming response bytes, and sends User-Agent 2.0.1', async () => {
-  assert.equal(PUBLISHER_USER_AGENT, 'audren-gateway-screening-publisher/2.0.1')
+test('screening-publisher blocks SSRF URLs, enforces redirect:manual, caps streaming response bytes, and sends User-Agent 2.0.2', async () => {
+  assert.equal(PUBLISHER_USER_AGENT, 'audren-gateway-screening-publisher/2.0.2')
   assert.equal(MAX_REMOTE_FEED_BYTES, 50 * 1024 * 1024)
 
   // 1. SSRF URL checks
@@ -196,7 +196,7 @@ test('screening-publisher blocks SSRF URLs, enforces redirect:manual, caps strea
     await assert.rejects(() => loadExtraFeed(unsafeUrl), /safe public https:\/\/ URL/i)
   }
 
-  // 2. redirect: 'manual' + 3xx rejection + User-Agent 2.0.1
+  // 2. redirect: 'manual' + 3xx rejection + User-Agent 2.0.2
   const origFetch = globalThis.fetch
   const observedInits = []
   try {
@@ -215,7 +215,7 @@ test('screening-publisher blocks SSRF URLs, enforces redirect:manual, caps strea
     assert.equal(observedInits.length, 2)
     for (const obs of observedInits) {
       assert.equal(obs.init?.redirect, 'manual')
-      assert.equal(obs.init?.headers?.['user-agent'], 'audren-gateway-screening-publisher/2.0.1')
+      assert.equal(obs.init?.headers?.['user-agent'], 'audren-gateway-screening-publisher/2.0.2')
     }
 
     // 3. Bounded streaming response body byte cap (both content-length and chunked stream without content-length)
@@ -299,5 +299,65 @@ test('screening-publisher blocks SSRF URLs, enforces redirect:manual, caps strea
     )
   } finally {
     globalThis.fetch = origFetch
+  }
+})
+
+test('M14: primary OFAC XML yielding 0 Solana addresses fails closed even when --extra-feed supplies valid addresses', async () => {
+  const { mkdtemp, rm, writeFile } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { execFileSync } = await import('node:child_process')
+  const dir = await mkdtemp(join(tmpdir(), 'audren-screen-m14-'))
+  try {
+    const emptyOfac = join(dir, 'empty-ofac.xml')
+    const extraTxt = join(dir, 'extra.txt')
+    const outJson = join(dir, 'out.json')
+    await writeFile(
+      emptyOfac,
+      '<sdnList><publshInformation><Publish_Date>12/10/2026</Publish_Date></publshInformation></sdnList>',
+      'utf8',
+    )
+    await writeFile(extraTxt, '11111111111111111111111111111111\n', 'utf8')
+    const seedHex = '22'.repeat(32)
+    assert.throws(
+      () =>
+        execFileSync(
+          process.execPath,
+          [
+            'dist/publish.js',
+            '--ofac-file',
+            emptyOfac,
+            '--extra-feed',
+            extraTxt,
+            '--signing-key-hex',
+            seedHex,
+            '--out',
+            outJson,
+            '--min-addresses',
+            '1',
+          ],
+          { cwd: new URL('..', import.meta.url), stdio: 'pipe' },
+        ),
+      /primary OFAC SDN XML yielded 0 valid Solana addresses/,
+    )
+    // Supplemental-only with --skip-ofac still succeeds cleanly
+    execFileSync(
+      process.execPath,
+      [
+        'dist/publish.js',
+        '--skip-ofac',
+        '--extra-feed',
+        extraTxt,
+        '--signing-key-hex',
+        seedHex,
+        '--out',
+        outJson,
+        '--min-addresses',
+        '1',
+      ],
+      { cwd: new URL('..', import.meta.url), stdio: 'pipe' },
+    )
+  } finally {
+    await rm(dir, { recursive: true, force: true })
   }
 })

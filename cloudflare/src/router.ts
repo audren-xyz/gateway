@@ -29,6 +29,7 @@ import {
   computeCalibratedAudrenCu,
   resolveShieldedCm2Fees,
   validateGatewaySubmission,
+  validateTargetProgramAdmission,
   type FirewallVerdict,
   type ValidatedSetupAta,
 } from './firewall'
@@ -442,6 +443,72 @@ async function runOnQuoteFeeHooks(
     }
   }
   return { ok: true, draft }
+}
+
+async function runOnSettleBeforeResponseHooks(
+  hooks: readonly GatewayHooks[],
+  ctx: GatewayRequestContext,
+  response: Response,
+): Promise<
+  | { ok: true; headers: Record<string, string> }
+  | { ok: false; decision: Extract<HookDecision, { allow: false }> }
+> {
+  const mergedHeaders: Record<string, string> = {}
+  for (const hook of hooks) {
+    if (!hook.onSettleBeforeResponse) continue
+    let decision: HookDecision
+    try {
+      decision = await hook.onSettleBeforeResponse(ctx, response)
+    } catch {
+      return {
+        ok: false,
+        decision: {
+          allow: false,
+          status: 503,
+          code: 'POLICY_ERROR',
+          error: 'Payment settlement hook failed.',
+        },
+      }
+    }
+    if (!decision.allow) {
+      return { ok: false, decision: sanitizeHookDenyDecision(decision) }
+    }
+    if (decision.headers) {
+      for (const [k, v] of Object.entries(decision.headers)) {
+        mergedHeaders[k] = v
+      }
+    }
+  }
+  return { ok: true, headers: mergedHeaders }
+}
+
+function runOnAfterResponseHooks(
+  hooks: readonly GatewayHooks[],
+  ctx: GatewayRequestContext,
+  status: number,
+): void {
+  for (const hook of hooks) {
+    if (!hook.onAfterResponse) continue
+    try {
+      hook.onAfterResponse(ctx, status)
+    } catch {
+      // Best-effort cleanup only
+    }
+  }
+}
+
+function mergeResponseHeaders(res: Response, extraHeaders: Record<string, string>): Response {
+  const entries = Object.entries(extraHeaders)
+  if (entries.length === 0) return res
+  const headers = new Headers(res.headers)
+  for (const [k, v] of entries) {
+    headers.set(k, v)
+  }
+  return new Response(res.body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers,
+  })
 }
 
 /**
@@ -1047,100 +1114,121 @@ async function handleInfo(
     )
   }
 
-  let healthySigners = signers
-  let lowBalance = signers.length === 0
-  let rentSchedule: LiveRentSchedule | null = null
-  if (cfg.rpcUrl && signers.length > 0) {
-    const [balances, liveRent] = await Promise.all([
-      fetchPayerBalancesCached(cfg.rpcUrl, signers),
-      fetchLiveRentSchedule(cfg.rpcUrl, cfg.programId, cfg.allowedPoolIdList[0] ?? 0).catch(
-        () => getCachedLiveRentSchedule(cfg.rpcUrl!, cfg.programId, cfg.allowedPoolIdList[0] ?? 0),
-      ),
-    ])
-    rentSchedule = liveRent
-    const selected = selectHealthySignersFromBalances(signers, balances)
-    healthySigners = selected.healthySigners
-    lowBalance = selected.allKnownLow
-  }
+  const reqCtx = hookRes.ctx
+  let responseStatus = 500
+  try {
+    const quotableSigners = signers.filter((s) => !cfg.drainingRelayerPubkeys.has(s.pubkeyB58))
+    let healthySigners: readonly RelayerSigner[] = quotableSigners
+    let lowBalance = quotableSigners.length === 0
+    let rentSchedule: LiveRentSchedule | null = null
+    if (cfg.rpcUrl && quotableSigners.length > 0) {
+      const [balances, liveRent] = await Promise.all([
+        fetchPayerBalancesCached(cfg.rpcUrl, quotableSigners),
+        fetchLiveRentSchedule(cfg.rpcUrl, cfg.programId, cfg.allowedPoolIdList[0] ?? 0).catch(
+          () => getCachedLiveRentSchedule(cfg.rpcUrl!, cfg.programId, cfg.allowedPoolIdList[0] ?? 0),
+        ),
+      ])
+      rentSchedule = liveRent
+      const selected = selectHealthySignersFromBalances(quotableSigners, balances)
+      healthySigners = selected.healthySigners
+      lowBalance = selected.allKnownLow
+    }
 
-  const activePubkey = healthySigners[0]?.pubkeyB58 ?? signers[0]?.pubkeyB58 ?? null
-  const feeOwner = cfg.feeOwnerPubkey ?? activePubkey
-  const primaryPoolId = cfg.allowedPoolIdList[0] ?? 0
-  const rootsPda = base58Encode(deriveRootsPda(primaryPoolId, cfg.programId).address)
-  const holdingsGateInfo = hooks.find((h) => h.holdingsGateInfo !== undefined)?.holdingsGateInfo ?? null
-  const capabilities = [
-    'fee-quote',
-    'batch-private',
-    'auto-open-page',
-    'v1-tx',
-    'idempotent-retry',
-    'deadline-block-height',
-  ]
-  if (fvkBundle) capabilities.push('shielded-cm2-fee')
-  if (holdingsGateInfo) capabilities.push('holdings-gate')
+    const activePubkey = healthySigners[0]?.pubkeyB58 ?? quotableSigners[0]?.pubkeyB58 ?? null
+    const feeOwner = cfg.feeOwnerPubkey ?? activePubkey
+    const primaryPoolId = cfg.allowedPoolIdList[0] ?? 0
+    const rootsPda = base58Encode(deriveRootsPda(primaryPoolId, cfg.programId).address)
+    const holdingsGateInfo = hooks.find((h) => h.holdingsGateInfo !== undefined)?.holdingsGateInfo ?? null
+    const capabilities = [
+      'fee-quote',
+      'batch-private',
+      'auto-open-page',
+      'v1-tx',
+      'idempotent-retry',
+      'deadline-block-height',
+    ]
+    if (fvkBundle) capabilities.push('shielded-cm2-fee')
+    if (holdingsGateInfo) capabilities.push('holdings-gate')
 
-  return jsonResponse(request, cfg, {
-    spec: GATEWAY_SPEC_VERSION,
-    configured: Boolean(cfg.rpcUrl && signers.length > 0),
-    protocolVersion: PROTOCOL_VERSION,
-    cluster: cfg.cluster,
-    programId: cfg.programId,
-    allowedPoolIds: cfg.allowedPoolIdList,
-    escrowShards: cfg.allowedEscrowShardList,
-    rootsPda,
-    rootHistory: {
-      poolId: primaryPoolId,
-      pda: rootsPda,
+    const okRes = jsonResponse(request, cfg, {
+      spec: GATEWAY_SPEC_VERSION,
+      configured: Boolean(cfg.rpcUrl && quotableSigners.length > 0),
+      protocolVersion: PROTOCOL_VERSION,
+      cluster: cfg.cluster,
+      programId: cfg.programId,
+      allowedPoolIds: cfg.allowedPoolIdList,
+      escrowShards: cfg.allowedEscrowShardList,
       rootsPda,
-      vkId: rentSchedule ? rentSchedule.vkId : null,
-    },
-    relayerPubkey: activePubkey,
-    relayerPubkeys: healthySigners.map((s) => s.pubkeyB58),
-    feeOwner,
-    relayerShieldedAddress: fvkBundle?.shieldedAddress ?? null,
-    feeModel: cfg.feeModel,
-    acceptedFeeMints: Array.from(cfg.acceptedFeeMints),
-    balanceSol: null,
-    lowBalance,
-    auth: {
-      mode: cfg.authMode,
-      required: cfg.authRequired,
-      infoRequiresAuth: cfg.requireAuthOnInfo,
-    },
-    limits: {
-      maxBodyBytes: MAX_POST_BODY_BYTES,
-      maxTxOutflowLamports: MAX_TX_OUTFLOW_LAMPORTS.toString(),
-      maxPriorityFeeLamports: MAX_PRIORITY_FEE_LAMPORTS.toString(),
-      sponsoredPerIpPerHour: cfg.sponsoredPerIpPerHour,
-      sponsoredPerIpPerDay: cfg.sponsoredPerIpPerDay,
-      sponsoredCooldownSec: cfg.sponsoredCooldownSec,
-      selfPayPerIpPer10m: cfg.selfPayPerIpPer10m,
-    },
-    policy: {
-      geoRestricted:
-        cfg.blockedCountries.size > 0 || cfg.blockedUsStates.size > 0 || cfg.blockTorExit,
-      screeningEnabled: cfg.screeningEnabled,
-      allowPublicOnboardingSubsidy: cfg.allowPublicOnboardingSubsidy,
-      allowMicroSubsidy: cfg.allowMicroSubsidy,
-      allowedTargetPrograms: cfg.allowedTargetPrograms
-        ? Array.from(cfg.allowedTargetPrograms)
+      rootHistory: {
+        poolId: primaryPoolId,
+        pda: rootsPda,
+        rootsPda,
+        vkId: rentSchedule ? rentSchedule.vkId : null,
+      },
+      relayerPubkey: activePubkey,
+      relayerPubkeys: healthySigners.map((s) => s.pubkeyB58),
+      feeOwner,
+      relayerShieldedAddress: fvkBundle?.shieldedAddress ?? null,
+      feeModel: cfg.feeModel,
+      acceptedFeeMints: Array.from(cfg.acceptedFeeMints),
+      balanceSol: null,
+      lowBalance,
+      auth: {
+        mode: cfg.authMode,
+        required: cfg.authRequired,
+        infoRequiresAuth: cfg.requireAuthOnInfo,
+      },
+      limits: {
+        maxBodyBytes: MAX_POST_BODY_BYTES,
+        maxTxOutflowLamports: MAX_TX_OUTFLOW_LAMPORTS.toString(),
+        maxPriorityFeeLamports: MAX_PRIORITY_FEE_LAMPORTS.toString(),
+        sponsoredPerIpPerHour: cfg.sponsoredPerIpPerHour,
+        sponsoredPerIpPerDay: cfg.sponsoredPerIpPerDay,
+        sponsoredCooldownSec: cfg.sponsoredCooldownSec,
+        selfPayPerIpPer10m: cfg.selfPayPerIpPer10m,
+      },
+      policy: {
+        geoRestricted:
+          cfg.blockedCountries.size > 0 || cfg.blockedUsStates.size > 0 || cfg.blockTorExit,
+        screeningEnabled: cfg.screeningEnabled,
+        allowPublicOnboardingSubsidy: cfg.allowPublicOnboardingSubsidy,
+        allowMicroSubsidy: cfg.allowMicroSubsidy,
+        allowedTargetPrograms: cfg.allowedTargetPrograms
+          ? Array.from(cfg.allowedTargetPrograms)
+          : null,
+        ...(holdingsGateInfo ? { holdingsGate: holdingsGateInfo } : {}),
+      },
+      capabilities,
+      rentSchedule: rentSchedule
+        ? {
+            nullifierRentLamports: rentSchedule.nullifierRentLamports.toString(),
+            nfPageRentPerNfLamports: rentSchedule.nfPageRentPerNfLamports.toString(),
+            noteRentPerLeafLamports: rentSchedule.noteRentPerLeafLamports.toString(),
+            kemRentPerCapsuleLamports: rentSchedule.kemRentPerCapsuleLamports.toString(),
+            ataRentLamports: rentSchedule.ataRentLamports.toString(),
+            swapBaselineLamports: rentSchedule.swapBaselineLamports.toString(),
+          }
         : null,
-      ...(holdingsGateInfo ? { holdingsGate: holdingsGateInfo } : {}),
-    },
-    capabilities,
-    rentSchedule: rentSchedule
-      ? {
-          nullifierRentLamports: rentSchedule.nullifierRentLamports.toString(),
-          nfPageRentPerNfLamports: rentSchedule.nfPageRentPerNfLamports.toString(),
-          noteRentPerLeafLamports: rentSchedule.noteRentPerLeafLamports.toString(),
-          kemRentPerCapsuleLamports: rentSchedule.kemRentPerCapsuleLamports.toString(),
-          ataRentLamports: rentSchedule.ataRentLamports.toString(),
-          swapBaselineLamports: rentSchedule.swapBaselineLamports.toString(),
-        }
-      : null,
-    termsUrl: cfg.termsUrl,
-    policyUrl: cfg.policyUrl,
-  })
+      termsUrl: cfg.termsUrl,
+      policyUrl: cfg.policyUrl,
+    })
+    const settleRes = await runOnSettleBeforeResponseHooks(hooks, reqCtx, okRes)
+    if (!settleRes.ok) {
+      responseStatus = settleRes.decision.status
+      return errorResponse(
+        request,
+        cfg,
+        settleRes.decision.status,
+        settleRes.decision.code,
+        settleRes.decision.error ?? 'Payment settlement failed.',
+        { retryAfterSec: settleRes.decision.retryAfterSec, headers: settleRes.decision.headers },
+      )
+    }
+    responseStatus = okRes.status
+    return mergeResponseHeaders(okRes, settleRes.headers)
+  } finally {
+    runOnAfterResponseHooks(hooks, reqCtx, responseStatus)
+  }
 }
 
 async function handleFeeQuote(
@@ -1179,7 +1267,12 @@ async function handleFeeQuote(
     )
   }
   const reqCtx = hookRes.ctx
-
+  let quoteResponseStatus = 500
+  const respondQuote = (res: Response): Response => {
+    quoteResponseStatus = res.status
+    return res
+  }
+  try {
   const rawOp = (url.searchParams.get('op') ?? 'transfer').trim().toLowerCase()
   if (rawOp !== 'transfer' && rawOp !== 'withdraw' && rawOp !== 'exec_escrow') {
     return errorResponse(
@@ -1308,8 +1401,18 @@ async function handleFeeQuote(
     missingAtaCount = allowExtraAtas ? Number(rawMissingAta) : 0
   }
   const rawTargetProgram = url.searchParams.get('targetProgramId')?.trim() || null
-  if (rawTargetProgram && !isValidPubkey(rawTargetProgram)) {
-    return errorResponse(request, cfg, 400, 'INVALID_REQUEST', 'Invalid targetProgramId pubkey.')
+  if (rawTargetProgram) {
+    if (!isValidPubkey(rawTargetProgram)) {
+      return respondQuote(
+        errorResponse(request, cfg, 400, 'INVALID_REQUEST', 'Invalid targetProgramId pubkey.'),
+      )
+    }
+    const targetAdmission = validateTargetProgramAdmission(cfg, rawTargetProgram)
+    if (!targetAdmission.ok) {
+      return respondQuote(
+        errorResponse(request, cfg, 403, 'POLICY_DENIED', targetAdmission.reason),
+      )
+    }
   }
 
   const rawExtraAtaMints = url.searchParams.get('extraAtaMints')?.trim() ?? ''
@@ -1332,36 +1435,44 @@ async function handleFeeQuote(
   }
 
   const preferredRelayer = url.searchParams.get('relayerPubkey')?.trim()
-  if (!cfg.rpcUrl || signers.length === 0) {
-    return errorResponse(request, cfg, 503, 'LOW_BALANCE', 'Gateway fee payer is not configured.')
+  const quotableSigners = signers.filter((s) => !cfg.drainingRelayerPubkeys.has(s.pubkeyB58))
+  if (!cfg.rpcUrl || quotableSigners.length === 0) {
+    return respondQuote(
+      errorResponse(request, cfg, 503, 'LOW_BALANCE', 'Gateway fee payer is not configured.'),
+    )
   }
-  const payerBalances = await fetchPayerBalancesCached(cfg.rpcUrl, signers)
+  const payerBalances = await fetchPayerBalancesCached(cfg.rpcUrl, quotableSigners)
   let activeSigner: RelayerSigner | null = null
   if (preferredRelayer) {
-    const matched = signers.find((s) => s.pubkeyB58 === preferredRelayer) ?? null
+    // Never issue new quotes for a signer marked draining in DRAINING_RELAYER_PUBKEYS.
+    const matched = quotableSigners.find((s) => s.pubkeyB58 === preferredRelayer) ?? null
     if (matched) {
       const matchedBal = payerBalances.get(matched.pubkeyB58)
       if (matchedBal !== undefined && matchedBal < LOW_BALANCE_LAMPORTS) {
-        return errorResponse(
-          request,
-          cfg,
-          503,
-          'LOW_BALANCE',
-          'Requested gateway fee payer balance is below operational threshold.',
+        return respondQuote(
+          errorResponse(
+            request,
+            cfg,
+            503,
+            'LOW_BALANCE',
+            'Requested gateway fee payer balance is below operational threshold.',
+          ),
         )
       }
       activeSigner = matched
     }
   }
   if (!activeSigner) {
-    const selected = selectHealthySignersFromBalances(signers, payerBalances)
+    const selected = selectHealthySignersFromBalances(quotableSigners, payerBalances)
     if (selected.allKnownLow) {
-      return errorResponse(
-        request,
-        cfg,
-        503,
-        'LOW_BALANCE',
-        'All configured gateway fee payers are below operational threshold.',
+      return respondQuote(
+        errorResponse(
+          request,
+          cfg,
+          503,
+          'LOW_BALANCE',
+          'All configured gateway fee payers are below operational threshold.',
+        ),
       )
     }
     activeSigner = selected.healthySigners[0] ?? null
@@ -1389,7 +1500,33 @@ async function handleFeeQuote(
       fetchCurrentEpoch(cfg.rpcUrl).catch(() => null),
     ])
   } catch {
-    return errorResponse(request, cfg, 503, 'RPC_UNAVAILABLE', 'Upstream Solana RPC unavailable; retry.')
+    return respondQuote(
+      errorResponse(request, cfg, 503, 'RPC_UNAVAILABLE', 'Upstream Solana RPC unavailable; retry.'),
+    )
+  }
+
+  // Enforce PoolState pause level at quote time so callers never prove an unsubmittable tx.
+  if (rentSchedule.paused === PAUSE_HARD_FREEZE) {
+    return respondQuote(
+      errorResponse(
+        request,
+        cfg,
+        503,
+        'POOL_PAUSED',
+        'Pool is cryptographically hard-frozen; all spends and withdrawals are disabled.',
+      ),
+    )
+  }
+  if (rentSchedule.paused === PAUSE_SOFT && !(op === 'withdraw' && outputCount === 0)) {
+    return respondQuote(
+      errorResponse(
+        request,
+        cfg,
+        503,
+        'POOL_PAUSED',
+        'Pool is soft-paused; only full exits (withdraw with outputCount=0) are permitted.',
+      ),
+    )
   }
 
   const feeMintEntry = mintMetas[rawMint]
@@ -1531,6 +1668,28 @@ async function handleFeeQuote(
     }
   }
 
+  const U64_MAX = 0xffff_ffff_ffff_ffffn
+  if (
+    relayerFee < 0n ||
+    relayerFee > U64_MAX ||
+    minFlatFeeUnits < 0n ||
+    minFlatFeeUnits > U64_MAX ||
+    finalDraft.requiredNetUnits < 0n ||
+    finalDraft.requiredNetUnits > U64_MAX ||
+    finalDraft.flatTollUnits < 0n ||
+    finalDraft.flatTollUnits > U64_MAX
+  ) {
+    return respondQuote(
+      errorResponse(
+        request,
+        cfg,
+        500,
+        'FEE_OVERFLOW',
+        'Calculated fee exceeds protocol u64 maximum.',
+      ),
+    )
+  }
+
   // Re-validate grossed-up fee (including Token-2022 transfer-fee gross-up and hook adjustments)
   // against basisAmount and maxFeeBps so we never quote a fee >= amount or above maxFeeBps.
   if (
@@ -1578,9 +1737,12 @@ async function handleFeeQuote(
     } catch {
       guardStub = null
     }
+    let sponsorCheck:
+      | { status: 'ok'; eligible: boolean; retryAfterSec?: number }
+      | { status: 'unavailable' } = { status: 'unavailable' }
     if (guardStub?.checkSponsorEligibility) {
-      const sponsorCheck = await guardStub
-        .checkSponsorEligibility({
+      try {
+        const res = await guardStub.checkSponsorEligibility({
           clientIp: reqCtx.clientIp,
           sponsoredLamports: Number(estimatedCostLamports),
           limits: {
@@ -1590,41 +1752,59 @@ async function handleFeeQuote(
             ipCooldownSec: cfg.sponsoredCooldownSec,
           },
         })
-        .catch(() => ({ eligible: true, retryAfterSec: undefined as number | undefined }))
-      if (!sponsorCheck.eligible) {
-        let grossFlatFloor = rawMinFlatFeeUnits
-        if (grossFlatFloor > 0n && feeTokenProg === TOKEN_2022_PROGRAM_ID_STR && feeMintEntry?.rawBytes) {
-          const activeFee = parseWorstCaseToken2022TransferFee(feeMintEntry.rawBytes, currentEpoch)
-          if (activeFee && activeFee.bps > 0n) {
-            grossFlatFloor = grossUpToken2022Amount(grossFlatFloor, activeFee, 2)
-          }
+        sponsorCheck = { status: 'ok', eligible: res.eligible, retryAfterSec: res.retryAfterSec }
+      } catch {
+        sponsorCheck = { status: 'unavailable' }
+      }
+    }
+    if (sponsorCheck.status === 'unavailable' || !sponsorCheck.eligible) {
+      let grossFlatFloor = rawMinFlatFeeUnits
+      if (grossFlatFloor > 0n && feeTokenProg === TOKEN_2022_PROGRAM_ID_STR && feeMintEntry?.rawBytes) {
+        const activeFee = parseWorstCaseToken2022TransferFee(feeMintEntry.rawBytes, currentEpoch)
+        if (activeFee && activeFee.bps > 0n) {
+          grossFlatFloor = grossUpToken2022Amount(grossFlatFloor, activeFee, 2)
         }
-        const canFallbackToSelfPay =
-          cfg.feeModel === 'hybrid' &&
-          grossFlatFloor > 0n &&
-          mintSafeForSelfPay &&
-          cfg.acceptedFeeMints.has(rawMint) &&
-          (op === 'transfer'
-            ? Boolean(fvkBundle)
-            : basisAmount === null || basisAmount <= 0n || grossFlatFloor < basisAmount)
-        if (canFallbackToSelfPay) {
-          effectiveBillingMode = 'self_paying'
-          relayerFee = grossFlatFloor
-          minFlatFeeUnits = grossFlatFloor
-          effectiveFeeBps = 0
-          effectiveMaxFeeBps = null
-          effectiveReason =
-            'Sponsored quota reached; self-paying flat fee covers Solana transaction fees, priority fees, and rent.'
-        } else {
-          return errorResponse(
+      }
+      const canFallbackToSelfPay =
+        cfg.feeModel === 'hybrid' &&
+        grossFlatFloor > 0n &&
+        grossFlatFloor <= U64_MAX &&
+        mintSafeForSelfPay &&
+        cfg.acceptedFeeMints.has(rawMint) &&
+        (op === 'transfer'
+          ? Boolean(fvkBundle)
+          : basisAmount === null || basisAmount <= 0n || grossFlatFloor < basisAmount)
+      if (canFallbackToSelfPay) {
+        effectiveBillingMode = 'self_paying'
+        relayerFee = grossFlatFloor
+        minFlatFeeUnits = grossFlatFloor
+        effectiveFeeBps = 0
+        effectiveMaxFeeBps = null
+        effectiveReason =
+          sponsorCheck.status === 'unavailable'
+            ? 'Sponsorship eligibility guard temporarily unavailable; self-paying flat fee quoted.'
+            : 'Sponsored quota reached; self-paying flat fee covers Solana transaction fees, priority fees, and rent.'
+      } else if (sponsorCheck.status === 'unavailable') {
+        return respondQuote(
+          errorResponse(
+            request,
+            cfg,
+            503,
+            'GUARD_UNAVAILABLE',
+            'Sponsorship guard is temporarily unavailable; retry shortly.',
+          ),
+        )
+      } else {
+        return respondQuote(
+          errorResponse(
             request,
             cfg,
             429,
             'RATE_LIMITED',
             'Sponsored quota temporarily exhausted and no self-paying fallback is configured for this operation.',
             { retryAfterSec: sponsorCheck.retryAfterSec ?? 60 },
-          )
-        }
+          ),
+        )
       }
     }
   }
@@ -1633,7 +1813,7 @@ async function handleFeeQuote(
   const estimatedRelayCostUsd =
     solUsd !== null ? Number(((Number(estimatedCostLamports) / 1e9) * solUsd).toFixed(6)) : null
 
-  return jsonResponse(request, cfg, {
+  const quoteOkRes = jsonResponse(request, cfg, {
     ok: true,
     cluster: cfg.cluster,
     op,
@@ -1657,6 +1837,23 @@ async function handleFeeQuote(
     validUntilUnix: Math.floor(Date.now() / 1000) + QUOTE_TTL_SEC,
     reason: effectiveReason,
   })
+  const settleRes = await runOnSettleBeforeResponseHooks(hooks, reqCtx, quoteOkRes)
+  if (!settleRes.ok) {
+    return respondQuote(
+      errorResponse(
+        request,
+        cfg,
+        settleRes.decision.status,
+        settleRes.decision.code,
+        settleRes.decision.error ?? 'Payment settlement failed.',
+        { retryAfterSec: settleRes.decision.retryAfterSec, headers: settleRes.decision.headers },
+      ),
+    )
+  }
+  return respondQuote(mergeResponseHeaders(quoteOkRes, settleRes.headers))
+  } finally {
+    runOnAfterResponseHooks(hooks, reqCtx, quoteResponseStatus)
+  }
 }
 
 function collectExcludedProtocolAddresses(
@@ -3305,10 +3502,10 @@ async function handleSubmit(
       ((effectiveDraft.subsidyKind === 'micro' && cfg.allowMicroSubsidy) ||
         (effectiveDraft.subsidyKind === 'onboarding' && isSinglePrivateOnboardingEligible))
     ) {
-      // If a cliff-band withdrawal already paid the full flat floor on-chain (`verifiedNetFeeUnits >= minFlatFeeUnits`),
-      // honor it as `self_paying` so recipient ATA creation succeeds and sponsored limits aren't charged.
+      // If the caller attached a verified on-chain fee covering the full flat floor
+      // (`verifiedNetFeeUnits >= minFlatFeeUnits`), honor it as `self_paying` so quota-exhausted
+      // fallback quotes and cliff-band withdrawals succeed without consuming sponsored limits.
       if (
-        effectiveDraft.subsidyKind === 'micro' &&
         verifiedNetFeeUnits > 0n &&
         effectiveDraft.minFlatFeeUnits > 0n &&
         verifiedNetFeeUnits >= effectiveDraft.minFlatFeeUnits
@@ -3324,10 +3521,19 @@ async function handleSubmit(
       effectiveDraft.billingMode === 'sponsored' &&
       (effectiveDraft.subsidyKind === undefined || effectiveDraft.subsidyKind === 'none')
     ) {
-      // Honor explicit operator `onQuoteFee` hook sponsorship override (still bounded by
-      // daily sponsored SOL limits, IP rate limits, and anti-siphon ATA guards below).
-      isSelfPaying = false
-      feeMode = 'sponsored'
+      // Honor self-paying flat floor when quote-time fallback quoted `self_paying` and caller paid it,
+      // otherwise honor explicit operator `onQuoteFee` hook sponsorship override.
+      if (
+        verifiedNetFeeUnits > 0n &&
+        effectiveDraft.minFlatFeeUnits > 0n &&
+        verifiedNetFeeUnits >= effectiveDraft.minFlatFeeUnits
+      ) {
+        isSelfPaying = true
+        feeMode = 'self_paying'
+      } else {
+        isSelfPaying = false
+        feeMode = 'sponsored'
+      }
     } else {
       // Fail closed in onchain/hybrid: never fall through to free sponsorship without an explicit authorized subsidy
       await releaseAll(true)

@@ -123,6 +123,7 @@ export interface GatewayConfig {
   sendRpcHeaders: Readonly<Record<string, string>>
   feeModel: FeeModel
   feeOwnerPubkey: string | null
+  drainingRelayerPubkeys: ReadonlySet<string>
   feeSchedule: ReadonlyMap<string, MintFeeScheduleEntry>
   acceptedFeeMints: ReadonlySet<string>
   priceFeedUrl: string | null
@@ -743,8 +744,27 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
     feeModel === 'offchain'
       ? true
       : parseBoolStrict(env.AUTH_REQUIRED, false, 'AUTH_REQUIRED', configErrors)
+  const requireAuthOnInfo = parseBoolStrict(
+    env.REQUIRE_AUTH_ON_INFO,
+    false,
+    'REQUIRE_AUTH_ON_INFO',
+    configErrors,
+  )
   if (feeModel === 'offchain' && authMode === 'none') {
     configErrors.push('FEE_MODEL="offchain" requires AUTH_MODE="apikey", "jwt", or "either"')
+  } else if (authMode === 'none' && (authRequired || requireAuthOnInfo)) {
+    configErrors.push(
+      'AUTH_MODE="none" cannot satisfy AUTH_REQUIRED="true" or REQUIRE_AUTH_ON_INFO="true"; set AUTH_MODE="apikey", "jwt", or "either"',
+    )
+  }
+
+  const drainingRelayerPubkeys = new Set<string>()
+  for (const pk of parseCsvList(env.DRAINING_RELAYER_PUBKEYS)) {
+    if (!isValidPubkey32(pk)) {
+      configErrors.push(`Invalid pubkey in DRAINING_RELAYER_PUBKEYS: "${pk}"`)
+    } else {
+      drainingRelayerPubkeys.add(pk)
+    }
   }
 
   let jwtRequiredClaims: Record<string, unknown> = {}
@@ -1001,6 +1021,7 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
     sendRpcHeaders,
     feeModel,
     feeOwnerPubkey,
+    drainingRelayerPubkeys,
     feeSchedule,
     acceptedFeeMints,
     priceFeedUrl,
@@ -1072,12 +1093,7 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
     blockTorExit: parseBoolStrict(env.BLOCK_TOR_EXIT, false, 'BLOCK_TOR_EXIT', configErrors),
     authMode,
     authRequired,
-    requireAuthOnInfo: parseBoolStrict(
-      env.REQUIRE_AUTH_ON_INFO,
-      false,
-      'REQUIRE_AUTH_ON_INFO',
-      configErrors,
-    ),
+    requireAuthOnInfo,
     jwtJwksUrl,
     jwtIssuer: rawJwtIssuer,
     jwtAudience: rawJwtAudience,

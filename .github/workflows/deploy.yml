@@ -53,3 +53,19 @@ jobs:
           printf '%s\n' "$WRANGLER_PROD_CONFIG" > cloudflare/wrangler.prod.jsonc
           trap 'rm -f cloudflare/wrangler.prod.jsonc' EXIT
           pnpm --dir cloudflare deploy:prod
+      - name: Verify live deployed gateway health, info & 24-check conformance
+        env:
+          TARGET_CLUSTER: ${{ inputs.cluster }}
+          GATEWAY_MAINNET_URL: ${{ vars.GATEWAY_MAINNET_URL || 'https://gateway.audren.xyz' }}
+          GATEWAY_DEVNET_URL: ${{ vars.GATEWAY_DEVNET_URL || 'https://devnet-gateway.audren.xyz' }}
+        run: |
+          if [ "$TARGET_CLUSTER" = "mainnet" ]; then
+            TARGET_URL="$GATEWAY_MAINNET_URL"
+          else
+            TARGET_URL="$GATEWAY_DEVNET_URL"
+          fi
+          curl -fsS "${TARGET_URL}/health" | grep -q '"ok":true'
+          curl -fsS "${TARGET_URL}/v1/info" | grep -q '"protocolVersion":2'
+          pnpm --dir spec/conformance install --frozen-lockfile
+          pnpm --dir spec/conformance build
+          node spec/conformance/dist/cli.js --url "${TARGET_URL}" --cluster "${TARGET_CLUSTER}"

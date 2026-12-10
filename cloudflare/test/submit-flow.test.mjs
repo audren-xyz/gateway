@@ -3823,3 +3823,324 @@ test('Hardening regressions: /health 503 on configErrors, /v1/info lowBalance, q
     mock.restore()
   }
 })
+
+test('Round 2 Gateway regressions: M11 target/pause quote gates, M12 fail-closed guard, M13 x402 deferred quote settle, M15 draining signer, Claude MEDIUM hook-sponsored self-pay, L17/L18/M08 config & u64 bounds', async () => {
+  const { createX402MicropaymentHook } = await import('../src/hooks/examples/x402-micropayment.ts')
+  const { loadGatewayConfig } = await import('../src/config.ts')
+  clearGatewayRuntimeCaches()
+
+  // L17: AUTH_MODE=none with AUTH_REQUIRED=true or REQUIRE_AUTH_ON_INFO=true must produce configErrors
+  assert.ok(
+    loadGatewayConfig({ AUTH_MODE: 'none', AUTH_REQUIRED: 'true' }).configErrors.some((e) =>
+      e.includes('AUTH_MODE="none"'),
+    ),
+    'L17: must reject AUTH_MODE=none + AUTH_REQUIRED=true',
+  )
+  assert.ok(
+    loadGatewayConfig({ AUTH_MODE: 'none', REQUIRE_AUTH_ON_INFO: 'true' }).configErrors.some((e) =>
+      e.includes('AUTH_MODE="none"'),
+    ),
+    'L17: must reject AUTH_MODE=none + REQUIRE_AUTH_ON_INFO=true',
+  )
+
+  // M08 contract test: Policy Builder boundary values pass loadGatewayConfig; out-of-range values fail
+  const validBuilderCfg = loadGatewayConfig({
+    CLUSTER: 'mainnet',
+    FEE_MODEL: 'hybrid',
+    RPC_URL: 'https://rpc.example.com',
+    SPONSORED_COOLDOWN_SEC: '3600',
+    SELF_PAY_PER_IP_PER_10M: '10000',
+    JWT_RATE_LIMIT_PER_MIN: '10000',
+    MAX_DAILY_SPONSORED_SOL: '0.000000001',
+    AUTH_MODE: 'apikey',
+    AUTH_REQUIRED: 'true',
+    API_KEYS_JSON: JSON.stringify([{ keySha256Hex: 'a'.repeat(64), callerId: 'builder-client' }]),
+  })
+  assert.deepEqual(validBuilderCfg.configErrors, [], 'M08: Policy Builder max boundary values must pass loadGatewayConfig')
+  assert.ok(loadGatewayConfig({ SPONSORED_COOLDOWN_SEC: '3601' }).configErrors.length > 0)
+  assert.ok(loadGatewayConfig({ SELF_PAY_PER_IP_PER_10M: '10001' }).configErrors.length > 0)
+  assert.ok(loadGatewayConfig({ JWT_RATE_LIMIT_PER_MIN: '10001' }).configErrors.length > 0)
+  assert.ok(loadGatewayConfig({ MAX_DAILY_SPONSORED_SOL: '0.0000000001' }).configErrors.length > 0)
+
+  const signerNew = makeSigner(211)
+  const signerOld = makeSigner(212)
+  const allowedTarget = base58Encode(new Uint8Array(32).fill(0x61))
+  const blockedTarget = base58Encode(new Uint8Array(32).fill(0x62))
+  let poolPausedLevel = 0
+  let payerLamports = 2_000_000_000
+  let x402Settles = 0
+
+  const dynamicAccounts = {}
+  const syncDynamicAccounts = () => {
+    dynamicAccounts[signerNew.pubkeyB58] = {
+      lamports: payerLamports,
+      owner: '11111111111111111111111111111111',
+      data: ['', 'base64'],
+    }
+    dynamicAccounts[signerOld.pubkeyB58] = {
+      lamports: payerLamports,
+      owner: '11111111111111111111111111111111',
+      data: ['', 'base64'],
+    }
+    dynamicAccounts[POOL0_PDA_B58] = makePoolStateMockAccount(0, poolPausedLevel)
+  }
+  syncDynamicAccounts()
+
+  const feeAtaNew = base58Encode(
+    deriveAta(
+      signerNew.pubkey,
+      base58Decode('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'),
+      base58Decode(WSOL_MINT_STR),
+    ),
+  )
+  const makeWsolAta = (amount) => {
+    const buf = new Uint8Array(165)
+    buf.set(base58Decode(WSOL_MINT_STR), 0)
+    buf.set(signerNew.pubkey, 32)
+    new DataView(buf.buffer).setBigUint64(64, amount, true)
+    buf[108] = 1
+    return {
+      lamports: 2_039_280,
+      owner: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+      data: [toBase64(buf), 'base64'],
+    }
+  }
+  dynamicAccounts[feeAtaNew] = makeWsolAta(0n)
+
+  const baseRpc = buildStandardRpcHandler({
+    accounts: dynamicAccounts,
+    postAccounts: {
+      [signerOld.pubkeyB58]: {
+        lamports: 1_998_000_000,
+        owner: '11111111111111111111111111111111',
+        data: ['', 'base64'],
+      },
+      [signerNew.pubkeyB58]: {
+        lamports: 1_998_000_000,
+        owner: '11111111111111111111111111111111',
+        data: ['', 'base64'],
+      },
+      [feeAtaNew]: makeWsolAta(5_000_000n),
+    },
+  })
+  const mock = installMockRpc((method, params) => {
+    syncDynamicAccounts()
+    return baseRpc(method, params)
+  })
+  const origFetchWrapped = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    const s = String(url)
+    if (s.includes('facilitator.test/verify')) {
+      return new Response(JSON.stringify({ isValid: true, payer: 'x402-payer-r2' }), { status: 200 })
+    }
+    if (s.includes('facilitator.test/settle')) {
+      x402Settles++
+      return new Response(JSON.stringify({ success: true, transaction: '5x402tx' }), { status: 200 })
+    }
+    return origFetchWrapped(url, init)
+  }
+
+  try {
+    const { rpc } = createSqliteGuard()
+    const baseEnv = {
+      CLUSTER: 'mainnet',
+      FEE_MODEL: 'hybrid',
+      ALLOW_PUBLIC_ONBOARDING_SUBSIDY: 'true',
+      ALLOW_MICRO_SUBSIDY: 'true',
+      RPC_URL,
+      RELAYER_SECRETS_JSON: JSON.stringify([signerNew.secretB64, signerOld.secretB64]),
+      DRAINING_RELAYER_PUBKEYS: signerOld.pubkeyB58,
+      ALLOWED_TARGET_PROGRAMS: allowedTarget,
+    }
+
+    // M15: Draining signer excluded from /v1/info and /v1/fee-quote (even when explicitly requested), while /v1/relay/submit still accepts it!
+    const infoRes = await handleGatewayRequest(
+      new Request('https://gw.test/v1/info'),
+      baseEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(infoRes.status, 200)
+    const infoJson = await infoRes.json()
+    assert.equal(infoJson.relayerPubkey, signerNew.pubkeyB58)
+    assert.deepEqual(infoJson.relayerPubkeys, [signerNew.pubkeyB58])
+
+    const qExplicitOld = await handleGatewayRequest(
+      new Request(`https://gw.test/v1/fee-quote?op=transfer&relayerPubkey=${signerOld.pubkeyB58}`),
+      baseEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(qExplicitOld.status, 200)
+    assert.equal((await qExplicitOld.json()).relayerPubkey, signerNew.pubkeyB58, 'M15: draining signer must never receive new quotes')
+
+    const oldSignerPayload = makeValidTransactPayload({ payerB58: signerOld.pubkeyB58, nf0Byte: 213 })
+    const subOldRes = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(oldSignerPayload),
+      }),
+      { ...baseEnv, SPONSORED_COOLDOWN_SEC: '0' },
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(subOldRes.status, 200, 'M15: draining signer MUST still be accepted on /v1/relay/submit for in-flight quotes')
+
+    // M11: Disallowed targetProgramId -> 403 POLICY_DENIED on /v1/fee-quote
+    const qBlockedTarget = await handleGatewayRequest(
+      new Request(`https://gw.test/v1/fee-quote?op=exec_escrow&amount=100000000&targetProgramId=${blockedTarget}`),
+      baseEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(qBlockedTarget.status, 403)
+    assert.equal((await qBlockedTarget.json()).code, 'POLICY_DENIED')
+
+    // M11: Hard-frozen pool -> 503 POOL_PAUSED; soft-paused pool rejects transfer but allows full-exit withdraw (outputCount=0)
+    poolPausedLevel = 2
+    clearGatewayRuntimeCaches()
+    const qFrozen = await handleGatewayRequest(
+      new Request('https://gw.test/v1/fee-quote?op=withdraw&amount=100000000&outputCount=0'),
+      baseEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(qFrozen.status, 503)
+    assert.equal((await qFrozen.json()).code, 'POOL_PAUSED')
+
+    poolPausedLevel = 1
+    clearGatewayRuntimeCaches()
+    const qSoftTransfer = await handleGatewayRequest(
+      new Request('https://gw.test/v1/fee-quote?op=transfer'),
+      baseEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(qSoftTransfer.status, 503)
+    assert.equal((await qSoftTransfer.json()).code, 'POOL_PAUSED')
+
+    const qSoftFullExit = await handleGatewayRequest(
+      new Request('https://gw.test/v1/fee-quote?op=withdraw&amount=100000000&outputCount=0'),
+      baseEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(qSoftFullExit.status, 200, 'M11: soft pause must preserve full-exit withdraw (outputCount=0)')
+
+    poolPausedLevel = 0
+    clearGatewayRuntimeCaches()
+
+    // M12: Throwing guardStub.checkSponsorEligibility must NEVER return sponsored (falls back to 503 GUARD_UNAVAILABLE when no self-pay fallback exists)
+    const brokenGuard = {
+      ...rpc,
+      checkSponsorEligibility: async () => {
+        throw new Error('DO unreachable')
+      },
+    }
+    const qBrokenGuard = await handleGatewayRequest(
+      new Request('https://gw.test/v1/fee-quote?op=transfer'),
+      baseEnv,
+      makeMockExecCtx(),
+      { guardOverride: brokenGuard },
+    )
+    assert.equal(qBrokenGuard.status, 503, 'M12: unavailable guard with no self-pay fallback must fail closed 503')
+    assert.equal((await qBrokenGuard.json()).code, 'GUARD_UNAVAILABLE')
+
+    // L18: u64::MAX floor + toll 1 must reject with 500 FEE_OVERFLOW instead of returning 18446744073709551616
+    const qOverflow = await handleGatewayRequest(
+      new Request('https://gw.test/v1/fee-quote?op=withdraw&amount=1000000000000'),
+      {
+        ...baseEnv,
+        FEE_MODEL: 'onchain',
+        FEE_SCHEDULE_JSON: JSON.stringify({
+          So11111111111111111111111111111111111111112: {
+            minFeeBaseUnits: '18446744073709551615',
+            flatTollBaseUnits: '1',
+            bps: 0,
+            maxFeeBps: 5000,
+          },
+        }),
+      },
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(qOverflow.status, 500)
+    assert.equal((await qOverflow.json()).code, 'FEE_OVERFLOW')
+
+    // M13: x402 protected /v1/fee-quote must NOT settle on 503 LOW_BALANCE, leaving payment retryable; settles on 200 with PAYMENT-RESPONSE
+    const x402Hook = createX402MicropaymentHook({
+      facilitatorVerifyUrl: 'https://facilitator.test/verify',
+      facilitatorSettleUrl: 'https://facilitator.test/settle',
+      payTo: signerNew.pubkeyB58,
+      asset: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+      amountAtomic: '1000',
+      network: 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1',
+      protectedRoutes: ['fee-quote'],
+    })
+    payerLamports = 100_000 // below LOW_BALANCE_LAMPORTS -> 503 LOW_BALANCE
+    clearGatewayRuntimeCaches()
+    const qLowX402 = await handleGatewayRequest(
+      new Request('https://gw.test/v1/fee-quote?op=transfer', {
+        headers: { 'payment-signature': 'x402-sig-m13-retry' },
+      }),
+      baseEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc, extraHooks: [x402Hook] },
+    )
+    assert.equal(qLowX402.status, 503)
+    assert.equal(x402Settles, 0, 'M13: x402 MUST NOT settle when /v1/fee-quote fails with 503 LOW_BALANCE')
+
+    payerLamports = 2_000_000_000
+    clearGatewayRuntimeCaches()
+    const qOkX402 = await handleGatewayRequest(
+      new Request('https://gw.test/v1/fee-quote?op=transfer', {
+        headers: { 'payment-signature': 'x402-sig-m13-retry' },
+      }),
+      baseEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc, extraHooks: [x402Hook] },
+    )
+    assert.equal(qOkX402.status, 200, 'M13: unsettled x402 payment MUST succeed on retry once gateway recovers')
+    assert.equal(x402Settles, 1)
+    assert.ok(qOkX402.headers.get('payment-response'), 'M13: settled 200 quote MUST return payment-response receipt')
+
+    // Claude MEDIUM: Custom onQuoteFee hook overriding to sponsored still honors self-paying submit when caller attaches >= minFlatFeeUnits (even with 0 sponsored budget)
+    const hookSponsored = {
+      onQuoteFee: (_ctx, draft) => ({
+        ...draft,
+        billingMode: 'sponsored',
+        requiredNetUnits: 0n,
+        subsidyKind: 'none',
+        reason: 'Hook VIP override',
+      }),
+    }
+    const paidWithdraw = makeValidTransactPayload({
+      payerB58: signerNew.pubkeyB58,
+      nf0Byte: 214,
+      assetMode: ASSET_MODE_PUBLIC,
+      flags: 0,
+      publicAmountOut: 100_000_000n,
+      relayerFee: 5_000_000n,
+      feeRecipientB58: feeAtaNew,
+    })
+    const subHookSelfPay = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(paidWithdraw),
+      }),
+      { ...baseEnv, MAX_DAILY_SPONSORED_SOL: '0', SPONSORED_COOLDOWN_SEC: '0' },
+      makeMockExecCtx(),
+      { guardOverride: rpc, extraHooks: [hookSponsored] },
+    )
+    assert.equal(
+      subHookSelfPay.status,
+      200,
+      'Claude MEDIUM: hook-sponsored override must honor caller who paid >= minFlatFeeUnits as self_paying instead of 429',
+    )
+  } finally {
+    globalThis.fetch = origFetchWrapped
+    mock.restore()
+  }
+})
