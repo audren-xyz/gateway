@@ -151,6 +151,11 @@ paths:
   /v1/fee-quote:
     get:
       summary: Optional fee quote endpoint for on-chain/hybrid billing models
+      description: >-
+        Computes current fee pricing for the requested operation. In `hybrid` mode, when read-only
+        `checkSponsorEligibility` reports exhausted sponsored quota, automatically falls back from
+        `billingMode: "sponsored"` to `billingMode: "self_paying"` at the flat cost floor
+        (`relayerFee = minFlatFeeUnits`, `feeBps: 0`, `maxFeeBps: null`).
       operationId: getFeeQuote
       security:
         - {}
@@ -318,12 +323,20 @@ paths:
       responses:
         '200':
           description: Transaction confirmed on Solana
+          headers:
+            Payment-Response:
+              description: Optional settlement receipt header attached by payment hooks (e.g. x402) via `onSettleBeforeBroadcast`
+              schema: { type: string }
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/SubmitResponse'
         '202':
           description: Transaction broadcast succeeded or failed ambiguously over RPC transport, or confirmation timed out (reconciling asynchronously)
+          headers:
+            Payment-Response:
+              description: Optional settlement receipt header attached by payment hooks (e.g. x402) via `onSettleBeforeBroadcast`
+              schema: { type: string }
           content:
             application/json:
               schema:
@@ -388,6 +401,10 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '422':
           description: Pre-flight simulation failed or transaction reverted on-chain
+          headers:
+            Payment-Response:
+              description: Optional compensation or retry-credit header attached by payment hooks (e.g. x402) via `onBroadcastAborted`
+              schema: { type: string }
           content:
             application/json:
               schema:
@@ -772,7 +789,10 @@ components:
         op: { type: string, enum: [transfer, withdraw, exec_escrow] }
         relayerPubkey: { type: [string, 'null'] }
         feeOwner: { type: [string, 'null'] }
-        billingMode: { type: string, enum: [self_paying, sponsored] }
+        billingMode:
+          type: string
+          enum: [self_paying, sponsored]
+          description: Active billing mode for this quote; in `hybrid` mode falls back automatically to `self_paying` when sponsored quota is exhausted
         feeSide: { type: string, enum: [in, out, shielded_cm2] }
         feeMint: { type: string }
         feeTokenProgram: { type: [string, 'null'] }
@@ -784,7 +804,9 @@ components:
         relayerFee: { type: string }
         minFlatFeeUnits: { type: string }
         feeBps: { type: integer }
-        maxFeeBps: { type: [integer, 'null'] }
+        maxFeeBps:
+          type: [integer, 'null']
+          description: Maximum percentage fee cap in basis points, or `null` for uncapped flat-floor quotes (such as `hybrid` sponsored-quota fallback)
         estimatedRelayCostLamports: { type: string }
         estimatedRelayCostUsd: { type: [number, 'null'] }
         validUntilUnix: { type: integer }
