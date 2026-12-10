@@ -530,8 +530,11 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     allowedTargetPrograms = Array.isArray(pol?.allowedTargetPrograms)
       ? (pol.allowedTargetPrograms as string[]).filter((p): p is string => typeof p === 'string' && p.length >= 32)
       : null
-    holdingsGate = isPlainObj(pol?.holdingsGate) ? pol.holdingsGate : null
-    let holdingsGateOk = true
+    const rawHoldingsGate = pol?.holdingsGate
+    const holdingsGatePresent = rawHoldingsGate !== undefined && rawHoldingsGate !== null
+    holdingsGate = isPlainObj(rawHoldingsGate) ? rawHoldingsGate : null
+    const U64_MAX_BI = 0xffff_ffff_ffff_ffffn
+    let holdingsGateOk = !holdingsGatePresent
     if (holdingsGate) {
       const hgMode = holdingsGate.mode
       const hgMint = holdingsGate.mint
@@ -543,22 +546,46 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       const domainOriginOk =
         typeof hgDomain === 'string' &&
         (isLoopback || isGatewayVerifierDomainAllowed(baseUrl, hgDomain))
+      let hgMinOk = false
+      if (typeof hgMin === 'string' && /^[1-9]\d*$/.test(hgMin)) {
+        try {
+          const bi = BigInt(hgMin)
+          hgMinOk = bi >= 1n && bi <= U64_MAX_BI
+        } catch {
+          hgMinOk = false
+        }
+      }
+      let hgMaxRootAgeOk =
+        holdingsGate.maxRootAgeSlots === undefined || holdingsGate.maxRootAgeSlots === null
+      if (
+        !hgMaxRootAgeOk &&
+        typeof holdingsGate.maxRootAgeSlots === 'string' &&
+        /^(?:0|[1-9]\d*)$/.test(holdingsGate.maxRootAgeSlots)
+      ) {
+        try {
+          const bi = BigInt(holdingsGate.maxRootAgeSlots)
+          hgMaxRootAgeOk = bi >= 0n && bi <= U64_MAX_BI
+        } catch {
+          hgMaxRootAgeOk = false
+        }
+      }
       holdingsGateOk =
         capabilities.includes('holdings-gate') &&
         (hgMode === 'sponsor_if_proven' || hgMode === 'require_proof') &&
         typeof hgMint === 'string' &&
         hgMint.length >= 32 &&
-        typeof hgMin === 'string' &&
-        /^[1-9]\d*$/.test(hgMin) &&
+        hgMinOk &&
         typeof hgDomain === 'string' &&
         hgDomain.length >= 1 &&
         hgDomain.length <= 128 &&
         domainOriginOk &&
         typeof hgPoolId === 'number' &&
-        Number.isInteger(hgPoolId) &&
+        Number.isSafeInteger(hgPoolId) &&
         hgPoolId >= 0 &&
+        hgPoolId <= 0xffff_ffff &&
         typeof holdingsGate.requireExpiry === 'boolean' &&
-        (hgBucket === null || (typeof hgBucket === 'number' && Number.isInteger(hgBucket) && hgBucket >= 60)) &&
+        (hgBucket === null ||
+          (typeof hgBucket === 'number' && Number.isSafeInteger(hgBucket) && hgBucket >= 60)) &&
         typeof holdingsGate.grantFeeExempt === 'boolean' &&
         typeof holdingsGate.tierLabel === 'string' &&
         holdingsGate.tierLabel.length > 0 &&
@@ -570,12 +597,9 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
         (holdingsGate.maxProofAgeSec === undefined ||
           holdingsGate.maxProofAgeSec === null ||
           (typeof holdingsGate.maxProofAgeSec === 'number' &&
-            Number.isInteger(holdingsGate.maxProofAgeSec) &&
+            Number.isSafeInteger(holdingsGate.maxProofAgeSec) &&
             holdingsGate.maxProofAgeSec >= 1)) &&
-        (holdingsGate.maxRootAgeSlots === undefined ||
-          holdingsGate.maxRootAgeSlots === null ||
-          (typeof holdingsGate.maxRootAgeSlots === 'string' &&
-            /^\d+$/.test(holdingsGate.maxRootAgeSlots))) &&
+        hgMaxRootAgeOk &&
         (holdingsGate.commitment === undefined ||
           holdingsGate.commitment === 'confirmed' ||
           holdingsGate.commitment === 'finalized')
@@ -649,8 +673,12 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       const relayerPubkeysOk =
         json.relayerPubkeys === undefined ||
         (Array.isArray(json.relayerPubkeys) && json.relayerPubkeys.every((k) => isValidPubkeyStr(k)))
-      // Codex R15 #4: Validate optional `rootHistory` object strictly (never accept null/{}/vkId>255
-      // or cross-field poolId/pda/rootsPda mismatches against primary pool & rootsPda).
+      // Codex R15 #4 + R16 #5: Validate optional `rootHistory` object strictly (never accept
+      // null/{}/vkId>255, cross-field poolId/pda/rootsPda mismatches, or non-integer counts/slots).
+      const isOptNullableNonNegInt = (v: unknown, max: number = Number.MAX_SAFE_INTEGER): boolean =>
+        v === undefined ||
+        v === null ||
+        (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 && v <= max)
       const rootHistoryOk =
         json.rootHistory === undefined ||
         (rootHist !== null &&
@@ -666,7 +694,12 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
             (typeof rootHist.vkId === 'number' &&
               Number.isInteger(rootHist.vkId) &&
               rootHist.vkId >= 0 &&
-              rootHist.vkId <= 255)))
+              rootHist.vkId <= 255)) &&
+          isOptNullableNonNegInt(rootHist.slotCount, 104) &&
+          isOptNullableNonNegInt(rootHist.epochCount, 44) &&
+          isOptNullableNonNegInt(rootHist.latestSlot) &&
+          isOptNullableNonNegInt(rootHist.latestEpochSlot) &&
+          isOptNullableNonNegInt(rootHist.currentEpochIntervalSlots))
     const ok =
       res.status === 200 &&
       res.headers.get('x-content-type-options') === 'nosniff' &&
@@ -1188,6 +1221,9 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     if (r.json.idempotentReplay === true && r.json.openedPagesCount !== 0) {
       return false
     }
+    if (r.json.warning !== undefined && typeof r.json.warning !== 'string') {
+      return false
+    }
     const isValidSlot =
       typeof r.json.slot === 'number' && Number.isSafeInteger(r.json.slot) && r.json.slot >= 0
     if (r.json.slot !== undefined && !isValidSlot) {
@@ -1210,6 +1246,8 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     typeof r.json.error === 'string' &&
     r.json.error.length > 0
 
+  const VALID_402_CODES = new Set(['FEE_REQUIRED', 'INSUFFICIENT_FEE', 'PAYMENT_REQUIRED'])
+  const VALID_422_CODES = new Set(['SIMULATION_FAILED', 'SIMULATION_INCOMPLETE', 'TRANSACTION_REVERTED'])
   const acceptSubmitStatus = (r: { status: number; json: Record<string, unknown>; jsonOk: boolean }) => {
     if (options.expectSyntheticConfirm) {
       // Codex R15 Low #1: Checks labeled "confirmed" MUST require HTTP 200 confirmed receipts.
@@ -1218,8 +1256,13 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     if (r.status === 200 || r.status === 202) {
       return isValidSubmitReceipt(r)
     }
-    if (r.status === 422 || r.status === 402) {
-      return isValidErrorEnvelope(r)
+    // Codex R16 Gateway #2: Enforce exact OpenAPI 3.1 status-to-error-code mapping so a generic
+    // 402/422 INVALID_REQUEST cannot falsely pass Checks #13/#14/#15 as reaching fee or simulation.
+    if (r.status === 402) {
+      return isValidErrorEnvelope(r) && VALID_402_CODES.has(String(r.json.code))
+    }
+    if (r.status === 422) {
+      return isValidErrorEnvelope(r) && VALID_422_CODES.has(String(r.json.code))
     }
     return false
   }
@@ -1744,7 +1787,16 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
         qTransferPick.mint === qWithdrawPick.mint && qWithdrawPick.mint === qSwapPick.mint
           ? `mint=${qTransferPick.mint.slice(0, 6)}...`
           : `mints=${qTransferPick.mint.slice(0, 6)}/${qWithdrawPick.mint.slice(0, 6)}/${qSwapPick.mint.slice(0, 6)}`
-      detail = `quote=${qTransfer.status}/${qWithdraw.status}/${qSwap.status} badOp=${qBadOp.status} ${mintSummary}${!observedAnyValid200 ? ' (all quotes rate-limited — re-run from fresh IP or with auth)' : ''}`
+      const allRateLimited =
+        !observedAnyValid200 &&
+        [qTransfer.status, qWithdraw.status, qSwap.status].every((s) => s === 429)
+      detail = `quote=${qTransfer.status}/${qWithdraw.status}/${qSwap.status} badOp=${qBadOp.status} ${mintSummary}${
+        allRateLimited
+          ? ' (all quotes rate-limited — re-run from fresh IP or with auth)'
+          : !observedAnyValid200
+            ? ' (no valid 200 fee quote observed)'
+            : ''
+      }`
     } else {
       detail = 'fee-quote not advertised'
     }

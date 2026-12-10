@@ -1228,7 +1228,12 @@ test('R9 #15: conformance checks 13-15 reject empty 200 {} and non-JSON 422 subm
     ['null rootHistory', { rootHistory: null }, false],
     ['rootHistory vkId > 255', { rootHistory: { poolId: 0, pda: 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY', rootsPda: 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY', vkId: 256 } }, false],
     ['rootHistory cross-pool mismatch', { rootHistory: { poolId: 42, pda: '11111111111111111111111111111111', rootsPda: '11111111111111111111111111111111', vkId: 0 } }, false],
+    ['rootHistory non-numeric slotCount', { rootHistory: { poolId: 0, pda: 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY', rootsPda: 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY', vkId: 0, slotCount: '1' } }, false],
     ['empty escrowShards', { escrowShards: [] }, false],
+    ['holdingsGate boolean false (must be object or null)', { policy: { geoRestricted: false, screeningEnabled: false, allowPublicOnboardingSubsidy: false, allowMicroSubsidy: false, allowedTargetPrograms: [], holdingsGate: false } }, false],
+    ['holdingsGate poolId > u32::MAX', { capabilities: ['fee-quote', 'v1-tx', 'auto-open-page', 'holdings-gate'], policy: { geoRestricted: false, screeningEnabled: false, allowPublicOnboardingSubsidy: false, allowMicroSubsidy: false, allowedTargetPrograms: [], holdingsGate: { mode: 'require_proof', verifierDomain: 'gw.test', poolId: 4294967296, mint: 'So11111111111111111111111111111111111111112', minThreshold: '100', requireExpiry: true, challengeBucketSec: 60, grantFeeExempt: false, tierLabel: 't', maxRootAgeSlots: '64' } } }, false],
+    ['holdingsGate minThreshold > u64::MAX', { capabilities: ['fee-quote', 'v1-tx', 'auto-open-page', 'holdings-gate'], policy: { geoRestricted: false, screeningEnabled: false, allowPublicOnboardingSubsidy: false, allowMicroSubsidy: false, allowedTargetPrograms: [], holdingsGate: { mode: 'require_proof', verifierDomain: 'gw.test', poolId: 0, mint: 'So11111111111111111111111111111111111111112', minThreshold: '18446744073709551616', requireExpiry: true, challengeBucketSec: 60, grantFeeExempt: false, tierLabel: 't', maxRootAgeSlots: '64' } } }, false],
+    ['holdingsGate non-canonical maxRootAgeSlots', { capabilities: ['fee-quote', 'v1-tx', 'auto-open-page', 'holdings-gate'], policy: { geoRestricted: false, screeningEnabled: false, allowPublicOnboardingSubsidy: false, allowMicroSubsidy: false, allowedTargetPrograms: [], holdingsGate: { mode: 'require_proof', verifierDomain: 'gw.test', poolId: 0, mint: 'So11111111111111111111111111111111111111112', minThreshold: '100', requireExpiry: true, challengeBucketSec: 60, grantFeeExempt: false, tierLabel: 't', maxRootAgeSlots: '012' } } }, false],
   ]) {
     const r14InfoServer = http.createServer((req, res) => {
       const u = new URL(req.url ?? '/', 'http://127.0.0.1')
@@ -1329,7 +1334,10 @@ test('R9 #15: conformance checks 13-15 reject empty 200 {} and non-JSON 422 subm
     ['omitted slot on fresh 200 confirmed', 200, { status: 'confirmed' }, false],
     ['negative slot on fresh 200 confirmed', 200, { status: 'confirmed', slot: -1 }, false],
     ['idempotentReplay=true with openedPagesCount=1', 200, { status: 'confirmed', idempotentReplay: true, openedPagesCount: 1 }, false],
+    ['non-string warning on valid 200 confirmed', 200, { status: 'confirmed', slot: 123, warning: 17 }, false],
     ['HTTP 202 pending with negative slot', 202, { status: 'sent_unconfirmed', slot: -1 }, false],
+    ['HTTP 402 with mismatched INVALID_REQUEST code', 402, { ok: false, code: 'INVALID_REQUEST', error: 'wrong code' }, false],
+    ['HTTP 422 with mismatched INVALID_REQUEST code', 422, { ok: false, code: 'INVALID_REQUEST', error: 'wrong code' }, false],
   ]) {
     const receiptCheckServer = http.createServer((req, res) => {
       const u = new URL(req.url ?? '/', 'http://127.0.0.1')
@@ -1395,6 +1403,36 @@ test('R9 #15: conformance checks 13-15 reject empty 200 {} and non-JSON 422 subm
           capabilities: ['fee-quote', 'v1-tx', 'auto-open-page'],
         })
       }
+      if (req.method === 'GET' && u.pathname === '/v1/fee-quote') {
+        const op = u.searchParams.get('op')
+        if (op !== 'transfer' && op !== 'withdraw' && op !== 'exec_escrow') {
+          return writeJson(400, { ok: false, code: 'INVALID_REQUEST', error: 'Invalid op' })
+        }
+        return writeJson(200, {
+          ok: true,
+          cluster: 'devnet',
+          op,
+          relayerPubkey: '11111111111111111111111111111111',
+          feeOwner: '11111111111111111111111111111111',
+          billingMode: 'sponsored',
+          feeSide: op === 'transfer' ? 'shielded_cm2' : 'in',
+          feeMint: u.searchParams.get('mint') || 'So11111111111111111111111111111111111111112',
+          feeTokenProgram: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+          feeDecimals: 9,
+          feeRecipient: '11111111111111111111111111111111',
+          feeShieldedAddress: null,
+          feeRecipientExists: true,
+          needsFeeAtaSetup: false,
+          relayerFee: '0',
+          minFlatFeeUnits: '0',
+          feeBps: 0,
+          maxFeeBps: null,
+          estimatedRelayCostLamports: '5000',
+          estimatedRelayCostUsd: null,
+          validUntilUnix: Math.floor(Date.now() / 1000) + 60,
+          reason: 'Sponsored test fixture',
+        })
+      }
       if (req.method === 'POST' && u.pathname === '/v1/relay/submit') {
         const chunks = []
         req.on('data', (c) => chunks.push(c))
@@ -1409,6 +1447,9 @@ test('R9 #15: conformance checks 13-15 reject empty 200 {} and non-JSON 422 subm
           }
           if (isBlocked) {
             return writeJson(403, { ok: false, code: 'POLICY_DENIED', error: 'Blocked' })
+          }
+          if (httpStatus >= 400) {
+            return writeJson(httpStatus, receiptPatch)
           }
           writeJson(httpStatus, {
             ok: true,
@@ -1442,11 +1483,13 @@ test('R9 #15: conformance checks 13-15 reject empty 200 {} and non-JSON 422 subm
           `R15 #4/L2: Check #${checkId} expected ${expectPass} for ${label}, got ${c.passed} (${c.detail})`,
         )
       }
-      if (!expectPass) {
-        const c24 = repSlot.results.find((r) => r.id === 24)
-        assert.ok(c24, 'missing check 24')
-        assert.equal(c24.passed, false, `R15 #4: Check #24 MUST reject ${label}`)
-      }
+      const c24 = repSlot.results.find((r) => r.id === 24)
+      assert.ok(c24, 'missing check 24')
+      assert.equal(
+        c24.passed,
+        expectPass,
+        `R15/R16 #4: Check #24 expected ${expectPass} for ${label}, got ${c24.passed} (${c24.detail})`,
+      )
     } finally {
       receiptCheckServer.closeAllConnections?.()
       await new Promise((resolve) => receiptCheckServer.close(resolve))
