@@ -3647,7 +3647,10 @@ test('wrong-cluster genesis 503 RPC_CLUSTER_MISMATCH, idempotent replay survives
   const partialMock = installMockRpc((method) => {
     if (method === 'getGenesisHash') return MAINNET_GENESIS
     if (method === 'getSignatureStatuses') {
-      return { context: { slot: 1_050_000 }, value: [{ confirmationStatus: 'confirmed', err: null }, null] }
+      return {
+        context: { slot: 1_050_000 },
+        value: [{ confirmationStatus: 'confirmed', err: null, slot: 1_049_999 }, null],
+      }
     }
     if (method === 'getEpochInfo') {
       return { __rpcError: { code: -32005, message: 'epoch info unavailable' } }
@@ -5062,5 +5065,210 @@ test('Round 7 regressions: #2 output-side sponsored swap submit, #3 pre-hook dis
     )
   } finally {
     r7Mock.restore()
+  }
+})
+
+test('Round 8 Gateway regressions: #2 output-vault watched on both-eligible zero-fee swap, #3 strict RPC outcomes & reconcile non-null, #11 base58 tuple rejected, #17 draining signer discovery', async () => {
+  clearGatewayRuntimeCaches()
+  const { fetchMultipleAccountsWithContext, simulateV1Transaction, confirmSignature } = await import('../src/solana/rpc.ts')
+  const { reconcilePendingBroadcasts } = await import('../src/cron/reconcile.ts')
+  const { loadGatewayConfig } = await import('../src/config.ts')
+  const signer = makeSigner(91)
+  const r8Mint = makePubkey(221).b58
+  const r8FeeOwner = makePubkey(222).b58
+
+  // R8 #17: Single draining signer must report configured=false and omit relayerPubkey on / and /health
+  const drainEnv = {
+    CLUSTER: 'mainnet',
+    RPC_URL,
+    RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+    DRAINING_RELAYER_PUBKEYS: signer.pubkeyB58,
+  }
+  const rootRes = await handleGatewayRequest(new Request('https://gw.test/'), drainEnv, makeMockExecCtx())
+  const rootJson = await rootRes.json()
+  assert.equal(rootRes.status, 200)
+  assert.equal(rootJson.configured, false, 'R8 #17: / must report configured=false when only signer is draining')
+  assert.equal('relayerPubkey' in rootJson, false, 'R8 #17: / must not advertise draining signer as relayerPubkey')
+  const healthRes = await handleGatewayRequest(new Request('https://gw.test/health'), drainEnv, makeMockExecCtx())
+  const healthJson = await healthRes.json()
+  assert.equal(healthRes.status, 200)
+  assert.equal(healthJson.ok, true)
+  assert.equal(healthJson.configured, false, 'R8 #17: /health must report configured=false when no quotable signers exist')
+
+  // R8 #11 & #3: non-base64 tuple, missing sim err, and missing confirm slot / malformed reconcile status
+  const rpcBadMock = installMockRpc((method) => {
+    if (method === 'getMultipleAccounts') {
+      return { context: { slot: 10 }, value: [{ lamports: 100, owner: WSOL_MINT_STR, data: ['1111', 'base58'] }] }
+    }
+    if (method === 'simulateTransaction') {
+      return { context: { slot: 10 }, value: { logs: [], unitsConsumed: 1000, accounts: [] } }
+    }
+    if (method === 'getSignatureStatuses') {
+      return { context: { slot: 10 }, value: [{ confirmationStatus: 'confirmed' }] }
+    }
+    return null
+  })
+  try {
+    await assert.rejects(
+      () => fetchMultipleAccountsWithContext(RPC_URL, [WSOL_MINT_STR]),
+      /malformed account row/i,
+      'R8 #11: base58 tuple must be rejected',
+    )
+    await assert.rejects(
+      () => simulateV1Transaction(RPC_URL, new Uint8Array([1, 2, 3]), []),
+      /missing err/i,
+      'R8 #3: simulateTransaction missing err field must throw',
+    )
+    const conf = await confirmSignature(RPC_URL, '1'.repeat(64), 30, 5)
+    assert.equal(conf.status, 'timeout', 'R8 #3: confirmed status missing slot/err must never confirm')
+  } finally {
+    rpcBadMock.restore()
+  }
+
+  // R8 #3 (reconcile): non-null malformed `false` status row MUST NOT expire pending broadcast
+  const { core: recCore, rpc: recGuard } = createSqliteGuard()
+  const now = 1_760_000_000_000
+  recCore.recordPendingBroadcast(
+    {
+      signature: 'sig-r8-malformed-status',
+      payerPubkey: signer.pubkeyB58,
+      ipHash: 'ip',
+      opKind: 'transfer',
+      selfPaying: false,
+      sponsoredLamports: 5000,
+      burnedFeeLamports: 5000,
+      lastValidBlockHeight: 100,
+      nullifiers: [],
+    },
+    now - 120_000,
+  )
+  const recCfg = loadGatewayConfig({ CLUSTER: 'mainnet', RPC_URL, FEE_MODEL: 'free' })
+  const recMock = installMockRpc((method) => {
+    if (method === 'getEpochInfo') return { blockHeight: 500, absoluteSlot: 900 }
+    if (method === 'getSignatureStatuses') return { context: { slot: 900 }, value: [false] }
+    return null
+  })
+  try {
+    const recSum = await reconcilePendingBroadcasts(recCfg, recGuard, now)
+    assert.equal(recSum.expired, 0, 'R8 #3: false status row must NEVER enter absence-based expiry')
+    assert.equal(recSum.stillPending, 1)
+  } finally {
+    recMock.restore()
+  }
+
+  // R8 #2: Both mintIn and mintOut eligible, minAmountOut=22.00 qualifies for sponsorship (1.00 > 4.5% of 22 = 0.99),
+  // but simulated vaultOut delta is 22.40 (1.00 <= 4.5% of 22.40 = 1.008) -> submit MUST reject 402 FEE_REQUIRED!
+  clearGatewayRuntimeCaches()
+  const r8MintBytes = makePubkey(221).bytes
+  const r8VaultGuardB58 = base58Encode(deriveVaultGuardPda(0, r8MintBytes, DEFAULT_AUDREN_PROGRAM_ID_STR).address)
+  const execPayload2 = makeValidExecEscrowPayload({
+    payerB58: signer.pubkeyB58,
+    mintInB58: WSOL_MINT_STR,
+    mintOutB58: r8Mint,
+    amountIn: 500_000_000n,
+    minAmountOut: 22_000_000n,
+    relayerFee: 0n,
+    feeOnOutput: false,
+    nf0Byte: 252,
+  })
+  const vaultOutB58 = execPayload2.accounts[23].pubkey
+  const r8MintData = new Uint8Array(82)
+  r8MintData[44] = 6
+  r8MintData[45] = 1
+  const r8Mock = installMockRpc((method, params) => {
+    if (method === 'getGenesisHash') return MAINNET_GENESIS
+    if (method === 'getMultipleAccounts') {
+      const addrs = params[0]
+      const base = buildStandardRpcHandler({ slot: 520 })(method, params)
+      return {
+        context: base.context,
+        value: addrs.map((a, idx) => {
+          if (a === signer.pubkeyB58) {
+            return { lamports: 5_000_000_000, owner: '11111111111111111111111111111111', data: ['', 'base64'] }
+          }
+          if (a === r8VaultGuardB58) return null
+          if (a === r8Mint) {
+            return { lamports: 1_500_000, owner: CLASSIC_TOKEN_PROGRAM_ID_STR, data: [Buffer.from(r8MintData).toString('base64'), 'base64'] }
+          }
+          if (a === vaultOutB58) {
+            return {
+              lamports: 2_039_280,
+              owner: CLASSIC_TOKEN_PROGRAM_ID_STR,
+              data: [
+                Buffer.from(makeSplTokenAccountBytes({ mintB58: r8Mint, ownerB58: signer.pubkeyB58, amount: 0n })).toString('base64'),
+                'base64',
+              ],
+            }
+          }
+          return base.value[idx]
+        }),
+      }
+    }
+    if (method === 'simulateTransaction') {
+      const watchAddrs = params?.[1]?.accounts?.addresses ?? []
+      const base = buildStandardRpcHandler({ slot: 520 })(method, params)
+      return {
+        context: base.context,
+        value: {
+          ...base.value,
+          accounts: watchAddrs.map((a, idx) => {
+            if (a === signer.pubkeyB58) {
+              return { lamports: 4_999_995_000, owner: '11111111111111111111111111111111', data: ['', 'base64'] }
+            }
+            if (a === vaultOutB58) {
+              return {
+                lamports: 2_039_280,
+                owner: CLASSIC_TOKEN_PROGRAM_ID_STR,
+                data: [
+                  Buffer.from(
+                    makeSplTokenAccountBytes({ mintB58: r8Mint, ownerB58: signer.pubkeyB58, amount: 22_400_000n }),
+                  ).toString('base64'),
+                  'base64',
+                ],
+              }
+            }
+            return base.value.accounts[idx]
+          }),
+        },
+      }
+    }
+    return buildStandardRpcHandler({ slot: 520 })(method, params)
+  })
+  try {
+    const { rpc: r8Guard } = createSqliteGuard()
+    const env2 = {
+      CLUSTER: 'mainnet',
+      RPC_URL,
+      SEND_RPC_URL: RPC_URL,
+      RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+      FEE_OWNER_PUBKEY: r8FeeOwner,
+      FEE_MODEL: 'hybrid',
+      ALLOW_MICRO_SUBSIDY: 'true',
+      SPONSORED_COOLDOWN_SEC: '0',
+      SELF_PAY_FEE_MINTS: `${WSOL_MINT_STR},${r8Mint}`,
+      FEE_SCHEDULE_JSON: JSON.stringify({
+        [WSOL_MINT_STR]: { minFeeBaseUnits: '1000000', bps: 25, maxFeeBps: 450 },
+        [r8Mint]: { minFeeBaseUnits: '1000000', bps: 25, maxFeeBps: 450 },
+      }),
+    }
+    const res = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.101' },
+        body: JSON.stringify({ cluster: 'mainnet', ...execPayload2 }),
+      }),
+      env2,
+      makeMockExecCtx(),
+      { guardOverride: r8Guard },
+    )
+    const j = await res.json()
+    assert.equal(
+      res.status,
+      402,
+      `R8 #2: simulated output 22.40 exceeds micro-subsidy cap -> MUST reject 402 FEE_REQUIRED instead of sponsoring on minAmountOut=22.00, got ${res.status}: ${JSON.stringify(j)}`,
+    )
+    assert.equal(j.code, 'FEE_REQUIRED')
+  } finally {
+    r8Mock.restore()
   }
 })

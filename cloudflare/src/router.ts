@@ -1070,12 +1070,13 @@ async function handleHealth(
   const rootsPda = base58Encode(deriveRootsPda(cfg.allowedPoolIdList[0] ?? 0, cfg.programId).address)
   const healthy = cfg.configErrors.length === 0
   const signers = healthy ? loadRelayerSigners(env) : []
+  const quotableSigners = signers.filter((s) => !cfg.drainingRelayerPubkeys.has(s.pubkeyB58))
   return jsonResponse(
     request,
     cfg,
     {
       ok: healthy,
-      configured: Boolean(healthy && cfg.rpcUrl && signers.length > 0),
+      configured: Boolean(healthy && cfg.rpcUrl && quotableSigners.length > 0),
       spec: GATEWAY_SPEC_VERSION,
       cluster: cfg.cluster,
       programId: cfg.programId,
@@ -3030,7 +3031,11 @@ async function handleSubmit(
       ])
       if (verdict.watchedRelayerFeeAta) watchSet.add(verdict.watchedRelayerFeeAta)
       if (verdict.nativeSolFeeRecipient) watchSet.add(verdict.nativeSolFeeRecipient)
-      if (verdict.execMeta && (verdict.execMeta.feeOnOutput || fallbackToOutputFeeMint)) {
+      const shouldWatchExecVaultOut = Boolean(
+        verdict.execMeta &&
+          (verdict.execMeta.feeOnOutput || fallbackToOutputFeeMint || zeroFeeExecAltOutMint !== null),
+      )
+      if (shouldWatchExecVaultOut && verdict.execMeta) {
         watchSet.add(verdict.execMeta.vaultOut)
       }
       for (const s of activeSetupAtas) watchSet.add(base58Encode(s.ata))
@@ -3257,10 +3262,14 @@ async function handleSubmit(
         'Simulation RPC omitted gateway fee token account state; retry.',
       )
     }
+    const shouldWatchExecVaultOut = Boolean(
+      verdict.execMeta &&
+        (verdict.execMeta.feeOnOutput || fallbackToOutputFeeMint || zeroFeeExecAltOutMint !== null),
+    )
     if (
       verdict.opKind === 'exec_escrow' &&
       verdict.execMeta &&
-      (verdict.execMeta.feeOnOutput || fallbackToOutputFeeMint) &&
+      shouldWatchExecVaultOut &&
       !postSimMap.get(verdict.execMeta.vaultOut)
     ) {
       await releaseAll(false)
@@ -3471,12 +3480,6 @@ async function handleSubmit(
       (feeMintCandidate && (verdict.opKind !== 'transfer' || cfg.acceptedFeeMints.has(feeMintCandidate))
         ? feeMintCandidate
         : WSOL_MINT_STR)
-    const pricingMintEntry = mintMetas[pricingMint]
-    const pricingMintSafe =
-      pricingMint === WSOL_MINT_STR ||
-      Boolean(pricingMintEntry?.meta.isValidMint && !pricingMintEntry.meta.hasUnsafeSelfPayExt)
-    const pricingDecimals =
-      pricingMint === WSOL_MINT_STR ? 9 : (pricingMintEntry?.meta.decimals ?? 6)
 
     const computeExecSimGrossOutBasis = (): bigint => {
       if (!verdict.execMeta) return 0n
@@ -4451,7 +4454,12 @@ export async function handleGatewayRequest(
     if (request.method === 'GET' && pathname === '/') {
       const rootsPda = base58Encode(deriveRootsPda(cfg.allowedPoolIdList[0] ?? 0, cfg.programId).address)
       const rootSigners = loadRelayerSigners(env)
-      const configured = Boolean(cfg.rpcUrl && rootSigners.length > 0 && cfg.configErrors.length === 0)
+      const rootQuotableSigners = rootSigners.filter(
+        (s) => !cfg.drainingRelayerPubkeys.has(s.pubkeyB58),
+      )
+      const configured = Boolean(
+        cfg.rpcUrl && rootQuotableSigners.length > 0 && cfg.configErrors.length === 0,
+      )
       return jsonResponse(request, cfg, {
         ok: cfg.configErrors.length === 0,
         spec: GATEWAY_SPEC_VERSION,
@@ -4459,8 +4467,8 @@ export async function handleGatewayRequest(
         configured,
         programId: cfg.programId,
         rootsPda,
-        ...(configured && !cfg.requireAuthOnInfo && !cfg.geoBlockInfo && rootSigners[0]
-          ? { relayerPubkey: rootSigners[0].pubkeyB58 }
+        ...(configured && !cfg.requireAuthOnInfo && !cfg.geoBlockInfo && rootQuotableSigners[0]
+          ? { relayerPubkey: rootQuotableSigners[0].pubkeyB58 }
           : {}),
         endpoints: {
           health: '/health',

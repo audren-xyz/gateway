@@ -573,6 +573,21 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       (Array.isArray(json.escrowShards) &&
         json.escrowShards.length > 0 &&
         json.escrowShards.every((s) => typeof s === 'number' && Number.isInteger(s) && s >= 0 && s < 16))
+    const validCapabilities = new Set([
+      'auto-open-page',
+      'v1-tx',
+      'fee-quote',
+      'batch-private',
+      'shielded-cm2-fee',
+      'holdings-gate',
+      'idempotent-retry',
+      'deadline-block-height',
+    ])
+    const capabilitiesOk =
+      capabilities.every((c) => typeof c === 'string' && validCapabilities.has(c)) &&
+      capabilities.includes('auto-open-page') &&
+      capabilities.includes('v1-tx') &&
+      !capabilities.includes('checkpoint')
     const ok =
       res.status === 200 &&
       res.headers.get('x-content-type-options') === 'nosniff' &&
@@ -597,9 +612,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       limitsObj !== null &&
       pol !== null &&
       holdingsGateOk &&
-      capabilities.includes('auto-open-page') &&
-      capabilities.includes('v1-tx') &&
-      !capabilities.includes('checkpoint')
+      capabilitiesOk
     record(
       2,
       'GET /v1/info schema, security headers, capabilities & balanceSol:null privacy',
@@ -1483,6 +1496,23 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
         ) {
           return false
         }
+        if ('feeMintTransferFee' in j && j.feeMintTransferFee !== null) {
+          const tf = j.feeMintTransferFee as Record<string, unknown>
+          if (
+            !tf ||
+            typeof tf !== 'object' ||
+            Array.isArray(tf) ||
+            typeof tf.bps !== 'number' ||
+            !Number.isInteger(tf.bps) ||
+            tf.bps < 0 ||
+            tf.bps > 10_000 ||
+            typeof tf.maxFee !== 'string' ||
+            !/^(0|[1-9]\d*)$/.test(tf.maxFee) ||
+            BigInt(tf.maxFee) > 0xffff_ffff_ffff_ffffn
+          ) {
+            return false
+          }
+        }
         if (expectedOp !== 'transfer' && reqAmt !== null && reqAmt > 0n) {
           const feeUnits = BigInt(j.relayerFee)
           if (feeUnits >= reqAmt) return false
@@ -1506,8 +1536,11 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
         return /^[1-9]\d*$/.test(retryHdr)
       }
       const allowSponsoredQuota429 = feeModel === 'free'
+      // Codex R8 #15: In hybrid mode with public onboarding enabled, an unpriced private transfer
+      // (either no RELAYER_FVK_JSON or withdrawal-only pricing where transfer has no payable floor)
+      // legitimately returns `429 RATE_LIMITED` + `Retry-After` when onboarding quota is exhausted.
       const transferQuota429 =
-        (allowSponsoredQuota429 || (feeModel === 'hybrid' && !relayerShieldedAddress && allowPublicOnboardingSubsidy)) &&
+        (allowSponsoredQuota429 || (feeModel === 'hybrid' && allowPublicOnboardingSubsidy)) &&
         isValidQuotaExhausted429(qTransfer, qtJson) &&
         isValidQuotaExhausted429(qTransferWithAmt, qtAmtJson)
       // Codex R4 L9: require feeBps === 0 on BOTH amount-free AND amount-bearing private-transfer

@@ -343,7 +343,9 @@ export async function fetchMultipleAccountsWithContext(
           typeof acc !== 'object' ||
           Array.isArray(acc) ||
           !Array.isArray(acc.data) ||
+          acc.data.length !== 2 ||
           typeof acc.data[0] !== 'string' ||
+          acc.data[1] !== 'base64' ||
           typeof acc.owner !== 'string'
         ) {
           throw new Error('Solana RPC getMultipleAccounts returned malformed account row')
@@ -861,19 +863,33 @@ export async function simulateV1Transaction(
         : {}),
     },
   ])
-  const val = res.value
-  const accounts = (val.accounts ?? []).map((a) =>
-    a
-      ? {
-          lamports: parseRpcU64Lamports(a.lamports),
-          owner: a.owner,
-          bytes: a.data?.[0] ? fromBase64(a.data[0]) : new Uint8Array(0),
-        }
-      : null,
-  )
+  const val = res?.value
+  if (!val || typeof val !== 'object' || Array.isArray(val) || !('err' in val)) {
+    throw new Error('Solana RPC simulateTransaction returned incomplete response missing err')
+  }
+  const accounts = (val.accounts ?? []).map((a) => {
+    if (a === null) return null
+    if (
+      !a ||
+      typeof a !== 'object' ||
+      Array.isArray(a) ||
+      !Array.isArray(a.data) ||
+      a.data.length !== 2 ||
+      typeof a.data[0] !== 'string' ||
+      a.data[1] !== 'base64' ||
+      typeof a.owner !== 'string'
+    ) {
+      throw new Error('Solana RPC simulateTransaction returned malformed account row')
+    }
+    return {
+      lamports: parseRpcU64Lamports(a.lamports),
+      owner: a.owner,
+      bytes: fromBase64(a.data[0]),
+    }
+  })
   return {
     slot: typeof res.context?.slot === 'number' ? res.context.slot : null,
-    err: val.err ?? null,
+    err: val.err,
     logs: Array.isArray(val.logs) ? val.logs : [],
     unitsConsumed: typeof val.unitsConsumed === 'number' ? val.unitsConsumed : 0,
     accounts,
@@ -916,14 +932,22 @@ export async function confirmSignature(
         value: Array<{ confirmationStatus?: string | null; err?: unknown; slot?: number } | null>
       }>(rpcUrl, 'getSignatureStatuses', [[signature], { searchTransactionHistory: true }])
       const cur = st.value?.[0]
-      if (!cur) continue
+      if (!cur || typeof cur !== 'object' || Array.isArray(cur)) continue
       const isConfirmed =
         cur.confirmationStatus === 'confirmed' || cur.confirmationStatus === 'finalized'
       if (isConfirmed) {
-        if (cur.err) {
-          return { status: 'reverted', err: cur.err, slot: cur.slot ?? 0 }
+        if (
+          !('err' in cur) ||
+          typeof cur.slot !== 'number' ||
+          !Number.isSafeInteger(cur.slot) ||
+          cur.slot <= 0
+        ) {
+          continue
         }
-        return { status: 'confirmed', slot: cur.slot ?? 0 }
+        if (cur.err !== null) {
+          return { status: 'reverted', err: cur.err, slot: cur.slot }
+        }
+        return { status: 'confirmed', slot: cur.slot }
       }
     } catch {
       // retry transient status poll error

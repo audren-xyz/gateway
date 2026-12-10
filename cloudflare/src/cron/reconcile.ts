@@ -81,12 +81,12 @@ export async function reconcilePendingBroadcasts(
   const sigs = eligible.map((p) => p.signature)
   let statusesRes: {
     context?: { slot?: number }
-    value: Array<{ confirmationStatus?: string | null; err?: unknown } | null>
+    value: Array<{ confirmationStatus?: string | null; err?: unknown; slot?: number } | null>
   }
   try {
     statusesRes = await rpcCall<{
       context?: { slot?: number }
-      value: Array<{ confirmationStatus?: string | null; err?: unknown } | null>
+      value: Array<{ confirmationStatus?: string | null; err?: unknown; slot?: number } | null>
     }>(cfg.rpcUrl, 'getSignatureStatuses', [sigs, { searchTransactionHistory: true }])
   } catch {
     return { checked: eligible.length, confirmed: 0, failed: 0, expired: 0, stillPending: pending.length }
@@ -121,11 +121,26 @@ export async function reconcilePendingBroadcasts(
     const rec = eligible[i]!
     const status = statusValues[i]
 
-    if (status) {
+    // Codex R8 #3: Only a literal `null` row means the RPC has no record of the signature;
+    // malformed non-null rows (e.g. `false` / primitive) must NEVER fall through into expiry.
+    if (status !== null) {
+      if (typeof status !== 'object' || Array.isArray(status)) {
+        stillPending++
+        continue
+      }
       const isConfirmed =
         status.confirmationStatus === 'confirmed' || status.confirmationStatus === 'finalized'
       if (isConfirmed) {
-        if (status.err) {
+        if (
+          !('err' in status) ||
+          typeof status.slot !== 'number' ||
+          !Number.isSafeInteger(status.slot) ||
+          status.slot <= 0
+        ) {
+          stillPending++
+          continue
+        }
+        if (status.err !== null) {
           const settled = await guard.settlePendingBroadcast({
             signature: rec.signature,
             outcome: 'failed',

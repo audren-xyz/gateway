@@ -26,7 +26,7 @@ For custom policies (dedicated RPC secret, R2 OFAC screening, GeoIP, JWT, custom
 ```bash
 npx --yes pnpm@10 run deploy:prod
 printf '%s' "https://your-mainnet-rpc.example.com" | npx --yes pnpm@10 exec wrangler secret put RPC_URL --config wrangler.prod.jsonc
-npx --yes pnpm@10 exec wrangler secret put RELAYER_SECRETS_JSON --config wrangler.prod.jsonc < hot-payer.json
+npx --yes pnpm@10 exec wrangler secret put RELAYER_SECRETS_JSON --config wrangler.prod.jsonc < "$RELAYER_KEYPAIR_PATH"
 ```
 
 Never commit `wrangler.prod.jsonc`, `.dev.vars`, private RPC URLs, or keypairs to git.

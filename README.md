@@ -61,7 +61,7 @@ Click **Deploy to Cloudflare Workers** above. `cloudflare/wrangler.jsonc` ships 
 All you paste on the Cloudflare setup screen is **`RELAYER_SECRETS_JSON`** — any dedicated Solana hot fee-payer private key works verbatim:
 - **Browser 1-click keypair (local):** Generate a fresh fee-payer keypair locally on **[audren.xyz/gateways](https://audren.xyz/gateways/)**, save the backup, and paste its `RELAYER_SECRETS_JSON`.
 - **Phantom / Solflare export:** Paste the exported Base58 private key of a dedicated burner hot wallet directly.
-- **Solana CLI (`solana-keygen`):** Paste the raw `[64 numbers]` JSON from `solana-keygen new --no-bip39-passphrase -o hot-payer.json` or a JSON array of base64 keys (`["..."]`).
+- **Solana CLI (`solana-keygen`):** Paste the raw `[64 numbers]` JSON from `solana-keygen new --no-bip39-passphrase -o "$RELAYER_KEYPAIR_PATH"` or a JSON array of base64 keys (`["..."]`).
 
 Click **Deploy**, fund the fee-payer address with `~0.05-0.25 SOL` on Mainnet, and your Gateway is live immediately. To switch `RPC_URL` permanently to a dedicated QuickNode, Helius, or Triton endpoint on your forked repo, remove `"RPC_URL"` from `"vars"` in `cloudflare/wrangler.jsonc` and add `RPC_URL` as a Cloudflare Secret (editing `"vars"` only in the Dashboard will be overwritten on the next Git push, and converting it to a Secret while `"RPC_URL"` remains in `"vars"` causes Wrangler deploy conflicts).
 
@@ -82,13 +82,13 @@ npx --yes pnpm@10 exec wrangler login
 npx --yes pnpm@10 run deploy
 
 # 2. Generate and fund a dedicated hot fee-payer keypair outside the repo (>= 0.02 SOL cutoff; fund ~0.25 SOL working float)
-umask 077 && mkdir -p ~/.config/audren-gateway
-solana-keygen new --no-bip39-passphrase -o ~/.config/audren-gateway/hot-payer.json
-# Fund $(solana-keygen pubkey ~/.config/audren-gateway/hot-payer.json) with ~0.25 SOL
+umask 077 && mkdir -p "$(dirname "$RELAYER_KEYPAIR_PATH")"
+solana-keygen new --no-bip39-passphrase -o "$RELAYER_KEYPAIR_PATH"
+# Fund $(solana-keygen pubkey "$RELAYER_KEYPAIR_PATH") with ~0.25 SOL
 
 # 3. Attach your fee-payer secret (accepts raw solana-keygen JSON, 64-byte Phantom Base58, or ["<base64>"])
 #    (add --config wrangler.prod.jsonc if you deployed a custom wrangler.prod.jsonc above)
-npx --yes pnpm@10 exec wrangler secret put RELAYER_SECRETS_JSON < ~/.config/audren-gateway/hot-payer.json
+npx --yes pnpm@10 exec wrangler secret put RELAYER_SECRETS_JSON < "$RELAYER_KEYPAIR_PATH"
 
 # 4. Verify against the 24-check conformance suite
 npx --yes @audren-xyz/gateway-conformance --url https://audren-gateway.<your-subdomain>.workers.dev --cluster mainnet
@@ -129,10 +129,10 @@ npx --yes pnpm@10 exec wrangler deploy --dry-run --config wrangler.prod.jsonc
 npx --yes pnpm@10 run deploy:prod
 
 # 5. Generate & fund dedicated Mainnet hot payer (~0.25 SOL recommended; 0.02 SOL is the LOW_BALANCE cutoff) & attach secrets
-solana-keygen new --no-bip39-passphrase -o ~/.config/audren-gateway-mainnet/hot-payer.json
-# Fund $(solana-keygen pubkey ~/.config/audren-gateway-mainnet/hot-payer.json) with ~0.25 SOL on Mainnet
+solana-keygen new --no-bip39-passphrase -o "$RELAYER_KEYPAIR_PATH"
+# Fund $(solana-keygen pubkey "$RELAYER_KEYPAIR_PATH") with ~0.25 SOL on Mainnet
 printf '%s' "https://your-mainnet-rpc.example.com" | npx --yes pnpm@10 exec wrangler secret put RPC_URL --config wrangler.prod.jsonc
-npx --yes pnpm@10 exec wrangler secret put RELAYER_SECRETS_JSON --config wrangler.prod.jsonc < ~/.config/audren-gateway-mainnet/hot-payer.json
+npx --yes pnpm@10 exec wrangler secret put RELAYER_SECRETS_JSON --config wrangler.prod.jsonc < "$RELAYER_KEYPAIR_PATH"
 
 # 6. Verify all 24 conformance checks (add --bearer / --api-key when AUTH_REQUIRED="true",
 #    and --holdings-proof when a require_proof Mode 3 holdings gate is enabled).
@@ -158,7 +158,7 @@ Schedule snapshot refreshes well within `SCREENING_MAX_AGE_SEC` (e.g. `.github/w
   - `free` — Sponsor Solana transaction fees, priority fees, and rent under per-IP and daily SOL budgets.
   - `offchain` — Require API key or JWT (`AUTH_REQUIRED` forced `true`) and bill customers via Stripe, subscriptions, or enterprise plans.
   - `onchain` — Collect self-paying flat tolls, percentage bps (including `EXEC_FLAG_FEE_ON_OUTPUT` swap tolls), and dynamic `costMultiplierBps` floors directly on-chain into hot payers or a cold `FEE_OWNER_PUBKEY`.
-  - `hybrid` — Self-paying on-chain fees with optional bounded onboarding (`ALLOW_PUBLIC_ONBOARDING_SUBSIDY`) and micro-transaction (`ALLOW_MICRO_SUBSIDY`) sponsorship. When read-only `checkSponsorEligibility` reports exhausted sponsored quota, `/v1/fee-quote` falls back automatically to `billingMode: "self_paying"` at the flat cost floor (`feeBps: 0`, `maxFeeBps: null`), and submit-time pricing honors any `verifiedNetFeeUnits >= minFlatFeeUnits`. For zero-fee non-`zeroOutput` `ExecViaEscrow` where `mintIn` is not an accepted fee mint but `mintOut` is (e.g. `JitoSOL -> WSOL` or `cUSDC -> USDC`), submit-time pricing evaluates `mintOut` against `max(simulatedVaultOutDelta, minAmountOut)` so micro-subsidy matches `GET /v1/fee-quote?mint=<mintOut>&feeOnOutput=true` while blocking whale bypasses with `402 FEE_REQUIRED`.
+  - `hybrid` — Self-paying on-chain fees with optional bounded onboarding (`ALLOW_PUBLIC_ONBOARDING_SUBSIDY`) and micro-transaction (`ALLOW_MICRO_SUBSIDY`) sponsorship. When read-only `checkSponsorEligibility` reports exhausted sponsored quota, `/v1/fee-quote` falls back automatically to `billingMode: "self_paying"` at the flat cost floor (`feeBps: 0`, `maxFeeBps: null`) whenever the operation has a payable self-pay fallback (an eligible safe fee mint, plus `RELAYER_FVK_JSON` configured for private `transfer` fees and a coverable basis amount for public exits/swaps), and submit-time pricing honors any `verifiedNetFeeUnits >= minFlatFeeUnits`. When no self-paying fallback is available (e.g. a private transfer without `RELAYER_FVK_JSON` or under withdrawal-only pricing), `/v1/fee-quote` fails fast with `429 RATE_LIMITED` + `Retry-After`. For zero-fee non-`zeroOutput` `ExecViaEscrow` where `mintIn` is not an accepted fee mint but `mintOut` is (e.g. `JitoSOL -> WSOL` or `cUSDC -> USDC`), or where both mints are eligible and output-side pricing qualifies for sponsorship, submit-time pricing evaluates `mintOut` against `max(simulatedVaultOutDelta, minAmountOut)` so micro-subsidy matches `GET /v1/fee-quote?mint=<mintOut>&feeOnOutput=true` while blocking whale bypasses with `402 FEE_REQUIRED`.
 - **4 Built-In Opt-In Middlewares (`cloudflare/src/hooks/`):**
   - [`geo.ts`](cloudflare/src/hooks/geo.ts) — `BLOCKED_COUNTRIES` (2-letter ISO 3166-1 alpha-2 codes), `BLOCKED_US_STATES`, `BLOCK_TOR_EXIT`, `GEO_FAIL_CLOSED`, `GEO_BLOCK_INFO`.
   - [`auth.ts`](cloudflare/src/hooks/auth.ts) — `AUTH_MODE` (`none | apikey | jwt | either`), `AUTH_REQUIRED`, `REQUIRE_AUTH_ON_INFO`, `API_KEYS_JSON` (constant-time SHA-256 + per-caller `feeOverride` & `rateLimitPerMin`), and WebCrypto JWKS JWT verification (`JWT_JWKS_URL`, `JWT_ISSUER`, `JWT_AUDIENCE`, `JWT_REQUIRED_CLAIMS_JSON`, `JWT_ALLOWED_ALGS` supporting `EdDSA` / `ES256` / `RS256` while unconditionally rejecting `none` and symmetric `HS*` algorithms; set `JWT_ALLOWED_ALGS="EdDSA,ES256"` to disable `RS256`). Always set `JWT_ISSUER` and `JWT_AUDIENCE` when sharing an IdP across apps.
