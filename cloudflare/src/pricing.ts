@@ -125,6 +125,74 @@ function priceCacheScopePrefix(cfg: GatewayConfig): string {
   return `${cfg.cluster}|${cfg.priceFeedUrl ?? ''}|${keyScope}|`
 }
 
+/**
+ * Parse a JSON price-feed payload while preserving exact decimal tokens for `"usdPrice"` and
+ * `"price"` numeric values so prices above IEEE-754 double precision (`100.000000000000001`)
+ * feed losslessly into `positiveDecimalToRational` (Codex R5 L05).
+ */
+function parsePriceFeedJsonLossless(rawText: string): unknown {
+  JSON.parse(rawText)
+  let out = ''
+  let i = 0
+  const n = rawText.length
+  while (i < n) {
+    const ch = rawText[i]!
+    if (ch === '"') {
+      const start = i
+      i++
+      while (i < n) {
+        const c = rawText[i]!
+        if (c === '\\') {
+          i += 2
+        } else if (c === '"') {
+          i++
+          break
+        } else {
+          i++
+        }
+      }
+      const keyToken = rawText.slice(start, i)
+      out += keyToken
+      let j = i
+      while (j < n && (rawText[j] === ' ' || rawText[j] === '\t' || rawText[j] === '\n' || rawText[j] === '\r')) {
+        j++
+      }
+      if (j < n && rawText[j] === ':') {
+        const decodedKey = keyToken.includes('\\')
+          ? (JSON.parse(keyToken) as string)
+          : keyToken.slice(1, -1)
+        if (decodedKey === 'usdPrice' || decodedKey === 'price') {
+          j++
+          while (j < n && (rawText[j] === ' ' || rawText[j] === '\t' || rawText[j] === '\n' || rawText[j] === '\r')) {
+            j++
+          }
+          const numStart = j
+          const first = rawText[numStart]
+          if (first !== undefined && (first === '-' || (first >= '0' && first <= '9'))) {
+            while (
+              j < n &&
+              ((rawText[j]! >= '0' && rawText[j]! <= '9') ||
+                rawText[j] === '.' ||
+                rawText[j] === 'e' ||
+                rawText[j] === 'E' ||
+                rawText[j] === '+' ||
+                rawText[j] === '-')
+            ) {
+              j++
+            }
+            out += rawText.slice(i, numStart) + '"' + rawText.slice(numStart, j) + '"'
+            i = j
+          }
+        }
+      }
+    } else {
+      out += ch
+      i++
+    }
+  }
+  return JSON.parse(out)
+}
+
 export async function fetchOptInMintPricesUsd(
   cfg: GatewayConfig,
   mints: string[],
@@ -161,7 +229,11 @@ export async function fetchOptInMintPricesUsd(
       await res.body?.cancel?.().catch(() => {})
       return out
     }
-    const body = (await res.json()) as Record<string, { usdPrice?: number | string; price?: string | number }>
+    const rawText = await res.text()
+    const body = parsePriceFeedJsonLossless(rawText) as Record<
+      string,
+      { usdPrice?: number | string; price?: string | number }
+    >
     const map =
       (body as { data?: Record<string, { usdPrice?: number | string; price?: string | number }> }).data ?? body
     for (const m of missing) {
@@ -423,7 +495,10 @@ export function computeFeeQuoteDraft(params: {
     }
   }
 
-  if (!feeMint || !cfg.acceptedFeeMints.has(feeMint) || !mintSafeForSelfPay) {
+  const rules = resolveEffectiveMintFeeRules(cfg, feeMint, op, callerOverride)
+  const mintHasPricingPathForOp =
+    feeMint === WSOL_MINT_STR || cfg.priceFeedUrl !== null || rules.minFeeBaseUnits > 0n
+  if (!feeMint || !cfg.acceptedFeeMints.has(feeMint) || !mintSafeForSelfPay || !mintHasPricingPathForOp) {
     if (cfg.feeModel === 'hybrid' && op === 'transfer' && cfg.allowPublicOnboardingSubsidy) {
       return {
         ok: true,
@@ -448,7 +523,6 @@ export function computeFeeQuoteDraft(params: {
     }
   }
 
-  const rules = resolveEffectiveMintFeeRules(cfg, feeMint, op, callerOverride)
   // Allow submit-time quote jitter tolerance without EVER dropping below 1.00x (10_000 bps)
   // break-even of actual on-chain SOL outflow (prevents guaranteed net SOL drain).
   const effectiveMarginBps = applySubmitJitterTolerance

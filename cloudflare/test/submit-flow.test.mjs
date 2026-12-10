@@ -4378,8 +4378,271 @@ test('Round 2 Gateway regressions: M11 target/pause quote gates, M12 fail-closed
       tokenPriceUsd: '1',
     })
     assert.equal(exactCeilUnits, 1_000_001n, 'R4 L7: 1.0000000000000002 * 1e6 must take exact ceiling 1_000_001n')
+
+    // Codex R5 M05: `extraAtaMints=<withdrawalMint>` MUST trigger identical 402 FEE_REQUIRED as `missingAtaCount=1` on free withdraw
+    const qFreeExtraAtaMint = await handleGatewayRequest(
+      new Request(
+        `https://gw.test/v1/fee-quote?op=withdraw&mint=${usdcMintB58}&amount=10000000&extraAtaMints=${usdcMintB58}`,
+      ),
+      { ...baseEnv, FEE_MODEL: 'free' },
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(qFreeExtraAtaMint.status, 402, 'R5 M05: extraAtaMints on free withdraw must match missingAtaCount=1 -> 402')
+    assert.equal((await qFreeExtraAtaMint.json()).code, 'FEE_REQUIRED')
+
+    // Codex R5 M06: A quote-only x402 hook with a low cost cap MUST NOT veto a paid submission handled by a submit-only x402 hook
+    const x402QuoteLowCap = createX402MicropaymentHook({
+      facilitatorVerifyUrl: 'https://facilitator.test/verify',
+      facilitatorSettleUrl: 'https://facilitator.test/settle',
+      payToAddress: signerNew.pubkeyB58,
+      assetMint: x402UsdcMint,
+      amountBaseUnits: '1000',
+      network: 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1',
+      protectedRoutes: ['fee-quote'],
+      maxSimulatedCostLamports: 1_000_000n,
+    })
+    const x402SubmitHighCap = createX402MicropaymentHook({
+      facilitatorVerifyUrl: 'https://facilitator.test/verify',
+      facilitatorSettleUrl: 'https://facilitator.test/settle',
+      payToAddress: signerNew.pubkeyB58,
+      assetMint: x402UsdcMint,
+      amountBaseUnits: '1000',
+      network: 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1',
+      protectedRoutes: ['submit'],
+      maxSimulatedCostLamports: 15_000_000n,
+    })
+    const paidSubmitWithQuoteHook = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'cf-connecting-ip': '198.51.100.205',
+          'payment-signature': 'sig-r5-m06-submit-only',
+        },
+        body: JSON.stringify(
+          makeValidTransactPayload({
+            payerB58: signerNew.pubkeyB58,
+            assetMode: ASSET_MODE_PUBLIC,
+            outputMask: 0,
+            flags: 0,
+            publicAmountOut: 5_000_000n,
+            relayerFee: 0n,
+            mintB58: WSOL_MINT_STR,
+            nf0Byte: 247,
+          }),
+        ),
+      }),
+      { ...baseEnv, FEE_MODEL: 'onchain' },
+      makeMockExecCtx(),
+      { guardOverride: rpc, extraHooks: [x402SubmitHighCap, x402QuoteLowCap] },
+    )
+    assert.equal(paidSubmitWithQuoteHook.status, 200, 'R5 M06: quote-only x402 hook must NOT veto submit-only paid submission')
+
+    // Codex R5 M07: Per-operation floor (withdraw only, mint-level omitted, no price feed) MUST be discovered & quotable on withdraw, rejected on exec_escrow
+    const perOpEnv = {
+      ...baseEnv,
+      FEE_MODEL: 'onchain',
+      FEE_SCHEDULE_JSON: JSON.stringify({
+        [usdcMintB58]: { ops: { withdraw: { minFeeBaseUnits: '48000' } } },
+      }),
+    }
+    const perOpInfoRes = await handleGatewayRequest(
+      new Request('https://gw.test/v1/info'),
+      perOpEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(perOpInfoRes.status, 200)
+    const perOpInfo = await perOpInfoRes.json()
+    assert.ok(perOpInfo.acceptedFeeMints.includes(usdcMintB58), 'R5 M07: per-op floor mint must appear in acceptedFeeMints')
+    const perOpWithdrawQ = await handleGatewayRequest(
+      new Request(`https://gw.test/v1/fee-quote?op=withdraw&mint=${usdcMintB58}&amount=100000000`),
+      perOpEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(perOpWithdrawQ.status, 200, 'R5 M07: configured withdraw per-op floor must quote 200 OK')
+    assert.equal((await perOpWithdrawQ.json()).relayerFee, '48000')
+    const perOpSwapQ = await handleGatewayRequest(
+      new Request(`https://gw.test/v1/fee-quote?op=exec_escrow&mint=${usdcMintB58}&amount=100000000`),
+      perOpEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(perOpSwapQ.status, 402, 'R5 M07: unconfigured exec_escrow op without price feed must reject 402')
   } finally {
     globalThis.fetch = origFetchWrapped
+    mock.restore()
+  }
+})
+
+test('Round 5 parity: Codex M04 T22 gross-up missingAtaCount, Claude M1 submit withdraw recipient ATA parity, and Codex L05 lossless JSON number price feed', async () => {
+  clearGatewayRuntimeCaches()
+  const { ASSET_MODE_PUBLIC, DEFAULT_AUDREN_PROGRAM_ID_STR, WSOL_MINT_STR, deriveVaultGuardPda } =
+    await import('../src/solana/audren.ts')
+  const { TOKEN_2022_PROGRAM_ID_STR, deriveAta } = await import('../src/solana/codec.ts')
+  const { fetchOptInMintPricesUsd, lamportsToNetTokenUnits } = await import('../src/pricing.ts')
+  const { loadGatewayConfig } = await import('../src/config.ts')
+
+  const t22MintBytes = new Uint8Array(32).fill(0x5a)
+  const t22Mint = base58Encode(t22MintBytes)
+  // Build Token-2022 mint with 5% (500 bps) TransferFeeConfig
+  const t22MintData = new Uint8Array(278)
+  t22MintData[44] = 6
+  t22MintData[45] = 1
+  t22MintData[165] = 1
+  const mdv = new DataView(t22MintData.buffer)
+  mdv.setUint16(166, 1, true)
+  mdv.setUint16(168, 108, true)
+  mdv.setBigUint64(242, 0n, true)
+  mdv.setBigUint64(250, 10_000_000n, true)
+  mdv.setUint16(258, 500, true)
+  mdv.setBigUint64(260, 0n, true)
+  mdv.setBigUint64(268, 10_000_000n, true)
+  mdv.setUint16(276, 500, true)
+
+  const recipientOwnerBytes = new Uint8Array(32).fill(0x7c)
+  const missingRecipAta = base58Encode(
+    deriveAta(recipientOwnerBytes, base58Decode(TOKEN_2022_PROGRAM_ID_STR), t22MintBytes),
+  )
+  const relayerFeeAta = base58Encode(
+    deriveAta(base58Decode(signer.pubkeyB58), base58Decode(TOKEN_2022_PROGRAM_ID_STR), t22MintBytes),
+  )
+  const t22VaultGuardB58 = base58Encode(
+    deriveVaultGuardPda(0, t22MintBytes, DEFAULT_AUDREN_PROGRAM_ID_STR).address,
+  )
+
+  const mock = installMockRpc((method, params) => {
+    if (method === 'getMultipleAccounts') {
+      const base = buildStandardRpcHandler({ slot: 500 })(method, params)
+      const addrs = params[0]
+      return {
+        ...base,
+        value: addrs.map((a, idx) => {
+          if (a === t22VaultGuardB58) return null
+          if (a === t22Mint) {
+            return {
+              lamports: 2_000_000,
+              owner: TOKEN_2022_PROGRAM_ID_STR,
+              data: [Buffer.from(t22MintData).toString('base64'), 'base64'],
+            }
+          }
+          if (a === missingRecipAta) return null
+          if (a === relayerFeeAta) {
+            const ta = new Uint8Array(165)
+            ta.set(t22MintBytes, 0)
+            ta.set(base58Decode(signer.pubkeyB58), 32)
+            return {
+              lamports: 2_039_280,
+              owner: TOKEN_2022_PROGRAM_ID_STR,
+              data: [Buffer.from(ta).toString('base64'), 'base64'],
+            }
+          }
+          return base.value[idx]
+        }),
+      }
+    }
+    return buildStandardRpcHandler({ slot: 500 })(method, params)
+  })
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async (input, init) => {
+    const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    if (u.startsWith('https://price.example/v3')) {
+      return new Response(
+        `{"${WSOL_MINT_STR}":{"usdPrice":100.000000000000001},"${t22Mint}":{"usdPrice":1}}`,
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    return origFetch(input, init)
+  }
+
+  try {
+    const { rpc } = createSqliteGuard()
+    const hybridEnv = {
+      CLUSTER: 'mainnet',
+      RPC_URL,
+      SEND_RPC_URL: RPC_URL,
+      FEE_MODEL: 'hybrid',
+      ALLOW_MICRO_SUBSIDY: 'true',
+      SPONSORED_COOLDOWN_SEC: '0',
+      CORS_ORIGINS: '*',
+      RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+      FEE_SCHEDULE_JSON: JSON.stringify({
+        [t22Mint]: { minFeeBaseUnits: '48000', bps: 0, maxFeeBps: 500 },
+      }),
+    }
+
+    // Codex R5 M04: Hybrid T22 gross-up + missingAtaCount=1 MUST reject 400 AMOUNT_TOO_SMALL (NEVER sponsored!)
+    const qT22MissingAta = await handleGatewayRequest(
+      new Request(`https://gw.test/v1/fee-quote?op=withdraw&mint=${t22Mint}&amount=1000000&missingAtaCount=1`),
+      hybridEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(qT22MissingAta.status, 400, 'R5 M04: T22 gross-up + missingAtaCount=1 must reject 400 AMOUNT_TOO_SMALL')
+    assert.equal((await qT22MissingAta.json()).code, 'AMOUNT_TOO_SMALL')
+
+    // Claude R5 M1: Submit-side hybrid + ALLOW_MICRO_SUBSIDY + missing withdraw recipient ATA MUST match quote (400 AMOUNT_TOO_SMALL)
+    const submitMissingRecipAta = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.206' },
+        body: JSON.stringify({
+          ...makeValidTransactPayload({
+            payerB58: signer.pubkeyB58,
+            assetMode: ASSET_MODE_PUBLIC,
+            outputMask: 0,
+            flags: 0,
+            publicAmountOut: 1_000_000n,
+            relayerFee: 60_000n,
+            mintB58: t22Mint,
+            tokenProgramB58: TOKEN_2022_PROGRAM_ID_STR,
+            recipientAccountB58: missingRecipAta,
+            feeRecipientB58: relayerFeeAta,
+            nf0Byte: 248,
+          }),
+          setupAtas: [
+            {
+              owner: base58Encode(recipientOwnerBytes),
+              mint: t22Mint,
+              tokenProgram: TOKEN_2022_PROGRAM_ID_STR,
+            },
+          ],
+        }),
+      }),
+      hybridEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    const submitMissingRecipAtaJson = await submitMissingRecipAta.json()
+    assert.equal(
+      submitMissingRecipAta.status,
+      400,
+      `Claude R5 M1: submit-side hybrid micro-subsidy with missing withdraw recipient ATA must reject 400 AMOUNT_TOO_SMALL matching quote, got ${submitMissingRecipAta.status}: ${JSON.stringify(submitMissingRecipAtaJson)}`,
+    )
+    assert.equal(submitMissingRecipAtaJson.code, 'AMOUNT_TOO_SMALL')
+
+    // Codex R5 L05: JSON number `100.000000000000001` in price feed preserves exact decimal precision -> ceiling 306_374_801n
+    const priceCfg = loadGatewayConfig({
+      CLUSTER: 'mainnet',
+      RPC_URL,
+      PRICE_FEED_URL: 'https://price.example/v3',
+      FEE_MODEL: 'onchain',
+    })
+    const prices = await fetchOptInMintPricesUsd(priceCfg, [WSOL_MINT_STR, t22Mint])
+    assert.equal(prices[WSOL_MINT_STR], '100.000000000000001', 'R5 L05: numeric price token must be preserved verbatim')
+    const units = lamportsToNetTokenUnits({
+      costLamports: 3_063_748n,
+      marginBps: 10_000,
+      mint: t22Mint,
+      decimals: 9,
+      solPriceUsd: prices[WSOL_MINT_STR] ?? null,
+      tokenPriceUsd: prices[t22Mint] ?? null,
+    })
+    assert.equal(units, 306_374_801n, 'R5 L05: numeric JSON price feed must yield exact rational ceiling 306_374_801n')
+  } finally {
+    globalThis.fetch = origFetch
     mock.restore()
   }
 })

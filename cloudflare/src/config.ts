@@ -637,10 +637,19 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
   }
 
   const feeSchedule = parseFeeSchedule(env.FEE_SCHEDULE_JSON, configErrors)
+  const hasPositiveConfiguredFloor = (entry: MintFeeScheduleEntry | undefined): boolean => {
+    if (!entry) return false
+    if (entry.minFeeBaseUnits > 0n) return true
+    for (const opOv of Object.values(entry.ops)) {
+      if ((opOv?.minFeeBaseUnits ?? 0n) > 0n) return true
+    }
+    return false
+  }
   const acceptedFeeMints = new Set<string>()
   for (const [m, entry] of feeSchedule.entries()) {
     // Non-WSOL mints require either a live PRICE_FEED_URL or an explicit non-zero static floor
-    if (m === WSOL_MINT || priceFeedUrl !== null || entry.minFeeBaseUnits > 0n) {
+    // (at mint level OR on at least one per-operation override — Codex R5 M07).
+    if (m === WSOL_MINT || priceFeedUrl !== null || hasPositiveConfiguredFloor(entry)) {
       acceptedFeeMints.add(m)
     }
   }
@@ -649,7 +658,7 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
       configErrors.push(`Invalid SELF_PAY_FEE_MINTS entry "${m}"`)
       continue
     }
-    if (m === WSOL_MINT || priceFeedUrl !== null || (feeSchedule.get(m)?.minFeeBaseUnits ?? 0n) > 0n) {
+    if (m === WSOL_MINT || priceFeedUrl !== null || hasPositiveConfiguredFloor(feeSchedule.get(m))) {
       acceptedFeeMints.add(m)
     }
   }

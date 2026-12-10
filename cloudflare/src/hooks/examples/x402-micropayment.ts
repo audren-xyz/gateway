@@ -49,6 +49,8 @@ export interface X402MicropaymentOptions {
  *   - Verifies it against the configured x402 facilitator and marks the caller `feeExempt: true`
  *     so the Gateway covers Solana transaction fees, priority fees, and rent without extra on-chain fees.
  */
+let nextX402HookSeq = 0
+
 export function createX402MicropaymentHook(options: X402MicropaymentOptions): GatewayHooks {
   const routes = new Set<GatewayRequestContext['route']>(options.protectedRoutes ?? ['submit'])
   const maxCostLamports = options.maxSimulatedCostLamports ?? 15_000_000n
@@ -209,6 +211,12 @@ export function createX402MicropaymentHook(options: X402MicropaymentOptions): Ga
     }
   }
 
+  const hookInstanceId = `x402:${++nextX402HookSeq}`
+  const isOwnedByThisHook = (ctx: GatewayRequestContext): boolean =>
+    routes.has(ctx.route) &&
+    ctx.metadata.paymentRail === 'x402' &&
+    ctx.metadata.x402HookId === hookInstanceId
+
   return {
     corsAllowHeaders: ['payment-signature'],
     settleRoutes: Array.from(routes),
@@ -263,7 +271,7 @@ export function createX402MicropaymentHook(options: X402MicropaymentOptions): Ga
             ? { callerId: ctx.callerId ?? 'x402-payer' }
             : { anonymousIdentity: true }),
           feeExempt: true,
-          metadata: { paymentRail: 'x402', paymentSig, x402AbortedRetryCredit: '1' },
+          metadata: { paymentRail: 'x402', x402HookId: hookInstanceId, paymentSig, x402AbortedRetryCredit: '1' },
         }
       }
 
@@ -287,6 +295,7 @@ export function createX402MicropaymentHook(options: X402MicropaymentOptions): Ga
           feeExempt: true,
           metadata: {
             paymentRail: 'x402',
+            x402HookId: hookInstanceId,
             paymentSig,
             x402ReceiptRecoveryOnly: '1',
             ...(storedPaymentResponse ? { paymentResponseHeader: storedPaymentResponse } : {}),
@@ -395,7 +404,7 @@ export function createX402MicropaymentHook(options: X402MicropaymentOptions): Ga
             ? { callerId: ctx.callerId ?? (payerStr ? `x402:${payerStr}` : 'x402-payer') }
             : { anonymousIdentity: true }),
           feeExempt: true,
-          metadata: { paymentRail: 'x402', paymentSig },
+          metadata: { paymentRail: 'x402', x402HookId: hookInstanceId, paymentSig },
         }
       } catch {
         return {
@@ -415,7 +424,7 @@ export function createX402MicropaymentHook(options: X402MicropaymentOptions): Ga
     // Phase 1 (veto-only, zero settlement): enforce receipt-recovery guard and cost ceiling
     // alongside all other operator policy hooks (screening, KYC, PoI, risk).
     async onBeforeBroadcast(ctx, tx): Promise<HookDecision> {
-      if (ctx.metadata.paymentRail !== 'x402') return { allow: true }
+      if (!isOwnedByThisHook(ctx)) return { allow: true }
       if (ctx.metadata.x402ReceiptRecoveryOnly === '1') {
         return {
           allow: false,
@@ -442,7 +451,7 @@ export function createX402MicropaymentHook(options: X402MicropaymentOptions): Ga
     // Phase 2 (post-veto settlement): runs strictly AFTER every `onBeforeBroadcast` policy hook
     // allowed the submission and the durable WAL entry is prepared.
     async onSettleBeforeBroadcast(ctx): Promise<HookDecision> {
-      if (ctx.metadata.paymentRail !== 'x402') return { allow: true }
+      if (!isOwnedByThisHook(ctx)) return { allow: true }
       const paymentSig = ctx.metadata.paymentSig ?? ''
       const payloadDigest = ctx.metadata.submitPayloadSha256 ?? '*'
       const nowMs = Date.now()
@@ -510,7 +519,7 @@ export function createX402MicropaymentHook(options: X402MicropaymentOptions): Ga
     },
 
     onBroadcastAborted(ctx): void {
-      if (ctx.metadata.paymentRail !== 'x402') return
+      if (!isOwnedByThisHook(ctx)) return
       const paymentSig = ctx.metadata.paymentSig ?? ''
       const payloadDigest = ctx.metadata.submitPayloadSha256 ?? ''
       if (!paymentSig || !payloadDigest) return
@@ -526,7 +535,7 @@ export function createX402MicropaymentHook(options: X402MicropaymentOptions): Ga
     },
 
     onAfterSubmit(ctx): void {
-      if (ctx.metadata.paymentRail !== 'x402') return
+      if (!isOwnedByThisHook(ctx)) return
       const paymentSig = ctx.metadata.paymentSig ?? ''
       if (!paymentSig) return
       const cur = inFlightPaymentSigs.get(paymentSig)
@@ -536,7 +545,7 @@ export function createX402MicropaymentHook(options: X402MicropaymentOptions): Ga
     },
 
     onIdempotentReplay(ctx): void {
-      if (ctx.metadata.paymentRail !== 'x402') return
+      if (!isOwnedByThisHook(ctx)) return
       const paymentSig = ctx.metadata.paymentSig ?? ''
       if (!paymentSig) return
       const cur = inFlightPaymentSigs.get(paymentSig)
@@ -546,7 +555,7 @@ export function createX402MicropaymentHook(options: X402MicropaymentOptions): Ga
     },
 
     async onSettleBeforeResponse(ctx, response): Promise<HookDecision> {
-      if (ctx.metadata.paymentRail !== 'x402' || ctx.route === 'submit') return { allow: true }
+      if (!isOwnedByThisHook(ctx) || ctx.route === 'submit') return { allow: true }
       if (response.status < 200 || response.status >= 300) return { allow: true }
       const paymentSig = ctx.metadata.paymentSig ?? ''
       if (!paymentSig) return { allow: true }
@@ -567,7 +576,7 @@ export function createX402MicropaymentHook(options: X402MicropaymentOptions): Ga
     },
 
     onAfterResponse(ctx): void {
-      if (ctx.metadata.paymentRail !== 'x402') return
+      if (!isOwnedByThisHook(ctx)) return
       const paymentSig = ctx.metadata.paymentSig ?? ''
       if (!paymentSig) return
       const cur = inFlightPaymentSigs.get(paymentSig)

@@ -1522,9 +1522,12 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       const withdrawOk =
         (qWithdraw.status === 200 && hasRequiredQuoteFields(qwJson, 'withdraw', probeAmtBig)) ||
         (allowSponsoredQuota429 && isValidQuotaExhausted429(qWithdraw, qwJson))
+      const swapDenyAll = Array.isArray(allowedTargetPrograms) && allowedTargetPrograms.length === 0
       const swapOk =
-        (qSwap.status === 200 && hasRequiredQuoteFields(qsJson, 'exec_escrow', probeAmtBig)) ||
-        (allowSponsoredQuota429 && isValidQuotaExhausted429(qSwap, qsJson))
+        (swapDenyAll && qSwap.status === 403 && qsJson.code === 'POLICY_DENIED') ||
+        (!swapDenyAll &&
+          ((qSwap.status === 200 && hasRequiredQuoteFields(qsJson, 'exec_escrow', probeAmtBig)) ||
+            (allowSponsoredQuota429 && isValidQuotaExhausted429(qSwap, qsJson))))
       const observedAnyValid200 =
         transferValid200 || qWithdraw.status === 200 || qSwap.status === 200
       quoteOk =

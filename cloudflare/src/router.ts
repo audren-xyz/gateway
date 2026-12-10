@@ -1638,6 +1638,9 @@ async function handleFeeQuote(
     needsFeeAtaSetup = !feeRecipientExists
   }
 
+  // Codex R5 M05: Reconcile `missingAtaCount` and `extraAtaMints` ONCE so both representations
+  // of missing ATAs produce identical rent, commercial surcharges, and anti-siphon admission.
+  const effectiveMissingAtaCount = Math.min(5, Math.max(missingAtaCount, extraAtaMints.length))
   const extraAtaRentLamports =
     extraAtaMints.length > 0
       ? extraAtaMints.reduce((sum, m) => {
@@ -1650,7 +1653,9 @@ async function handleFeeQuote(
               entry?.meta.safety.ataByteLen ?? 165,
             )
           )
-        }, 0n)
+        }, 0n) +
+        BigInt(Math.max(0, effectiveMissingAtaCount - extraAtaMints.length)) *
+          rentSchedule.ataRentLamports
       : undefined
   const feeAtaRentLamports = estimateAtaRentLamports(
     rentSchedule.ataRentLamports,
@@ -1664,7 +1669,7 @@ async function handleFeeQuote(
     omitNf1,
     outputCount,
     kemCount,
-    missingAtaCount,
+    missingAtaCount: effectiveMissingAtaCount,
     extraAtaRentLamports,
     feeAtaRentLamports,
     needsFeeAtaSetup,
@@ -1672,11 +1677,11 @@ async function handleFeeQuote(
 
   // Codex M08: Include the missing fee-recipient ATA in the commercial per-missing-ATA surcharge count
   // to match submit-time pricing (`activeSetupAtas.length`), so paying the exact quote never 402s.
-  const tariffMissingAtaCount = Math.min(5, missingAtaCount + (needsFeeAtaSetup ? 1 : 0))
+  const tariffMissingAtaCount = Math.min(5, effectiveMissingAtaCount + (needsFeeAtaSetup ? 1 : 0))
 
-  // Codex R4 M2: Mirror submit-time unconditional anti-siphon admission rule (router.ts):
+  // Codex R4 M2 + R5 M05: Mirror submit-time unconditional anti-siphon admission rule (router.ts):
   // creating a withdraw recipient ATA requires verified on-chain self-pay across ALL fee models.
-  const requiresWithdrawRecipientAta = op === 'withdraw' && !unwrapWsol && missingAtaCount > 0
+  const requiresWithdrawRecipientAta = op === 'withdraw' && !unwrapWsol && effectiveMissingAtaCount > 0
 
   const draftRes = computeFeeQuoteDraft({
     cfg,
@@ -1797,7 +1802,7 @@ async function handleFeeQuote(
       relayerFee > (basisAmount * BigInt(finalDraft.maxFeeBps)) / 10_000n
     const exceedsBasisAmount = relayerFee >= basisAmount
     if (exceedsMaxFeeBps || exceedsBasisAmount) {
-      if (cfg.feeModel === 'hybrid' && cfg.allowMicroSubsidy) {
+      if (cfg.feeModel === 'hybrid' && cfg.allowMicroSubsidy && !requiresWithdrawRecipientAta) {
         effectiveBillingMode = 'sponsored'
         relayerFee = 0n
         effectiveFeeBps = 0
@@ -3456,6 +3461,7 @@ async function handleSubmit(
       }
     }
 
+    const hasActiveWithdrawRecipientAta = activeSetupAtas.some((s) => s.isWithdrawRecipientAta === true)
     const draftRes = computeFeeQuoteDraft({
       cfg,
       op: verdict.opKind,
@@ -3471,6 +3477,7 @@ async function handleSubmit(
       callerOverride: reqCtx.feeOverride,
       solPriceUsd: pricesUsd[WSOL_MINT_STR] ?? null,
       feeTokenPriceUsd: pricesUsd[pricingMint] ?? null,
+      requiresWithdrawRecipientAta: hasActiveWithdrawRecipientAta,
       applySubmitJitterTolerance: true,
     })
 
@@ -3507,6 +3514,19 @@ async function handleSubmit(
         )
       }
       effectiveDraft = hooked.draft
+      // Claude R5 M1: Match /v1/fee-quote post-hook anti-siphon parity so an onQuoteFee hook
+      // sponsoring a withdrawal that creates a recipient ATA rejects identically at submit time.
+      if (hasActiveWithdrawRecipientAta && effectiveDraft.billingMode !== 'self_paying') {
+        await releaseAll(true)
+        emitRejectedOutcome(402, 'FEE_REQUIRED')
+        return errorResponse(
+          request,
+          cfg,
+          402,
+          'FEE_REQUIRED',
+          'Creating a withdraw recipient ATA requires verified on-chain self-pay fee coverage.',
+        )
+      }
     }
 
     // Re-validate grossed-up fee (including Token-2022 2-hop transfer-fee gross-up and hook adjustments)
@@ -3533,7 +3553,7 @@ async function handleSubmit(
         grossRequiredFee > (basisAmount * BigInt(effectiveDraft.maxFeeBps)) / 10_000n
       const exceedsBasisAmount = grossRequiredFee >= basisAmount
       if (exceedsMaxFeeBps || exceedsBasisAmount) {
-        if (cfg.feeModel === 'hybrid' && cfg.allowMicroSubsidy) {
+        if (cfg.feeModel === 'hybrid' && cfg.allowMicroSubsidy && !hasActiveWithdrawRecipientAta) {
           effectiveDraft = {
             ...effectiveDraft,
             billingMode: 'sponsored',
@@ -3561,7 +3581,6 @@ async function handleSubmit(
 
     let isSelfPaying = false
     let feeMode: SubmitOutcome['feeMode'] = 'sponsored'
-    const hasActiveWithdrawRecipientAta = activeSetupAtas.some((s) => s.isWithdrawRecipientAta === true)
     const isSinglePrivateOnboardingEligible =
       cfg.feeModel === 'hybrid' &&
       cfg.allowPublicOnboardingSubsidy &&
