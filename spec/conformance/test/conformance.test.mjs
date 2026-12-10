@@ -1496,3 +1496,176 @@ test('R9 #15: conformance checks 13-15 reject empty 200 {} and non-JSON 422 subm
     }
   }
 })
+
+test('R17 hardening: 3-way rootHistory/holdingsGate/allowedTargetPrograms parity, 422 SIMULATION_INCOMPLETE reject, fee-quote pubkey checks, and 4-probe 429 diagnostic', async () => {
+  const { runConformanceSuite } = await import('../dist/cli.js')
+  const ROOTS0 = 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY'
+  const baseInfo = (patch = {}) => ({
+    spec: 'audren-gateway/v1',
+    configured: true,
+    protocolVersion: 2,
+    cluster: 'devnet',
+    programId: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3',
+    rootsPda: ROOTS0,
+    rootHistory: { poolId: 0, pda: ROOTS0, rootsPda: ROOTS0, vkId: 0 },
+    allowedPoolIds: [0],
+    escrowShards: [0, 1],
+    relayerPubkey: '11111111111111111111111111111111',
+    relayerPubkeys: ['11111111111111111111111111111111'],
+    feeOwner: '11111111111111111111111111111111',
+    feeModel: 'free',
+    acceptedFeeMints: [],
+    balanceSol: null,
+    lowBalance: false,
+    auth: { mode: 'none', required: false, infoRequiresAuth: false },
+    limits: {
+      maxBodyBytes: 65536,
+      maxTxOutflowLamports: '1000000000',
+      maxPriorityFeeLamports: '1000000',
+      sponsoredPerIpPerHour: 10,
+      sponsoredPerIpPerDay: 50,
+      sponsoredCooldownSec: 5,
+      selfPayPerIpPer10m: 40,
+    },
+    policy: {
+      geoRestricted: false,
+      screeningEnabled: false,
+      allowPublicOnboardingSubsidy: false,
+      allowMicroSubsidy: false,
+      allowedTargetPrograms: null,
+    },
+    capabilities: ['fee-quote', 'v1-tx', 'auto-open-page'],
+    ...patch,
+  })
+  const baseQuote = (op, mint, patch = {}) => ({
+    ok: true,
+    cluster: 'devnet',
+    op,
+    relayerPubkey: '11111111111111111111111111111111',
+    feeOwner: '11111111111111111111111111111111',
+    billingMode: 'sponsored',
+    feeSide: op === 'transfer' ? 'shielded_cm2' : 'in',
+    feeMint: mint || 'So11111111111111111111111111111111111111112',
+    feeTokenProgram: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+    feeDecimals: 9,
+    feeRecipient: '11111111111111111111111111111111',
+    feeShieldedAddress: null,
+    feeRecipientExists: true,
+    needsFeeAtaSetup: false,
+    relayerFee: '0',
+    minFlatFeeUnits: '0',
+    feeBps: 0,
+    maxFeeBps: null,
+    estimatedRelayCostLamports: '5000',
+    estimatedRelayCostUsd: null,
+    validUntilUnix: Math.floor(Date.now() / 1000) + 60,
+    reason: 'Sponsored test fixture',
+    ...patch,
+  })
+
+  const runWithMock = async (handlers) => {
+    const srv = http.createServer((req, res) => {
+      const u = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const writeJson = (status, body, extraHeaders = {}) => {
+        res.writeHead(status, {
+          'content-type': 'application/json',
+          'x-content-type-options': 'nosniff',
+          'cache-control': 'no-store',
+          'referrer-policy': 'no-referrer',
+          ...extraHeaders,
+        })
+        res.end(JSON.stringify(body))
+      }
+      if (req.method === 'GET' && u.pathname === '/health') {
+        return writeJson(200, {
+          ok: true,
+          status: 'ok',
+          cluster: 'devnet',
+          protocolVersion: 2,
+          programId: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3',
+          rootsPda: ROOTS0,
+        })
+      }
+      if (req.method === 'GET' && u.pathname === '/v1/info') {
+        return writeJson(200, handlers.info())
+      }
+      if (req.method === 'GET' && u.pathname === '/v1/fee-quote') {
+        const op = u.searchParams.get('op')
+        if (op !== 'transfer' && op !== 'withdraw' && op !== 'exec_escrow') {
+          return writeJson(400, { ok: false, code: 'INVALID_REQUEST', error: 'Invalid op' })
+        }
+        return handlers.quote(u, op, writeJson)
+      }
+      if (req.method === 'POST' && u.pathname === '/v1/relay/submit') {
+        return handlers.submit(writeJson)
+      }
+      return writeJson(404, { ok: false, code: 'NOT_FOUND', error: 'Not found' })
+    })
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
+    const port = srv.address().port
+    try {
+      return await runConformanceSuite({
+        url: `http://127.0.0.1:${port}`,
+        cluster: 'devnet',
+        expectSyntheticConfirm: false,
+      })
+    } finally {
+      srv.closeAllConnections?.()
+      await new Promise((resolve) => srv.close(resolve))
+    }
+  }
+
+  // 1) Check #2 discovery parity cases (Codex R17 #19, #20 + Claude R17 #2)
+  const infoCases = [
+    ['rootHistory slotCount=null rejected', { rootHistory: { poolId: 0, pda: ROOTS0, rootsPda: ROOTS0, vkId: 0, slotCount: null } }, false],
+    ['rootHistory stableSlot=-1 rejected', { rootHistory: { poolId: 0, pda: ROOTS0, rootsPda: ROOTS0, vkId: 0, stableSlot: -1 } }, false],
+    ['rootHistory slotCount=105 rejected', { rootHistory: { poolId: 0, pda: ROOTS0, rootsPda: ROOTS0, vkId: 0, slotCount: 105 } }, false],
+    ['rootHistory valid string u64 latestSlot + bounds accepted', { rootHistory: { poolId: 0, pda: ROOTS0, rootsPda: ROOTS0, vkId: 0, slotCount: 104, epochCount: 44, latestSlot: '1', stableSlot: 0, stableEpochId: '0', epochInterval: 64 } }, true],
+    ['policy.holdingsGate=null rejected', { policy: { geoRestricted: false, screeningEnabled: false, allowPublicOnboardingSubsidy: false, allowMicroSubsidy: false, allowedTargetPrograms: null, holdingsGate: null } }, false],
+    ['policy.holdingsGate.mint=32-zeroes rejected', { capabilities: ['fee-quote', 'v1-tx', 'auto-open-page', 'holdings-gate'], policy: { geoRestricted: false, screeningEnabled: false, allowPublicOnboardingSubsidy: false, allowMicroSubsidy: false, allowedTargetPrograms: null, holdingsGate: { mode: 'require_proof', verifierDomain: '127.0.0.1', poolId: 0, mint: '0'.repeat(32), minThreshold: '100', requireExpiry: true, challengeBucketSec: 60, grantFeeExempt: false, tierLabel: 'vip' } } }, false],
+    ['policy.allowedTargetPrograms=["bad"] rejected', { policy: { geoRestricted: false, screeningEnabled: false, allowPublicOnboardingSubsidy: false, allowMicroSubsidy: false, allowedTargetPrograms: ['bad'] } }, false],
+  ]
+  for (const [label, patch, expectPass] of infoCases) {
+    const rep = await runWithMock({
+      info: () => baseInfo(patch),
+      quote: (u, op, writeJson) => writeJson(200, baseQuote(op, u.searchParams.get('mint'))),
+      submit: (writeJson) => writeJson(422, { ok: false, code: 'SIMULATION_FAILED', error: 'Sim failed' }),
+    })
+    const c2 = rep.results.find((r) => r.id === 2)
+    assert.equal(c2?.passed, expectPass, `R17 Check #2 (${label}): expected ${expectPass}, got ${c2?.passed}`)
+  }
+
+  // 2) Codex R17 #21: HTTP 422 SIMULATION_INCOMPLETE MUST fail Checks #13, #14, #15
+  const rep422 = await runWithMock({
+    info: () => baseInfo(),
+    quote: (u, op, writeJson) => writeJson(200, baseQuote(op, u.searchParams.get('mint'))),
+    submit: (writeJson) => writeJson(422, { ok: false, code: 'SIMULATION_INCOMPLETE', error: 'Incomplete' }),
+  })
+  for (const id of [13, 14, 15]) {
+    const c = rep422.results.find((r) => r.id === id)
+    assert.equal(c?.passed, false, `R17 #21: Check #${id} must reject HTTP 422 SIMULATION_INCOMPLETE`)
+  }
+
+  // 3) Codex R17 #22: Check #24 MUST reject invalid relayerPubkey="bad" in fee quote
+  const repBadPk = await runWithMock({
+    info: () => baseInfo(),
+    quote: (u, op, writeJson) => writeJson(200, baseQuote(op, u.searchParams.get('mint'), { relayerPubkey: 'bad' })),
+    submit: (writeJson) => writeJson(422, { ok: false, code: 'SIMULATION_FAILED', error: 'Sim failed' }),
+  })
+  assert.equal(repBadPk.results.find((r) => r.id === 24)?.passed, false, 'R17 #22: Check #24 must reject invalid relayerPubkey')
+
+  // 4) Codex R17 #23: Check #24 must NOT claim "all quotes rate-limited" when transfer+amount returns 200
+  const repPartial429 = await runWithMock({
+    info: () => baseInfo(),
+    quote: (u, op, writeJson) => {
+      if (op === 'transfer' && u.searchParams.has('amount')) {
+        return writeJson(200, baseQuote(op, u.searchParams.get('mint')))
+      }
+      return writeJson(429, { ok: false, code: 'RATE_LIMITED', error: 'Slow down' }, { 'retry-after': '10' })
+    },
+    submit: (writeJson) => writeJson(422, { ok: false, code: 'SIMULATION_FAILED', error: 'Sim failed' }),
+  })
+  const c24Partial = repPartial429.results.find((r) => r.id === 24)
+  assert.equal(c24Partial?.passed, false)
+  assert.doesNotMatch(c24Partial?.detail ?? '', /all quotes rate-limited/i, 'R17 #23: must not claim all quotes rate-limited when transfer+amount returned 200')
+})

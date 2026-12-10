@@ -528,10 +528,10 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     screeningEnabled = Boolean(pol?.screeningEnabled)
     allowPublicOnboardingSubsidy = Boolean(pol?.allowPublicOnboardingSubsidy)
     allowedTargetPrograms = Array.isArray(pol?.allowedTargetPrograms)
-      ? (pol.allowedTargetPrograms as string[]).filter((p): p is string => typeof p === 'string' && p.length >= 32)
+      ? (pol.allowedTargetPrograms as string[]).filter((p): p is string => isValidPubkeyStr(p))
       : null
     const rawHoldingsGate = pol?.holdingsGate
-    const holdingsGatePresent = rawHoldingsGate !== undefined && rawHoldingsGate !== null
+    const holdingsGatePresent = rawHoldingsGate !== undefined
     holdingsGate = isPlainObj(rawHoldingsGate) ? rawHoldingsGate : null
     const U64_MAX_BI = 0xffff_ffff_ffff_ffffn
     let holdingsGateOk = !holdingsGatePresent
@@ -572,8 +572,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       holdingsGateOk =
         capabilities.includes('holdings-gate') &&
         (hgMode === 'sponsor_if_proven' || hgMode === 'require_proof') &&
-        typeof hgMint === 'string' &&
-        hgMint.length >= 32 &&
+        isValidPubkeyStr(hgMint) &&
         hgMinOk &&
         typeof hgDomain === 'string' &&
         hgDomain.length >= 1 &&
@@ -648,7 +647,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       typeof pol.allowMicroSubsidy === 'boolean' &&
       (pol.allowedTargetPrograms === null ||
         (Array.isArray(pol.allowedTargetPrograms) &&
-          pol.allowedTargetPrograms.every((p) => typeof p === 'string')))
+          pol.allowedTargetPrograms.every((p) => isValidPubkeyStr(p))))
     // Codex R11 #14: Validate all required GatewayInfo.limits fields matching openapi.yaml:751 & SDK relayer.ts:1163.
     const limitsOk =
       limitsObj !== null &&
@@ -673,12 +672,12 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       const relayerPubkeysOk =
         json.relayerPubkeys === undefined ||
         (Array.isArray(json.relayerPubkeys) && json.relayerPubkeys.every((k) => isValidPubkeyStr(k)))
-      // Codex R15 #4 + R16 #5: Validate optional `rootHistory` object strictly (never accept
-      // null/{}/vkId>255, cross-field poolId/pda/rootsPda mismatches, or non-integer counts/slots).
-      const isOptNullableNonNegInt = (v: unknown, max: number = Number.MAX_SAFE_INTEGER): boolean =>
-        v === undefined ||
-        v === null ||
-        (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 && v <= max)
+      // Codex R15 #4 + R16 #5 + R17 #19 / Claude R17 #2: Validate optional `rootHistory` object
+      // in exact 3-way parity with SDK (`relayer.ts`) and OpenAPI 3.1 (`openapi.yaml`).
+      const isOptBoundedInt = (v: unknown, max: number): boolean =>
+        v === undefined || (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 && v <= max)
+      const isOptU64SlotOrInterval = (v: unknown): boolean =>
+        v === undefined || isNonNegInt(v) || isU64DecStr(v)
       const rootHistoryOk =
         json.rootHistory === undefined ||
         (rootHist !== null &&
@@ -695,11 +694,12 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
               Number.isInteger(rootHist.vkId) &&
               rootHist.vkId >= 0 &&
               rootHist.vkId <= 255)) &&
-          isOptNullableNonNegInt(rootHist.slotCount, 104) &&
-          isOptNullableNonNegInt(rootHist.epochCount, 44) &&
-          isOptNullableNonNegInt(rootHist.latestSlot) &&
-          isOptNullableNonNegInt(rootHist.latestEpochSlot) &&
-          isOptNullableNonNegInt(rootHist.currentEpochIntervalSlots))
+          isOptBoundedInt(rootHist.slotCount, 104) &&
+          isOptBoundedInt(rootHist.epochCount, 44) &&
+          isOptU64SlotOrInterval(rootHist.latestSlot) &&
+          isOptU64SlotOrInterval(rootHist.stableSlot) &&
+          isOptU64SlotOrInterval(rootHist.stableEpochId) &&
+          isOptU64SlotOrInterval(rootHist.epochInterval))
     const ok =
       res.status === 200 &&
       res.headers.get('x-content-type-options') === 'nosniff' &&
@@ -1247,7 +1247,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     r.json.error.length > 0
 
   const VALID_402_CODES = new Set(['FEE_REQUIRED', 'INSUFFICIENT_FEE', 'PAYMENT_REQUIRED'])
-  const VALID_422_CODES = new Set(['SIMULATION_FAILED', 'SIMULATION_INCOMPLETE', 'TRANSACTION_REVERTED'])
+  const VALID_422_CODES = new Set(['SIMULATION_FAILED', 'TRANSACTION_REVERTED'])
   const acceptSubmitStatus = (r: { status: number; json: Record<string, unknown>; jsonOk: boolean }) => {
     if (options.expectSyntheticConfirm) {
       // Codex R15 Low #1: Checks labeled "confirmed" MUST require HTTP 200 confirmed receipts.
@@ -1628,24 +1628,24 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
           j.cluster !== options.cluster ||
           j.op !== expectedOp ||
           !('relayerPubkey' in j) ||
-          (j.relayerPubkey !== null && typeof j.relayerPubkey !== 'string') ||
+          (j.relayerPubkey !== null && !isValidPubkeyStr(j.relayerPubkey)) ||
           !('feeOwner' in j) ||
-          (j.feeOwner !== null && typeof j.feeOwner !== 'string') ||
+          (j.feeOwner !== null && !isValidPubkeyStr(j.feeOwner)) ||
           (j.billingMode !== 'self_paying' && j.billingMode !== 'sponsored') ||
           (j.feeSide !== 'in' && j.feeSide !== 'out' && j.feeSide !== 'shielded_cm2') ||
-          typeof j.feeMint !== 'string' ||
-          j.feeMint.length < 32 ||
+          !isValidPubkeyStr(j.feeMint) ||
           (expectedMint !== null && j.feeMint !== expectedMint) ||
           !('feeTokenProgram' in j) ||
-          (j.feeTokenProgram !== null && typeof j.feeTokenProgram !== 'string') ||
+          (j.feeTokenProgram !== null && !isValidPubkeyStr(j.feeTokenProgram)) ||
           typeof j.feeDecimals !== 'number' ||
           !Number.isInteger(j.feeDecimals) ||
           j.feeDecimals < 0 ||
           j.feeDecimals > 255 ||
           !('feeRecipient' in j) ||
-          (j.feeRecipient !== null && typeof j.feeRecipient !== 'string') ||
+          (j.feeRecipient !== null && !isValidPubkeyStr(j.feeRecipient)) ||
           !('feeShieldedAddress' in j) ||
-          (j.feeShieldedAddress !== null && typeof j.feeShieldedAddress !== 'string') ||
+          (j.feeShieldedAddress !== null &&
+            (typeof j.feeShieldedAddress !== 'string' || j.feeShieldedAddress.trim().length === 0)) ||
           typeof j.feeRecipientExists !== 'boolean' ||
           typeof j.needsFeeAtaSetup !== 'boolean' ||
           typeof j.relayerFee !== 'string' ||
@@ -1789,7 +1789,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
           : `mints=${qTransferPick.mint.slice(0, 6)}/${qWithdrawPick.mint.slice(0, 6)}/${qSwapPick.mint.slice(0, 6)}`
       const allRateLimited =
         !observedAnyValid200 &&
-        [qTransfer.status, qWithdraw.status, qSwap.status].every((s) => s === 429)
+        [qTransfer.status, qTransferWithAmt.status, qWithdraw.status, qSwap.status].every((s) => s === 429)
       detail = `quote=${qTransfer.status}/${qWithdraw.status}/${qSwap.status} badOp=${qBadOp.status} ${mintSummary}${
         allRateLimited
           ? ' (all quotes rate-limited — re-run from fresh IP or with auth)'
