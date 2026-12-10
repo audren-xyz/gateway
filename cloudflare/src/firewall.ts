@@ -814,7 +814,7 @@ export function validateGatewaySubmission(
     }
   }
 
-  // Validate discriminator-locked zero-signer preInstructions (max 2, Tag 6 only)
+  // Validate discriminator-locked zero-signer preInstructions (max 2, Tag 0x15 ExecViaEscrow only)
   const FORBIDDEN_PRE_IX_PROGRAMS = new Set([
     cfg.programId,
     SYSTEM_PROGRAM_ID_STR,
@@ -928,7 +928,7 @@ export function validateGatewaySubmission(
     }
   }
 
-  // Validate setupAtas (max 5; forbidden on Tag 5 PRIVATE and Tag 5 unwrapWsol)
+  // Validate setupAtas (max 5; forbidden on Tag 0x14 PRIVATE and Tag 0x14 unwrapWsol)
   const setupAtas: ValidatedSetupAta[] = []
   const seenSetupAtas = new Set<string>()
   if (Array.isArray(body.setupAtas) && body.setupAtas.length > 0) {
@@ -1121,7 +1121,7 @@ export function validateGatewaySubmission(
     watchedRelayerFeeMint = execMeta.feeMint
   }
 
-  // Untrusted CPI classification: unaudited Tag 6 router, Token-2022 TransferHook, or non-allowlisted T22 leg/setupAta
+  // Untrusted CPI classification: unaudited Tag 0x15 router, Token-2022 TransferHook, or non-allowlisted T22 leg/setupAta
   const hasUntrustedCpiTarget = Boolean(
     (execMeta &&
       (!cfg.auditedSwapRouters.has(execMeta.targetProgramId) ||

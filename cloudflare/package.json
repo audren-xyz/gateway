@@ -1,6 +1,6 @@
 {
   "name": "@audren-xyz/gateway-cloudflare",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "private": true,
   "type": "module",
   "description": "Standalone, non-opinionated Cloudflare Workers reference implementation of Audren Gateway v1 (audren-gateway/v1)",
@@ -12,7 +12,7 @@
     "test": "tsx --test test/*.test.mjs"
   },
   "dependencies": {
-    "@audren-xyz/sdk": "^2.0.1",
+    "@audren-xyz/sdk": "^2.0.2",
     "@noble/curves": "^2.4.0",
     "@noble/hashes": "^2.4.0"
   },
@@ -31,7 +31,7 @@
         "description": "Commercial fee mode: hybrid (default self-paying WSOL + bounded onboarding), onchain, free, or offchain."
       },
       "ALLOW_PUBLIC_ONBOARDING_SUBSIDY": {
-        "description": "Allow bounded first-transfer onboarding sponsorship (capped at 0.05 SOL/day on Mainnet) so wallets work immediately without a separate viewing key."
+        "description": "Allow bounded onboarding transfer sponsorship (per-IP hourly/daily quotas capped at 0.05 SOL/day on Mainnet) so wallets work immediately without a separate viewing key."
       },
       "CORS_ORIGINS": {
         "description": "Allowed browser origins (* for public wallets, or comma-separated https:// domains)."

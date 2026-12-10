@@ -56,9 +56,24 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [ok, spec, cluster, programId, rootsPda]
+                required: [ok, configured, spec, cluster, programId, rootsPda]
                 properties:
-                  ok: { type: boolean }
+                  ok: { type: boolean, const: true }
+                  configured: { type: boolean }
+                  spec: { type: string, const: audren-gateway/v1 }
+                  cluster: { type: string, enum: [mainnet, devnet] }
+                  programId: { type: string }
+                  rootsPda: { type: string }
+        '503':
+          description: Gateway configuration invalid (fail-closed)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, configured, spec, cluster, programId, rootsPda]
+                properties:
+                  ok: { type: boolean, const: false }
+                  configured: { type: boolean, const: false }
                   spec: { type: string, const: audren-gateway/v1 }
                   cluster: { type: string, enum: [mainnet, devnet] }
                   programId: { type: string }
@@ -715,6 +730,7 @@ components:
           type: array
           items: { type: string }
         balanceSol: { type: 'null' }
+        lowBalance: { type: boolean }
         auth:
           type: object
           required: [mode, required, infoRequiresAuth]

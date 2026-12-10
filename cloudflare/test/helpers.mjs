@@ -92,6 +92,7 @@ export function createSqliteGuard() {
   const core = new RelayGuardCore(sql)
   const rpc = {
     hashClientIp: async (ip) => core.hashClientIp(ip),
+    checkSponsorEligibility: async (req) => core.checkSponsorEligibility(req),
     begin: async (req) => core.begin(req),
     authorizeSpend: async (req) => core.authorizeSpend(req),
     commit: async (req) => core.commit(req),

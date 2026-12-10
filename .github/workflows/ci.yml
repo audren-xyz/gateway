@@ -32,14 +32,14 @@ jobs:
           for p in ("/", "/health", "/v1/info", "/v1/fee-quote", "/v1/relay/submit", "/v1/stats", "/v1/admin/refill"):
               assert p in spec["paths"], f"missing path {p}"
           err_codes = spec["components"]["schemas"]["ErrorResponse"]["properties"]["code"]["enum"]
-          assert "ENDPOINT_RETIRED" not in err_codes, "legacy ENDPOINT_RETIRED must not be in OpenAPI"
+          assert "ENDPOINT_RETIRED" not in err_codes, "removed ENDPOINT_RETIRED must not be in OpenAPI"
           info_pol = spec["components"]["schemas"]["InfoResponse"]["properties"]["policy"]
           assert "addressScreening" not in info_pol["properties"], "duplicate policy.addressScreening must not be in OpenAPI"
           assert "tierLabel" in info_pol["properties"]["holdingsGate"]["required"], "holdingsGate.tierLabel must be required"
           info_rent = spec["components"]["schemas"]["InfoResponse"]["properties"]["rentSchedule"]
           assert "pageRentPerNoteLamports" not in info_rent["properties"], "duplicate pageRentPerNoteLamports must not be in OpenAPI"
           fee_params = [param["name"] for param in spec["paths"]["/v1/fee-quote"]["get"]["parameters"]]
-          assert "action" not in fee_params and "op" in fee_params, "/v1/fee-quote must expose op only (no legacy action alias)"
+          assert "action" not in fee_params and "op" in fee_params, "/v1/fee-quote must expose op only (no action alias)"
           stats_props = spec["paths"]["/v1/stats"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"]["stats"]["properties"]
           assert "exemptLamports" in stats_props, "/v1/stats must include exemptLamports"
 

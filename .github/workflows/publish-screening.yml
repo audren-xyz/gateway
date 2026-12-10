@@ -33,15 +33,22 @@ jobs:
           HAS_CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
           HAS_CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
           HAS_R2_BUCKET: ${{ secrets.SCREENING_R2_BUCKET != '' }}
+          PUBLISH_ENABLED: ${{ vars.SCREENING_PUBLISH_ENABLED || '' }}
         run: |
-          if [ "$HAS_SIGNING_KEY" != "true" ] || [ "$HAS_CF_TOKEN" != "true" ] || [ "$HAS_CF_ACCOUNT" != "true" ] || [ "$HAS_R2_BUCKET" != "true" ]; then
-            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-              echo "Missing SCREENING_SIGNING_KEY_HEX, CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, or SCREENING_R2_BUCKET secret." >&2
-              exit 1
+          configured_count=0
+          for flag in "$HAS_SIGNING_KEY" "$HAS_CF_TOKEN" "$HAS_CF_ACCOUNT" "$HAS_R2_BUCKET"; do
+            if [ "$flag" = "true" ]; then
+              configured_count=$((configured_count + 1))
             fi
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-          else
+          done
+          if [ "$configured_count" -eq 4 ]; then
             echo "ready=true" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "$PUBLISH_ENABLED" = "true" ] || [ "$configured_count" -gt 0 ]; then
+            echo "Incomplete screening publication credentials ($configured_count/4 set): require SCREENING_SIGNING_KEY_HEX, CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, and SCREENING_R2_BUCKET." >&2
+            exit 1
+          else
+            echo "Screening publication disabled (0/4 secrets set and SCREENING_PUBLISH_ENABLED != true); skipping scheduled run."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
           fi
       - if: steps.creds.outputs.ready == 'true'
         name: Install locked publisher & Cloudflare Wrangler CLIs (no upload secrets)

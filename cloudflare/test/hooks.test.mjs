@@ -200,7 +200,7 @@ test('Auth hook verifies SHA-256 API keys and real WebCrypto Ed25519 JWTs via JW
     assert.equal(okJwt.callerId, 'user-kyc-42')
     assert.equal(okJwt.metadata?.tier, 'kyc_l2')
 
-    // Default config still accepts RS256 for backward compatibility
+    // Default config includes RS256 alongside EdDSA and ES256
     const okRsaDefault = await hook(
       makeCtx({
         env,

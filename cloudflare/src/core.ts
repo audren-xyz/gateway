@@ -97,6 +97,33 @@ export {
 
 export { CUSTOM_HOOKS, resolveGatewayHooks } from './hooks'
 export {
+  BALANCE_PROOF_CHALLENGE_HTTP_HEADER,
+  deriveGatewayHoldingsChallenge,
+  createHoldingsThresholdGateHook,
+  type OwnedRpcAccountEntry,
+  type HoldingsThresholdGateOptions,
+} from './hooks/examples/holdings-threshold-gate'
+export {
+  createX402MicropaymentHook,
+  type X402MicropaymentOptions,
+} from './hooks/examples/x402-micropayment'
+export {
+  createKycAttestationHook,
+  type KycAttestationOptions,
+} from './hooks/examples/kyc-attestation'
+export {
+  createPoiVerifierHook,
+  type PoiVerifierOptions,
+} from './hooks/examples/poi-verifier'
+export {
+  createRealtimeRiskApiHook,
+  type RealtimeRiskApiOptions,
+} from './hooks/examples/realtime-risk-api'
+export {
+  createTieredTollHook,
+  type TieredTollOptions,
+} from './hooks/examples/tiered-toll'
+export {
   RECONCILE_MIN_AGE_MS,
   reconcilePendingBroadcasts,
   type ReconcileSummary,

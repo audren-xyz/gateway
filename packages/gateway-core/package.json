@@ -1,6 +1,6 @@
 {
   "name": "@audren-xyz/gateway-core",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Runtime-agnostic Audren Gateway v1 core library (15-invariant Firewall, Fee Engine, SQLite RelayGuardCore, Pre-Broadcast WAL, Idempotent Retries) for Node.js, Bun, Deno, Hono, Fastify, Express, and custom Cloudflare Workers",
   "homepage": "https://audren.xyz/gateways/",
   "bugs": {
@@ -45,7 +45,7 @@
     "test": "pnpm build && node --test test/*.test.mjs"
   },
   "dependencies": {
-    "@audren-xyz/sdk": "^2.0.1",
+    "@audren-xyz/sdk": "^2.0.2",
     "@noble/curves": "^2.4.0",
     "@noble/hashes": "^2.4.0"
   },

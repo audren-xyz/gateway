@@ -287,16 +287,16 @@ test('GET /health, GET /v1/info, OPTIONS CORS, 413 body cap, unmatched routes 40
     assert.equal(bigRes.status, 413)
     assert.equal((await bigRes.json()).code, 'PAYLOAD_TOO_LARGE')
 
-    // Retired legacy paths always return 404 NOT_FOUND (zero legacy 410 shim)
-    for (const retiredPath of ['/v1/swap/quote', '/v1/aggregators', '/v1/checkpoint']) {
-      const legacy404 = await handleGatewayRequest(
-        new Request(`https://gw.test${retiredPath}`),
+    // Non-gateway paths always return 404 NOT_FOUND
+    for (const nonGatewayPath of ['/v1/swap/quote', '/v1/aggregators', '/v1/checkpoint']) {
+      const notFoundRes = await handleGatewayRequest(
+        new Request(`https://gw.test${nonGatewayPath}`),
         env,
         ctx,
         { guardOverride: rpc },
       )
-      assert.equal(legacy404.status, 404)
-      assert.equal((await legacy404.json()).code, 'NOT_FOUND')
+      assert.equal(notFoundRes.status, 404)
+      assert.equal((await notFoundRes.json()).code, 'NOT_FOUND')
     }
 
     // /v1/stats returns 404 when ADMIN_TOKEN unset, 401 on wrong token, 200 on valid token
@@ -355,7 +355,7 @@ test('POST /v1/relay/submit confirmed 200, cold FEE_OWNER_PUBKEY onchain fee che
       }),
       env,
       makeMockExecCtx(),
-      { guardOverride: rpc },
+      { guardOverride: rpc, getClientIp: (req) => req.headers.get('cf-connecting-ip') ?? 'unknown' },
     )
     assert.equal(res.status, 200)
     const body = await res.json()
@@ -443,7 +443,7 @@ test('POST /v1/relay/submit confirmed 200, cold FEE_OWNER_PUBKEY onchain fee che
       }),
       env,
       makeMockExecCtx(),
-      { guardOverride: rpc },
+      { guardOverride: rpc, getClientIp: (req) => req.headers.get('cf-connecting-ip') ?? 'unknown' },
     )
     assert.equal(res.status, 403)
     const body = await res.json()
@@ -473,6 +473,7 @@ test('POST /v1/relay/submit confirmed 200, cold FEE_OWNER_PUBKEY onchain fee che
       makeMockExecCtx(),
       {
         guardOverride: rpc,
+        getClientIp: (req) => req.headers.get('cf-connecting-ip') ?? 'unknown',
         extraHooks: [
           {
             onBeforeBroadcast() {
@@ -535,7 +536,7 @@ test('POST /v1/relay/submit confirmed 200, cold FEE_OWNER_PUBKEY onchain fee che
       }),
       env,
       makeMockExecCtx(),
-      { guardOverride: rpc },
+      { guardOverride: rpc, getClientIp: (req) => req.headers.get('cf-connecting-ip') ?? 'unknown' },
     )
     assert.equal(res.status, 200)
     assert.equal((await res.json()).feeMode, 'self_paying')
@@ -2141,7 +2142,7 @@ test('Canonical API cleanliness: /v1/info omits removed duplicate fields, /v1/st
   const { rpc } = createSqliteGuard()
   const mock = installMockRpc(buildStandardRpcHandler({ slot: 500 }))
   try {
-    // /v1/info omits legacy policy.addressScreening & rentSchedule.pageRentPerNoteLamports
+    // /v1/info omits removed policy.addressScreening & rentSchedule.pageRentPerNoteLamports
     const infoRes = await handleGatewayRequest(
       new Request('https://gw.test/v1/info'),
       env,
@@ -2168,16 +2169,16 @@ test('Canonical API cleanliness: /v1/info omits removed duplicate fields, /v1/st
     const statsBody = await statsRes.json()
     assert.equal(typeof statsBody.stats.exemptLamports, 'string')
 
-    // /v1/fee-quote no longer aliases ?action=withdraw (canonical ?op=withdraw only)
-    const legacyParamRes = await handleGatewayRequest(
+    // /v1/fee-quote does not alias ?action=withdraw (canonical ?op=withdraw only)
+    const ignoredParamRes = await handleGatewayRequest(
       new Request(`https://gw.test/v1/fee-quote?action=withdraw&mint=${WSOL_MINT_STR}&amount=1000000000`),
       { ...env, FEE_MODEL: 'free' },
       makeMockExecCtx(),
       { guardOverride: rpc },
     )
-    assert.equal(legacyParamRes.status, 200)
-    const legacyParamJson = await legacyParamRes.json()
-    assert.equal(legacyParamJson.op, 'transfer', '?action= MUST NOT be aliased to op')
+    assert.equal(ignoredParamRes.status, 200)
+    const ignoredParamJson = await ignoredParamRes.json()
+    assert.equal(ignoredParamJson.op, 'transfer', '?action= MUST NOT be aliased to op')
 
     const canonicalParamRes = await handleGatewayRequest(
       new Request(`https://gw.test/v1/fee-quote?op=withdraw&mint=${WSOL_MINT_STR}&amount=1000000000`),
@@ -2535,7 +2536,7 @@ test('Custom onQuoteFee sponsored override with subsidyKind=none succeeds cleanl
 
     const resT22Hybrid = await handleGatewayRequest(
       new Request(`https://gw.test/v1/fee-quote?op=withdraw&mint=${t22Mint}&amount=1000000`),
-      { ...baseEnv, FEE_MODEL: 'hybrid', ALLOW_MICRO_SUBSIDY: 'true' },
+      { ...baseEnv, FEE_MODEL: 'hybrid', ALLOW_MICRO_SUBSIDY: 'true', SPONSORED_COOLDOWN_SEC: '0' },
       makeMockExecCtx(),
       { guardOverride: rpc },
     )
@@ -3675,5 +3676,150 @@ test('wrong-cluster genesis 503 RPC_CLUSTER_MISMATCH, idempotent replay survives
     }
   } finally {
     partialMock.restore()
+  }
+})
+
+test('Hardening regressions: /health 503 on configErrors, /v1/info lowBalance, quote payer rotation & exhausted 429, config gates, innocenceProof 400, and non-CF cf-connecting-ip isolation', async () => {
+  clearGatewayRuntimeCaches()
+  const signerLow = makeSigner(190)
+  const signerOk = makeSigner(191)
+  const baseEnv = {
+    CLUSTER: 'devnet',
+    RPC_URL,
+    RELAYER_SECRETS_JSON: JSON.stringify([signerLow.secretB64, signerOk.secretB64]),
+    FEE_MODEL: 'hybrid',
+    ALLOW_PUBLIC_ONBOARDING_SUBSIDY: 'true',
+  }
+
+  // 1. Strict config validation gates
+  const badJwtCfg = loadGatewayConfig({
+    ...baseEnv,
+    AUTH_MODE: 'jwt',
+    JWT_JWKS_URL: 'https://idp.example.com/.well-known/jwks.json',
+  })
+  assert.ok(badJwtCfg.configErrors.some((e) => e.includes('JWT_ISSUER')))
+  assert.ok(badJwtCfg.configErrors.some((e) => e.includes('JWT_AUDIENCE')))
+
+  const badOffchainCfg = loadGatewayConfig({ ...baseEnv, FEE_MODEL: 'offchain', AUTH_MODE: 'none' })
+  assert.ok(badOffchainCfg.configErrors.some((e) => e.includes('FEE_MODEL="offchain"')))
+
+  const badApikeyCfg = loadGatewayConfig({ ...baseEnv, AUTH_MODE: 'apikey', API_KEYS_JSON: '[]' })
+  assert.ok(badApikeyCfg.configErrors.some((e) => e.includes('API_KEYS_JSON')))
+
+  const badAuditCfg = loadGatewayConfig({ ...baseEnv, AUDIT_WEBHOOK_URL: 'http://169.254.169.254/latest' })
+  assert.ok(badAuditCfg.configErrors.some((e) => e.includes('AUDIT_WEBHOOK_URL')))
+
+  // 2. /health returns 503 { ok: false, configured: false } when configErrors.length > 0
+  const { rpc } = createSqliteGuard()
+  const badHealthRes = await handleGatewayRequest(
+    new Request('https://gw.test/health'),
+    { ...baseEnv, FEE_MODEL: 'offchain', AUTH_MODE: 'none' },
+    makeMockExecCtx(),
+    { guardOverride: rpc },
+  )
+  assert.equal(badHealthRes.status, 503)
+  const badHealthJson = await badHealthRes.json()
+  assert.equal(badHealthJson.ok, false)
+  assert.equal(badHealthJson.configured, false)
+
+  // 3. /v1/info exposes lowBalance and /v1/fee-quote rotates to funded signer + rejects depleted explicit payer
+  const mock = installMockRpc(
+    buildStandardRpcHandler({
+      accounts: {
+        [signerLow.pubkeyB58]: {
+          lamports: 1_000_000,
+          owner: '11111111111111111111111111111111',
+          data: ['', 'base64'],
+        },
+        [signerOk.pubkeyB58]: {
+          lamports: 500_000_000,
+          owner: '11111111111111111111111111111111',
+          data: ['', 'base64'],
+        },
+      },
+    }),
+  )
+  try {
+    const infoRes = await handleGatewayRequest(
+      new Request('https://gw.test/v1/info'),
+      baseEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(infoRes.status, 200)
+    const infoJson = await infoRes.json()
+    assert.equal(infoJson.lowBalance, false)
+    assert.equal(infoJson.relayerPubkey, signerOk.pubkeyB58)
+
+    // Default quote picks funded signerOk (not depleted signerLow)
+    const qOk = await handleGatewayRequest(
+      new Request('https://gw.test/v1/fee-quote?op=transfer'),
+      baseEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(qOk.status, 200)
+    assert.equal((await qOk.json()).relayerPubkey, signerOk.pubkeyB58)
+
+    // Explicitly requesting depleted signerLow fails fast with 503 LOW_BALANCE
+    const qLow = await handleGatewayRequest(
+      new Request(`https://gw.test/v1/fee-quote?op=transfer&relayerPubkey=${signerLow.pubkeyB58}`),
+      baseEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(qLow.status, 503)
+    assert.equal((await qLow.json()).code, 'LOW_BALANCE')
+
+    // Starter hybrid (no FVK) with exhausted daily budget returns 429 RATE_LIMITED + Retry-After at quote time
+    const qExhausted = await handleGatewayRequest(
+      new Request('https://gw.test/v1/fee-quote?op=transfer'),
+      { ...baseEnv, MAX_DAILY_SPONSORED_SOL: '0' },
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(qExhausted.status, 429)
+    assert.equal((await qExhausted.json()).code, 'RATE_LIMITED')
+    assert.ok(Number(qExhausted.headers.get('retry-after')) > 0)
+
+    // Malformed innocenceProof returns 400 INVALID_REQUEST instead of silently dropping
+    const payload = makeValidTransactPayload({ payerB58: signerOk.pubkeyB58, nf0Byte: 192 })
+    const badInn = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          cluster: 'devnet',
+          ...payload,
+          innocenceProof: { aspId: 'x', aspRootHex: 'not-64-hex', proofB64: 'AAAA' },
+        }),
+      }),
+      baseEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(badInn.status, 400)
+    assert.equal((await badInn.json()).code, 'INVALID_REQUEST')
+
+    // Outside Cloudflare (no request.cf and no getClientIp), spoofed cf-connecting-ip headers collapse to shared 'unknown' bucket
+    const { rpc: spoofRpc } = createSqliteGuard()
+    const seenIps = []
+    const spyHook = {
+      onRequest: async (ctx) => {
+        seenIps.push(ctx.clientIp)
+        return { allow: true }
+      },
+    }
+    await handleGatewayRequest(
+      new Request('https://gw.test/v1/info', {
+        headers: { 'cf-connecting-ip': '198.51.100.77' },
+      }),
+      baseEnv,
+      makeMockExecCtx(),
+      { guardOverride: spoofRpc, extraHooks: [spyHook] },
+    )
+    assert.equal(seenIps[0], 'unknown', 'Non-Cloudflare runtime without getClientIp MUST ignore spoofed cf-connecting-ip')
+  } finally {
+    mock.restore()
   }
 })

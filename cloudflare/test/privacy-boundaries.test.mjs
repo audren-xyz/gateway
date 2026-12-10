@@ -222,7 +222,7 @@ function makeMockRpc({
   return { fetchMock, getSendCount: () => sendCount }
 }
 
-test('pending_broadcasts has zero ip_hash/reservation_id on disk and auto-migrates legacy schemas', () => {
+test('pending_broadcasts has zero ip_hash/reservation_id on disk and fails closed on non-conforming schemas', () => {
   // 1. Fresh DB has zero ip_hash or reservation_id columns
   const { db } = createSqliteGuard()
   const cols = db.prepare('PRAGMA table_info(pending_broadcasts)').all().map((r) => r.name)
@@ -233,9 +233,9 @@ test('pending_broadcasts has zero ip_hash/reservation_id on disk and auto-migrat
     'pending_broadcasts must NEVER persist reservation_id',
   )
 
-  // 2. Legacy DO SQLite table containing ip_hash + reservation_id is migrated cleanly preserving rows
-  const legacyDb = new DatabaseSync(':memory:')
-  legacyDb.exec(`
+  // 2. Non-conforming SQLite table containing ip_hash + reservation_id fails closed on startup
+  const badDb = new DatabaseSync(':memory:')
+  badDb.exec(`
     CREATE TABLE pending_broadcasts (
       signature TEXT PRIMARY KEY,
       payer_pubkey TEXT NOT NULL,
@@ -250,46 +250,38 @@ test('pending_broadcasts has zero ip_hash/reservation_id on disk and auto-migrat
       reservation_id TEXT,
       created_at_ms INTEGER NOT NULL
     );
-    INSERT INTO pending_broadcasts VALUES
-      ('sigLegacy1', 'payerA', 'leakedIpHash', 'transfer', 0, 0, 10000, 0, 5000, 9999, 'res-1', 1760000000000);
   `)
   const sql = {
     exec(query, ...bindings) {
       const trimmed = query.trim()
       if (/^(SELECT|PRAGMA)\b/i.test(trimmed)) {
-        const rows = legacyDb.prepare(query).all(...bindings)
+        const rows = badDb.prepare(query).all(...bindings)
         return { toArray: () => rows, one: () => rows[0] ?? {} }
       }
       if (bindings.length === 0) {
-        legacyDb.exec(query)
+        badDb.exec(query)
         return { toArray: () => [], one: () => ({}) }
       }
-      legacyDb.prepare(query).run(...bindings)
+      badDb.prepare(query).run(...bindings)
       return { toArray: () => [], one: () => ({}) }
     },
     transaction(fn) {
-      legacyDb.exec('BEGIN IMMEDIATE')
+      badDb.exec('BEGIN IMMEDIATE')
       try {
         const res = fn()
-        legacyDb.exec('COMMIT')
+        badDb.exec('COMMIT')
         return res
       } catch (err) {
-        try { legacyDb.exec('ROLLBACK') } catch {}
+        try { badDb.exec('ROLLBACK') } catch {}
         throw err
       }
     },
   }
-  const migratedCore = new RelayGuardCore(sql)
-  const migratedCols = legacyDb
-    .prepare('PRAGMA table_info(pending_broadcasts)')
-    .all()
-    .map((r) => r.name)
-  assert.equal(migratedCols.includes('ip_hash'), false)
-  assert.equal(migratedCols.includes('reservation_id'), false)
-  const pending = migratedCore.listPendingBroadcasts()
-  assert.equal(pending.length, 1)
-  assert.equal(pending[0].signature, 'sigLegacy1')
-  assert.equal(pending[0].sponsoredLamports, 10000)
+  assert.throws(
+    () => new RelayGuardCore(sql),
+    /Non-conforming RelayGuard SQLite schema/,
+    'RelayGuardCore must fail closed if pending_broadcasts has ip_hash or reservation_id columns',
+  )
 })
 
 test('Block-height-driven nullifier expiry evicts expired broadcast locks immediately while keeping confirmed replay grace', () => {

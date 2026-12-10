@@ -29,7 +29,7 @@ export function resolveGatewayHooks(
   const builtIns: GatewayHooks[] = [
     { onRequest: createGeoHook(cfg) },
     { onRequest: createAuthHook(cfg) },
-    { onBeforeBroadcast: createScreeningHook(cfg) },
+    ...(cfg.screeningEnabled ? [{ onBeforeBroadcast: createScreeningHook(cfg) }] : []),
     { onAfterSubmit: onAuditAfterSubmit },
   ]
   return [...builtIns, ...extraHooks]

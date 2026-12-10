@@ -81,7 +81,30 @@ export interface ConformanceReport {
   cluster: 'mainnet' | 'devnet'
   passed: number
   total: number
+  screeningStatus: 'verified' | 'disabled' | 'unverified'
   results: CheckResult[]
+}
+
+function assertSafeConformanceUrl(rawUrl: string, hasCredentials: boolean): void {
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    throw new Error(`Invalid gateway URL "${rawUrl}"`)
+  }
+  const proto = parsed.protocol.toLowerCase()
+  const host = parsed.hostname.toLowerCase()
+  const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]'
+  if (proto !== 'https:' && !(proto === 'http:' && isLoopback)) {
+    if (hasCredentials) {
+      throw new Error(
+        `Refusing to send credentials (--api-key / --bearer / --holdings-proof) over plaintext "${parsed.protocol}" to remote host "${parsed.hostname}"; use https:// (http:// is allowed for loopback only).`,
+      )
+    }
+    if (proto !== 'http:') {
+      throw new Error(`Unsupported gateway URL protocol "${parsed.protocol}" (expected https://)`)
+    }
+  }
 }
 
 function toBase64(bytes: Uint8Array): string {
@@ -338,6 +361,8 @@ function buildExecEscrowPayload(params: {
 
 export async function runConformanceSuite(options: ConformanceOptions): Promise<ConformanceReport> {
   const baseUrl = options.url.replace(/\/+$/, '')
+  const hasCredentials = Boolean(options.apiKey || options.bearerToken || options.holdingsProof)
+  assertSafeConformanceUrl(baseUrl, hasCredentials)
   const authHeaders: Record<string, string> = {}
   if (options.apiKey) authHeaders['x-api-key'] = options.apiKey
   if (options.bearerToken) authHeaders.authorization = `Bearer ${options.bearerToken}`
@@ -346,20 +371,40 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     submitAuthHeaders[BALANCE_PROOF_HTTP_HEADER.toLowerCase()] = options.holdingsProof.trim()
   }
 
+  const safeFetch = async (
+    targetUrl: string,
+    init?: RequestInit,
+    carriesCredentials = false,
+  ): Promise<Response> => {
+    const res = await fetch(targetUrl, { ...init, redirect: 'manual' })
+    if (res.status >= 300 && res.status < 400) {
+      throw new Error(
+        carriesCredentials
+          ? `Refusing to follow HTTP ${res.status} redirect on credential-bearing request to ${targetUrl}`
+          : `Unexpected HTTP ${res.status} redirect from ${targetUrl}`,
+      )
+    }
+    return res
+  }
+
   const postSubmit = async (
     body: unknown,
     includeAuth = true,
     extraHeaders?: Record<string, string>,
   ) => {
-    const res = await fetch(`${baseUrl}/v1/relay/submit`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        ...(includeAuth ? submitAuthHeaders : {}),
-        ...(extraHeaders ?? {}),
+    const res = await safeFetch(
+      `${baseUrl}/v1/relay/submit`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...(includeAuth ? submitAuthHeaders : {}),
+          ...(extraHeaders ?? {}),
+        },
+        body: typeof body === 'string' ? body : JSON.stringify(body),
       },
-      body: typeof body === 'string' ? body : JSON.stringify(body),
-    })
+      includeAuth && hasCredentials,
+    )
     let json: Record<string, unknown> = {}
     try {
       json = (await res.json()) as Record<string, unknown>
@@ -381,7 +426,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
   let programId = ''
   let rootsPda = ''
   try {
-    const res = await fetch(`${baseUrl}/health`)
+    const res = await safeFetch(`${baseUrl}/health`)
     const json = (await res.json()) as Record<string, unknown>
     programId = String(json.programId ?? '')
     rootsPda = String(json.rootsPda ?? '')
@@ -420,7 +465,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
   let allowedTargetPrograms: string[] | null = null
   let holdingsGate: Record<string, unknown> | null = null
   try {
-    const res = await fetch(`${baseUrl}/v1/info`, { headers: authHeaders })
+    const res = await safeFetch(`${baseUrl}/v1/info`, { headers: authHeaders }, Boolean(options.apiKey || options.bearerToken))
     const json = (await res.json()) as Record<string, unknown>
     relayerPubkey = typeof json.relayerPubkey === 'string' ? json.relayerPubkey : ''
     feeOwner = typeof json.feeOwner === 'string' ? json.feeOwner : ''
@@ -564,13 +609,13 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
   {
     const otherCluster = options.cluster === 'mainnet' ? 'devnet' : 'mainnet'
     const r = await postSubmit({ cluster: otherCluster })
-    const rInfo = await fetch(`${baseUrl}/v1/info?cluster=${otherCluster}`, { headers: authHeaders })
+    const rInfo = await safeFetch(`${baseUrl}/v1/info?cluster=${otherCluster}`, { headers: authHeaders }, Boolean(options.apiKey || options.bearerToken))
     const rInfoJson = (await rInfo.json().catch(() => ({}))) as Record<string, unknown>
     let quoteMismatchOk = true
     if (capabilities.includes('fee-quote')) {
-      const rQuote = await fetch(`${baseUrl}/v1/fee-quote?op=transfer&cluster=${otherCluster}`, {
+      const rQuote = await safeFetch(`${baseUrl}/v1/fee-quote?op=transfer&cluster=${otherCluster}`, {
         headers: submitAuthHeaders,
-      })
+      }, hasCredentials)
       const rQuoteJson = (await rQuote.json().catch(() => ({}))) as Record<string, unknown>
       quoteMismatchOk = rQuote.status === 400 && rQuoteJson.code === 'CLUSTER_MISMATCH'
     }
@@ -1177,7 +1222,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     )
   }
 
-  // Check 20: Unaudited Tag 6 router clamps priorityFeeLamports <= 5,000
+  // Check 20: Unaudited Tag 0x15 (ExecViaEscrow) router clamps priorityFeeLamports <= 5,000
   {
     const payload = buildExecEscrowPayload({
       payerB58: safePayer,
@@ -1197,7 +1242,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     const ok = (acceptSubmitStatus(r) || allowedTargetBlocked) && feeOk
     record(
       20,
-      'Unaudited Tag 6 router clamps priorityFeeLamports <= 5,000',
+      'Unaudited Tag 0x15 ExecViaEscrow router clamps priorityFeeLamports <= 5,000',
       ok,
       `status=${r.status} code=${String(r.json.code ?? '')} observedPriority=${observed?.priorityFeeLamports?.toString() ?? 'black-box(accepted; wire check requires mock-RPC inspector)'}`,
     )
@@ -1205,7 +1250,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
 
   // Check 21: CORS preflight OPTIONS returns 204 with allow/expose headers & methods
   {
-    const res = await fetch(`${baseUrl}/v1/relay/submit`, { method: 'OPTIONS' })
+    const res = await safeFetch(`${baseUrl}/v1/relay/submit`, { method: 'OPTIONS' })
     const allow = (res.headers.get('access-control-allow-headers') ?? '').toLowerCase()
     const methods = (res.headers.get('access-control-allow-methods') ?? '').toUpperCase()
     const expose = (res.headers.get('access-control-expose-headers') ?? '').toLowerCase()
@@ -1234,8 +1279,8 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
 
   // Check 22: Operator-private GET /v1/stats and POST /v1/admin/refill hidden (404) or admin-gated (401 + WWW-Authenticate)
   {
-    const resStats = await fetch(`${baseUrl}/v1/stats`)
-    const resRefill = await fetch(`${baseUrl}/v1/admin/refill`, { method: 'POST' })
+    const resStats = await safeFetch(`${baseUrl}/v1/stats`)
+    const resRefill = await safeFetch(`${baseUrl}/v1/admin/refill`, { method: 'POST' })
     const statsOk =
       resStats.status === 404 ||
       (resStats.status === 401 && Boolean(resStats.headers.get('www-authenticate')))
@@ -1316,30 +1361,34 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
   }
 
   // Check 24: Fee quote & opaque 403 POLICY_DENIED screening
+  let screeningStatus: 'verified' | 'disabled' | 'unverified' = screeningEnabled ? 'unverified' : 'disabled'
   {
     let quoteOk = true
     let detail = ''
     if (capabilities.includes('fee-quote')) {
       const quoteMint = acceptedFeeMints[0] ?? WSOL_MINT
       const probeAmount = '1000000000000000'
-      const qTransfer = await fetch(`${baseUrl}/v1/fee-quote?op=transfer&mint=${quoteMint}`, {
+      const qTransfer = await safeFetch(`${baseUrl}/v1/fee-quote?op=transfer&mint=${quoteMint}`, {
         headers: submitAuthHeaders,
-      })
-      const qTransferWithAmt = await fetch(
+      }, hasCredentials)
+      const qTransferWithAmt = await safeFetch(
         `${baseUrl}/v1/fee-quote?op=transfer&mint=${quoteMint}&amount=999000000000`,
         { headers: submitAuthHeaders },
+        hasCredentials,
       )
-      const qWithdraw = await fetch(
+      const qWithdraw = await safeFetch(
         `${baseUrl}/v1/fee-quote?op=withdraw&mint=${quoteMint}&amount=${probeAmount}`,
         { headers: submitAuthHeaders },
+        hasCredentials,
       )
-      const qSwap = await fetch(
+      const qSwap = await safeFetch(
         `${baseUrl}/v1/fee-quote?op=exec_escrow&mint=${quoteMint}&amount=${probeAmount}&targetProgramId=${targetProg}`,
         { headers: submitAuthHeaders },
+        hasCredentials,
       )
-      const qBadOp = await fetch(`${baseUrl}/v1/fee-quote?op=invalid_op`, {
+      const qBadOp = await safeFetch(`${baseUrl}/v1/fee-quote?op=invalid_op`, {
         headers: submitAuthHeaders,
-      })
+      }, hasCredentials)
       const qtJson = (await qTransfer.json().catch(() => ({}))) as Record<string, unknown>
       const qtAmtJson = (await qTransferWithAmt.json().catch(() => ({}))) as Record<string, unknown>
       const qwJson = (await qWithdraw.json().catch(() => ({}))) as Record<string, unknown>
@@ -1547,6 +1596,12 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     } else if (screeningEnabled) {
       detail += ' screen=unverified(no --test-blocked-address fixture)'
     }
+    screeningStatus =
+      screenState === 'verified'
+        ? 'verified'
+        : screenState === 'disabled'
+          ? 'disabled'
+          : 'unverified'
     const check24Label =
       screenState === 'verified'
         ? 'Fee quote schema, transfer privacy & opaque 403 POLICY_DENIED screening'
@@ -1562,6 +1617,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     cluster: options.cluster,
     passed,
     total: results.length,
+    screeningStatus,
     results,
   }
 }
@@ -1649,7 +1705,7 @@ async function main() {
       console.log(`[${badge}] #${String(r.id).padStart(2, '0')} ${r.name} — ${r.detail}`)
     }
     console.log('='.repeat(72))
-    console.log(`Result: ${report.passed}/${report.total} checks passed.\n`)
+    console.log(`Result: ${report.passed}/${report.total} checks passed (address screening: ${report.screeningStatus}).\n`)
   }
 
   if (report.passed !== report.total) {

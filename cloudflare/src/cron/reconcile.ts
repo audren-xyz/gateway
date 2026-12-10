@@ -148,7 +148,7 @@ export async function reconcilePendingBroadcasts(
     const hasValidBlockBound = validHeight !== null && rec.lastValidBlockHeight > 0
     const blockExpired = hasValidBlockBound && validHeight > rec.lastValidBlockHeight + 8
     // Never expire a pending broadcast that recorded a positive `lastValidBlockHeight` solely on
-    // wall-clock age (even if `getBlockHeight` transiently failed); only legacy rows with
+    // wall-clock age (even if `getBlockHeight` transiently failed); only fallback rows with
     // `lastValidBlockHeight <= 0` fall back to the 10-minute wall-clock horizon.
     const ageExpired =
       rec.lastValidBlockHeight <= 0 && nowMs - rec.createdAtMs >= PENDING_FALLBACK_MAX_AGE_MS

@@ -170,7 +170,9 @@ export interface HandleGatewayOptions {
   guard?: RelayGuardRpc
   /**
    * Optional client IP extractor for non-Cloudflare runtimes (Node.js, Bun, Deno, reverse proxies).
-   * Defaults to `request.headers.get('cf-connecting-ip')?.trim() || 'unknown'`.
+   * In Cloudflare Workers (`request.cf` present), defaults to `cf-connecting-ip`; outside
+   * Cloudflare without an explicit trusted resolver, defaults to `'unknown'` so untrusted clients
+   * cannot spoof `cf-connecting-ip` to multiply per-IP quotas.
    */
   getClientIp?: (request: Request) => string
   /**
@@ -285,7 +287,9 @@ function buildInitialRequestContext(
   }
   const rawIp = opts?.getClientIp
     ? opts.getClientIp(request)
-    : request.headers.get('cf-connecting-ip')
+    : cf !== undefined
+      ? request.headers.get('cf-connecting-ip')
+      : null
   const clientIp = typeof rawIp === 'string' && rawIp.trim() ? rawIp.trim() : 'unknown'
   return {
     requestId: crypto.randomUUID(),
@@ -304,6 +308,23 @@ function buildInitialRequestContext(
     feeOverride: null,
     metadata: Object.freeze({}),
   }
+}
+
+const ALLOWED_HOOK_DENY_STATUSES = new Set<401 | 402 | 403 | 429 | 503>([401, 402, 403, 429, 503])
+
+function sanitizeHookDenyDecision(
+  decision: Extract<HookDecision, { allow: false }>,
+): Extract<HookDecision, { allow: false }> {
+  const status: 401 | 402 | 403 | 429 | 503 = ALLOWED_HOOK_DENY_STATUSES.has(decision.status)
+    ? decision.status
+    : 403
+  const code =
+    typeof decision.code === 'string' && /^[A-Z0-9_]{2,64}$/.test(decision.code)
+      ? decision.code
+      : status === 503
+        ? 'POLICY_ERROR'
+        : 'POLICY_DENIED'
+  return { ...decision, status, code }
 }
 
 async function runOnRequestHooks(
@@ -354,8 +375,9 @@ async function runOnRequestHooks(
       }
     }
     if (!decision.allow) {
-      emitPartialSubmitRejection(decision)
-      return { ok: false, decision }
+      const safeDecision = sanitizeHookDenyDecision(decision)
+      emitPartialSubmitRejection(safeDecision)
+      return { ok: false, decision: safeDecision }
     }
     ranCount++
     const mergedMetadata = decision.metadata
@@ -414,7 +436,7 @@ async function runOnQuoteFeeHooks(
       }
     }
     if ('allow' in result) {
-      if (!result.allow) return { ok: false, decision: result }
+      if (!result.allow) return { ok: false, decision: sanitizeHookDenyDecision(result) }
     } else {
       draft = result
     }
@@ -717,23 +739,39 @@ async function readLimitedJsonBody(
   }
 }
 
-function parseOptionalInnocenceProof(raw: unknown): InnocenceProofPayload | null {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
-  const obj = raw as Record<string, unknown>
-  if (
-    typeof obj.aspId === 'string' &&
-    obj.aspId.trim().length > 0 &&
-    typeof obj.aspRootHex === 'string' &&
-    typeof obj.proofB64 === 'string' &&
-    obj.proofB64.length > 0
-  ) {
+function parseOptionalInnocenceProof(
+  raw: unknown,
+): { ok: true; value: InnocenceProofPayload | null } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) return { ok: true, value: null }
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
     return {
-      aspId: obj.aspId.trim(),
-      aspRootHex: obj.aspRootHex.trim(),
-      proofB64: obj.proofB64.trim(),
+      ok: false,
+      error: 'innocenceProof must be a JSON object with aspId, 64-hex aspRootHex, and proofB64.',
     }
   }
-  return null
+  const obj = raw as Record<string, unknown>
+  const aspId = typeof obj.aspId === 'string' ? obj.aspId.trim() : ''
+  const aspRootHex = typeof obj.aspRootHex === 'string' ? obj.aspRootHex.trim() : ''
+  const proofB64 = typeof obj.proofB64 === 'string' ? obj.proofB64.trim() : ''
+  if (
+    aspId.length === 0 ||
+    aspId.length > 128 ||
+    !/^[0-9a-fA-F]{64}$/.test(aspRootHex) ||
+    proofB64.length === 0
+  ) {
+    return {
+      ok: false,
+      error: 'innocenceProof requires non-empty aspId (<= 128 chars), 64-hex aspRootHex, and non-empty proofB64.',
+    }
+  }
+  return {
+    ok: true,
+    value: {
+      aspId,
+      aspRootHex: aspRootHex.toLowerCase(),
+      proofB64,
+    },
+  }
 }
 
 const U64_MAX = (1n << 64n) - 1n
@@ -937,16 +975,40 @@ function verifyStatsBearer(request: Request, cfg: GatewayConfig): boolean {
 
 async function handleHealth(
   request: Request,
+  env: GatewayEnv,
   cfg: GatewayConfig,
 ): Promise<Response> {
   const rootsPda = base58Encode(deriveRootsPda(cfg.allowedPoolIdList[0] ?? 0, cfg.programId).address)
-  return jsonResponse(request, cfg, {
-    ok: true,
-    spec: GATEWAY_SPEC_VERSION,
-    cluster: cfg.cluster,
-    programId: cfg.programId,
-    rootsPda,
+  const healthy = cfg.configErrors.length === 0
+  const signers = healthy ? loadRelayerSigners(env) : []
+  return jsonResponse(
+    request,
+    cfg,
+    {
+      ok: healthy,
+      configured: Boolean(healthy && cfg.rpcUrl && signers.length > 0),
+      spec: GATEWAY_SPEC_VERSION,
+      cluster: cfg.cluster,
+      programId: cfg.programId,
+      rootsPda,
+    },
+    healthy ? 200 : 503,
+  )
+}
+
+function selectHealthySignersFromBalances(
+  signers: readonly RelayerSigner[],
+  balances: ReadonlyMap<string, bigint>,
+): { healthySigners: readonly RelayerSigner[]; allKnownLow: boolean } {
+  if (signers.length === 0) return { healthySigners: [], allKnownLow: true }
+  const aboveFloor = signers.filter((s) => {
+    const bal = balances.get(s.pubkeyB58)
+    return bal === undefined || bal >= LOW_BALANCE_LAMPORTS
   })
+  if (aboveFloor.length > 0) {
+    return { healthySigners: aboveFloor, allKnownLow: false }
+  }
+  return { healthySigners: signers, allKnownLow: true }
 }
 
 async function handleInfo(
@@ -986,6 +1048,7 @@ async function handleInfo(
   }
 
   let healthySigners = signers
+  let lowBalance = signers.length === 0
   let rentSchedule: LiveRentSchedule | null = null
   if (cfg.rpcUrl && signers.length > 0) {
     const [balances, liveRent] = await Promise.all([
@@ -995,11 +1058,9 @@ async function handleInfo(
       ),
     ])
     rentSchedule = liveRent
-    const aboveFloor = signers.filter((s) => {
-      const bal = balances.get(s.pubkeyB58)
-      return bal === undefined || bal >= LOW_BALANCE_LAMPORTS
-    })
-    if (aboveFloor.length > 0) healthySigners = aboveFloor
+    const selected = selectHealthySignersFromBalances(signers, balances)
+    healthySigners = selected.healthySigners
+    lowBalance = selected.allKnownLow
   }
 
   const activePubkey = healthySigners[0]?.pubkeyB58 ?? signers[0]?.pubkeyB58 ?? null
@@ -1040,6 +1101,7 @@ async function handleInfo(
     feeModel: cfg.feeModel,
     acceptedFeeMints: Array.from(cfg.acceptedFeeMints),
     balanceSol: null,
+    lowBalance,
     auth: {
       mode: cfg.authMode,
       required: cfg.authRequired,
@@ -1270,14 +1332,44 @@ async function handleFeeQuote(
   }
 
   const preferredRelayer = url.searchParams.get('relayerPubkey')?.trim()
-  const activeSigner =
-    (preferredRelayer ? signers.find((s) => s.pubkeyB58 === preferredRelayer) : null) ??
-    signers[0] ??
-    null
+  if (!cfg.rpcUrl || signers.length === 0) {
+    return errorResponse(request, cfg, 503, 'LOW_BALANCE', 'Gateway fee payer is not configured.')
+  }
+  const payerBalances = await fetchPayerBalancesCached(cfg.rpcUrl, signers)
+  let activeSigner: RelayerSigner | null = null
+  if (preferredRelayer) {
+    const matched = signers.find((s) => s.pubkeyB58 === preferredRelayer) ?? null
+    if (matched) {
+      const matchedBal = payerBalances.get(matched.pubkeyB58)
+      if (matchedBal !== undefined && matchedBal < LOW_BALANCE_LAMPORTS) {
+        return errorResponse(
+          request,
+          cfg,
+          503,
+          'LOW_BALANCE',
+          'Requested gateway fee payer balance is below operational threshold.',
+        )
+      }
+      activeSigner = matched
+    }
+  }
+  if (!activeSigner) {
+    const selected = selectHealthySignersFromBalances(signers, payerBalances)
+    if (selected.allKnownLow) {
+      return errorResponse(
+        request,
+        cfg,
+        503,
+        'LOW_BALANCE',
+        'All configured gateway fee payers are below operational threshold.',
+      )
+    }
+    activeSigner = selected.healthySigners[0] ?? null
+  }
   const relayerPubkey = activeSigner?.pubkeyB58 ?? null
   const feeOwner = cfg.feeOwnerPubkey ?? relayerPubkey
 
-  if (!cfg.rpcUrl || !activeSigner || !feeOwner) {
+  if (!activeSigner || !feeOwner) {
     return errorResponse(request, cfg, 503, 'LOW_BALANCE', 'Gateway fee payer is not configured.')
   }
 
@@ -1471,50 +1563,51 @@ async function handleFeeQuote(
     }
   }
 
-  // Hybrid fail-open to self-paying: if a small micro-subsidy tx would be quoted as sponsored
-  // (`fee = 0`) while the daily sponsored budget or caller IP sponsorship quota is already
-  // exhausted, seamlessly quote the self-paying flat floor instead of letting the caller build
-  // a zero-fee Groth16 proof that will be rejected with HTTP 429 RATE_LIMITED on submit.
-  if (
-    cfg.feeModel === 'hybrid' &&
-    effectiveBillingMode === 'sponsored' &&
-    !reqCtx.feeExempt &&
-    minFlatFeeUnits > 0n &&
-    mintSafeForSelfPay &&
-    cfg.acceptedFeeMints.has(rawMint)
-  ) {
-    let grossFlatFloor = rawMinFlatFeeUnits
-    if (feeTokenProg === TOKEN_2022_PROGRAM_ID_STR && feeMintEntry?.rawBytes) {
-      const activeFee = parseWorstCaseToken2022TransferFee(feeMintEntry.rawBytes, currentEpoch)
-      if (activeFee && activeFee.bps > 0n) {
-        grossFlatFloor = grossUpToken2022Amount(grossFlatFloor, activeFee, 2)
-      }
+  // Quote-time sponsorship eligibility check for ALL non-exempt sponsored quotes
+  // (excluding `FEE_MODEL=offchain`, where authenticated callers settle via off-chain billing
+  // and are accounted under `maxDailyExemptLamports` rather than unauthenticated sponsored quotas):
+  // - If the daily or per-IP sponsored quota is already exhausted AND a valid self-paying flat
+  //   floor exists (`hybrid` + accepted safe mint + coverable floor), seamlessly fall back to
+  //   `billingMode: "self_paying"` so callers do not waste proving a zero-fee proof that would 429.
+  // - If no self-paying fallback exists (e.g., `free` mode or starter `hybrid` private transfer
+  //   without `RELAYER_FVK_JSON`), fail fast with `429 RATE_LIMITED` + `Retry-After` at quote time.
+  if (effectiveBillingMode === 'sponsored' && !reqCtx.feeExempt && cfg.feeModel !== 'offchain') {
+    let guardStub: RelayGuardRpc | null = null
+    try {
+      guardStub = getGuardStub(env, opts)
+    } catch {
+      guardStub = null
     }
-    const canCoverFlatFloor =
-      op === 'transfer'
-        ? Boolean(fvkBundle)
-        : basisAmount === null || basisAmount <= 0n || grossFlatFloor < basisAmount
-    if (canCoverFlatFloor) {
-      let guardStub: RelayGuardRpc | null = null
-      try {
-        guardStub = getGuardStub(env, opts)
-      } catch {
-        guardStub = null
-      }
-      if (guardStub?.checkSponsorEligibility) {
-        const sponsorCheck = await guardStub
-          .checkSponsorEligibility({
-            clientIp: reqCtx.clientIp,
-            sponsoredLamports: Number(estimatedCostLamports),
-            limits: {
-              maxDailySponsoredLamports: Number(cfg.maxDailySponsoredLamports),
-              ipMaxSponsoredPerHour: cfg.sponsoredPerIpPerHour,
-              ipMaxSponsoredPerDay: cfg.sponsoredPerIpPerDay,
-              ipCooldownSec: cfg.sponsoredCooldownSec,
-            },
-          })
-          .catch(() => ({ eligible: true }))
-        if (!sponsorCheck.eligible) {
+    if (guardStub?.checkSponsorEligibility) {
+      const sponsorCheck = await guardStub
+        .checkSponsorEligibility({
+          clientIp: reqCtx.clientIp,
+          sponsoredLamports: Number(estimatedCostLamports),
+          limits: {
+            maxDailySponsoredLamports: Number(cfg.maxDailySponsoredLamports),
+            ipMaxSponsoredPerHour: cfg.sponsoredPerIpPerHour,
+            ipMaxSponsoredPerDay: cfg.sponsoredPerIpPerDay,
+            ipCooldownSec: cfg.sponsoredCooldownSec,
+          },
+        })
+        .catch(() => ({ eligible: true, retryAfterSec: undefined as number | undefined }))
+      if (!sponsorCheck.eligible) {
+        let grossFlatFloor = rawMinFlatFeeUnits
+        if (grossFlatFloor > 0n && feeTokenProg === TOKEN_2022_PROGRAM_ID_STR && feeMintEntry?.rawBytes) {
+          const activeFee = parseWorstCaseToken2022TransferFee(feeMintEntry.rawBytes, currentEpoch)
+          if (activeFee && activeFee.bps > 0n) {
+            grossFlatFloor = grossUpToken2022Amount(grossFlatFloor, activeFee, 2)
+          }
+        }
+        const canFallbackToSelfPay =
+          cfg.feeModel === 'hybrid' &&
+          grossFlatFloor > 0n &&
+          mintSafeForSelfPay &&
+          cfg.acceptedFeeMints.has(rawMint) &&
+          (op === 'transfer'
+            ? Boolean(fvkBundle)
+            : basisAmount === null || basisAmount <= 0n || grossFlatFloor < basisAmount)
+        if (canFallbackToSelfPay) {
           effectiveBillingMode = 'self_paying'
           relayerFee = grossFlatFloor
           minFlatFeeUnits = grossFlatFloor
@@ -1522,6 +1615,15 @@ async function handleFeeQuote(
           effectiveMaxFeeBps = null
           effectiveReason =
             'Sponsored quota reached; self-paying flat fee covers Solana transaction fees, priority fees, and rent.'
+        } else {
+          return errorResponse(
+            request,
+            cfg,
+            429,
+            'RATE_LIMITED',
+            'Sponsored quota temporarily exhausted and no self-paying fallback is configured for this operation.',
+            { retryAfterSec: sponsorCheck.retryAfterSec ?? 60 },
+          )
         }
       }
     }
@@ -1723,6 +1825,12 @@ async function handleSubmit(
   if (!parsedHeap.ok) {
     return errorResponse(request, cfg, 400, 'INVALID_REQUEST', parsedHeap.error)
   }
+
+  const parsedInnocence = parseOptionalInnocenceProof(body.innocenceProof)
+  if (!parsedInnocence.ok) {
+    return errorResponse(request, cfg, 400, 'INVALID_REQUEST', parsedInnocence.error)
+  }
+  const innocenceProof = parsedInnocence.value
   const requestedHeapSize = parsedHeap.heapSize
 
   const parsedPriorityFee = parseOptionalPriorityFeeLamports(body.priorityFeeLamports)
@@ -2382,29 +2490,36 @@ async function handleSubmit(
       }
     }
 
-    // Pre-sim SPL account screening probe (up to 64 SPL/Token-2022 + writable new accounts)
-    const excludedForScreening = collectExcludedProtocolAddresses(cfg, verdict, signers)
-    const candidates = collectExternalCandidateAddresses(verdict)
-    const splFilter = await filterSplAccountsForScreening({
-      rpcUrl: cfg.rpcUrl,
-      candidates: candidates.splCandidates,
-      writableCandidates: candidates.writableCandidates,
-      excluded: excludedForScreening,
-      alwaysWatch: candidates.alwaysWatchSpl,
-    })
-    const hasCustomBeforeBroadcast = hooks.some((h) => typeof h.onBeforeBroadcast === 'function')
-    if (splFilter.overflowed && (cfg.screeningEnabled || hasCustomBeforeBroadcast)) {
-      await releaseAll(true)
-      emitRejectedOutcome(400, 'FIREWALL_REJECTED')
-      return errorResponse(
-        request,
-        cfg,
-        400,
-        'FIREWALL_REJECTED',
-        'Submission contains too many unscreenable external accounts.',
-      )
+    // Pre-sim SPL account screening probe — skipped completely when neither built-in screening nor
+    // any custom `onBeforeBroadcast` hook is registered (zero wasted RPC reads).
+    const hasBeforeBroadcast = hooks.some((h) => typeof h.onBeforeBroadcast === 'function')
+    const needsScreeningAddresses = cfg.screeningEnabled || hasBeforeBroadcast
+    let excludedForScreening: Set<string> | null = null
+    let candidates: ReturnType<typeof collectExternalCandidateAddresses> | null = null
+    let watchedSplAccounts: string[] = []
+    if (needsScreeningAddresses) {
+      excludedForScreening = collectExcludedProtocolAddresses(cfg, verdict, signers)
+      candidates = collectExternalCandidateAddresses(verdict)
+      const splFilter = await filterSplAccountsForScreening({
+        rpcUrl: cfg.rpcUrl,
+        candidates: candidates.splCandidates,
+        writableCandidates: candidates.writableCandidates,
+        excluded: excludedForScreening,
+        alwaysWatch: candidates.alwaysWatchSpl,
+      })
+      if (splFilter.overflowed) {
+        await releaseAll(true)
+        emitRejectedOutcome(400, 'FIREWALL_REJECTED')
+        return errorResponse(
+          request,
+          cfg,
+          400,
+          'FIREWALL_REJECTED',
+          'Submission contains too many unscreenable external accounts.',
+        )
+      }
+      watchedSplAccounts = splFilter.watched
     }
-    const watchedSplAccounts = splFilter.watched
 
     // Priority fee clamping (strict 5,000 lamport ceiling on untrusted CPI, recent reverts, or concurrent self-pay)
     const maxPriorityCap =
@@ -3300,11 +3415,14 @@ async function handleSubmit(
         watchedAccountStates.push({ address: addr, owner: null, bytes: null })
       }
     }
-    const involvedAddresses = buildInvolvedAddresses({
-      directAddresses: candidates.direct,
-      watchedAccounts: watchedAccountStates,
-      excluded: excludedForScreening,
-    })
+    const involvedAddresses =
+      needsScreeningAddresses && candidates && excludedForScreening
+        ? buildInvolvedAddresses({
+            directAddresses: candidates.direct,
+            watchedAccounts: watchedAccountStates,
+            excluded: excludedForScreening,
+          })
+        : []
 
     const txSummary: PreBroadcastTxSummary = Object.freeze({
       op: verdict.opKind,
@@ -3328,7 +3446,7 @@ async function handleSubmit(
           ? verdict.transactMeta.publicAmountOut
           : null,
       involvedAddresses,
-      innocenceProof: parseOptionalInnocenceProof(body.innocenceProof),
+      innocenceProof,
     })
 
     // Authorize spend & reserve budget + revert-burn circuit breaker AND renew open_page_locks
@@ -3924,7 +4042,7 @@ export async function handleGatewayRequest(
     }
 
     if (request.method === 'GET' && pathname === '/health') {
-      return handleHealth(request, cfg)
+      return handleHealth(request, env, cfg)
     }
 
     // Fail closed if any security-critical operator config failed validation

@@ -743,6 +743,9 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
     feeModel === 'offchain'
       ? true
       : parseBoolStrict(env.AUTH_REQUIRED, false, 'AUTH_REQUIRED', configErrors)
+  if (feeModel === 'offchain' && authMode === 'none') {
+    configErrors.push('FEE_MODEL="offchain" requires AUTH_MODE="apikey", "jwt", or "either"')
+  }
 
   let jwtRequiredClaims: Record<string, unknown> = {}
   if (env.JWT_REQUIRED_CLAIMS_JSON?.trim()) {
@@ -786,7 +789,7 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
     }
   }
 
-  // Optional custom HTTP headers forwarded STRICTLY to `sendTransaction` (`SEND_RPC_HEADERS_JSON`).
+  // Optional custom HTTP headers forwarded to `SEND_RPC_URL` (`sendTransaction` and send-host `getGenesisHash`).
   const FORBIDDEN_SEND_HEADERS = new Set([
     'host',
     'content-length',
@@ -889,6 +892,16 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
   } else if (authMode === 'jwt' || authMode === 'either') {
     configErrors.push(`AUTH_MODE="${authMode}" requires a valid public https:// JWT_JWKS_URL`)
   }
+  const rawJwtIssuer = env.JWT_ISSUER?.trim() || null
+  const rawJwtAudience = env.JWT_AUDIENCE?.trim() || null
+  if (authMode === 'jwt' || authMode === 'either') {
+    if (!rawJwtIssuer || /[<>]/.test(rawJwtIssuer)) {
+      configErrors.push(`AUTH_MODE="${authMode}" requires a non-empty JWT_ISSUER without placeholder syntax`)
+    }
+    if (!rawJwtAudience || /[<>]/.test(rawJwtAudience)) {
+      configErrors.push(`AUTH_MODE="${authMode}" requires a non-empty JWT_AUDIENCE without placeholder syntax`)
+    }
+  }
 
   const rawBlockedCountries = parseCsvList(env.BLOCKED_COUNTRIES).map((c) => c.toUpperCase())
   const blockedCountries = new Set<string>()
@@ -951,8 +964,15 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
   if (env.RELAYER_FVK_JSON?.trim() && loadRelayerFvk(env) === null) {
     configErrors.push('Malformed RELAYER_FVK_JSON')
   }
-  if (env.API_KEYS_JSON?.trim()) {
-    parseApiKeysStrict(env.API_KEYS_JSON, configErrors)
+  const parsedApiKeys = env.API_KEYS_JSON?.trim()
+    ? parseApiKeysStrict(env.API_KEYS_JSON, configErrors)
+    : []
+  if (authMode === 'apikey' && parsedApiKeys.length === 0) {
+    configErrors.push('AUTH_MODE="apikey" requires at least one valid entry in API_KEYS_JSON')
+  }
+  const rawAuditWebhookUrl = env.AUDIT_WEBHOOK_URL?.trim() ?? ''
+  if (rawAuditWebhookUrl && !isSafePublicHttpsUrl(rawAuditWebhookUrl)) {
+    configErrors.push('Invalid AUDIT_WEBHOOK_URL (must be a safe public https:// URL)')
   }
 
   const corsExtraAllowHeaders: string[] = []
@@ -1059,8 +1079,8 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
       configErrors,
     ),
     jwtJwksUrl,
-    jwtIssuer: env.JWT_ISSUER?.trim() || null,
-    jwtAudience: env.JWT_AUDIENCE?.trim() || null,
+    jwtIssuer: rawJwtIssuer,
+    jwtAudience: rawJwtAudience,
     jwtRequiredClaims,
     jwtAllowedAlgs,
     jwtRateLimitPerMin: parseIntStrict(

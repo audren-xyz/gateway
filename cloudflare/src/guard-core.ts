@@ -161,7 +161,7 @@ export interface RecordPendingBroadcastRequest extends Omit<PendingBroadcastReco
    * Initial `inflight_nullifiers.tx_status` recorded with this WAL entry:
    * - `'prepared'`: durable WAL & budget hold committed, awaiting policy/settlement hooks (concurrent
    *   retries receive `409 NULLIFIER_IN_FLIGHT`, never `202 sent_unconfirmed` before dispatch).
-   * - `'broadcast'` (default for backwards compatibility): dispatch has started and exact-payload
+   * - `'broadcast'` (default when broadcast dispatch has already started): exact-payload
    *   retries may receive `202 IDEMPOTENT_REPLAY`.
    */
   initialStatus?: 'prepared' | 'broadcast'
@@ -232,6 +232,7 @@ export interface GuardSponsorCheckRequest {
 export interface GuardSponsorEligibility {
   eligible: boolean
   reason?: string
+  retryAfterSec?: number
 }
 
 export interface RelayGuardRpc {
@@ -493,61 +494,17 @@ export class RelayGuardCore {
         expires_at_ms INTEGER NOT NULL
       );
     `)
-    // Forward-compatible column migrations for existing Durable Object SQLite instances
-    const migrations = [
-      "ALTER TABLE daily_spend ADD COLUMN exempt_lamports TEXT NOT NULL DEFAULT '0'",
-      'ALTER TABLE pending_reservations ADD COLUMN exempt_lamports INTEGER NOT NULL DEFAULT 0',
-      'ALTER TABLE pending_reservations ADD COLUMN untrusted_risk INTEGER NOT NULL DEFAULT 0',
-      "ALTER TABLE pending_broadcasts ADD COLUMN utc_day TEXT NOT NULL DEFAULT ''",
-      'ALTER TABLE pending_broadcasts ADD COLUMN exempt_lamports INTEGER NOT NULL DEFAULT 0',
-      "ALTER TABLE inflight_nullifiers ADD COLUMN payload_hash TEXT NOT NULL DEFAULT ''",
-      'ALTER TABLE inflight_nullifiers ADD COLUMN last_valid_block_height INTEGER NOT NULL DEFAULT 0',
-      "ALTER TABLE inflight_nullifiers ADD COLUMN tx_signature TEXT NOT NULL DEFAULT ''",
-      "ALTER TABLE inflight_nullifiers ADD COLUMN relayer_pubkey TEXT NOT NULL DEFAULT ''",
-      "ALTER TABLE inflight_nullifiers ADD COLUMN tx_status TEXT NOT NULL DEFAULT 'inflight'",
-      "ALTER TABLE inflight_nullifiers ADD COLUMN fee_mode TEXT NOT NULL DEFAULT ''",
-    ]
-    for (const stmt of migrations) {
-      try {
-        this.sql.exec(stmt)
-      } catch {
-        // column already exists
-      }
-    }
 
-    // Privacy migration: strip legacy `ip_hash` and `reservation_id` columns from existing
-    // `pending_broadcasts` tables so zero IP/signature correlation persists on SQLite disk.
-    try {
-      const pbCols = this.sql
-        .exec('PRAGMA table_info(pending_broadcasts)')
-        .toArray()
-        .map((c) => String(c.name ?? ''))
-      if (pbCols.includes('ip_hash') || pbCols.includes('reservation_id')) {
-        this.sql.exec(`
-          CREATE TABLE IF NOT EXISTS pending_broadcasts_v2 (
-            signature               TEXT PRIMARY KEY,
-            utc_day                 TEXT NOT NULL DEFAULT '',
-            payer_pubkey            TEXT NOT NULL,
-            op_kind                 TEXT NOT NULL,
-            self_paying             INTEGER NOT NULL,
-            fee_exempt              INTEGER NOT NULL DEFAULT 0,
-            sponsored_lamports      INTEGER NOT NULL,
-            exempt_lamports         INTEGER NOT NULL DEFAULT 0,
-            burned_fee_lamports     INTEGER NOT NULL,
-            last_valid_block_height INTEGER NOT NULL,
-            created_at_ms           INTEGER NOT NULL
-          );
-          INSERT OR IGNORE INTO pending_broadcasts_v2
-            (signature, utc_day, payer_pubkey, op_kind, self_paying, fee_exempt, sponsored_lamports, exempt_lamports, burned_fee_lamports, last_valid_block_height, created_at_ms)
-          SELECT
-            signature, utc_day, payer_pubkey, op_kind, self_paying, fee_exempt, sponsored_lamports, exempt_lamports, burned_fee_lamports, last_valid_block_height, created_at_ms
-          FROM pending_broadcasts;
-          DROP TABLE pending_broadcasts;
-          ALTER TABLE pending_broadcasts_v2 RENAME TO pending_broadcasts;
-        `)
-      }
-    } catch {
-      // ignore if table already migrated
+    // Fail-closed privacy invariant: `pending_broadcasts` MUST NEVER contain IP or reservation
+    // correlation columns on disk. Refuse startup rather than silently operating on a non-conforming schema.
+    const pbCols = this.sql
+      .exec('PRAGMA table_info(pending_broadcasts)')
+      .toArray()
+      .map((c) => String(c.name ?? ''))
+    if (pbCols.includes('ip_hash') || pbCols.includes('reservation_id')) {
+      throw new Error(
+        'Non-conforming RelayGuard SQLite schema: pending_broadcasts must not contain ip_hash or reservation_id columns.',
+      )
     }
     })
   }
@@ -570,6 +527,10 @@ export class RelayGuardCore {
     }
   }
 
+  // Privacy-by-design: the per-UTC-day IP salt is kept strictly in volatile RAM (never written
+  // to SQLite disk) so an offline database snapshot cannot brute-force hashed client IPs.
+  // Durable global `daily_spend` caps in SQLite still bound total operator SOL outflow across
+  // Durable Object evictions/restarts.
   private getOrCreateDailySaltHex(nowMs: number): string {
     const day = utcDayKey(nowMs)
     this.purgeStaleSalts(day)
@@ -1452,6 +1413,7 @@ export class RelayGuardCore {
       return {
         eligible: false,
         reason: 'Daily sponsored gateway budget reached; self-paying fee quoted.',
+        retryAfterSec: Math.max(60, Math.ceil((dayEndMs - nowMs) / 1000)),
       }
     }
 
@@ -1474,6 +1436,7 @@ export class RelayGuardCore {
         return {
           eligible: false,
           reason: 'Sponsored cooldown active; self-paying fee quoted.',
+          retryAfterSec: Math.max(1, Math.ceil((cooldownMs - (nowMs - lastTs)) / 1000)),
         }
       }
     }
@@ -1492,6 +1455,7 @@ export class RelayGuardCore {
       return {
         eligible: false,
         reason: 'Hourly sponsored IP cap reached; self-paying fee quoted.',
+        retryAfterSec: Math.max(60, Math.ceil(((sub1h.lastAtMs || nowMs) + HOUR_MS - nowMs) / 1000)),
       }
     }
 
@@ -1808,7 +1772,6 @@ export class RelayGuardCore {
       }
       if (Array.isArray(req.nullifiers) && req.nullifiers.length > 0) {
         const extendedUntil = nowMs + PENDING_BROADCAST_NULLIFIER_TTL_MS
-        const ownerToken = req.lockOwner ?? ''
         const payloadHash = typeof req.payloadHash === 'string' ? req.payloadHash : ''
         const broadcastFeeMode = req.feeExempt ? 'exempt' : req.selfPaying ? 'self_paying' : 'sponsored'
         const txStatus = req.initialStatus === 'prepared' ? 'prepared' : 'broadcast'

@@ -20,8 +20,6 @@ import {
 } from './guard-core'
 import type { GatewayEnv } from './types'
 
-export * from './guard-core'
-
 export class RelayGuard extends DurableObject<GatewayEnv> {
   private core!: RelayGuardCore
 
