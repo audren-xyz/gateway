@@ -894,8 +894,11 @@ test('Security & parity invariants: zero-seed rejection, Devnet USDC freeze trus
   }
 
   // 5. CORS exposes retry-after, www-authenticate, payment-required; unwrapWsol rejects non-WSOL mint; fee-quote returns maxFeeBps
+  clearGatewayRuntimeCaches()
   const { rpc } = createSqliteGuard()
-  const mock = installMockRpc(buildStandardRpcHandler())
+  const mock = installMockRpc(
+    buildStandardRpcHandler({ genesisHash: 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG' }),
+  )
   try {
     const env = {
       CLUSTER: 'devnet',
@@ -3216,7 +3219,10 @@ test('router hardening — idempotent replay suppresses audit hooks, getClientIp
           value: addrs.map((a, i) => (a === wsolVgB58 ? makeVgAccount(badWindow) : base.value[i])),
         }
       }
-      return buildStandardRpcHandler({ slot: 500 })(method, params)
+      return buildStandardRpcHandler({
+        slot: 500,
+        genesisHash: 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG',
+      })(method, params)
     })
     try {
       const { rpc: vgGuard } = createSqliteGuard()
@@ -3726,8 +3732,10 @@ test('Hardening regressions: /health 503 on configErrors, /v1/info lowBalance, q
   assert.equal(badHealthJson.configured, false)
 
   // 3. /v1/info exposes lowBalance and /v1/fee-quote rotates to funded signer + rejects depleted explicit payer
+  clearGatewayRuntimeCaches()
   const mock = installMockRpc(
     buildStandardRpcHandler({
+      genesisHash: 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG',
       accounts: {
         [signerLow.pubkeyB58]: {
           lamports: 1_000_000,
@@ -4787,6 +4795,7 @@ test('Round 6 parity: Codex M4 sponsored quote fee ATA rent, M5 per-op floor dis
     assert.equal(decodedResp.extensions.receipt.memo, '東京')
 
     // M4: Sponsored withdrawal quote excludes missing operator fee ATA rent from sponsoredLamports & response
+    clearGatewayRuntimeCaches()
     const { rpc: guardRpc } = createSqliteGuard()
     const m4MintBytes = makePubkey(215).bytes
     const m4Mint = makePubkey(215).b58
@@ -4815,7 +4824,10 @@ test('Round 6 parity: Codex M4 sponsored quote fee ATA rent, M5 per-op floor dis
           }),
         }
       }
-      return buildStandardRpcHandler({ slot: 500 })(method, params)
+      return buildStandardRpcHandler({
+        slot: 500,
+        genesisHash: 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG',
+      })(method, params)
     })
     try {
       // Daily sponsored cap = 3_500_000 lamports: enough for sponsored withdraw (~3.03M) WITHOUT missing fee ATA (~5.07M)!
@@ -5270,5 +5282,206 @@ test('Round 8 Gateway regressions: #2 output-vault watched on both-eligible zero
     assert.equal(j.code, 'FEE_REQUIRED')
   } finally {
     r8Mock.restore()
+  }
+})
+
+test('Round 9 Gateway regressions: #2 >64 pending pagination, #3 quote genesis mismatch, #4 -32005 unhealthy RPC 503 no-strike, #22 confirmSignature deadline, #23 empty tierLabel', async () => {
+  const { createHoldingsThresholdGateHook } = await import('../src/hooks/examples/holdings-threshold-gate.ts')
+  const { confirmSignature } = await import('../src/solana/rpc.ts')
+  const { reconcilePendingBroadcasts } = await import('../src/cron/reconcile.ts')
+  const { loadGatewayConfig } = await import('../src/config.ts')
+  const DEVNET_GENESIS = 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG'
+  const MAINNET_GENESIS = '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d'
+
+  // R9 #23: Empty or whitespace-only tierLabel throws at factory construction
+  for (const badLabel of ['', '   ']) {
+    assert.throws(
+      () =>
+        createHoldingsThresholdGateHook({
+          mint: WSOL_MINT_STR,
+          minThreshold: 1_000n,
+          verifierDomain: 'gw.test',
+          tierLabel: badLabel,
+        }),
+      RangeError,
+      `R9 #23: tierLabel=${JSON.stringify(badLabel)} must be rejected`,
+    )
+  }
+
+  // R9 #2: Reconciliation paginates past 64 unresolved records and settles the 65th confirmed record on pass 1
+  clearGatewayRuntimeCaches()
+  const { core: recCore, rpc: recRpc } = createSqliteGuard()
+  const baseNow = 1_750_000_000_000
+  const sigs = []
+  for (let i = 0; i < 65; i++) {
+    const s = base58Encode(new Uint8Array(64).fill((i + 1) & 0xff).map((v, idx) => (idx === 0 ? i + 1 : v)))
+    sigs.push(s)
+    recCore.recordPendingBroadcast(
+      {
+        signature: s,
+        payerPubkey: makeSigner(1).pubkeyB58,
+        opKind: 'transfer',
+        selfPaying: false,
+        feeExempt: false,
+        sponsoredLamports: 1000,
+        exemptLamports: 0,
+        burnedFeeLamports: 5000,
+        lastValidBlockHeight: 50_000,
+        nullifiers: [],
+      },
+      baseNow - 120_000 + i,
+    )
+  }
+  const confirmedSig = sigs[64]
+  const recMock = installMockRpc((method, params) => {
+    if (method === 'getGenesisHash') return MAINNET_GENESIS
+    if (method === 'getEpochInfo') return { blockHeight: 10_000, absoluteSlot: 12_000 }
+    if (method === 'getSignatureStatuses') {
+      const requested = params[0]
+      return {
+        context: { slot: 12_000 },
+        value: requested.map((s) =>
+          s === confirmedSig ? { confirmationStatus: 'confirmed', err: null, slot: 12_000 } : null,
+        ),
+      }
+    }
+    return null
+  })
+  try {
+    const recCfg = loadGatewayConfig({ CLUSTER: 'mainnet', RPC_URL, FEE_MODEL: 'free' })
+    const summary = await reconcilePendingBroadcasts(recCfg, recRpc, baseNow)
+    assert.equal(summary.checked, 65, 'R9 #2: must inspect all 65 pending records across pages')
+    assert.equal(summary.confirmed, 1, 'R9 #2: 65th confirmed record must settle on first pass')
+    assert.equal(summary.stillPending, 64)
+  } finally {
+    recMock.restore()
+  }
+
+  // R9 #3: /v1/fee-quote fails closed with 503 RPC_CLUSTER_MISMATCH before running quote hooks when RPC serves wrong cluster
+  clearGatewayRuntimeCaches()
+  const signer = makeSigner(71)
+  let hookCalls = 0
+  const wrongClusterMock = installMockRpc((method, params) => {
+    if (method === 'getGenesisHash') return DEVNET_GENESIS
+    return buildStandardRpcHandler()(method, params)
+  })
+  try {
+    const { rpc: qGuard } = createSqliteGuard()
+    const envMainnet = {
+      CLUSTER: 'mainnet',
+      RPC_URL,
+      RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+      FEE_MODEL: 'hybrid',
+    }
+    const qRes = await handleGatewayRequest(
+      new Request(`https://gw.test/v1/fee-quote?op=withdraw&mint=${WSOL_MINT_STR}&amount=1000000000`),
+      envMainnet,
+      makeMockExecCtx(),
+      {
+        guardOverride: qGuard,
+        hooks: [
+          {
+            onQuoteFee: async () => {
+              hookCalls++
+              return { action: 'allow' }
+            },
+          },
+        ],
+      },
+    )
+    assert.equal(qRes.status, 503)
+    assert.equal((await qRes.json()).code, 'RPC_CLUSTER_MISMATCH')
+    assert.equal(hookCalls, 0, 'R9 #3: quote hook must NEVER run on wrong-cluster RPC')
+  } finally {
+    wrongClusterMock.restore()
+  }
+
+  // R9 #4: Parallel account read returning Solana RPC -32005 (Node is unhealthy) yields 503 RPC_UNAVAILABLE with ZERO caller strike
+  clearGatewayRuntimeCaches()
+  const signer4 = makeSigner(72)
+  const payload4 = makeValidTransactPayload({ payerB58: signer4.pubkeyB58, nf0Byte: 244 })
+  let simSeen = false
+  let multiCalls = 0
+  const std4 = buildStandardRpcHandler({
+    genesisHash: DEVNET_GENESIS,
+    accounts: {
+      [signer4.pubkeyB58]: {
+        lamports: 5_000_000_000,
+        owner: '11111111111111111111111111111111',
+        data: ['', 'base64'],
+      },
+    },
+  })
+  const unhealthyMock = installMockRpc((method, params) => {
+    if (method === 'getMultipleAccounts') {
+      multiCalls++
+      // The pre-sim parallel account read (`dataSlice.length === 165`) returns -32005 Node is unhealthy
+      const addrs = params[0]
+      if (Array.isArray(addrs) && addrs.includes(signer4.pubkeyB58) && params?.[1]?.dataSlice?.length === 165) {
+        return { __rpcError: { code: -32005, message: 'Node is unhealthy' } }
+      }
+    }
+    if (method === 'simulateTransaction') {
+      simSeen = true
+    }
+    return std4(method, params)
+  })
+  try {
+    const { rpc: guardRpc4 } = createSqliteGuard()
+    let observedReleaseFailure = null
+    const trackedGuard4 = {
+      ...guardRpc4,
+      release: async (req) => {
+        observedReleaseFailure = Boolean(req.recordFailure)
+        return guardRpc4.release(req)
+      },
+    }
+    const env4 = {
+      CLUSTER: 'devnet',
+      RPC_URL,
+      RELAYER_SECRETS_JSON: JSON.stringify([signer4.secretB64]),
+      FEE_MODEL: 'free',
+    }
+    const res4 = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.144' },
+        body: JSON.stringify({ cluster: 'devnet', ...payload4 }),
+      }),
+      env4,
+      makeMockExecCtx(),
+      { guardOverride: trackedGuard4 },
+    )
+    const j4 = await res4.json()
+    assert.equal(simSeen, true, 'expected parallel simulation to run')
+    assert.ok(multiCalls >= 1)
+    assert.equal(res4.status, 503, `R9 #4: expected 503 RPC_UNAVAILABLE on -32005, got ${res4.status}: ${JSON.stringify(j4)}`)
+    assert.equal(j4.code, 'RPC_UNAVAILABLE')
+    assert.equal(observedReleaseFailure, false, 'R9 #4: unhealthy RPC -32005 must NOT record caller failure strike')
+  } finally {
+    unhealthyMock.restore()
+  }
+
+  // R9 #22: confirmSignature strictly obeys deadline budget when RPC status call is slower than remaining time
+  const origFetch22 = globalThis.fetch
+  let sawAbortSignal = false
+  globalThis.fetch = async (_url, init) => {
+    sawAbortSignal = Boolean(init?.signal)
+    await new Promise((resolve) => setTimeout(resolve, 180))
+    return new Response(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        result: { value: [{ confirmationStatus: 'confirmed', err: null, slot: 999 }] },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    )
+  }
+  try {
+    const outcome = await confirmSignature('https://rpc.test', '5'.repeat(88), 120, 40)
+    assert.equal(sawAbortSignal, true)
+    assert.equal(outcome.status, 'timeout', 'R9 #22: confirmSignature must time out when RPC exceeds deadline')
+  } finally {
+    globalThis.fetch = origFetch22
   }
 })

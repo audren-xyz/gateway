@@ -340,7 +340,13 @@ export function createHoldingsThresholdGateHook(
   const bucketSec =
     options.challengeBucketSec !== undefined ? Math.max(60, options.challengeBucketSec) : 3600
   const requireExpiry = options.requireExpiry ?? true
-  const tierLabel = options.tierLabel ?? 'verified_holder'
+  const rawTierLabel = options.tierLabel ?? 'verified_holder'
+  if (typeof rawTierLabel !== 'string' || rawTierLabel.trim().length === 0) {
+    throw new RangeError(
+      'HoldingsThresholdGateOptions.tierLabel must be a non-empty string (OpenAPI minLength: 1)',
+    )
+  }
+  const tierLabel = rawTierLabel.trim()
   const maxCostLamports = options.maxSimulatedCostLamports ?? 15_000_000n
   const nowFn = options.nowUnix ?? (() => Math.floor(Date.now() / 1000))
   const challengeHeaderLower = BALANCE_PROOF_CHALLENGE_HTTP_HEADER.toLowerCase()

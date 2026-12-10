@@ -100,7 +100,7 @@ export function createSqliteGuard() {
     recordPendingBroadcast: async (req) => core.recordPendingBroadcast(req),
     markPendingBroadcastSent: async (req) => core.markPendingBroadcastSent(req),
     cancelPendingBroadcast: async (req) => core.cancelPendingBroadcast(req),
-    listPendingBroadcasts: async () => core.listPendingBroadcasts(),
+    listPendingBroadcasts: async (opts) => core.listPendingBroadcasts(opts),
     settlePendingBroadcast: async (req) => core.settlePendingBroadcast(req),
     pruneExpiredNullifiers: async (h) => core.pruneExpiredNullifiers(h),
     acquireOpenPageLock: async (req) => core.acquireOpenPageLock(req),

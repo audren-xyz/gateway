@@ -10,6 +10,7 @@ import {
   type GuardSponsorCheckRequest,
   type GuardSponsorEligibility,
   type GuardStatsResponse,
+  type ListPendingBroadcastsOptions,
   type MarkPendingBroadcastSentRequest,
   type OpenPageLockAcquireRequest,
   type OpenPageLockAcquireResult,
@@ -75,8 +76,8 @@ export class RelayGuard extends DurableObject<GatewayEnv> {
     this.core.cancelPendingBroadcast(req)
   }
 
-  async listPendingBroadcasts(): Promise<PendingBroadcastRecord[]> {
-    return this.core.listPendingBroadcasts()
+  async listPendingBroadcasts(opts?: ListPendingBroadcastsOptions): Promise<PendingBroadcastRecord[]> {
+    return this.core.listPendingBroadcasts(opts)
   }
 
   async settlePendingBroadcast(req: {

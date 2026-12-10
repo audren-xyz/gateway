@@ -61,7 +61,7 @@ Click **Deploy to Cloudflare Workers** above. `cloudflare/wrangler.jsonc` ships 
 All you paste on the Cloudflare setup screen is **`RELAYER_SECRETS_JSON`** — any dedicated Solana hot fee-payer private key works verbatim:
 - **Browser 1-click keypair (local):** Generate a fresh fee-payer keypair locally on **[audren.xyz/gateways](https://audren.xyz/gateways/)**, save the backup, and paste its `RELAYER_SECRETS_JSON`.
 - **Phantom / Solflare export:** Paste the exported Base58 private key of a dedicated burner hot wallet directly.
-- **Solana CLI (`solana-keygen`):** Paste the raw `[64 numbers]` JSON from `solana-keygen new --no-bip39-passphrase -o "$RELAYER_KEYPAIR_PATH"` or a JSON array of base64 keys (`["..."]`).
+- **Solana CLI (`solana-keygen`):** Set `export RELAYER_KEYPAIR_PATH="<path-to-keypair-file>"` (outside the repo), generate a keypair with `solana-keygen new --no-bip39-passphrase -o "$RELAYER_KEYPAIR_PATH"`, and paste the raw `[64 numbers]` JSON (or a JSON array of base64 keys `["..."]`).
 
 Click **Deploy**, fund the fee-payer address with `~0.05-0.25 SOL` on Mainnet, and your Gateway is live immediately. To switch `RPC_URL` permanently to a dedicated QuickNode, Helius, or Triton endpoint on your forked repo, remove `"RPC_URL"` from `"vars"` in `cloudflare/wrangler.jsonc` and add `RPC_URL` as a Cloudflare Secret (editing `"vars"` only in the Dashboard will be overwritten on the next Git push, and converting it to a Secret while `"RPC_URL"` remains in `"vars"` causes Wrangler deploy conflicts).
 
@@ -82,6 +82,7 @@ npx --yes pnpm@10 exec wrangler login
 npx --yes pnpm@10 run deploy
 
 # 2. Generate and fund a dedicated hot fee-payer keypair outside the repo (>= 0.02 SOL cutoff; fund ~0.25 SOL working float)
+export RELAYER_KEYPAIR_PATH="<path-to-keypair-file>" # keep outside repo
 umask 077 && mkdir -p "$(dirname "$RELAYER_KEYPAIR_PATH")"
 solana-keygen new --no-bip39-passphrase -o "$RELAYER_KEYPAIR_PATH"
 # Fund $(solana-keygen pubkey "$RELAYER_KEYPAIR_PATH") with ~0.25 SOL
@@ -101,10 +102,12 @@ cd gateway/cloudflare
 cp wrangler.jsonc wrangler.prod.jsonc           # gitignored — rename "name" so production never shares starter DO/secrets
 
 # 1. Generate screening signing key (keep outside repo!) & create signed OFAC snapshot locally
-umask 077 && mkdir -p ~/.config/audren-gateway-mainnet
-npx --yes @audren-xyz/gateway-screening-publisher --generate-key > ~/.config/audren-gateway-mainnet/screening-key.json
-SCREENING_SIGNING_KEY_HEX=$(node -p 'JSON.parse(require("fs").readFileSync(process.env.HOME+"/.config/audren-gateway-mainnet/screening-key.json","utf8")).signingKeySeedHex') \
-  npx --yes @audren-xyz/gateway-screening-publisher --out ~/.config/audren-gateway-mainnet/ofac-solana.json --min-addresses 1
+export SCREENING_KEY_PATH="<path-to-screening-signing-key-file>" # keep outside repo
+export SCREENING_SNAPSHOT_PATH="<path-to-screening-snapshot-file>" # keep outside repo
+umask 077 && mkdir -p "$(dirname "$SCREENING_KEY_PATH")" "$(dirname "$SCREENING_SNAPSHOT_PATH")"
+npx --yes @audren-xyz/gateway-screening-publisher --generate-key > "$SCREENING_KEY_PATH"
+SCREENING_SIGNING_KEY_HEX=$(node -e 'const fs=require("fs"); console.log(JSON.parse(fs.readFileSync(process.env.SCREENING_KEY_PATH,"utf8")).signingKeySeedHex)') \
+  npx --yes @audren-xyz/gateway-screening-publisher --out "$SCREENING_SNAPSHOT_PATH" --min-addresses 1
 
 # 2. Edit wrangler.prod.jsonc BEFORE provisioning R2 or deploying:
 #    - "name": "audren-gateway-mainnet"
@@ -122,13 +125,15 @@ SCREENING_SIGNING_KEY_HEX=$(node -p 'JSON.parse(require("fs").readFileSync(proce
 # 3. Provision the R2 bucket & upload the initial signed OFAC snapshot BEFORE deploy
 npx --yes pnpm@10 exec wrangler r2 bucket create audren-mainnet-screening --config wrangler.prod.jsonc
 npx --yes pnpm@10 exec wrangler r2 object put audren-mainnet-screening/screening/ofac-solana.json \
-  --file ~/.config/audren-gateway-mainnet/ofac-solana.json --content-type application/json --remote --config wrangler.prod.jsonc
+  --file "$SCREENING_SNAPSHOT_PATH" --content-type application/json --remote --config wrangler.prod.jsonc
 
 # 4. Verify bundle < 150 KiB gzip & deploy FIRST with --config wrangler.prod.jsonc
 npx --yes pnpm@10 exec wrangler deploy --dry-run --config wrangler.prod.jsonc
 npx --yes pnpm@10 run deploy:prod
 
 # 5. Generate & fund dedicated Mainnet hot payer (~0.25 SOL recommended; 0.02 SOL is the LOW_BALANCE cutoff) & attach secrets
+export RELAYER_KEYPAIR_PATH="<path-to-keypair-file>" # keep outside repo
+umask 077 && mkdir -p "$(dirname "$RELAYER_KEYPAIR_PATH")"
 solana-keygen new --no-bip39-passphrase -o "$RELAYER_KEYPAIR_PATH"
 # Fund $(solana-keygen pubkey "$RELAYER_KEYPAIR_PATH") with ~0.25 SOL on Mainnet
 printf '%s' "https://your-mainnet-rpc.example.com" | npx --yes pnpm@10 exec wrangler secret put RPC_URL --config wrangler.prod.jsonc

@@ -24,6 +24,7 @@ npx --yes pnpm@10 run dev
 For custom policies (dedicated RPC secret, R2 OFAC screening, GeoIP, JWT, custom fee schedule), copy `wrangler.jsonc` to a gitignored `wrangler.prod.jsonc` (or generate one at [audren.xyz/gateways](https://audren.xyz/gateways/)), rename `"name"`, remove `"RPC_URL"` from `"vars"` if attaching a private RPC secret, configure your policy variables, provision any enabled R2 buckets (uploading the initial signed OFAC snapshot via `@audren-xyz/gateway-screening-publisher` when `SCREENING_ENABLED="true"`), deploy first so Cloudflare registers the Worker, fund your dedicated hot fee payer (`>= 0.02 SOL`; `~0.25 SOL` recommended), and attach secrets with `--config wrangler.prod.jsonc`:
 
 ```bash
+export RELAYER_KEYPAIR_PATH="<path-to-keypair-file>" # keep outside repo
 npx --yes pnpm@10 run deploy:prod
 printf '%s' "https://your-mainnet-rpc.example.com" | npx --yes pnpm@10 exec wrangler secret put RPC_URL --config wrangler.prod.jsonc
 npx --yes pnpm@10 exec wrangler secret put RELAYER_SECRETS_JSON --config wrangler.prod.jsonc < "$RELAYER_KEYPAIR_PATH"

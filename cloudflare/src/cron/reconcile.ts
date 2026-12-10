@@ -13,9 +13,15 @@ export interface ReconcileSummary {
 const PENDING_FALLBACK_MAX_AGE_MS = 10 * 60_000
 /** Minimum WAL age before cron polls/settles a pending broadcast so it never races inline `confirmSignature` (25s timeout). */
 export const RECONCILE_MIN_AGE_MS = 30_000
+const RECONCILE_PAGE_SIZE = 64
+const RECONCILE_MAX_PAGES_PER_TICK = 16
 
 /**
  * Reconcile ambiguous HTTP `202 sent_unconfirmed` broadcasts tracked in `pending_broadcasts`.
+ *
+ * Paginates across up to `RECONCILE_MAX_PAGES_PER_TICK * RECONCILE_PAGE_SIZE` (`1,024`) pending
+ * broadcasts per tick using deterministic keyset cursors so >64 unresolved rows never starve
+ * newer confirmed transactions behind them.
  *
  * Returns immediately with ZERO RPC calls when `pending_broadcasts` is empty or all rows are
  * younger than `RECONCILE_MIN_AGE_MS` (`30_000 ms`).
@@ -25,20 +31,41 @@ export async function reconcilePendingBroadcasts(
   guard: RelayGuardRpc,
   nowMs = Date.now(),
 ): Promise<ReconcileSummary> {
-  const pending = await guard.listPendingBroadcasts()
-  if (pending.length === 0 || !cfg.rpcUrl) {
+  if (!cfg.rpcUrl) {
     return { checked: 0, confirmed: 0, failed: 0, expired: 0, stillPending: 0 }
   }
 
-  const eligible: typeof pending = []
+  const eligible: Awaited<ReturnType<RelayGuardRpc['listPendingBroadcasts']>> = []
+  const seenSigs = new Set<string>()
   let skippedYoung = 0
-  for (const rec of pending) {
-    if (nowMs - rec.createdAtMs < RECONCILE_MIN_AGE_MS) {
-      skippedYoung++
-    } else {
-      eligible.push(rec)
+  let cursor: { afterCreatedAtMs: number; afterSignature: string } | undefined
+
+  for (let pageIdx = 0; pageIdx < RECONCILE_MAX_PAGES_PER_TICK; pageIdx++) {
+    const page = await guard.listPendingBroadcasts(
+      cursor ? { ...cursor, limit: RECONCILE_PAGE_SIZE } : { limit: RECONCILE_PAGE_SIZE },
+    )
+    if (page.length === 0) break
+
+    let addedThisPage = 0
+    let hitYoungRow = false
+    for (const rec of page) {
+      if (seenSigs.has(rec.signature)) continue
+      seenSigs.add(rec.signature)
+      addedThisPage++
+      if (nowMs - rec.createdAtMs < RECONCILE_MIN_AGE_MS) {
+        skippedYoung++
+        hitYoungRow = true
+      } else {
+        eligible.push(rec)
+      }
     }
+    if (addedThisPage === 0 || page.length < RECONCILE_PAGE_SIZE || hitYoungRow) {
+      break
+    }
+    const last = page[page.length - 1]!
+    cursor = { afterCreatedAtMs: last.createdAtMs, afterSignature: last.signature }
   }
+
   if (eligible.length === 0) {
     return { checked: 0, confirmed: 0, failed: 0, expired: 0, stillPending: skippedYoung }
   }
@@ -48,7 +75,13 @@ export async function reconcilePendingBroadcasts(
   try {
     await verifyRpcGenesisHash(cfg.rpcUrl, cfg.cluster)
   } catch {
-    return { checked: eligible.length, confirmed: 0, failed: 0, expired: 0, stillPending: pending.length }
+    return {
+      checked: eligible.length,
+      confirmed: 0,
+      failed: 0,
+      expired: 0,
+      stillPending: eligible.length + skippedYoung,
+    }
   }
 
   // Query epochInfo (`absoluteSlot` + `blockHeight` from one atomic bank snapshot) FIRST, then
@@ -78,111 +111,123 @@ export async function reconcilePendingBroadcasts(
     epochBlockHeight = null
     epochAbsoluteSlot = null
   }
-  const sigs = eligible.map((p) => p.signature)
-  let statusesRes: {
-    context?: { slot?: number }
-    value: Array<{ confirmationStatus?: string | null; err?: unknown; slot?: number } | null>
-  }
-  try {
-    statusesRes = await rpcCall<{
-      context?: { slot?: number }
-      value: Array<{ confirmationStatus?: string | null; err?: unknown; slot?: number } | null>
-    }>(cfg.rpcUrl, 'getSignatureStatuses', [sigs, { searchTransactionHistory: true }])
-  } catch {
-    return { checked: eligible.length, confirmed: 0, failed: 0, expired: 0, stillPending: pending.length }
-  }
-  const statusValues = statusesRes?.value
-  if (!Array.isArray(statusValues) || statusValues.length !== eligible.length) {
-    return { checked: eligible.length, confirmed: 0, failed: 0, expired: 0, stillPending: pending.length }
-  }
-  const statusContextSlot =
-    typeof statusesRes.context?.slot === 'number' &&
-    Number.isSafeInteger(statusesRes.context.slot) &&
-    statusesRes.context.slot > 0
-      ? statusesRes.context.slot
-      : null
-
-  // Require an explicit status context slot at or ahead of the atomic epochInfo absoluteSlot;
-  // fail closed (suppress block-height expiry this tick) if statusContextSlot is missing or lagging.
-  const validHeight =
-    epochBlockHeight !== null &&
-    epochAbsoluteSlot !== null &&
-    statusContextSlot !== null &&
-    statusContextSlot >= epochAbsoluteSlot
-      ? epochBlockHeight
-      : null
 
   let confirmed = 0
   let failed = 0
   let expired = 0
   let stillPending = skippedYoung
+  let allChunksValidHeight = epochBlockHeight !== null && epochAbsoluteSlot !== null
 
-  for (let i = 0; i < eligible.length; i++) {
-    const rec = eligible[i]!
-    const status = statusValues[i]
+  for (let start = 0; start < eligible.length; start += RECONCILE_PAGE_SIZE) {
+    const chunk = eligible.slice(start, start + RECONCILE_PAGE_SIZE)
+    const sigs = chunk.map((p) => p.signature)
+    let statusesRes: {
+      context?: { slot?: number }
+      value: Array<{ confirmationStatus?: string | null; err?: unknown; slot?: number } | null>
+    }
+    try {
+      statusesRes = await rpcCall<{
+        context?: { slot?: number }
+        value: Array<{ confirmationStatus?: string | null; err?: unknown; slot?: number } | null>
+      }>(cfg.rpcUrl, 'getSignatureStatuses', [sigs, { searchTransactionHistory: true }])
+    } catch {
+      allChunksValidHeight = false
+      stillPending += chunk.length
+      continue
+    }
+    const statusValues = statusesRes?.value
+    if (!Array.isArray(statusValues) || statusValues.length !== chunk.length) {
+      allChunksValidHeight = false
+      stillPending += chunk.length
+      continue
+    }
+    const statusContextSlot =
+      typeof statusesRes.context?.slot === 'number' &&
+      Number.isSafeInteger(statusesRes.context.slot) &&
+      statusesRes.context.slot > 0
+        ? statusesRes.context.slot
+        : null
 
-    // Codex R8 #3: Only a literal `null` row means the RPC has no record of the signature;
-    // malformed non-null rows (e.g. `false` / primitive) must NEVER fall through into expiry.
-    if (status !== null) {
-      if (typeof status !== 'object' || Array.isArray(status)) {
-        stillPending++
-        continue
-      }
-      const isConfirmed =
-        status.confirmationStatus === 'confirmed' || status.confirmationStatus === 'finalized'
-      if (isConfirmed) {
-        if (
-          !('err' in status) ||
-          typeof status.slot !== 'number' ||
-          !Number.isSafeInteger(status.slot) ||
-          status.slot <= 0
-        ) {
+    // Require an explicit status context slot at or ahead of the atomic epochInfo absoluteSlot;
+    // fail closed (suppress block-height expiry this tick) if statusContextSlot is missing or lagging.
+    const validHeight =
+      epochBlockHeight !== null &&
+      epochAbsoluteSlot !== null &&
+      statusContextSlot !== null &&
+      statusContextSlot >= epochAbsoluteSlot
+        ? epochBlockHeight
+        : null
+    if (validHeight === null) {
+      allChunksValidHeight = false
+    }
+
+    for (let i = 0; i < chunk.length; i++) {
+      const rec = chunk[i]!
+      const status = statusValues[i]
+
+      // Codex R8 #3: Only a literal `null` row means the RPC has no record of the signature;
+      // malformed non-null rows (e.g. `false` / primitive) must NEVER fall through into expiry.
+      if (status !== null) {
+        if (typeof status !== 'object' || Array.isArray(status)) {
           stillPending++
           continue
         }
-        if (status.err !== null) {
+        const isConfirmed =
+          status.confirmationStatus === 'confirmed' || status.confirmationStatus === 'finalized'
+        if (isConfirmed) {
+          if (
+            !('err' in status) ||
+            typeof status.slot !== 'number' ||
+            !Number.isSafeInteger(status.slot) ||
+            status.slot <= 0
+          ) {
+            stillPending++
+            continue
+          }
+          if (status.err !== null) {
+            const settled = await guard.settlePendingBroadcast({
+              signature: rec.signature,
+              outcome: 'failed',
+            })
+            if (settled) failed++
+            continue
+          }
           const settled = await guard.settlePendingBroadcast({
             signature: rec.signature,
-            outcome: 'failed',
+            outcome: 'confirmed',
           })
-          if (settled) failed++
+          if (settled) confirmed++
           continue
         }
-        const settled = await guard.settlePendingBroadcast({
-          signature: rec.signature,
-          outcome: 'confirmed',
-        })
-        if (settled) confirmed++
+        // Still `'processed'` on a candidate fork — wait for confirmation/finalization or drop
+        stillPending++
         continue
       }
-      // Still `'processed'` on a candidate fork — wait for confirmation/finalization or drop
-      stillPending++
-      continue
-    }
 
-    const hasValidBlockBound = validHeight !== null && rec.lastValidBlockHeight > 0
-    const blockExpired = hasValidBlockBound && validHeight > rec.lastValidBlockHeight + 8
-    // Never expire a pending broadcast that recorded a positive `lastValidBlockHeight` solely on
-    // wall-clock age (even if `getBlockHeight` transiently failed); only fallback rows with
-    // `lastValidBlockHeight <= 0` fall back to the 10-minute wall-clock horizon.
-    const ageExpired =
-      rec.lastValidBlockHeight <= 0 && nowMs - rec.createdAtMs >= PENDING_FALLBACK_MAX_AGE_MS
-    if (blockExpired || ageExpired) {
-      const settled = await guard.settlePendingBroadcast({
-        signature: rec.signature,
-        outcome: 'expired',
-      })
-      if (settled) expired++
-    } else {
-      stillPending++
+      const hasValidBlockBound = validHeight !== null && rec.lastValidBlockHeight > 0
+      const blockExpired = hasValidBlockBound && validHeight > rec.lastValidBlockHeight + 8
+      // Never expire a pending broadcast that recorded a positive `lastValidBlockHeight` solely on
+      // wall-clock age (even if `getBlockHeight` transiently failed); only fallback rows with
+      // `lastValidBlockHeight <= 0` fall back to the 10-minute wall-clock horizon.
+      const ageExpired =
+        rec.lastValidBlockHeight <= 0 && nowMs - rec.createdAtMs >= PENDING_FALLBACK_MAX_AGE_MS
+      if (blockExpired || ageExpired) {
+        const settled = await guard.settlePendingBroadcast({
+          signature: rec.signature,
+          outcome: 'expired',
+        })
+        if (settled) expired++
+      } else {
+        stillPending++
+      }
     }
   }
 
   // Evict block-height-expired unconfirmed nullifiers AFTER settling statuses so confirmed-before-expiry
   // rows transition to `tx_status = 'confirmed'` first, and any row still present in `pending_broadcasts`
   // (including `< 30_000 ms` young rows) is never prematurely pruned.
-  if (validHeight !== null) {
-    await guard.pruneExpiredNullifiers(validHeight).catch(() => {})
+  if (allChunksValidHeight && epochBlockHeight !== null) {
+    await guard.pruneExpiredNullifiers(epochBlockHeight).catch(() => {})
   }
 
   return {

@@ -410,12 +410,17 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       includeAuth && hasCredentials,
     )
     let json: Record<string, unknown> = {}
+    let jsonOk = false
     try {
-      json = (await res.json()) as Record<string, unknown>
+      const parsed: unknown = await res.json()
+      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+        json = parsed as Record<string, unknown>
+        jsonOk = true
+      }
     } catch {
       // non-json response
     }
-    return { status: res.status, headers: res.headers, json }
+    return { status: res.status, headers: res.headers, json, jsonOk }
   }
 
   const isPlainObj = (v: unknown): v is Record<string, unknown> =>
@@ -1073,14 +1078,45 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     )
   }
 
-  const acceptSubmitStatus = (r: { status: number; json: Record<string, unknown> }) => {
-    if (options.expectSyntheticConfirm) {
-      return (
-        (r.status === 200 && r.json.status === 'confirmed' && typeof r.json.signature === 'string') ||
-        (r.status === 202 && r.json.status === 'sent_unconfirmed' && typeof r.json.signature === 'string')
-      )
+  const isValidSubmitReceipt = (r: { status: number; json: Record<string, unknown>; jsonOk: boolean }) => {
+    if (!r.jsonOk || r.json.ok !== true) return false
+    const expectedStatus = r.status === 200 ? 'confirmed' : r.status === 202 ? 'sent_unconfirmed' : null
+    if (!expectedStatus || r.json.status !== expectedStatus) return false
+    if (typeof r.json.signature !== 'string' || r.json.signature.length < 32) return false
+    if (r.json.cluster !== options.cluster) return false
+    if (typeof r.json.relayerPubkey !== 'string' || r.json.relayerPubkey.length < 32) return false
+    if (
+      typeof r.json.openedPagesCount !== 'number' ||
+      !Number.isInteger(r.json.openedPagesCount) ||
+      r.json.openedPagesCount < 0
+    ) {
+      return false
     }
-    return r.status === 200 || r.status === 202 || r.status === 422 || r.status === 402
+    return (
+      r.json.feeMode === 'self_paying' ||
+      r.json.feeMode === 'sponsored' ||
+      r.json.feeMode === 'exempt'
+    )
+  }
+
+  const isValidErrorEnvelope = (r: { json: Record<string, unknown>; jsonOk: boolean }) =>
+    r.jsonOk &&
+    typeof r.json.code === 'string' &&
+    r.json.code.length > 0 &&
+    typeof r.json.error === 'string' &&
+    r.json.error.length > 0
+
+  const acceptSubmitStatus = (r: { status: number; json: Record<string, unknown>; jsonOk: boolean }) => {
+    if (options.expectSyntheticConfirm) {
+      return isValidSubmitReceipt(r)
+    }
+    if (r.status === 200 || r.status === 202) {
+      return isValidSubmitReceipt(r)
+    }
+    if (r.status === 422 || r.status === 402) {
+      return isValidErrorEnvelope(r)
+    }
+    return false
   }
 
   // Check 13: Firewall-valid Tag 0x14 PRIVATE single + 2-instruction batch

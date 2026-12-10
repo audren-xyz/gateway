@@ -5,8 +5,8 @@ dist/
 wrangler.prod.jsonc
 wrangler.devnet.jsonc
 wrangler.mainnet.jsonc
-hot-payer.json
-gateway-payer.json
+*-payer.json
+*.keypair.json
 *.log
 .DS_Store
 coverage/

@@ -185,21 +185,23 @@ export async function rpcCall<T>(
   timeoutMs = 15_000,
   extraHeaders?: Readonly<Record<string, string>>,
 ): Promise<T> {
-  const clampedTimeout = Math.max(1_000, Math.min(15_000, Math.trunc(timeoutMs)))
+  const clampedTimeout = Math.max(50, Math.min(15_000, Math.trunc(timeoutMs)))
+  const rpcDeadline = Date.now() + clampedTimeout
   const payload = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })
   const headers: Record<string, string> = extraHeaders
     ? { ...extraHeaders, 'content-type': 'application/json' }
     : { 'content-type': 'application/json' }
   let res: Response | null = null
   for (let attempt = 0; attempt < 2; attempt++) {
+    const attemptTimeout = Math.max(50, rpcDeadline - Date.now())
     res = await fetch(rpcUrl, {
       method: 'POST',
       headers,
       body: payload,
       redirect: 'manual',
-      signal: AbortSignal.timeout(clampedTimeout),
+      signal: AbortSignal.timeout(attemptTimeout),
     })
-    if (res.status === 429 && attempt === 0) {
+    if (res.status === 429 && attempt === 0 && rpcDeadline - Date.now() > 400) {
       await res.body?.cancel?.().catch(() => {})
       await new Promise((r) => setTimeout(r, 350))
       continue
@@ -926,11 +928,21 @@ export async function confirmSignature(
 ): Promise<ConfirmOutcome> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, pollIntervalMs))
+    const remainingBeforeSleep = deadline - Date.now()
+    if (remainingBeforeSleep <= 0) break
+    await new Promise((r) => setTimeout(r, Math.min(pollIntervalMs, remainingBeforeSleep)))
+    const remainingForRpc = deadline - Date.now()
+    if (remainingForRpc <= 0) break
     try {
       const st = await rpcCall<{
         value: Array<{ confirmationStatus?: string | null; err?: unknown; slot?: number } | null>
-      }>(rpcUrl, 'getSignatureStatuses', [[signature], { searchTransactionHistory: true }])
+      }>(
+        rpcUrl,
+        'getSignatureStatuses',
+        [[signature], { searchTransactionHistory: true }],
+        Math.min(5_000, remainingForRpc),
+      )
+      if (Date.now() > deadline) break
       const cur = st.value?.[0]
       if (!cur || typeof cur !== 'object' || Array.isArray(cur)) continue
       const isConfirmed =

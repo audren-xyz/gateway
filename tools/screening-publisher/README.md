@@ -32,8 +32,13 @@ SCREENING_SIGNING_KEY_HEX=<64-or-128-hex-key> npx --yes @audren-xyz/gateway-scre
 ### Run from a local checkout
 
 ```bash
+export SCREENING_KEY_PATH="<path-to-screening-signing-key-file>" # keep outside repo
+export SCREENING_SNAPSHOT_PATH="<path-to-screening-snapshot-file>" # keep outside repo
+umask 077 && mkdir -p "$(dirname "$SCREENING_KEY_PATH")" "$(dirname "$SCREENING_SNAPSHOT_PATH")"
 pnpm --dir tools/screening-publisher install --frozen-lockfile
-pnpm --dir tools/screening-publisher publish:snapshot -- --generate-key
+pnpm --dir tools/screening-publisher publish:snapshot -- --generate-key > "$SCREENING_KEY_PATH"
+SCREENING_SIGNING_KEY_HEX=$(node -e 'const fs=require("fs"); console.log(JSON.parse(fs.readFileSync(process.env.SCREENING_KEY_PATH,"utf8")).signingKeySeedHex)') \
+  pnpm --dir tools/screening-publisher publish:snapshot -- --out "$SCREENING_SNAPSHOT_PATH" --min-addresses 1
 ```
 
-Upload the resulting JSON file to your Cloudflare R2 `SCREENING_BUCKET` (e.g., `npx --yes wrangler@4 r2 object put <bucket>/screening/ofac-solana.json --file ./ofac-solana.json --content-type application/json --remote`) and point your Gateway at `SCREENING_LIST_URL="r2://screening/ofac-solana.json"` with your pinned `SCREENING_SIGNING_PUBKEY_HEX`. Schedule refreshes well within `SCREENING_MAX_AGE_SEC` (for GitHub Actions `.github/workflows/publish-screening.yml`, configure the `production` environment secrets `SCREENING_SIGNING_KEY_HEX`, `SCREENING_R2_BUCKET`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, and optional `vars.SCREENING_R2_KEY` matching your `SCREENING_LIST_URL` key).
+Upload the resulting JSON file to your Cloudflare R2 `SCREENING_BUCKET` (e.g., `npx --yes wrangler@4 r2 object put <bucket>/screening/ofac-solana.json --file "$SCREENING_SNAPSHOT_PATH" --content-type application/json --remote`) and point your Gateway at `SCREENING_LIST_URL="r2://screening/ofac-solana.json"` with your pinned `SCREENING_SIGNING_PUBKEY_HEX`. Schedule refreshes well within `SCREENING_MAX_AGE_SEC` (for GitHub Actions `.github/workflows/publish-screening.yml`, configure the `production` environment secrets `SCREENING_SIGNING_KEY_HEX`, `SCREENING_R2_BUCKET`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, and optional `vars.SCREENING_R2_KEY` matching your `SCREENING_LIST_URL` key).

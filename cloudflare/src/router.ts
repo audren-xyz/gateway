@@ -1480,6 +1480,27 @@ async function handleFeeQuote(
       errorResponse(request, cfg, 503, 'LOW_BALANCE', 'Gateway fee payer is not configured.'),
     )
   }
+
+  // Codex R9 #3: Verify RPC cluster genesis BEFORE reading signer balances, on-chain state, or
+  // running quote/settlement hooks so a misconfigured RPC serving Devnet on a Mainnet Gateway
+  // never issues a wrong-cluster quote or reads balances from the wrong cluster.
+  try {
+    await verifyRpcGenesisHash(cfg.rpcUrl, cfg.cluster)
+  } catch (genesisErr) {
+    const isMismatch = genesisErr instanceof RpcClusterMismatchError
+    return respondQuote(
+      errorResponse(
+        request,
+        cfg,
+        503,
+        isMismatch ? 'RPC_CLUSTER_MISMATCH' : 'RPC_UNAVAILABLE',
+        isMismatch
+          ? 'Configured Solana RPC cluster genesis does not match gateway cluster.'
+          : 'Unable to verify Solana RPC cluster identity; retry.',
+      ),
+    )
+  }
+
   const payerBalances = await fetchPayerBalancesCached(cfg.rpcUrl, quotableSigners)
   let activeSigner: RelayerSigner | null = null
   if (preferredRelayer) {
@@ -3046,17 +3067,22 @@ async function handleSubmit(
       for (const spl of watchedSplAccounts) watchSet.add(spl)
       const watchAddresses = Array.from(watchSet)
 
-      let preCtx: Awaited<ReturnType<typeof fetchMultipleAccountsWithContext>>
-      let sim: Awaited<ReturnType<typeof simulateV1Transaction>>
-      try {
-        ;[preCtx, sim] = await Promise.all([
-          fetchMultipleAccountsWithContext(cfg.rpcUrl, watchAddresses, {
-            dataSlice: { offset: 0, length: 165 },
-          }),
-          simulateV1Transaction(cfg.rpcUrl, simCandidate.wireBytes, watchAddresses),
-        ])
-      } catch (err) {
-        if (err instanceof SolanaRpcJsonError) {
+      // Codex R9 #4: Keep `fetchMultipleAccountsWithContext` failures and transient RPC node-unhealthy
+      // JSON-RPC errors (e.g. `-32005 Node is unhealthy`, `-32004`, `-32009`, `-32014`, `-32603`)
+      // cleanly separated from definite simulation rejections (`-32002` / `-32602`) so unhealthy RPC
+      // nodes NEVER return `422 SIMULATION_FAILED` or strike/throttle the caller.
+      const [preCtxRes, simRes] = await Promise.allSettled([
+        fetchMultipleAccountsWithContext(cfg.rpcUrl, watchAddresses, {
+          dataSlice: { offset: 0, length: 165 },
+        }),
+        simulateV1Transaction(cfg.rpcUrl, simCandidate.wireBytes, watchAddresses),
+      ])
+      if (simRes.status === 'rejected') {
+        const reason = simRes.reason
+        const isDefiniteSimReject =
+          reason instanceof SolanaRpcJsonError &&
+          (reason.code === -32002 || reason.code === -32602)
+        if (isDefiniteSimReject) {
           await releaseAll(true)
           emitRejectedOutcome(422, 'SIMULATION_FAILED')
           return errorResponse(
@@ -3071,6 +3097,13 @@ async function handleSubmit(
         emitRejectedOutcome(503, 'RPC_UNAVAILABLE')
         return errorResponse(request, cfg, 503, 'RPC_UNAVAILABLE', 'Upstream Solana RPC unavailable; retry.')
       }
+      if (preCtxRes.status === 'rejected') {
+        await releaseAll(false)
+        emitRejectedOutcome(503, 'RPC_UNAVAILABLE')
+        return errorResponse(request, cfg, 503, 'RPC_UNAVAILABLE', 'Upstream Solana RPC unavailable; retry.')
+      }
+      const preCtx = preCtxRes.value
+      const sim = simRes.value
 
       if (sim.err) {
         const decoded = decodeAudrenProgramError(sim.err, {

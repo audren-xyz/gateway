@@ -784,3 +784,77 @@ test('Check #24 passes on non-SOL withdraw-only per-op FEE_SCHEDULE_JSON gateway
     await new Promise((resolve) => server.close(resolve))
   }
 })
+
+test('R9 #15: conformance checks 13-15 reject empty 200 {} and non-JSON 422 submit responses', async () => {
+  let submitCount = 0
+  const badServer = http.createServer(async (req, res) => {
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    if (req.url === '/health') {
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'x-content-type-options': 'nosniff',
+        'cache-control': 'no-store',
+        'referrer-policy': 'no-referrer',
+      })
+      res.end(JSON.stringify({ ok: true, configured: true, spec: 'audren-gateway/v1', cluster: 'devnet', programId: AUDREN_PROGRAM_ID, rootsPda: 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY' }))
+      return
+    }
+    if (req.url?.startsWith('/v1/info')) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          spec: 'audren-gateway/v1',
+          configured: true,
+          protocolVersion: 2,
+          cluster: 'devnet',
+          programId: AUDREN_PROGRAM_ID,
+          allowedPoolIds: [0],
+          escrowShards: [0],
+          rootsPda: 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY',
+          relayerPubkey: '11111111111111111111111111111111',
+          feeOwner: '11111111111111111111111111111111',
+          feeModel: 'free',
+          acceptedFeeMints: [],
+          balanceSol: null,
+          lowBalance: false,
+          auth: { mode: 'none', required: false, infoRequiresAuth: false },
+          limits: { maxBodyBytes: 65536, maxTxOutflowLamports: '10000000', maxPriorityFeeLamports: '100000', sponsoredPerIpPerHour: 10, sponsoredPerIpPerDay: 50, sponsoredCooldownSec: 5, selfPayPerIp10m: 30 },
+          policy: { geoRestricted: false, screeningEnabled: false, allowPublicOnboardingSubsidy: true, allowMicroSubsidy: true, allowedTargetPrograms: null },
+          capabilities: ['auto-open-page', 'v1-tx'],
+        }),
+      )
+      return
+    }
+    if (req.method === 'POST' && req.url === '/v1/relay/submit') {
+      submitCount++
+      // Alternate empty 200 {} and plain-text non-JSON 422
+      if (submitCount % 2 === 1) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end('{}')
+      } else {
+        res.writeHead(422, { 'content-type': 'text/plain' })
+        res.end('simulation failed')
+      }
+      return
+    }
+    res.writeHead(404, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ code: 'NOT_FOUND', error: 'not found' }))
+  })
+  await new Promise((resolve) => badServer.listen(0, '127.0.0.1', resolve))
+  const port = badServer.address().port
+  try {
+    const report = await runConformanceSuite({
+      url: `http://127.0.0.1:${port}`,
+      cluster: 'devnet',
+      expectSyntheticConfirm: false,
+    })
+    for (const checkId of [13, 14, 15]) {
+      const c = report.results.find((r) => r.id === checkId)
+      assert.ok(c, `missing check ${checkId}`)
+      assert.equal(c.passed, false, `R9 #15: Check #${checkId} MUST reject 200 {} and non-JSON 422`)
+    }
+  } finally {
+    await new Promise((resolve) => badServer.close(resolve))
+  }
+})

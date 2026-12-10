@@ -235,6 +235,12 @@ export interface GuardSponsorEligibility {
   retryAfterSec?: number
 }
 
+export interface ListPendingBroadcastsOptions {
+  afterCreatedAtMs?: number
+  afterSignature?: string
+  limit?: number
+}
+
 export interface RelayGuardRpc {
   hashClientIp(clientIp: string): Promise<string>
   checkSponsorEligibility(req: GuardSponsorCheckRequest): Promise<GuardSponsorEligibility>
@@ -245,7 +251,7 @@ export interface RelayGuardRpc {
   recordPendingBroadcast(req: RecordPendingBroadcastRequest): Promise<void>
   markPendingBroadcastSent(req: MarkPendingBroadcastSentRequest): Promise<void>
   cancelPendingBroadcast(req: CancelPendingBroadcastRequest): Promise<void>
-  listPendingBroadcasts(): Promise<PendingBroadcastRecord[]>
+  listPendingBroadcasts(opts?: ListPendingBroadcastsOptions): Promise<PendingBroadcastRecord[]>
   settlePendingBroadcast(req: {
     signature: string
     outcome: 'confirmed' | 'failed' | 'expired'
@@ -2039,10 +2045,32 @@ export class RelayGuardCore {
     this.ephemeralPendingMeta.delete(req.signature)
   }
 
-  listPendingBroadcasts(): PendingBroadcastRecord[] {
-    const rows = this.sql
-      .exec('SELECT * FROM pending_broadcasts ORDER BY created_at_ms ASC LIMIT 64')
-      .toArray()
+  listPendingBroadcasts(opts?: ListPendingBroadcastsOptions): PendingBroadcastRecord[] {
+    const limit = Math.max(1, Math.min(64, Math.trunc(opts?.limit ?? 64)))
+    const hasCursor =
+      typeof opts?.afterCreatedAtMs === 'number' &&
+      Number.isFinite(opts.afterCreatedAtMs) &&
+      typeof opts.afterSignature === 'string' &&
+      opts.afterSignature.length > 0
+    const rows = hasCursor
+      ? this.sql
+          .exec(
+            `SELECT * FROM pending_broadcasts
+             WHERE (created_at_ms > ? OR (created_at_ms = ? AND signature > ?))
+             ORDER BY created_at_ms ASC, signature ASC
+             LIMIT ?`,
+            Math.trunc(opts!.afterCreatedAtMs!),
+            Math.trunc(opts!.afterCreatedAtMs!),
+            opts!.afterSignature!,
+            limit,
+          )
+          .toArray()
+      : this.sql
+          .exec(
+            'SELECT * FROM pending_broadcasts ORDER BY created_at_ms ASC, signature ASC LIMIT ?',
+            limit,
+          )
+          .toArray()
     return rows.map((r) => ({
       signature: String(r.signature),
       payerPubkey: String(r.payer_pubkey),
