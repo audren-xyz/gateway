@@ -357,7 +357,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SubmitResponse'
+                $ref: '#/components/schemas/ConfirmedSubmitResponse'
         '202':
           description: Transaction broadcast succeeded or failed ambiguously over RPC transport, or confirmation timed out (reconciling asynchronously)
           headers:
@@ -367,7 +367,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SubmitResponse'
+                $ref: '#/components/schemas/PendingSubmitResponse'
         '400':
           description: Firewall rejection, cluster mismatch, or invalid request
           content:
@@ -711,6 +711,25 @@ components:
               required: [idempotentReplay]
           then:
             required: [slot]
+        - if:
+            required: [idempotentReplay]
+            properties:
+              idempotentReplay: { const: true }
+          then:
+            properties:
+              openedPagesCount: { const: 0 }
+    ConfirmedSubmitResponse:
+      allOf:
+        - $ref: '#/components/schemas/SubmitResponse'
+        - type: object
+          properties:
+            status: { const: confirmed }
+    PendingSubmitResponse:
+      allOf:
+        - $ref: '#/components/schemas/SubmitResponse'
+        - type: object
+          properties:
+            status: { const: sent_unconfirmed }
     InfoResponse:
       type: object
       required:
@@ -728,6 +747,7 @@ components:
         escrowShards:
           description: Permitted ExecViaEscrow shard IDs (0..=15; defaults to all 16 shards unless restricted via ALLOWED_ESCROW_SHARDS).
           type: array
+          minItems: 1
           items: { type: integer, minimum: 0, maximum: 15 }
         rootsPda: { type: string }
         rootHistory:

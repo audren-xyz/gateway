@@ -649,6 +649,24 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       const relayerPubkeysOk =
         json.relayerPubkeys === undefined ||
         (Array.isArray(json.relayerPubkeys) && json.relayerPubkeys.every((k) => isValidPubkeyStr(k)))
+      // Codex R15 #4: Validate optional `rootHistory` object strictly (never accept null/{}/vkId>255
+      // or cross-field poolId/pda/rootsPda mismatches against primary pool & rootsPda).
+      const rootHistoryOk =
+        json.rootHistory === undefined ||
+        (rootHist !== null &&
+          typeof rootHist.poolId === 'number' &&
+          Number.isInteger(rootHist.poolId) &&
+          rootHist.poolId === poolId &&
+          isValidPubkeyStr(rootHist.pda) &&
+          isValidPubkeyStr(rootHist.rootsPda) &&
+          rootHist.pda === json.rootsPda &&
+          rootHist.rootsPda === json.rootsPda &&
+          (!expectedRoots || (rootHist.pda === expectedRoots && rootHist.rootsPda === expectedRoots)) &&
+          (rootHist.vkId === null ||
+            (typeof rootHist.vkId === 'number' &&
+              Number.isInteger(rootHist.vkId) &&
+              rootHist.vkId >= 0 &&
+              rootHist.vkId <= 255)))
     const ok =
       res.status === 200 &&
       res.headers.get('x-content-type-options') === 'nosniff' &&
@@ -661,6 +679,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       json.programId === programId &&
       json.rootsPda === rootsPda &&
       (!expectedRoots || json.rootsPda === expectedRoots) &&
+      rootHistoryOk &&
       allowedPoolIdsOk &&
       escrowShardsOk &&
       validFeeModels.has(feeModel) &&
@@ -1166,6 +1185,9 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     if (r.json.idempotentReplay !== undefined && typeof r.json.idempotentReplay !== 'boolean') {
       return false
     }
+    if (r.json.idempotentReplay === true && r.json.openedPagesCount !== 0) {
+      return false
+    }
     const isValidSlot =
       typeof r.json.slot === 'number' && Number.isSafeInteger(r.json.slot) && r.json.slot >= 0
     if (r.json.slot !== undefined && !isValidSlot) {
@@ -1190,7 +1212,8 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
 
   const acceptSubmitStatus = (r: { status: number; json: Record<string, unknown>; jsonOk: boolean }) => {
     if (options.expectSyntheticConfirm) {
-      return isValidSubmitReceipt(r)
+      // Codex R15 Low #1: Checks labeled "confirmed" MUST require HTTP 200 confirmed receipts.
+      return r.status === 200 && isValidSubmitReceipt(r)
     }
     if (r.status === 200 || r.status === 202) {
       return isValidSubmitReceipt(r)
@@ -1778,70 +1801,19 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
             recipientAccountB58: controlRecipient,
           })
         const ctrl = await postSubmit({ cluster: options.cluster, ...ctrlPayload })
-        const isConformingSubmitReceipt = (resp: typeof ctrl): boolean => {
-          if (resp.status !== 200 && resp.status !== 202) return false
-          const j = resp.json as Record<string, unknown>
-          if (j.ok !== true || j.cluster !== options.cluster) return false
-          const expectedStatus = resp.status === 200 ? 'confirmed' : 'sent_unconfirmed'
-          if (j.status !== expectedStatus) return false
-          if (typeof j.signature !== 'string' || j.signature.length === 0 || j.signature.length > 128) {
-            return false
-          }
-          // Codex R10 #13: Require all mandatory Gateway v1 SubmitResponse fields per openapi.yaml:689.
-          if (
-            typeof j.relayerPubkey !== 'string' ||
-            j.relayerPubkey.length === 0 ||
-            j.relayerPubkey.length > 64
-          ) {
-            return false
-          }
-          if (
-            typeof j.openedPagesCount !== 'number' ||
-            !Number.isInteger(j.openedPagesCount) ||
-            j.openedPagesCount < 0
-          ) {
-            return false
-          }
-          // Codex R12 #23: Enforce fresh confirmation `slot` on HTTP 200 (gateway-v1.md:93) and
-          // strict boolean typing of `idempotentReplay` (openapi.yaml:699).
-          if (j.idempotentReplay !== undefined && typeof j.idempotentReplay !== 'boolean') {
-            return false
-          }
-          if (
-            resp.status === 200 &&
-            j.idempotentReplay !== true &&
-            (typeof j.slot !== 'number' || !Number.isSafeInteger(j.slot) || j.slot < 0)
-          ) {
-            return false
-          }
-          if (
-            j.feeMode !== 'sponsored' &&
-            j.feeMode !== 'self_paying' &&
-            j.feeMode !== 'exempt'
-          ) {
-            return false
-          }
-          try {
-            return (
-              base58Decode(j.signature).byteLength === 64 &&
-              base58Decode(j.relayerPubkey).byteLength === 32
-            )
-          } catch {
-            return false
-          }
-        }
         if (ctrl.status === 403 && ctrl.json.code === 'POLICY_DENIED') {
           screenOk = false
           screenState = 'unverified_opaque_denial'
           detail += ` screen=failed(blanket 403/POLICY_DENIED matched unblocked control too)`
         } else if (ctrl.status === 200 || ctrl.status === 202) {
-          // Codex R11 #13: An `idempotentReplay` receipt is returned before running current screening
-          // hooks, so it CANNOT certify that the current screening policy accepted the unblocked control.
+          // Codex R11 #13 + R15 #4: Reuse shared `isValidSubmitReceipt` so HTTP 202 `slot: -1`,
+          // non-zero `openedPagesCount` on replays, and any malformed receipt fields fail uniformly,
+          // and reject `idempotentReplay: true` since replays bypass current screening hooks.
           if ((ctrl.json as Record<string, unknown>).idempotentReplay === true) {
             screenOk = false
             screenState = 'unverified_inconclusive'
             detail += ` screen=failed(control ${ctrl.status} returned idempotentReplay receipt; cannot certify current screening policy)`
-          } else if (isConformingSubmitReceipt(ctrl)) {
+          } else if (isValidSubmitReceipt(ctrl)) {
             screenOk = true
             screenState = 'verified'
             detail += ` screen=verified(403/POLICY_DENIED vs control ${ctrl.status}/${String(ctrl.json.status ?? 'ok')})`

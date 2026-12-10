@@ -1224,6 +1224,11 @@ test('R9 #15: conformance checks 13-15 reject empty 200 {} and non-JSON 422 subm
     ['malformed relayerPubkeys entry', { relayerPubkeys: ['bad'] }, false],
     ['invalid base58 feeOwner (32 ASCII zeroes)', { feeOwner: '0'.repeat(32) }, false],
     ['invalid base58 relayerPubkey (32 ASCII zeroes)', { relayerPubkey: '0'.repeat(32) }, false],
+    ['empty rootHistory object', { rootHistory: {} }, false],
+    ['null rootHistory', { rootHistory: null }, false],
+    ['rootHistory vkId > 255', { rootHistory: { poolId: 0, pda: 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY', rootsPda: 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY', vkId: 256 } }, false],
+    ['rootHistory cross-pool mismatch', { rootHistory: { poolId: 42, pda: '11111111111111111111111111111111', rootsPda: '11111111111111111111111111111111', vkId: 0 } }, false],
+    ['empty escrowShards', { escrowShards: [] }, false],
   ]) {
     const r14InfoServer = http.createServer((req, res) => {
       const u = new URL(req.url ?? '/', 'http://127.0.0.1')
@@ -1314,13 +1319,19 @@ test('R9 #15: conformance checks 13-15 reject empty 200 {} and non-JSON 422 subm
     }
   }
 
-  // Codex R14 #4: Fresh HTTP 200 confirmed receipts omitting `slot` or returning negative `slot`
-  // MUST fail Check #13 (and #14/#15), matching @audren-xyz/sdk `submitRelayedInstruction`.
-  for (const [label, receiptPatch] of [
-    ['omitted slot on fresh 200 confirmed', {}],
-    ['negative slot on fresh 200 confirmed', { slot: -1 }],
+  // Codex R14 #4 + Claude R15 L2 + Codex R15 #4/Low #1:
+  // With `allowedTargetPrograms: null`, Checks #13, #14, and #15 MUST ALL PASS on a valid fresh
+  // HTTP 200 receipt (`slot: 123`), and MUST ALL FAIL on omitted `slot`, `slot: -1`, or an
+  // `idempotentReplay: true` receipt reporting `openedPagesCount: 1`.
+  // Also Check #24 MUST reject an HTTP 202 control receipt with `slot: -1`.
+  for (const [label, httpStatus, receiptPatch, expectPass] of [
+    ['valid fresh 200 confirmed with slot=123', 200, { status: 'confirmed', slot: 123 }, true],
+    ['omitted slot on fresh 200 confirmed', 200, { status: 'confirmed' }, false],
+    ['negative slot on fresh 200 confirmed', 200, { status: 'confirmed', slot: -1 }, false],
+    ['idempotentReplay=true with openedPagesCount=1', 200, { status: 'confirmed', idempotentReplay: true, openedPagesCount: 1 }, false],
+    ['HTTP 202 pending with negative slot', 202, { status: 'sent_unconfirmed', slot: -1 }, false],
   ]) {
-    const missingSlotServer = http.createServer((req, res) => {
+    const receiptCheckServer = http.createServer((req, res) => {
       const u = new URL(req.url ?? '/', 'http://127.0.0.1')
       const writeJson = (status, body) => {
         res.statusCode = status
@@ -1376,21 +1387,32 @@ test('R9 #15: conformance checks 13-15 reject empty 200 {} and non-JSON 422 subm
           },
           policy: {
             geoRestricted: false,
-            screeningEnabled: false,
+            screeningEnabled: true,
             allowPublicOnboardingSubsidy: false,
             allowMicroSubsidy: false,
-            allowedTargetPrograms: [],
+            allowedTargetPrograms: null,
           },
           capabilities: ['fee-quote', 'v1-tx', 'auto-open-page'],
         })
       }
       if (req.method === 'POST' && u.pathname === '/v1/relay/submit') {
-        req.resume()
+        const chunks = []
+        req.on('data', (c) => chunks.push(c))
         req.on('end', () => {
-          writeJson(200, {
+          let isBlocked = false
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+            const accounts = Array.isArray(parsed.accounts) ? parsed.accounts : []
+            isBlocked = accounts.some((a) => a.pubkey === '22222222222222222222222222222222')
+          } catch {
+            // ignore non-JSON payloads
+          }
+          if (isBlocked) {
+            return writeJson(403, { ok: false, code: 'POLICY_DENIED', error: 'Blocked' })
+          }
+          writeJson(httpStatus, {
             ok: true,
             cluster: 'devnet',
-            status: 'confirmed',
             signature: base58Encode(new Uint8Array(64).fill(95)),
             relayerPubkey: '11111111111111111111111111111111',
             openedPagesCount: 0,
@@ -1402,22 +1424,32 @@ test('R9 #15: conformance checks 13-15 reject empty 200 {} and non-JSON 422 subm
       }
       writeJson(404, { ok: false, code: 'NOT_FOUND', error: 'Not found' })
     })
-    await new Promise((resolve) => missingSlotServer.listen(0, '127.0.0.1', resolve))
-    const pSlot = missingSlotServer.address().port
+    await new Promise((resolve) => receiptCheckServer.listen(0, '127.0.0.1', resolve))
+    const pSlot = receiptCheckServer.address().port
     try {
       const repSlot = await runConformanceSuite({
         url: `http://127.0.0.1:${pSlot}`,
         cluster: 'devnet',
         expectSyntheticConfirm: false,
+        testBlockedAddress: '22222222222222222222222222222222',
       })
       for (const checkId of [13, 14, 15]) {
         const c = repSlot.results.find((r) => r.id === checkId)
         assert.ok(c, `missing check ${checkId}`)
-        assert.equal(c.passed, false, `R14 #4: Check #${checkId} MUST reject ${label}`)
+        assert.equal(
+          c.passed,
+          expectPass,
+          `R15 #4/L2: Check #${checkId} expected ${expectPass} for ${label}, got ${c.passed} (${c.detail})`,
+        )
+      }
+      if (!expectPass) {
+        const c24 = repSlot.results.find((r) => r.id === 24)
+        assert.ok(c24, 'missing check 24')
+        assert.equal(c24.passed, false, `R15 #4: Check #24 MUST reject ${label}`)
       }
     } finally {
-      missingSlotServer.closeAllConnections?.()
-      await new Promise((resolve) => missingSlotServer.close(resolve))
+      receiptCheckServer.closeAllConnections?.()
+      await new Promise((resolve) => receiptCheckServer.close(resolve))
     }
   }
 })
