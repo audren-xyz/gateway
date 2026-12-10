@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { ed25519 } from '@noble/curves/ed25519.js'
 import { getTrustedFreezeAuthorityMints, loadGatewayConfig, loadRelayerSigners } from '../src/config.ts'
-import { computeFeeQuoteDraft } from '../src/pricing.ts'
+import { computeFeeQuoteDraft, lamportsToNetTokenUnits } from '../src/pricing.ts'
 import { reconcilePendingBroadcasts } from '../src/cron/reconcile.ts'
 import { createTieredTollHook } from '../src/hooks/examples/tiered-toll.ts'
 import {
@@ -3906,6 +3906,43 @@ test('Round 2 Gateway regressions: M11 target/pause quote gates, M12 fail-closed
     }
   }
   dynamicAccounts[feeAtaNew] = makeWsolAta(0n)
+  // Codex M08: Classic SPL USDC mint with missing fee-recipient ATA (needsFeeAtaSetup = true)
+  const usdcMintB58 = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+  const makeClassicMint = (decimals) => {
+    const buf = new Uint8Array(82)
+    buf[44] = decimals
+    buf[45] = 1 // isInitialized
+    return {
+      lamports: 1_461_600,
+      owner: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+      data: [toBase64(buf), 'base64'],
+    }
+  }
+  const makeUsdcAta = (amount) => {
+    const buf = new Uint8Array(165)
+    buf.set(base58Decode(usdcMintB58), 0)
+    buf.set(signerNew.pubkey, 32)
+    new DataView(buf.buffer).setBigUint64(64, amount, true)
+    buf[108] = 1
+    return {
+      lamports: 2_039_280,
+      owner: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+      data: [toBase64(buf), 'base64'],
+    }
+  }
+  const feeUsdcAtaNew = base58Encode(
+    deriveAta(
+      signerNew.pubkey,
+      base58Decode('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'),
+      base58Decode(usdcMintB58),
+    ),
+  )
+  const usdcVaultGuardPda = base58Encode(
+    deriveVaultGuardPda(0, usdcMintB58, DEFAULT_AUDREN_PROGRAM_ID_STR).address,
+  )
+  dynamicAccounts[usdcMintB58] = makeClassicMint(6)
+  dynamicAccounts[feeUsdcAtaNew] = null
+  dynamicAccounts[usdcVaultGuardPda] = null
 
   const baseRpc = buildStandardRpcHandler({
     accounts: dynamicAccounts,
@@ -3921,6 +3958,7 @@ test('Round 2 Gateway regressions: M11 target/pause quote gates, M12 fail-closed
         data: ['', 'base64'],
       },
       [feeAtaNew]: makeWsolAta(5_000_000n),
+      [feeUsdcAtaNew]: makeUsdcAta(1_500_000n),
     },
   })
   const mock = installMockRpc((method, params) => {
@@ -3928,12 +3966,18 @@ test('Round 2 Gateway regressions: M11 target/pause quote gates, M12 fail-closed
     return baseRpc(method, params)
   })
   const origFetchWrapped = globalThis.fetch
+  const x402VerifyBodies = []
+  const x402SettleBodies = []
   globalThis.fetch = async (url, init) => {
     const s = String(url)
     if (s.includes('facilitator.test/verify')) {
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      x402VerifyBodies.push(body)
       return new Response(JSON.stringify({ isValid: true, payer: 'x402-payer-r2' }), { status: 200 })
     }
     if (s.includes('facilitator.test/settle')) {
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      x402SettleBodies.push(body)
       x402Settles++
       return new Response(JSON.stringify({ success: true, transaction: '5x402tx' }), { status: 200 })
     }
@@ -3997,9 +4041,9 @@ test('Round 2 Gateway regressions: M11 target/pause quote gates, M12 fail-closed
     assert.equal(qBlockedTarget.status, 403)
     assert.equal((await qBlockedTarget.json()).code, 'POLICY_DENIED')
 
-    // M11: Hard-frozen pool -> 503 POOL_PAUSED; soft-paused pool rejects transfer but allows full-exit withdraw (outputCount=0)
+    // Claude M2 & Codex M10: Hard-frozen pool -> 503 POOL_HARD_FROZEN IMMEDIATELY without clearing rent cache;
+    // soft-paused pool rejects transfer with POOL_PAUSED but allows full-exit withdraw (outputCount=0)
     poolPausedLevel = 2
-    clearGatewayRuntimeCaches()
     const qFrozen = await handleGatewayRequest(
       new Request('https://gw.test/v1/fee-quote?op=withdraw&amount=100000000&outputCount=0'),
       baseEnv,
@@ -4007,10 +4051,9 @@ test('Round 2 Gateway regressions: M11 target/pause quote gates, M12 fail-closed
       { guardOverride: rpc },
     )
     assert.equal(qFrozen.status, 503)
-    assert.equal((await qFrozen.json()).code, 'POOL_PAUSED')
+    assert.equal((await qFrozen.json()).code, 'POOL_HARD_FROZEN')
 
     poolPausedLevel = 1
-    clearGatewayRuntimeCaches()
     const qSoftTransfer = await handleGatewayRequest(
       new Request('https://gw.test/v1/fee-quote?op=transfer'),
       baseEnv,
@@ -4029,7 +4072,6 @@ test('Round 2 Gateway regressions: M11 target/pause quote gates, M12 fail-closed
     assert.equal(qSoftFullExit.status, 200, 'M11: soft pause must preserve full-exit withdraw (outputCount=0)')
 
     poolPausedLevel = 0
-    clearGatewayRuntimeCaches()
 
     // M12: Throwing guardStub.checkSponsorEligibility must NEVER return sponsored (falls back to 503 GUARD_UNAVAILABLE when no self-pay fallback exists)
     const brokenGuard = {
@@ -4068,16 +4110,63 @@ test('Round 2 Gateway regressions: M11 target/pause quote gates, M12 fail-closed
     assert.equal(qOverflow.status, 500)
     assert.equal((await qOverflow.json()).code, 'FEE_OVERFLOW')
 
-    // M13: x402 protected /v1/fee-quote must NOT settle on 503 LOW_BALANCE, leaving payment retryable; settles on 200 with PAYMENT-RESPONSE
+    // M13 & Codex L13: x402 protected /v1/fee-quote with real option names & verified facilitator request envelopes
+    const x402UsdcMint = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
     const x402Hook = createX402MicropaymentHook({
       facilitatorVerifyUrl: 'https://facilitator.test/verify',
       facilitatorSettleUrl: 'https://facilitator.test/settle',
-      payTo: signerNew.pubkeyB58,
-      asset: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
-      amountAtomic: '1000',
+      payToAddress: signerNew.pubkeyB58,
+      assetMint: x402UsdcMint,
+      amountBaseUnits: '1000',
       network: 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1',
       protectedRoutes: ['fee-quote'],
     })
+    // Codex L09: a later GET onRequest denial MUST invoke onAfterResponse on earlier x402 hook so inFlightPaymentSigs releases immediately
+    const denyLaterHook = {
+      onRequest: async () => ({ allow: false, status: 403, code: 'POLICY_DENIED', error: 'Blocked by second hook' }),
+    }
+    const qDeniedAfterX402 = await handleGatewayRequest(
+      new Request('https://gw.test/v1/fee-quote?op=transfer', {
+        headers: { 'payment-signature': 'x402-sig-l09-cleanup' },
+      }),
+      baseEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc, extraHooks: [x402Hook, denyLaterHook] },
+    )
+    assert.equal(qDeniedAfterX402.status, 403)
+    // Codex L09: bad-op 400 error MUST pass status=400 (NOT 500) to onAfterResponse
+    const observedAfterStatuses = []
+    const afterStatusSpy = {
+      onAfterResponse: (_ctx, status) => {
+        observedAfterStatuses.push(status)
+      },
+    }
+    const qBadOpSpy = await handleGatewayRequest(
+      new Request('https://gw.test/v1/fee-quote?op=invalid_op', {
+        headers: { 'payment-signature': 'x402-sig-l09-cleanup' },
+      }),
+      baseEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc, extraHooks: [x402Hook, afterStatusSpy] },
+    )
+    assert.equal(qBadOpSpy.status, 400, 'L09: immediately retryable after earlier GET denial release')
+    assert.deepEqual(observedAfterStatuses, [400], 'L09: onAfterResponse must receive exact HTTP 400 status, never 500')
+
+    // Codex M07: two onSettleBeforeResponse hooks must fail closed BEFORE settling the first hook
+    const secondSettleHook = {
+      onSettleBeforeResponse: async () => ({ allow: false, status: 503, code: 'POLICY_ERROR', error: 'second failed' }),
+    }
+    const qTwoSettle = await handleGatewayRequest(
+      new Request('https://gw.test/v1/fee-quote?op=transfer', {
+        headers: { 'payment-signature': 'x402-sig-m07-atomic' },
+      }),
+      baseEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc, extraHooks: [x402Hook, secondSettleHook] },
+    )
+    assert.equal(qTwoSettle.status, 503)
+    assert.equal(x402Settles, 0, 'M07: first settlement hook MUST NOT run when a second GET settlement hook is present')
+
     payerLamports = 100_000 // below LOW_BALANCE_LAMPORTS -> 503 LOW_BALANCE
     clearGatewayRuntimeCaches()
     const qLowX402 = await handleGatewayRequest(
@@ -4104,6 +4193,81 @@ test('Round 2 Gateway regressions: M11 target/pause quote gates, M12 fail-closed
     assert.equal(qOkX402.status, 200, 'M13: unsettled x402 payment MUST succeed on retry once gateway recovers')
     assert.equal(x402Settles, 1)
     assert.ok(qOkX402.headers.get('payment-response'), 'M13: settled 200 quote MUST return payment-response receipt')
+    // Codex L13: verify both /verify and /settle envelopes carry exact payTo, asset, and amount (x402 v2)
+    const lastVerifyReq = x402VerifyBodies[x402VerifyBodies.length - 1]?.paymentRequirements
+    const lastSettleReq = x402SettleBodies[x402SettleBodies.length - 1]?.paymentRequirements
+    assert.equal(lastVerifyReq?.payTo, signerNew.pubkeyB58)
+    assert.equal(lastVerifyReq?.asset, x402UsdcMint)
+    assert.equal(lastVerifyReq?.amount, '1000')
+    assert.equal(lastSettleReq?.payTo, signerNew.pubkeyB58)
+    assert.equal(lastSettleReq?.asset, x402UsdcMint)
+    assert.equal(lastSettleReq?.amount, '1000')
+
+    // Codex M08: non-WSOL perMissingAtaBaseUnits tariff must count missing fee-recipient ATA in /v1/fee-quote so paying exact quote succeeds on /v1/relay/submit
+    const m08Env = {
+      ...baseEnv,
+      FEE_MODEL: 'onchain',
+      FEE_SCHEDULE_JSON: JSON.stringify({
+        [usdcMintB58]: {
+          minFeeBaseUnits: '500000',
+          perMissingAtaBaseUnits: '1000000',
+          bps: 0,
+          maxFeeBps: 5000,
+        },
+      }),
+    }
+    const qM08 = await handleGatewayRequest(
+      new Request(`https://gw.test/v1/fee-quote?op=withdraw&mint=${usdcMintB58}&amount=10000000`),
+      m08Env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(qM08.status, 200)
+    const qM08Body = await qM08.json()
+    assert.equal(
+      qM08Body.minFlatFeeUnits,
+      '1500000',
+      'M08: quote must include 1 missing fee-recipient ATA surcharge (500k + 1M = 1.5M)',
+    )
+    const m08SubmitPayload = makeValidTransactPayload({
+      payerB58: signerNew.pubkeyB58,
+      nf0Byte: 215,
+      assetMode: ASSET_MODE_PUBLIC,
+      flags: 0,
+      mintB58: usdcMintB58,
+      publicAmountOut: 10_000_000n,
+      relayerFee: BigInt(qM08Body.minFlatFeeUnits),
+      feeRecipientB58: feeUsdcAtaNew,
+    })
+    const subM08 = await handleGatewayRequest(
+      new Request('https://gw.test/v1/relay/submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          ...m08SubmitPayload,
+          setupAtas: [{ owner: signerNew.pubkeyB58, mint: usdcMintB58, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID_STR }],
+        }),
+      }),
+      m08Env,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(
+      subM08.status,
+      200,
+      `M08: paying exact quoted minFlatFeeUnits with missing fee ATA must succeed (got ${subM08.status})`,
+    )
+
+    // Codex M09: 18-decimal mint with > Number.MAX_SAFE_INTEGER base units must convert accurately instead of PRICE_FEED_UNAVAILABLE
+    const highDecUnits = lamportsToNetTokenUnits({
+      costLamports: 1_000_000n,
+      marginBps: 10_000,
+      mint: makePubkey(199).b58,
+      decimals: 18,
+      solPriceUsd: 100,
+      tokenPriceUsd: 1,
+    })
+    assert.equal(highDecUnits, 100_000_000_000_000_000n, 'M09: 0.1 USD at 18 decimals = 1e17 base units (> MAX_SAFE_INTEGER)')
 
     // Claude MEDIUM: Custom onQuoteFee hook overriding to sponsored still honors self-paying submit when caller attaches >= minFlatFeeUnits (even with 0 sponsored budget)
     const hookSponsored = {

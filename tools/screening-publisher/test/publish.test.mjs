@@ -170,8 +170,8 @@ test('CLI merges OFAC XML + extra feed, enforces --min-addresses guard, and writ
   }
 })
 
-test('screening-publisher blocks SSRF URLs, enforces redirect:manual, caps streaming response bytes, and sends User-Agent 2.0.2', async () => {
-  assert.equal(PUBLISHER_USER_AGENT, 'audren-gateway-screening-publisher/2.0.2')
+test('screening-publisher blocks SSRF URLs, enforces redirect:manual, caps streaming response bytes, and sends User-Agent 2.0.3', async () => {
+  assert.equal(PUBLISHER_USER_AGENT, 'audren-gateway-screening-publisher/2.0.3')
   assert.equal(MAX_REMOTE_FEED_BYTES, 50 * 1024 * 1024)
 
   // 1. SSRF URL checks
@@ -196,7 +196,7 @@ test('screening-publisher blocks SSRF URLs, enforces redirect:manual, caps strea
     await assert.rejects(() => loadExtraFeed(unsafeUrl), /safe public https:\/\/ URL/i)
   }
 
-  // 2. redirect: 'manual' + 3xx rejection + User-Agent 2.0.2
+  // 2. redirect: 'manual' + 3xx rejection + User-Agent 2.0.3
   const origFetch = globalThis.fetch
   const observedInits = []
   try {
@@ -215,7 +215,7 @@ test('screening-publisher blocks SSRF URLs, enforces redirect:manual, caps strea
     assert.equal(observedInits.length, 2)
     for (const obs of observedInits) {
       assert.equal(obs.init?.redirect, 'manual')
-      assert.equal(obs.init?.headers?.['user-agent'], 'audren-gateway-screening-publisher/2.0.2')
+      assert.equal(obs.init?.headers?.['user-agent'], 'audren-gateway-screening-publisher/2.0.3')
     }
 
     // 3. Bounded streaming response body byte cap (both content-length and chunked stream without content-length)
@@ -297,6 +297,22 @@ test('screening-publisher blocks SSRF URLs, enforces redirect:manual, caps strea
       () => fetchOfacSdnXml([OFAC_SDN_PRIMARY_URL]),
       /Incomplete or unexpected XML document/i,
     )
+
+    // 6. Codex L12: primary XML yielding 0 valid Solana addresses falls back to secondary URL
+    let fallbackStep = 0
+    globalThis.fetch = async () => {
+      fallbackStep += 1
+      if (fallbackStep === 1) {
+        return new Response(
+          '<sdnList><publshInformation><Publish_Date>12/10/2026</Publish_Date></publshInformation></sdnList>',
+          { status: 200 },
+        )
+      }
+      return new Response(SAMPLE_OFAC_XML, { status: 200 })
+    }
+    const fallbackXml = await fetchOfacSdnXml([OFAC_SDN_PRIMARY_URL, OFAC_SDN_FALLBACK_URL])
+    assert.equal(fallbackStep, 2, 'L12: must fall back to secondary URL when primary XML has 0 Solana addresses')
+    assert.equal(parseOfacSdnSolanaXml(fallbackXml).addresses.length, 2)
   } finally {
     globalThis.fetch = origFetch
   }

@@ -57,6 +57,7 @@
     // "ALLOWED_POOL_IDS": "0",
     // "ALLOWED_ESCROW_SHARDS": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15",
     // "FEE_OWNER_PUBKEY": "",
+    // "DRAINING_RELAYER_PUBKEYS": "",         // Comma-separated pubkeys kept active for /v1/relay/submit while excluded from /v1/info & /v1/fee-quote during zero-downtime key rotation
     // "FEE_SCHEDULE_JSON": "{}",
     // "PRICE_FEED_URL": "",
     // "SELF_PAY_FEE_MINTS": "",

@@ -58,6 +58,8 @@ jobs:
           TARGET_CLUSTER: ${{ inputs.cluster }}
           GATEWAY_MAINNET_URL: ${{ vars.GATEWAY_MAINNET_URL || 'https://gateway.audren.xyz' }}
           GATEWAY_DEVNET_URL: ${{ vars.GATEWAY_DEVNET_URL || 'https://devnet-gateway.audren.xyz' }}
+          GATEWAY_VERIFY_API_KEY: ${{ secrets.GATEWAY_VERIFY_API_KEY }}
+          GATEWAY_VERIFY_BEARER_TOKEN: ${{ secrets.GATEWAY_VERIFY_BEARER_TOKEN }}
         run: |
           if [ "$TARGET_CLUSTER" = "mainnet" ]; then
             TARGET_URL="$GATEWAY_MAINNET_URL"
@@ -65,7 +67,17 @@ jobs:
             TARGET_URL="$GATEWAY_DEVNET_URL"
           fi
           curl -fsS "${TARGET_URL}/health" | grep -q '"ok":true'
-          curl -fsS "${TARGET_URL}/v1/info" | grep -q '"protocolVersion":2'
+          INFO_CURL_ARGS=(-fsS)
+          CLI_AUTH_ARGS=()
+          if [ -n "$GATEWAY_VERIFY_API_KEY" ]; then
+            INFO_CURL_ARGS+=(-H "x-api-key: ${GATEWAY_VERIFY_API_KEY}")
+            CLI_AUTH_ARGS+=(--api-key "${GATEWAY_VERIFY_API_KEY}")
+          fi
+          if [ -n "$GATEWAY_VERIFY_BEARER_TOKEN" ]; then
+            INFO_CURL_ARGS+=(-H "authorization: Bearer ${GATEWAY_VERIFY_BEARER_TOKEN}")
+            CLI_AUTH_ARGS+=(--bearer "${GATEWAY_VERIFY_BEARER_TOKEN}")
+          fi
+          curl "${INFO_CURL_ARGS[@]}" "${TARGET_URL}/v1/info" | grep -q '"protocolVersion":2'
           pnpm --dir spec/conformance install --frozen-lockfile
           pnpm --dir spec/conformance build
-          node spec/conformance/dist/cli.js --url "${TARGET_URL}" --cluster "${TARGET_CLUSTER}"
+          node spec/conformance/dist/cli.js --url "${TARGET_URL}" --cluster "${TARGET_CLUSTER}" "${CLI_AUTH_ARGS[@]}"

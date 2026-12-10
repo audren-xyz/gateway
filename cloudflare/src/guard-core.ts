@@ -237,7 +237,7 @@ export interface GuardSponsorEligibility {
 
 export interface RelayGuardRpc {
   hashClientIp(clientIp: string): Promise<string>
-  checkSponsorEligibility?(req: GuardSponsorCheckRequest): Promise<GuardSponsorEligibility>
+  checkSponsorEligibility(req: GuardSponsorCheckRequest): Promise<GuardSponsorEligibility>
   begin(req: GuardBeginRequest): Promise<GuardDecision>
   authorizeSpend(req: GuardAuthorizeRequest): Promise<GuardDecision>
   commit(req: GuardCommitRequest): Promise<void>

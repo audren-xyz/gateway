@@ -865,8 +865,10 @@ components:
             - OUTFLOW_CAP_EXCEEDED
             - REVERT_BURN_CIRCUIT_BREAKER
             - INTERNAL_ERROR
+            - FEE_OVERFLOW
             - POOL_PAUSED
             - POOL_HARD_FROZEN
+            - GUARD_UNAVAILABLE
             - LANE_ROLLOVER_BUSY
             - RPC_UNAVAILABLE
             - RPC_CLUSTER_MISMATCH

@@ -1478,7 +1478,9 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
         const retryHdr = res.headers.get('retry-after')?.trim() ?? ''
         return /^[1-9]\d*$/.test(retryHdr)
       }
+      const allowSponsoredQuota429 = feeModel === 'free'
       const transferQuota429 =
+        (allowSponsoredQuota429 || (feeModel === 'hybrid' && !relayerShieldedAddress && allowPublicOnboardingSubsidy)) &&
         isValidQuotaExhausted429(qTransfer, qtJson) &&
         isValidQuotaExhausted429(qTransferWithAmt, qtAmtJson)
       const transferValid200 =
@@ -1493,25 +1495,30 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
             qTransferWithAmt.status === 402 &&
             qtJson.code === 'FEE_REQUIRED' &&
             qtAmtJson.code === 'FEE_REQUIRED') ||
-          transferQuota429 ||
           (hasAuthCredentials &&
             transferValid200 &&
             qtJson.billingMode === 'sponsored' &&
             qtJson.relayerFee === '0')
         : transferValid200 || transferQuota429
+      // Codex M14: Never allow 429 RATE_LIMITED to satisfy withdraw/exec_escrow on self-paying
+      // (`onchain`/`hybrid`) gateways, and require at least one positive 200 quote overall so
+      // an all-429 rate-limited run cannot falsely pass pricing/privacy verification.
       const withdrawOk =
         (qWithdraw.status === 200 && hasRequiredQuoteFields(qwJson, 'withdraw', probeAmtBig)) ||
-        isValidQuotaExhausted429(qWithdraw, qwJson)
+        (allowSponsoredQuota429 && isValidQuotaExhausted429(qWithdraw, qwJson))
       const swapOk =
         (qSwap.status === 200 && hasRequiredQuoteFields(qsJson, 'exec_escrow', probeAmtBig)) ||
-        isValidQuotaExhausted429(qSwap, qsJson)
+        (allowSponsoredQuota429 && isValidQuotaExhausted429(qSwap, qsJson))
+      const observedAnyValid200 =
+        transferValid200 || qWithdraw.status === 200 || qSwap.status === 200
       quoteOk =
+        observedAnyValid200 &&
         transferPrivacyOk &&
         withdrawOk &&
         swapOk &&
         qBadOp.status === 400 &&
         qBadJson.code === 'INVALID_REQUEST'
-      detail = `quote=${qTransfer.status}/${qWithdraw.status}/${qSwap.status} badOp=${qBadOp.status} mint=${quoteMint.slice(0, 6)}...`
+      detail = `quote=${qTransfer.status}/${qWithdraw.status}/${qSwap.status} badOp=${qBadOp.status} mint=${quoteMint.slice(0, 6)}...${!observedAnyValid200 ? ' (all quotes rate-limited — re-run from fresh IP or with auth)' : ''}`
     } else {
       detail = 'fee-quote not advertised'
     }

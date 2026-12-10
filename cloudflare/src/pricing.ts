@@ -49,6 +49,23 @@ export function grossUpToken2022Amount(
   return gross
 }
 
+function positiveNumberToDecimalRational(value: number): { num: bigint; den: bigint } | null {
+  if (!Number.isFinite(value) || value <= 0) return null
+  const expStr = value.toExponential(15)
+  const m = expStr.match(/^(\d)(?:\.(\d+))?e([+-]?\d+)$/)
+  if (!m) return null
+  const digits = `${m[1]}${m[2] ?? ''}`.replace(/0+$/, '') || '0'
+  const fracLen = (m[2] ?? '').length
+  const trimmedZeros = `${m[1]}${m[2] ?? ''}`.length - digits.length
+  const exp10 = Number.parseInt(m[3]!, 10) - fracLen + trimmedZeros
+  const mantissa = BigInt(digits)
+  if (mantissa <= 0n) return null
+  if (exp10 >= 0) {
+    return { num: mantissa * 10n ** BigInt(exp10), den: 1n }
+  }
+  return { num: mantissa, den: 10n ** BigInt(-exp10) }
+}
+
 export function lamportsToNetTokenUnits(params: {
   costLamports: bigint
   marginBps: number
@@ -62,21 +79,17 @@ export function lamportsToNetTokenUnits(params: {
   const requiredLamports = (costLamports * clampedMargin + 9_999n) / 10_000n
   if (mint === WSOL_MINT_STR) return requiredLamports
   if (!solPriceUsd || solPriceUsd <= 0 || !tokenPriceUsd || tokenPriceUsd <= 0) return null
-  const scale = Math.pow(10, Math.max(0, decimals))
-  if (!Number.isFinite(scale) || scale <= 0) return null
-  const neededUi = ((Number(requiredLamports) / 1e9) * solPriceUsd) / tokenPriceUsd
-  const scaledUnits = neededUi * scale
-  if (!Number.isFinite(scaledUnits) || scaledUnits <= 0 || scaledUnits > Number.MAX_SAFE_INTEGER) {
-    return null
-  }
-  let units = BigInt(Math.max(1, Math.ceil(scaledUnits)))
-  const valuedLamports = (u: bigint) => {
-    const f = (((Number(u) / scale) * tokenPriceUsd) / solPriceUsd) * 1e9
-    if (!Number.isFinite(f) || f <= 0) return 0n
-    return BigInt(Math.floor(f))
-  }
-  if (valuedLamports(units) < requiredLamports) units += 1n
-  return units
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 255) return null
+  const solRat = positiveNumberToDecimalRational(solPriceUsd)
+  const tokRat = positiveNumberToDecimalRational(tokenPriceUsd)
+  if (!solRat || !tokRat) return null
+  // Exact BigInt rational ceiling across full SPL 0..=255 decimal range (Codex M09):
+  // units = ceil(requiredLamports * solPriceUsd / (1e9 * tokenPriceUsd) * 10^decimals)
+  const numerator = requiredLamports * solRat.num * tokRat.den * 10n ** BigInt(decimals)
+  const denominator = 1_000_000_000n * solRat.den * tokRat.num
+  if (denominator <= 0n) return null
+  const units = (numerator + denominator - 1n) / denominator
+  return units > 0n ? units : 1n
 }
 
 const PRICE_CACHE = new Map<string, { usd: number | null; fetchedAt: number }>()

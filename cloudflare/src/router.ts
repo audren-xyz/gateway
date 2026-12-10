@@ -334,9 +334,10 @@ async function runOnRequestHooks(
   execCtx?: ExecutionCtxLike,
 ): Promise<{ ok: true; ctx: GatewayRequestContext } | { ok: false; decision: Extract<HookDecision, { allow: false }> }> {
   let ctx = initialCtx
-  let ranCount = 0
-  const emitPartialSubmitRejection = (decision: Extract<HookDecision, { allow: false }>) => {
-    if (ctx.route === 'submit' && ranCount > 0 && execCtx) {
+  const ranHooks: GatewayHooks[] = []
+  const emitPartialRejection = (decision: Extract<HookDecision, { allow: false }>) => {
+    if (ranHooks.length === 0) return
+    if (ctx.route === 'submit' && execCtx) {
       scheduleAfterSubmitHooks(
         hooks,
         ctx,
@@ -355,6 +356,9 @@ async function runOnRequestHooks(
         },
         execCtx,
       )
+    } else if (ctx.route !== 'submit') {
+      // Codex L09: ensure earlier GET hooks (e.g., x402 inFlightPaymentSigs) always release on later hook denial
+      runOnAfterResponseHooks(ranHooks, ctx, decision.status)
     }
   }
   for (const hook of hooks) {
@@ -369,7 +373,7 @@ async function runOnRequestHooks(
         code: 'POLICY_ERROR',
         error: 'Policy hook failed.',
       }
-      emitPartialSubmitRejection(failDecision)
+      emitPartialRejection(failDecision)
       return {
         ok: false,
         decision: failDecision,
@@ -377,10 +381,10 @@ async function runOnRequestHooks(
     }
     if (!decision.allow) {
       const safeDecision = sanitizeHookDenyDecision(decision)
-      emitPartialSubmitRejection(safeDecision)
+      emitPartialRejection(safeDecision)
       return { ok: false, decision: safeDecision }
     }
-    ranCount++
+    ranHooks.push(hook)
     const mergedMetadata = decision.metadata
       ? Object.freeze({ ...ctx.metadata, ...decision.metadata })
       : ctx.metadata
@@ -453,12 +457,25 @@ async function runOnSettleBeforeResponseHooks(
   | { ok: true; headers: Record<string, string> }
   | { ok: false; decision: Extract<HookDecision, { allow: false }> }
 > {
+  // Codex M07: allow at most ONE irreversible GET settlement hook so an earlier payment settlement
+  // can never be collected and then discarded by a second settlement hook failing.
+  const settleHooks = hooks.filter((h) => Boolean(h.onSettleBeforeResponse))
+  if (settleHooks.length > 1) {
+    return {
+      ok: false,
+      decision: {
+        allow: false,
+        status: 503,
+        code: 'POLICY_ERROR',
+        error: 'At most one onSettleBeforeResponse hook may be configured per GET route.',
+      },
+    }
+  }
   const mergedHeaders: Record<string, string> = {}
-  for (const hook of hooks) {
-    if (!hook.onSettleBeforeResponse) continue
+  for (const hook of settleHooks) {
     let decision: HookDecision
     try {
-      decision = await hook.onSettleBeforeResponse(ctx, response)
+      decision = await hook.onSettleBeforeResponse!(ctx, response)
     } catch {
       return {
         ok: false,
@@ -1275,19 +1292,21 @@ async function handleFeeQuote(
   try {
   const rawOp = (url.searchParams.get('op') ?? 'transfer').trim().toLowerCase()
   if (rawOp !== 'transfer' && rawOp !== 'withdraw' && rawOp !== 'exec_escrow') {
-    return errorResponse(
-      request,
-      cfg,
-      400,
-      'INVALID_REQUEST',
-      'Query param op must be transfer, withdraw, or exec_escrow.',
+    return respondQuote(
+      errorResponse(
+        request,
+        cfg,
+        400,
+        'INVALID_REQUEST',
+        'Query param op must be transfer, withdraw, or exec_escrow.',
+      ),
     )
   }
   const op: AudrenOpKind = rawOp
 
   const rawMint = url.searchParams.get('mint')?.trim() || WSOL_MINT_STR
   if (!isValidPubkey(rawMint)) {
-    return errorResponse(request, cfg, 400, 'INVALID_REQUEST', 'Invalid mint pubkey.')
+    return respondQuote(errorResponse(request, cfg, 400, 'INVALID_REQUEST', 'Invalid mint pubkey.'))
   }
 
   // Enforce private transfer amount privacy: ignore `amount` on `transfer`
@@ -1295,32 +1314,36 @@ async function handleFeeQuote(
   let basisAmount: bigint | null = null
   if (op !== 'transfer' && rawAmount !== undefined && rawAmount !== '') {
     if (!/^\d{1,20}$/.test(rawAmount)) {
-      return errorResponse(request, cfg, 400, 'INVALID_REQUEST', 'Invalid integer amount.')
+      return respondQuote(errorResponse(request, cfg, 400, 'INVALID_REQUEST', 'Invalid integer amount.'))
     }
     const parsedAmt = BigInt(rawAmount)
     if (parsedAmt <= 0n) {
-      return errorResponse(
-        request,
-        cfg,
-        400,
-        'INVALID_REQUEST',
-        'Amount must be a positive integer (> 0) for withdraw and exec_escrow fee quotes.',
+      return respondQuote(
+        errorResponse(
+          request,
+          cfg,
+          400,
+          'INVALID_REQUEST',
+          'Amount must be a positive integer (> 0) for withdraw and exec_escrow fee quotes.',
+        ),
       )
     }
     if (parsedAmt > 0xffff_ffff_ffff_ffffn) {
-      return errorResponse(request, cfg, 400, 'INVALID_REQUEST', 'Amount exceeds u64::MAX.')
+      return respondQuote(errorResponse(request, cfg, 400, 'INVALID_REQUEST', 'Amount exceeds u64::MAX.'))
     }
     basisAmount = parsedAmt
   }
 
   const unwrapWsol = url.searchParams.get('unwrapWsol') === 'true'
   if (op === 'withdraw' && unwrapWsol && rawMint !== WSOL_MINT_STR) {
-    return errorResponse(
-      request,
-      cfg,
-      400,
-      'INVALID_REQUEST',
-      'unwrapWsol=true is only valid when mint is WSOL.',
+    return respondQuote(
+      errorResponse(
+        request,
+        cfg,
+        400,
+        'INVALID_REQUEST',
+        'unwrapWsol=true is only valid when mint is WSOL.',
+      ),
     )
   }
   const feeOnOutput = url.searchParams.get('feeOnOutput') === 'true'
@@ -1330,16 +1353,18 @@ async function handleFeeQuote(
   let outputCount = op === 'withdraw' ? 1 : 2
   if (rawOutputCount !== undefined && rawOutputCount !== '') {
     if (!/^\d{1,2}$/.test(rawOutputCount)) {
-      return errorResponse(request, cfg, 400, 'INVALID_REQUEST', 'Invalid outputCount.')
+      return respondQuote(errorResponse(request, cfg, 400, 'INVALID_REQUEST', 'Invalid outputCount.'))
     }
     const parsedOut = Number(rawOutputCount)
     if (parsedOut > maxOutputs) {
-      return errorResponse(
-        request,
-        cfg,
-        400,
-        'INVALID_REQUEST',
-        `outputCount must be in 0..=${maxOutputs} for ${op}.`,
+      return respondQuote(
+        errorResponse(
+          request,
+          cfg,
+          400,
+          'INVALID_REQUEST',
+          `outputCount must be in 0..=${maxOutputs} for ${op}.`,
+        ),
       )
     }
     outputCount = parsedOut
@@ -1349,16 +1374,18 @@ async function handleFeeQuote(
   let quotePoolId = cfg.allowedPoolIdList[0] ?? 0
   if (rawPoolId !== undefined && rawPoolId !== '') {
     if (!/^\d{1,10}$/.test(rawPoolId)) {
-      return errorResponse(request, cfg, 400, 'INVALID_REQUEST', 'Invalid poolId.')
+      return respondQuote(errorResponse(request, cfg, 400, 'INVALID_REQUEST', 'Invalid poolId.'))
     }
     const parsedPoolId = Number(rawPoolId)
     if (!Number.isSafeInteger(parsedPoolId) || !cfg.allowedPoolIds.has(parsedPoolId)) {
-      return errorResponse(
-        request,
-        cfg,
-        400,
-        'INVALID_REQUEST',
-        `poolId ${rawPoolId} is not permitted on this gateway (allowed: ${cfg.allowedPoolIdList.join(', ')}).`,
+      return respondQuote(
+        errorResponse(
+          request,
+          cfg,
+          400,
+          'INVALID_REQUEST',
+          `poolId ${rawPoolId} is not permitted on this gateway (allowed: ${cfg.allowedPoolIdList.join(', ')}).`,
+        ),
       )
     }
     quotePoolId = parsedPoolId
@@ -1376,16 +1403,18 @@ async function handleFeeQuote(
       : 0
   if (rawKemCount !== undefined && rawKemCount !== '') {
     if (!/^\d{1,2}$/.test(rawKemCount)) {
-      return errorResponse(request, cfg, 400, 'INVALID_REQUEST', 'Invalid kemCount.')
+      return respondQuote(errorResponse(request, cfg, 400, 'INVALID_REQUEST', 'Invalid kemCount.'))
     }
     const parsedKem = Number(rawKemCount)
     if (parsedKem > maxKems) {
-      return errorResponse(
-        request,
-        cfg,
-        400,
-        'INVALID_REQUEST',
-        `kemCount must be in 0..=${maxKems} for ${op}.`,
+      return respondQuote(
+        errorResponse(
+          request,
+          cfg,
+          400,
+          'INVALID_REQUEST',
+          `kemCount must be in 0..=${maxKems} for ${op}.`,
+        ),
       )
     }
     kemCount = parsedKem
@@ -1396,7 +1425,9 @@ async function handleFeeQuote(
   let missingAtaCount = 0
   if (rawMissingAta !== undefined && rawMissingAta !== '') {
     if (!/^\d{1,2}$/.test(rawMissingAta) || Number(rawMissingAta) > 5) {
-      return errorResponse(request, cfg, 400, 'INVALID_REQUEST', 'missingAtaCount must be an integer in 0..=5.')
+      return respondQuote(
+        errorResponse(request, cfg, 400, 'INVALID_REQUEST', 'missingAtaCount must be an integer in 0..=5.'),
+      )
     }
     missingAtaCount = allowExtraAtas ? Number(rawMissingAta) : 0
   }
@@ -1423,12 +1454,14 @@ async function handleFeeQuote(
       .map((s) => s.trim())
       .filter(Boolean)
     if (parts.length > 5 || parts.some((p) => !isValidPubkey(p))) {
-      return errorResponse(
-        request,
-        cfg,
-        400,
-        'INVALID_REQUEST',
-        'extraAtaMints must contain at most 5 valid Solana mint pubkeys.',
+      return respondQuote(
+        errorResponse(
+          request,
+          cfg,
+          400,
+          'INVALID_REQUEST',
+          'extraAtaMints must contain at most 5 valid Solana mint pubkeys.',
+        ),
       )
     }
     extraAtaMints = allowExtraAtas ? parts : []
@@ -1481,17 +1514,20 @@ async function handleFeeQuote(
   const feeOwner = cfg.feeOwnerPubkey ?? relayerPubkey
 
   if (!activeSigner || !feeOwner) {
-    return errorResponse(request, cfg, 503, 'LOW_BALANCE', 'Gateway fee payer is not configured.')
+    return respondQuote(errorResponse(request, cfg, 503, 'LOW_BALANCE', 'Gateway fee payer is not configured.'))
   }
 
+  const quotePoolPdaB58 = base58Encode(derivePoolPda(quotePoolId, cfg.programId).address)
   const mintsToFetch = Array.from(new Set([rawMint, ...extraAtaMints]))
   let rentSchedule: Awaited<ReturnType<typeof fetchLiveRentSchedule>>
+  let freshPoolAccs: Awaited<ReturnType<typeof fetchMultipleAccounts>>
   let mintMetas: Awaited<ReturnType<typeof fetchMintMetasWithData>>
   let pricesUsd: Awaited<ReturnType<typeof fetchOptInMintPricesUsd>>
   let currentEpoch: bigint | null
   try {
-    ;[rentSchedule, mintMetas, pricesUsd, currentEpoch] = await Promise.all([
+    ;[rentSchedule, freshPoolAccs, mintMetas, pricesUsd, currentEpoch] = await Promise.all([
       fetchLiveRentSchedule(cfg.rpcUrl, cfg.programId, quotePoolId),
+      fetchMultipleAccounts(cfg.rpcUrl, [quotePoolPdaB58]),
       fetchMintMetasWithData(cfg.rpcUrl, mintsToFetch, cfg.cluster),
       fetchOptInMintPricesUsd(
         cfg,
@@ -1505,19 +1541,46 @@ async function handleFeeQuote(
     )
   }
 
-  // Enforce PoolState pause level at quote time so callers never prove an unsubmittable tx.
-  if (rentSchedule.paused === PAUSE_HARD_FREEZE) {
+  // Claude M2 & Codex M10: Validate fresh PoolState directly (never rely on 5-min rent cache or allow
+  // unreadable/null pause state), and distinguish POOL_HARD_FROZEN from POOL_PAUSED per gateway-v1.md §8.
+  const freshPoolAcc = freshPoolAccs[0]
+  let freshPoolPaused: number
+  if (!freshPoolAcc || freshPoolAcc.owner !== cfg.programId || freshPoolAcc.bytes.length === 0) {
     return respondQuote(
       errorResponse(
         request,
         cfg,
         503,
-        'POOL_PAUSED',
+        'RPC_UNAVAILABLE',
+        'PoolState account is missing or unreadable; retry shortly.',
+      ),
+    )
+  }
+  try {
+    freshPoolPaused = decodePoolState(freshPoolAcc.bytes).paused
+  } catch {
+    return respondQuote(
+      errorResponse(
+        request,
+        cfg,
+        503,
+        'RPC_UNAVAILABLE',
+        'PoolState account data is malformed; retry shortly.',
+      ),
+    )
+  }
+  if (freshPoolPaused >= PAUSE_HARD_FREEZE) {
+    return respondQuote(
+      errorResponse(
+        request,
+        cfg,
+        503,
+        'POOL_HARD_FROZEN',
         'Pool is cryptographically hard-frozen; all spends and withdrawals are disabled.',
       ),
     )
   }
-  if (rentSchedule.paused === PAUSE_SOFT && !(op === 'withdraw' && outputCount === 0)) {
+  if (freshPoolPaused === PAUSE_SOFT && !(op === 'withdraw' && outputCount === 0)) {
     return respondQuote(
       errorResponse(
         request,
@@ -1559,7 +1622,9 @@ async function handleFeeQuote(
         dataSlice: { offset: 0, length: 1 },
       })
     } catch {
-      return errorResponse(request, cfg, 503, 'RPC_UNAVAILABLE', 'Upstream Solana RPC unavailable; retry.')
+      return respondQuote(
+        errorResponse(request, cfg, 503, 'RPC_UNAVAILABLE', 'Upstream Solana RPC unavailable; retry.'),
+      )
     }
     const feeAcc = ataInfos[0]
     feeRecipientExists = Boolean(feeAcc && feeAcc.owner === feeTokenProg && feeAcc.bytes.length > 0)
@@ -1598,6 +1663,10 @@ async function handleFeeQuote(
     needsFeeAtaSetup,
   })
 
+  // Codex M08: Include the missing fee-recipient ATA in the commercial per-missing-ATA surcharge count
+  // to match submit-time pricing (`activeSetupAtas.length`), so paying the exact quote never 402s.
+  const tariffMissingAtaCount = Math.min(5, missingAtaCount + (needsFeeAtaSetup ? 1 : 0))
+
   const draftRes = computeFeeQuoteDraft({
     cfg,
     op,
@@ -1605,7 +1674,7 @@ async function handleFeeQuote(
     feeDecimals,
     basisAmount,
     estimatedCostLamports,
-    missingAtaCount,
+    missingAtaCount: tariffMissingAtaCount,
     feeExempt: reqCtx.feeExempt,
     mintSafeForSelfPay,
     hasShieldedFvk: Boolean(fvkBundle),
@@ -1614,7 +1683,7 @@ async function handleFeeQuote(
     feeTokenPriceUsd: pricesUsd[rawMint] ?? null,
   })
   if (!draftRes.ok) {
-    return errorResponse(request, cfg, draftRes.status, draftRes.code, draftRes.error)
+    return respondQuote(errorResponse(request, cfg, draftRes.status, draftRes.code, draftRes.error))
   }
 
   const quoteCtx: GatewayFeeQuoteContext = {
@@ -1627,17 +1696,19 @@ async function handleFeeQuote(
     targetProgramId: rawTargetProgram,
     outputCount,
     instructionCount: 1,
-    missingAtaCount,
+    missingAtaCount: tariffMissingAtaCount,
   }
   const hookDraftRes = await runOnQuoteFeeHooks(hooks, quoteCtx, draftRes.draft)
   if (!hookDraftRes.ok) {
-    return errorResponse(
-      request,
-      cfg,
-      hookDraftRes.decision.status,
-      hookDraftRes.decision.code,
-      hookDraftRes.decision.error ?? 'Fee quote denied.',
-      { retryAfterSec: hookDraftRes.decision.retryAfterSec, headers: hookDraftRes.decision.headers },
+    return respondQuote(
+      errorResponse(
+        request,
+        cfg,
+        hookDraftRes.decision.status,
+        hookDraftRes.decision.code,
+        hookDraftRes.decision.error ?? 'Fee quote denied.',
+        { retryAfterSec: hookDraftRes.decision.retryAfterSec, headers: hookDraftRes.decision.headers },
+      ),
     )
   }
   const finalDraft = hookDraftRes.draft
@@ -1709,14 +1780,16 @@ async function handleFeeQuote(
         effectiveFeeBps = 0
         effectiveReason = 'Small amount sponsored under micro-subsidy rate limits.'
       } else {
-        return errorResponse(
-          request,
-          cfg,
-          400,
-          'AMOUNT_TOO_SMALL',
-          exceedsMaxFeeBps
-            ? `Amount is too small to satisfy grossed-up fee floor under maxFeeBps (${finalDraft.maxFeeBps}).`
-            : 'Amount is too small to cover the grossed-up on-chain fee.',
+        return respondQuote(
+          errorResponse(
+            request,
+            cfg,
+            400,
+            'AMOUNT_TOO_SMALL',
+            exceedsMaxFeeBps
+              ? `Amount is too small to satisfy grossed-up fee floor under maxFeeBps (${finalDraft.maxFeeBps}).`
+              : 'Amount is too small to cover the grossed-up on-chain fee.',
+          ),
         )
       }
     }

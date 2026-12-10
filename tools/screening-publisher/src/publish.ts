@@ -10,7 +10,7 @@ export const SCREENING_SIGNING_DOMAIN = `${SCREENING_SCHEMA}\n`
 export const OFAC_SDN_PRIMARY_URL =
   'https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/SDN.XML'
 export const OFAC_SDN_FALLBACK_URL = 'https://www.treasury.gov/ofac/downloads/sdn.xml'
-export const PUBLISHER_USER_AGENT = 'audren-gateway-screening-publisher/2.0.2'
+export const PUBLISHER_USER_AGENT = 'audren-gateway-screening-publisher/2.0.3'
 export const MAX_REMOTE_FEED_BYTES = 50 * 1024 * 1024
 
 function isPrivateOrReservedIpv4Octets(a: number, b: number, c: number, d: number): boolean {
@@ -551,7 +551,14 @@ export async function fetchOfacSdnXml(
           `OFAC feed ${sanitizeUrlForLog(currentUrl)}`,
         )
         if ((text.includes('<sdnList') || text.includes('<sdnEntry')) && text.includes('</sdnList>')) {
-          return text
+          const parsedCandidate = parseOfacSdnSolanaXml(text)
+          if (parsedCandidate.addresses.length > 0) {
+            return text
+          }
+          lastErr = new Error(
+            `OFAC SDN XML from ${sanitizeUrlForLog(currentUrl)} yielded 0 valid Solana addresses`,
+          )
+          break
         }
         lastErr = new Error(
           `Incomplete or unexpected XML document from ${sanitizeUrlForLog(currentUrl)}`,
