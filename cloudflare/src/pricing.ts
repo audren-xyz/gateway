@@ -49,20 +49,41 @@ export function grossUpToken2022Amount(
   return gross
 }
 
-function positiveNumberToDecimalRational(value: number): { num: bigint; den: bigint } | null {
-  if (!Number.isFinite(value) || value <= 0) return null
-  const expStr = value.toExponential(15)
-  const m = expStr.match(/^(\d)(?:\.(\d+))?e([+-]?\d+)$/)
+/**
+ * Parse a positive decimal price string or finite JS number into an exact reduced-zero rational
+ * `num / den` WITHOUT `toExponential(15)` truncation (Codex R4 L7). Accepts decimal literals
+ * (e.g. `"1.0000000000000002"`) and scientific notation (e.g. `"1.25e-8"`).
+ */
+function positiveDecimalToRational(value: number | string): { num: bigint; den: bigint } | null {
+  let raw: string
+  if (typeof value === 'string') {
+    raw = value.trim()
+    if (!raw || raw.startsWith('-')) return null
+    if (raw.startsWith('+')) raw = raw.slice(1)
+  } else {
+    if (!Number.isFinite(value) || value <= 0) return null
+    // String(number) preserves all significant IEEE-754 decimal digits (up to 17), never truncating
+    // the final digit like `toExponential(15)` does.
+    raw = String(value)
+  }
+  const m = raw.match(/^(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/)
   if (!m) return null
-  const digits = `${m[1]}${m[2] ?? ''}`.replace(/0+$/, '') || '0'
-  const fracLen = (m[2] ?? '').length
-  const trimmedZeros = `${m[1]}${m[2] ?? ''}`.length - digits.length
-  const exp10 = Number.parseInt(m[3]!, 10) - fracLen + trimmedZeros
-  const mantissa = BigInt(digits)
+  const intPart = m[1]!
+  const fracPart = m[2] ?? ''
+  const expPart = m[3] ? Number.parseInt(m[3], 10) : 0
+  if (!Number.isSafeInteger(expPart) || Math.abs(expPart) > 400) return null
+  const combined = `${intPart}${fracPart}`
+  if (/^0+$/.test(combined)) return null
+  const strippedTrailing = combined.replace(/0+$/, '')
+  const trimmedZeros = combined.length - strippedTrailing.length
+  const exp10 = expPart - fracPart.length + trimmedZeros
+  const mantissa = BigInt(strippedTrailing)
   if (mantissa <= 0n) return null
   if (exp10 >= 0) {
+    if (exp10 > 400) return null
     return { num: mantissa * 10n ** BigInt(exp10), den: 1n }
   }
+  if (-exp10 > 400) return null
   return { num: mantissa, den: 10n ** BigInt(-exp10) }
 }
 
@@ -71,19 +92,19 @@ export function lamportsToNetTokenUnits(params: {
   marginBps: number
   mint: string
   decimals: number
-  solPriceUsd: number | null
-  tokenPriceUsd: number | null
+  solPriceUsd: number | string | null
+  tokenPriceUsd: number | string | null
 }): bigint | null {
   const { costLamports, marginBps, mint, decimals, solPriceUsd, tokenPriceUsd } = params
   const clampedMargin = BigInt(Math.max(10_000, Math.trunc(marginBps)))
   const requiredLamports = (costLamports * clampedMargin + 9_999n) / 10_000n
   if (mint === WSOL_MINT_STR) return requiredLamports
-  if (!solPriceUsd || solPriceUsd <= 0 || !tokenPriceUsd || tokenPriceUsd <= 0) return null
+  if (solPriceUsd === null || tokenPriceUsd === null) return null
   if (!Number.isInteger(decimals) || decimals < 0 || decimals > 255) return null
-  const solRat = positiveNumberToDecimalRational(solPriceUsd)
-  const tokRat = positiveNumberToDecimalRational(tokenPriceUsd)
+  const solRat = positiveDecimalToRational(solPriceUsd)
+  const tokRat = positiveDecimalToRational(tokenPriceUsd)
   if (!solRat || !tokRat) return null
-  // Exact BigInt rational ceiling across full SPL 0..=255 decimal range (Codex M09):
+  // Exact BigInt rational ceiling across full SPL 0..=255 decimal range (Codex M09 & R4 L7):
   // units = ceil(requiredLamports * solPriceUsd / (1e9 * tokenPriceUsd) * 10^decimals)
   const numerator = requiredLamports * solRat.num * tokRat.den * 10n ** BigInt(decimals)
   const denominator = 1_000_000_000n * solRat.den * tokRat.num
@@ -92,7 +113,7 @@ export function lamportsToNetTokenUnits(params: {
   return units > 0n ? units : 1n
 }
 
-const PRICE_CACHE = new Map<string, { usd: number | null; fetchedAt: number }>()
+const PRICE_CACHE = new Map<string, { usd: string | null; fetchedAt: number }>()
 const PRICE_TTL_MS = 60_000
 const NEGATIVE_PRICE_TTL_MS = 15_000
 const PRICE_CACHE_MAX = 512
@@ -107,8 +128,8 @@ function priceCacheScopePrefix(cfg: GatewayConfig): string {
 export async function fetchOptInMintPricesUsd(
   cfg: GatewayConfig,
   mints: string[],
-): Promise<Record<string, number>> {
-  const out: Record<string, number> = {}
+): Promise<Record<string, string>> {
+  const out: Record<string, string> = {}
   if (!cfg.priceFeedUrl || mints.length === 0) return out
   const now = Date.now()
   const scopePrefix = priceCacheScopePrefix(cfg)
@@ -140,20 +161,26 @@ export async function fetchOptInMintPricesUsd(
       await res.body?.cancel?.().catch(() => {})
       return out
     }
-    const body = (await res.json()) as Record<string, { usdPrice?: number; price?: string | number }>
+    const body = (await res.json()) as Record<string, { usdPrice?: number | string; price?: string | number }>
     const map =
-      (body as { data?: Record<string, { usdPrice?: number; price?: string | number }> }).data ?? body
+      (body as { data?: Record<string, { usdPrice?: number | string; price?: string | number }> }).data ?? body
     for (const m of missing) {
       const cacheKey = `${scopePrefix}${m}`
       const entry = map[m]
-      const val = Number(entry?.usdPrice ?? entry?.price ?? NaN)
+      const rawVal = entry?.usdPrice ?? entry?.price
+      const strVal =
+        typeof rawVal === 'string'
+          ? rawVal.trim()
+          : typeof rawVal === 'number' && Number.isFinite(rawVal) && rawVal > 0
+            ? String(rawVal)
+            : null
       if (PRICE_CACHE.size >= PRICE_CACHE_MAX) {
         const oldest = PRICE_CACHE.keys().next().value
         if (oldest !== undefined) PRICE_CACHE.delete(oldest)
       }
-      if (Number.isFinite(val) && val > 0) {
-        out[m] = val
-        PRICE_CACHE.set(cacheKey, { usd: val, fetchedAt: now })
+      if (strVal !== null && positiveDecimalToRational(strVal) !== null) {
+        out[m] = strVal
+        PRICE_CACHE.set(cacheKey, { usd: strVal, fetchedAt: now })
       } else {
         PRICE_CACHE.set(cacheKey, { usd: null, fetchedAt: now })
       }
@@ -291,8 +318,10 @@ export function computeFeeQuoteDraft(params: {
   mintSafeForSelfPay: boolean
   hasShieldedFvk: boolean
   callerOverride: CallerFeeOverride | null
-  solPriceUsd: number | null
-  feeTokenPriceUsd: number | null
+  solPriceUsd: number | string | null
+  feeTokenPriceUsd: number | string | null
+  /** True when the operation requires creating a withdraw recipient ATA (anti-siphon self-pay required). */
+  requiresWithdrawRecipientAta?: boolean
   /** True at submit time to apply 10% downward dynamic fee/rent jitter tolerance. */
   applySubmitJitterTolerance?: boolean
 }): ComputedFeeDraftResult | FeeDraftRejected {
@@ -311,10 +340,19 @@ export function computeFeeQuoteDraft(params: {
     callerOverride,
     solPriceUsd,
     feeTokenPriceUsd,
+    requiresWithdrawRecipientAta = false,
     applySubmitJitterTolerance = false,
   } = params
 
   if (feeExempt) {
+    if (requiresWithdrawRecipientAta) {
+      return {
+        ok: false,
+        status: 402,
+        code: 'FEE_REQUIRED',
+        error: 'Creating a withdraw recipient ATA requires verified on-chain self-pay fee coverage.',
+      }
+    }
     return {
       ok: true,
       minFlatFeeUnits: 0n,
@@ -332,6 +370,14 @@ export function computeFeeQuoteDraft(params: {
   }
 
   if (cfg.feeModel === 'free' || cfg.feeModel === 'offchain') {
+    if (requiresWithdrawRecipientAta) {
+      return {
+        ok: false,
+        status: 402,
+        code: 'FEE_REQUIRED',
+        error: 'Creating a withdraw recipient ATA requires verified on-chain self-pay fee coverage.',
+      }
+    }
     return {
       ok: true,
       minFlatFeeUnits: 0n,
@@ -479,7 +525,7 @@ export function computeFeeQuoteDraft(params: {
       requiredNetUnits > (basisAmount * BigInt(rules.maxFeeBps)) / 10_000n
     const exceedsBasisAmount = requiredNetUnits >= basisAmount
     if (exceedsMaxFeeBps || exceedsBasisAmount) {
-      if (cfg.feeModel === 'hybrid' && cfg.allowMicroSubsidy) {
+      if (cfg.feeModel === 'hybrid' && cfg.allowMicroSubsidy && !requiresWithdrawRecipientAta) {
         return {
           ok: true,
           minFlatFeeUnits,

@@ -105,6 +105,7 @@ import {
 import {
   RpcClusterMismatchError,
   SolanaRpcJsonError,
+  applyPoolStateToRentSchedule,
   applyToken2022FeeHaircut,
   confirmSignature,
   fetchCurrentEpoch,
@@ -457,9 +458,12 @@ async function runOnSettleBeforeResponseHooks(
   | { ok: true; headers: Record<string, string> }
   | { ok: false; decision: Extract<HookDecision, { allow: false }> }
 > {
-  // Codex M07: allow at most ONE irreversible GET settlement hook so an earlier payment settlement
-  // can never be collected and then discarded by a second settlement hook failing.
-  const settleHooks = hooks.filter((h) => Boolean(h.onSettleBeforeResponse))
+  // Codex M07 & R4 M9: allow at most ONE irreversible GET settlement hook applicable to THIS route
+  // so hooks protecting disjoint routes (e.g. one x402 hook on submit and another on fee-quote)
+  // never disable unrelated GETs like /v1/info, while conflicting hooks on the same route fail closed.
+  const settleHooks = hooks.filter(
+    (h) => Boolean(h.onSettleBeforeResponse) && (!h.settleRoutes || h.settleRoutes.includes(ctx.route)),
+  )
   if (settleHooks.length > 1) {
     return {
       ok: false,
@@ -1541,10 +1545,11 @@ async function handleFeeQuote(
     )
   }
 
-  // Claude M2 & Codex M10: Validate fresh PoolState directly (never rely on 5-min rent cache or allow
-  // unreadable/null pause state), and distinguish POOL_HARD_FROZEN from POOL_PAUSED per gateway-v1.md §8.
+  // Claude M2, Codex M10 & Codex R4 M1: Validate fresh PoolState directly (never rely on 5-min rent
+  // cache for pause eligibility OR rent fees), distinguish POOL_HARD_FROZEN vs POOL_PAUSED, and
+  // recompute rentSchedule from the fresh PoolState so pause transitions never quote stale rent.
   const freshPoolAcc = freshPoolAccs[0]
-  let freshPoolPaused: number
+  let freshPool: ReturnType<typeof decodePoolState>
   if (!freshPoolAcc || freshPoolAcc.owner !== cfg.programId || freshPoolAcc.bytes.length === 0) {
     return respondQuote(
       errorResponse(
@@ -1557,7 +1562,7 @@ async function handleFeeQuote(
     )
   }
   try {
-    freshPoolPaused = decodePoolState(freshPoolAcc.bytes).paused
+    freshPool = decodePoolState(freshPoolAcc.bytes)
   } catch {
     return respondQuote(
       errorResponse(
@@ -1569,6 +1574,8 @@ async function handleFeeQuote(
       ),
     )
   }
+  const freshPoolPaused = freshPool.paused
+  rentSchedule = applyPoolStateToRentSchedule(rentSchedule, freshPool)
   if (freshPoolPaused >= PAUSE_HARD_FREEZE) {
     return respondQuote(
       errorResponse(
@@ -1667,6 +1674,10 @@ async function handleFeeQuote(
   // to match submit-time pricing (`activeSetupAtas.length`), so paying the exact quote never 402s.
   const tariffMissingAtaCount = Math.min(5, missingAtaCount + (needsFeeAtaSetup ? 1 : 0))
 
+  // Codex R4 M2: Mirror submit-time unconditional anti-siphon admission rule (router.ts):
+  // creating a withdraw recipient ATA requires verified on-chain self-pay across ALL fee models.
+  const requiresWithdrawRecipientAta = op === 'withdraw' && !unwrapWsol && missingAtaCount > 0
+
   const draftRes = computeFeeQuoteDraft({
     cfg,
     op,
@@ -1681,6 +1692,7 @@ async function handleFeeQuote(
     callerOverride: reqCtx.feeOverride,
     solPriceUsd: pricesUsd[WSOL_MINT_STR] ?? null,
     feeTokenPriceUsd: pricesUsd[rawMint] ?? null,
+    requiresWithdrawRecipientAta,
   })
   if (!draftRes.ok) {
     return respondQuote(errorResponse(request, cfg, draftRes.status, draftRes.code, draftRes.error))
@@ -1712,6 +1724,17 @@ async function handleFeeQuote(
     )
   }
   const finalDraft = hookDraftRes.draft
+  if (requiresWithdrawRecipientAta && finalDraft.billingMode !== 'self_paying') {
+    return respondQuote(
+      errorResponse(
+        request,
+        cfg,
+        402,
+        'FEE_REQUIRED',
+        'Creating a withdraw recipient ATA requires verified on-chain self-pay fee coverage.',
+      ),
+    )
+  }
 
   let effectiveBillingMode = finalDraft.billingMode
   let effectiveMaxFeeBps: number | null = finalDraft.maxFeeBps
@@ -1882,9 +1905,12 @@ async function handleFeeQuote(
     }
   }
 
-  const solUsd = pricesUsd[WSOL_MINT_STR] ?? null
+  const solUsdRaw = pricesUsd[WSOL_MINT_STR] ?? null
+  const solUsdNum = solUsdRaw !== null ? Number(solUsdRaw) : null
   const estimatedRelayCostUsd =
-    solUsd !== null ? Number(((Number(estimatedCostLamports) / 1e9) * solUsd).toFixed(6)) : null
+    solUsdNum !== null && Number.isFinite(solUsdNum)
+      ? Number(((Number(estimatedCostLamports) / 1e9) * solUsdNum).toFixed(6))
+      : null
 
   const quoteOkRes = jsonResponse(request, cfg, {
     ok: true,

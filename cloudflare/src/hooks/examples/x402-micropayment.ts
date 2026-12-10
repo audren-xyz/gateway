@@ -211,6 +211,7 @@ export function createX402MicropaymentHook(options: X402MicropaymentOptions): Ga
 
   return {
     corsAllowHeaders: ['payment-signature'],
+    settleRoutes: Array.from(routes),
 
     async onRequest(ctx: GatewayRequestContext): Promise<HookDecision> {
       if (!routes.has(ctx.route)) return { allow: true }

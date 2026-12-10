@@ -135,10 +135,15 @@ printf '%s' "https://your-mainnet-rpc.example.com" | npx --yes pnpm@10 exec wran
 npx --yes pnpm@10 exec wrangler secret put RELAYER_SECRETS_JSON --config wrangler.prod.jsonc < ~/.config/audren-gateway-mainnet/hot-payer.json
 
 # 6. Verify all 24 conformance checks (add --bearer / --api-key when AUTH_REQUIRED="true",
-#    and --test-blocked-address when SCREENING_ENABLED="true")
+#    and --holdings-proof when a require_proof Mode 3 holdings gate is enabled).
+#    Note: On a live Solana RPC, synthetic zero-proof fixtures fail Groth16 simulation (422) BEFORE
+#    post-simulation Layer-1 address screening runs, so Check #24 reports live screening as
+#    "unverified" unless you supply real valid proof fixtures via --test-blocked-payload +
+#    --test-control-payload (or verify screening end-to-end against a mock-RPC staging target via
+#    --test-blocked-address / `pnpm --dir cloudflare test`).
 npx --yes @audren-xyz/gateway-conformance \
   --url https://audren-gateway-mainnet.<your-subdomain>.workers.dev \
-  --cluster mainnet --bearer "$VALID_JWT" --test-blocked-address "<sanctioned-sol-pubkey>"
+  --cluster mainnet --bearer "$VALID_JWT"
 ```
 
 Schedule snapshot refreshes well within `SCREENING_MAX_AGE_SEC` (e.g. `.github/workflows/publish-screening.yml` every 6 hours). Configure `SCREENING_SIGNING_KEY_HEX`, `SCREENING_R2_BUCKET` (single bucket or comma-separated list), `CLOUDFLARE_ACCOUNT_ID`, and `CLOUDFLARE_API_TOKEN` in the GitHub **`production` environment**, and set optional variable `vars.SCREENING_R2_KEY` (default `screening/ofac-solana.json`) to match your `SCREENING_LIST_URL="r2://<key>"`. Missing secrets cause scheduled runs to silently skip (`ready=false`), while manual `workflow_dispatch` fails fast — always trigger a manual test run after setup.

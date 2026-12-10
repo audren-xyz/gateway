@@ -501,6 +501,56 @@ function computeSysvarRentMinBalance(
   return floored
 }
 
+export function applyPoolStateToRentSchedule(
+  base: LiveRentSchedule,
+  pool: ReturnType<typeof decodePoolState>,
+): LiveRentSchedule {
+  const divCeil = (a: bigint, b: bigint) => (a + b - 1n) / b
+  const livePerNote =
+    divCeil(base.bundlePageRentLamports, BigInt(BUNDLES_PER_PAGE)) +
+    divCeil(base.siblingPageRentLamports, BigInt(SIBLINGS_PER_PAGE)) +
+    divCeil(base.subrootPageRentLamports, SUBROOT_CHUNK_BUNDLES * BigInt(SUBROOTS_PER_PAGE)) +
+    divCeil(base.memoPageRentLamports, BigInt(MEMO_NOTES_PER_PAGE))
+  const livePerKem = divCeil(base.kemPageRentLamports, BigInt(KEMS_PER_PAGE))
+  const livePerNf = divCeil(base.nfPageRentLamports, BigInt(NF_PER_PAGE))
+
+  let noteRentPerLeafLamports: bigint
+  let kemRentPerCapsuleLamports: bigint
+  let nfPageRentPerNfLamports: bigint
+  if (pool.paused !== PAUSE_OPEN) {
+    noteRentPerLeafLamports = 0n
+    kemRentPerCapsuleLamports = 0n
+    nfPageRentPerNfLamports = 0n
+  } else {
+    noteRentPerLeafLamports =
+      pool.noteRentFee > 0n
+        ? pool.noteRentFee < livePerNote
+          ? pool.noteRentFee
+          : livePerNote
+        : 0n
+    kemRentPerCapsuleLamports =
+      pool.kemRentFee > 0n
+        ? pool.kemRentFee < livePerKem
+          ? pool.kemRentFee
+          : livePerKem
+        : 0n
+    nfPageRentPerNfLamports = pool.nfRentFee < livePerNf ? pool.nfRentFee : livePerNf
+  }
+  const swapBaselineLamports =
+    2n * (base.nullifierRentLamports + nfPageRentPerNfLamports) +
+    2n * noteRentPerLeafLamports +
+    20_000n
+  return {
+    ...base,
+    vkId: pool.vkId,
+    paused: pool.paused,
+    noteRentPerLeafLamports,
+    kemRentPerCapsuleLamports,
+    nfPageRentPerNfLamports,
+    swapBaselineLamports,
+  }
+}
+
 export async function fetchLiveRentSchedule(
   rpcUrl: string,
   programId: string,

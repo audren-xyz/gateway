@@ -233,6 +233,12 @@ export interface GatewayHooks {
    */
   onIdempotentReplay?(ctx: GatewayRequestContext): void
   /**
+   * Optional route allowlist for `onSettleBeforeResponse` (e.g. `['fee-quote']`). When set, the
+   * router counts and invokes `onSettleBeforeResponse` strictly on those routes so disjoint hooks
+   * (such as one x402 hook on `submit` and another on `fee-quote`) never disable unrelated GETs.
+   */
+  readonly settleRoutes?: readonly GatewayRoute[]
+  /**
    * Optional settlement hook for non-submit protected routes (such as `info` and `fee-quote`).
    * Runs strictly AFTER the route validated preconditions and constructed a `2xx` response,
    * preventing payment rails such as x402 from settling on `503 LOW_BALANCE` or `400` errors.

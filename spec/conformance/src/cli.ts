@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { realpathSync } from 'node:fs'
+import { readFileSync, realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import {
   ASSET_MODE_PRIVATE,
@@ -63,6 +63,10 @@ export interface ConformanceOptions {
   /** Optional Mode 3 `X-Audren-Holdings-Proof` compact header for `mode: "require_proof"` gateways. */
   holdingsProof?: string
   testBlockedAddress?: string
+  /** Optional pre-built valid blocked withdraw payload (for proving post-sim screening on live RPC). */
+  testBlockedPayload?: Record<string, unknown>
+  /** Optional pre-built valid unblocked control payload paired with `testBlockedPayload`. */
+  testControlPayload?: Record<string, unknown>
   /** Expect live/mock confirmation (`200`/`202`) for valid synthetic submissions (e.g. mock RPC suite). */
   expectSyntheticConfirm?: boolean
   /** Optional hook called by test suites to inspect last observed RPC simulation metadata. */
@@ -466,7 +470,13 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
   let allowedTargetPrograms: string[] | null = null
   let holdingsGate: Record<string, unknown> | null = null
   try {
-    const res = await safeFetch(`${baseUrl}/v1/info`, { headers: authHeaders }, Boolean(options.apiKey || options.bearerToken))
+    // Codex R4 M10: forward X-Audren-Holdings-Proof on /v1/info when --holdings-proof is supplied
+    // so require_proof gateways protecting discovery can complete Check #2.
+    const res = await safeFetch(
+      `${baseUrl}/v1/info`,
+      { headers: submitAuthHeaders },
+      Boolean(options.apiKey || options.bearerToken || options.holdingsProof),
+    )
     const json = (await res.json()) as Record<string, unknown>
     relayerPubkey = typeof json.relayerPubkey === 'string' ? json.relayerPubkey : ''
     feeOwner = typeof json.feeOwner === 'string' ? json.feeOwner : ''
@@ -1483,13 +1493,19 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
         (allowSponsoredQuota429 || (feeModel === 'hybrid' && !relayerShieldedAddress && allowPublicOnboardingSubsidy)) &&
         isValidQuotaExhausted429(qTransfer, qtJson) &&
         isValidQuotaExhausted429(qTransferWithAmt, qtAmtJson)
+      // Codex R4 L9: require feeBps === 0 on BOTH amount-free AND amount-bearing private-transfer
+      // quotes, plus equality across every amount-independent pricing field.
       const transferValid200 =
         qTransfer.status === 200 &&
         qTransferWithAmt.status === 200 &&
         hasRequiredQuoteFields(qtJson, 'transfer', null) &&
         hasRequiredQuoteFields(qtAmtJson, 'transfer', null) &&
+        qtJson.billingMode === qtAmtJson.billingMode &&
         qtJson.relayerFee === qtAmtJson.relayerFee &&
-        qtJson.feeBps === 0
+        qtJson.minFlatFeeUnits === qtAmtJson.minFlatFeeUnits &&
+        qtJson.maxFeeBps === qtAmtJson.maxFeeBps &&
+        qtJson.feeBps === 0 &&
+        qtAmtJson.feeBps === 0
       const transferPrivacyOk = transferRequiresFvk
         ? (qTransfer.status === 402 &&
             qTransferWithAmt.status === 402 &&
@@ -1532,25 +1548,27 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       | 'unverified_opaque_denial'
       | 'unverified_inconclusive'
       | 'failed' = screeningEnabled ? 'unverified_no_fixture' : 'disabled'
-    if (screeningEnabled && options.testBlockedAddress) {
-      const blockedPayload = buildTransactPayload({
-        payerB58: safePayer,
-        programId: safeProg,
-        poolId,
-        vkId: activeVkId,
-        nf0Fill: 115,
-        outputMask: 0,
-        assetMode: ASSET_MODE_PUBLIC,
-        flags: WITHDRAW_FLAG_UNWRAP_WSOL,
-        publicAmountOut: 1_000_000n,
-        recipientAccountB58: options.testBlockedAddress,
-      })
+    if (screeningEnabled && (options.testBlockedPayload || options.testBlockedAddress)) {
+      const blockedPayload =
+        options.testBlockedPayload ??
+        buildTransactPayload({
+          payerB58: safePayer,
+          programId: safeProg,
+          poolId,
+          vkId: activeVkId,
+          nf0Fill: 115,
+          outputMask: 0,
+          assetMode: ASSET_MODE_PUBLIC,
+          flags: WITHDRAW_FLAG_UNWRAP_WSOL,
+          publicAmountOut: 1_000_000n,
+          recipientAccountB58: options.testBlockedAddress,
+        })
       const r = await postSubmit({ cluster: options.cluster, ...blockedPayload })
       const rawBody = JSON.stringify(r.json)
       const opaque403 =
         r.status === 403 &&
         r.json.code === 'POLICY_DENIED' &&
-        !rawBody.includes(options.testBlockedAddress)
+        (!options.testBlockedAddress || !rawBody.includes(options.testBlockedAddress))
       if (opaque403) {
         // Differentiate address screening from an unrelated blanket 403 POLICY_DENIED hook
         // by probing an identical payload with an unblocked control recipient.
@@ -1558,18 +1576,20 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
           makeDummyPubkey(116) === options.testBlockedAddress
             ? makeDummyPubkey(117)
             : makeDummyPubkey(116)
-        const ctrlPayload = buildTransactPayload({
-          payerB58: safePayer,
-          programId: safeProg,
-          poolId,
-          vkId: activeVkId,
-          nf0Fill: 116,
-          outputMask: 0,
-          assetMode: ASSET_MODE_PUBLIC,
-          flags: WITHDRAW_FLAG_UNWRAP_WSOL,
-          publicAmountOut: 1_000_000n,
-          recipientAccountB58: controlRecipient,
-        })
+        const ctrlPayload =
+          options.testControlPayload ??
+          buildTransactPayload({
+            payerB58: safePayer,
+            programId: safeProg,
+            poolId,
+            vkId: activeVkId,
+            nf0Fill: 116,
+            outputMask: 0,
+            assetMode: ASSET_MODE_PUBLIC,
+            flags: WITHDRAW_FLAG_UNWRAP_WSOL,
+            publicAmountOut: 1_000_000n,
+            recipientAccountB58: controlRecipient,
+          })
         const ctrl = await postSubmit({ cluster: options.cluster, ...ctrlPayload })
         const isConformingSubmitReceipt = (resp: typeof ctrl): boolean => {
           if (resp.status !== 200 && resp.status !== 202) return false
@@ -1651,9 +1671,11 @@ async function main() {
   let bearerToken: string | undefined
   let holdingsProof: string | undefined
   let testBlockedAddress: string | undefined
+  let testBlockedPayloadPath: string | undefined
+  let testControlPayloadPath: string | undefined
   let jsonOutput = false
   const usage =
-    'Usage: audren-gateway-conformance --url <https://...> [--cluster devnet|mainnet] [--api-key <key>] [--bearer <jwt>] [--holdings-proof <header>] [--test-blocked-address <pubkey>] [--json]'
+    'Usage: audren-gateway-conformance --url <https://...> [--cluster devnet|mainnet] [--api-key <key>] [--bearer <jwt>] [--holdings-proof <header>] [--test-blocked-address <pubkey>] [--test-blocked-payload <json-file> --test-control-payload <json-file>] [--json]'
 
   const requireArg = (flag: string, idx: number): string => {
     const v = args[idx + 1]
@@ -1694,6 +1716,12 @@ async function main() {
     } else if (a === '--test-blocked-address') {
       testBlockedAddress = requireArg('--test-blocked-address', i)
       i++
+    } else if (a === '--test-blocked-payload') {
+      testBlockedPayloadPath = requireArg('--test-blocked-payload', i)
+      i++
+    } else if (a === '--test-control-payload') {
+      testControlPayloadPath = requireArg('--test-control-payload', i)
+      i++
     } else if (a === '--json') {
       jsonOutput = true
     } else {
@@ -1707,6 +1735,17 @@ async function main() {
     process.exit(1)
   }
 
+  if (Boolean(testBlockedPayloadPath) !== Boolean(testControlPayloadPath)) {
+    console.error('--test-blocked-payload and --test-control-payload must be supplied together\n' + usage)
+    process.exit(1)
+  }
+  const testBlockedPayload = testBlockedPayloadPath
+    ? (JSON.parse(readFileSync(testBlockedPayloadPath, 'utf8')) as Record<string, unknown>)
+    : undefined
+  const testControlPayload = testControlPayloadPath
+    ? (JSON.parse(readFileSync(testControlPayloadPath, 'utf8')) as Record<string, unknown>)
+    : undefined
+
   const report = await runConformanceSuite({
     url,
     cluster,
@@ -1714,6 +1753,8 @@ async function main() {
     bearerToken,
     holdingsProof,
     testBlockedAddress,
+    testBlockedPayload,
+    testControlPayload,
   })
 
   if (jsonOutput) {

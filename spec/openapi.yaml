@@ -101,6 +101,10 @@ paths:
       responses:
         '200':
           description: Gateway metadata
+          headers:
+            Payment-Response:
+              description: Optional settlement receipt attached when a GET payment hook (e.g. x402) protects `/v1/info`
+              schema: { type: string }
           content:
             application/json:
               schema:
@@ -247,6 +251,10 @@ paths:
       responses:
         '200':
           description: Fee quote
+          headers:
+            Payment-Response:
+              description: Optional settlement receipt attached when a GET payment hook (e.g. x402) protects `/v1/fee-quote`
+              schema: { type: string }
           content:
             application/json:
               schema:
@@ -416,10 +424,6 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '422':
           description: Pre-flight simulation failed or transaction reverted on-chain
-          headers:
-            Payment-Response:
-              description: Optional compensation or retry-credit header attached by payment hooks (e.g. x402) via `onBroadcastAborted`
-              schema: { type: string }
           content:
             application/json:
               schema:

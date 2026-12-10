@@ -4303,6 +4303,81 @@ test('Round 2 Gateway regressions: M11 target/pause quote gates, M12 fail-closed
       200,
       'Claude MEDIUM: hook-sponsored override must honor caller who paid >= minFlatFeeUnits as self_paying instead of 429',
     )
+
+    // Codex R4 M1: Pause transition MUST price full-exit quote against fresh PoolState rent (NOT stale 5-min rent cache)
+    poolPausedLevel = 0
+    clearGatewayRuntimeCaches()
+    const qOpenWarm = await handleGatewayRequest(
+      new Request('https://gw.test/v1/fee-quote?op=withdraw&amount=100000000&outputCount=0'),
+      { ...baseEnv, FEE_MODEL: 'onchain' },
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(qOpenWarm.status, 200)
+    const openCost = BigInt((await qOpenWarm.json()).estimatedRelayCostLamports)
+    // Flip pool to PAUSE_SOFT WITHOUT clearing cache: fresh PoolState zeroes page rent immediately!
+    poolPausedLevel = 1
+    const qPausedWarm = await handleGatewayRequest(
+      new Request('https://gw.test/v1/fee-quote?op=withdraw&amount=100000000&outputCount=0'),
+      { ...baseEnv, FEE_MODEL: 'onchain' },
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(qPausedWarm.status, 200)
+    const pausedWarmCost = BigInt((await qPausedWarm.json()).estimatedRelayCostLamports)
+    clearGatewayRuntimeCaches()
+    const qPausedCold = await handleGatewayRequest(
+      new Request('https://gw.test/v1/fee-quote?op=withdraw&amount=100000000&outputCount=0'),
+      { ...baseEnv, FEE_MODEL: 'onchain' },
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(qPausedCold.status, 200)
+    const pausedColdCost = BigInt((await qPausedCold.json()).estimatedRelayCostLamports)
+    assert.equal(pausedWarmCost, pausedColdCost, 'R4 M1: warm-cache soft-paused quote MUST equal cold-cache fresh rent')
+    assert.ok(pausedWarmCost < openCost, 'R4 M1: soft-paused full exit must immediately drop per-nf page rent')
+    poolPausedLevel = 0
+
+    // Codex R4 M2: Free-mode SPL withdrawal with missing recipient ATA MUST fail 402 FEE_REQUIRED on quote (matching submit!)
+    const qFreeMissingAta = await handleGatewayRequest(
+      new Request(
+        `https://gw.test/v1/fee-quote?op=withdraw&mint=${usdcMintB58}&amount=10000000&missingAtaCount=1`,
+      ),
+      { ...baseEnv, FEE_MODEL: 'free' },
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(qFreeMissingAta.status, 402, 'R4 M2: free-mode withdraw with missing recipient ATA must reject 402 at quote time')
+    assert.equal((await qFreeMissingAta.json()).code, 'FEE_REQUIRED')
+
+    // Codex R4 M9: Two x402 hooks protecting disjoint routes (submit vs fee-quote) MUST NOT break /v1/info!
+    const x402SubmitOnly = createX402MicropaymentHook({
+      facilitatorVerifyUrl: 'https://facilitator.test/verify',
+      facilitatorSettleUrl: 'https://facilitator.test/settle',
+      payToAddress: signerNew.pubkeyB58,
+      assetMint: x402UsdcMint,
+      amountBaseUnits: '1000',
+      network: 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1',
+      protectedRoutes: ['submit'],
+    })
+    const infoWithDisjointX402 = await handleGatewayRequest(
+      new Request('https://gw.test/v1/info'),
+      baseEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc, extraHooks: [x402SubmitOnly, x402Hook] },
+    )
+    assert.equal(infoWithDisjointX402.status, 200, 'R4 M9: disjoint x402 hooks on submit & fee-quote must leave /v1/info 200 OK')
+
+    // Codex R4 L7: Exact decimal rational ceiling without toExponential(15) rounding
+    const exactCeilUnits = lamportsToNetTokenUnits({
+      costLamports: 1_000_000_000n,
+      marginBps: 10_000,
+      mint: usdcMintB58,
+      decimals: 6,
+      solPriceUsd: '1.0000000000000002',
+      tokenPriceUsd: '1',
+    })
+    assert.equal(exactCeilUnits, 1_000_001n, 'R4 L7: 1.0000000000000002 * 1e6 must take exact ceiling 1_000_001n')
   } finally {
     globalThis.fetch = origFetchWrapped
     mock.restore()
