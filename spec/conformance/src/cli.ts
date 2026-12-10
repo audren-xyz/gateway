@@ -626,6 +626,25 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       isNonNegInt(limitsObj.sponsoredPerIpPerDay) &&
       isNonNegInt(limitsObj.sponsoredCooldownSec) &&
       isNonNegInt(limitsObj.selfPayPerIpPer10m)
+      const isValidPubkeyStr = (v: unknown): boolean => {
+        if (typeof v !== 'string' || v.length < 32 || v.length > 44) return false
+        try {
+          return base58Decode(v, 64).length === 32
+        } catch {
+          return false
+        }
+      }
+      // Codex R13 #10: Validate array element types/bounds per spec/openapi.yaml & @audren-xyz/sdk
+      // (`allowedPoolIds`: non-negative uint32 integers; `acceptedFeeMints`: valid 32-byte base58 pubkeys).
+      const allowedPoolIdsOk =
+        Array.isArray(json.allowedPoolIds) &&
+        json.allowedPoolIds.length > 0 &&
+        json.allowedPoolIds.every(
+          (id) => typeof id === 'number' && Number.isInteger(id) && id >= 0 && id <= 0xffff_ffff,
+        )
+      const acceptedFeeMintsOk =
+        Array.isArray(json.acceptedFeeMints) &&
+        json.acceptedFeeMints.every((m) => isValidPubkeyStr(m))
     const ok =
       res.status === 200 &&
       res.headers.get('x-content-type-options') === 'nosniff' &&
@@ -638,14 +657,13 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       json.programId === programId &&
       json.rootsPda === rootsPda &&
       (!expectedRoots || json.rootsPda === expectedRoots) &&
-      Array.isArray(json.allowedPoolIds) &&
-      json.allowedPoolIds.length > 0 &&
+      allowedPoolIdsOk &&
       escrowShardsOk &&
       validFeeModels.has(feeModel) &&
       relayerPubkey.length >= 32 &&
       feeOwner.length >= 32 &&
       json.balanceSol === null &&
-      Array.isArray(json.acceptedFeeMints) &&
+      acceptedFeeMintsOk &&
       authOk &&
       limitsOk &&
       policyOk &&

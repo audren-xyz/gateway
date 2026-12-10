@@ -1211,4 +1211,86 @@ test('R9 #15: conformance checks 13-15 reject empty 200 {} and non-JSON 422 subm
   } finally {
     await new Promise((resolve) => r12StrictServer.close(resolve))
   }
+
+  // Codex R13 #10: Check #2 MUST reject invalid array element types/bounds in allowedPoolIds and acceptedFeeMints
+  for (const [label, patch] of [
+    ['negative allowedPoolIds', { allowedPoolIds: [0, -1] }],
+    ['non-string acceptedFeeMints', { acceptedFeeMints: [42] }],
+  ]) {
+    const r13InfoServer = http.createServer((req, res) => {
+      const u = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const writeJson = (status, body) => {
+        res.statusCode = status
+        res.setHeader('connection', 'close')
+        res.setHeader('content-type', 'application/json')
+        res.setHeader('x-content-type-options', 'nosniff')
+        res.setHeader('cache-control', 'no-store')
+        res.setHeader('referrer-policy', 'no-referrer')
+        res.end(JSON.stringify(body))
+      }
+      if (req.method === 'GET' && u.pathname === '/health') {
+        return writeJson(200, { ok: true, spec: 'audren-gateway/v1', cluster: 'devnet' })
+      }
+      if (req.method === 'GET' && u.pathname === '/v1/info') {
+        return writeJson(200, {
+          spec: 'audren-gateway/v1',
+          cluster: 'devnet',
+          configured: true,
+          protocolVersion: 2,
+          programId: AUDREN_PROGRAM_ID,
+          rootsPda: 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY',
+          rootHistory: {
+            poolId: 0,
+            pda: 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY',
+            rootsPda: 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY',
+            vkId: 0,
+          },
+          allowedPoolIds: [0],
+          escrowShards: [0, 1],
+          relayerPubkey: '11111111111111111111111111111111',
+          relayerPubkeys: ['11111111111111111111111111111111'],
+          feeOwner: '11111111111111111111111111111111',
+          feeModel: 'free',
+          acceptedFeeMints: [],
+          balanceSol: null,
+          lowBalance: false,
+          auth: { mode: 'none', required: false, infoRequiresAuth: false },
+          limits: {
+            maxBodyBytes: 65536,
+            maxTxOutflowLamports: '1000000000',
+            maxPriorityFeeLamports: '1000000',
+            sponsoredPerIpPerHour: 10,
+            sponsoredPerIpPerDay: 50,
+            sponsoredCooldownSec: 5,
+            selfPayPerIpPer10m: 40,
+          },
+          policy: {
+            geoRestricted: false,
+            screeningEnabled: false,
+            allowPublicOnboardingSubsidy: false,
+            allowMicroSubsidy: false,
+            allowedTargetPrograms: [],
+          },
+          capabilities: ['fee-quote', 'v1-tx'],
+          ...patch,
+        })
+      }
+      writeJson(404, { ok: false, code: 'NOT_FOUND', error: 'Not found' })
+    })
+    await new Promise((resolve) => r13InfoServer.listen(0, '127.0.0.1', resolve))
+    const p13 = r13InfoServer.address().port
+    try {
+      const rep13 = await runConformanceSuite({
+        url: `http://127.0.0.1:${p13}`,
+        cluster: 'devnet',
+        expectSyntheticConfirm: false,
+      })
+      const c2 = rep13.results.find((r) => r.id === 2)
+      assert.ok(c2, 'missing check 2')
+      assert.equal(c2.passed, false, `Codex R13 #10: Check #2 MUST reject ${label}`)
+    } finally {
+      r13InfoServer.closeAllConnections?.()
+      await new Promise((resolve) => r13InfoServer.close(resolve))
+    }
+  }
 })
