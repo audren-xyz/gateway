@@ -13,6 +13,7 @@ import type { Cluster } from '../types'
 import {
   CLASSIC_TOKEN_PROGRAM_ID_STR,
   TOKEN_2022_PROGRAM_ID_STR,
+  base58Decode,
   fromBase64,
   toBase64,
 } from './codec'
@@ -385,9 +386,18 @@ export async function fetchMultipleAccountsWithContext(
           acc.data.length !== 2 ||
           typeof acc.data[0] !== 'string' ||
           acc.data[1] !== 'base64' ||
-          typeof acc.owner !== 'string'
+          typeof acc.owner !== 'string' ||
+          acc.owner.length < 32 ||
+          acc.owner.length > 44
         ) {
           throw new Error('Solana RPC getMultipleAccounts returned malformed account row')
+        }
+        try {
+          if (base58Decode(acc.owner, 44).byteLength !== 32) {
+            throw new Error('non-32-byte owner')
+          }
+        } catch {
+          throw new Error('Solana RPC getMultipleAccounts returned malformed account owner pubkey')
         }
         out.push({
           bytes: fromBase64(acc.data[0]),
@@ -916,9 +926,18 @@ export async function simulateV1Transaction(
       a.data.length !== 2 ||
       typeof a.data[0] !== 'string' ||
       a.data[1] !== 'base64' ||
-      typeof a.owner !== 'string'
+      typeof a.owner !== 'string' ||
+      a.owner.length < 32 ||
+      a.owner.length > 44
     ) {
       throw new Error('Solana RPC simulateTransaction returned malformed account row')
+    }
+    try {
+      if (base58Decode(a.owner, 44).byteLength !== 32) {
+        throw new Error('non-32-byte owner')
+      }
+    } catch {
+      throw new Error('Solana RPC simulateTransaction returned malformed account owner pubkey')
     }
     return {
       lamports: parseRpcU64Lamports(a.lamports),

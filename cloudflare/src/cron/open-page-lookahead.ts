@@ -11,7 +11,7 @@ import {
   buildOpenPageSolanaIx,
   computeOpenPageIxCuLimit,
   decodePoolState,
-  decodeTreeState,
+  decodeTreeStateWithOptionalStable,
   derivePoolPda,
   deriveRentVaultPda,
   deriveTreePda,
@@ -135,7 +135,7 @@ export async function runOpenPageLookahead(params: {
 
     let tree
     try {
-      tree = decodeTreeState(treeAcc.bytes)
+      tree = decodeTreeStateWithOptionalStable(treeAcc.bytes)
     } catch {
       continue
     }

@@ -22,7 +22,7 @@ import {
   SUBROOTS_PER_PAGE,
   buildOpenPageSolanaIx,
   computeOpenPageIxCuLimit,
-  decodeTreeState,
+  decodeTreeStateWithOptionalStable,
   deriveBundlePda,
   deriveKemPda,
   deriveMemoPda,
@@ -127,9 +127,9 @@ export function planMissingOpenPageIxs(params: {
         error: `Cannot open missing page(s): TreeState for pool ${poolId} is not initialized`,
       }
     }
-    let tree: TreeState
+    let tree: ReturnType<typeof decodeTreeStateWithOptionalStable>
     try {
-      tree = decodeTreeState(treeAcc.bytes)
+      tree = decodeTreeStateWithOptionalStable(treeAcc.bytes)
     } catch {
       return {
         ok: false,
@@ -347,7 +347,7 @@ export function planBatchMissingOpenPageIxs(params: {
     let counters = countersByPool.get(entry.poolId)
     if (!counters && treeAcc && treeAcc.owner === programId && treeAcc.bytes.length > 0) {
       try {
-        const tree = decodeTreeState(treeAcc.bytes)
+        const tree = decodeTreeStateWithOptionalStable(treeAcc.bytes)
         if (tree.poolId === entry.poolId) {
           counters = {
             nextBundleIndex: tree.nextBundleIndex,
@@ -574,9 +574,9 @@ export async function planRolloverOpenPages(params: {
     const treePda = base58Encode(deriveTreePda(pool.poolId, programId).address)
     const treeAcc = fetchedAccounts.get(treePda)
     if (!treeAcc || treeAcc.owner !== programId || treeAcc.bytes.length === 0) continue
-    let tree: TreeState
+    let tree: ReturnType<typeof decodeTreeStateWithOptionalStable>
     try {
-      tree = decodeTreeState(treeAcc.bytes)
+      tree = decodeTreeStateWithOptionalStable(treeAcc.bytes)
     } catch {
       continue
     }

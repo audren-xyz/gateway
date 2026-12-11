@@ -1,6 +1,6 @@
 {
   "name": "@audren-xyz/gateway-cloudflare",
-  "version": "2.0.23",
+  "version": "2.0.24",
   "private": true,
   "type": "module",
   "description": "Standalone, non-opinionated Cloudflare Workers reference implementation of Audren Gateway v1 (audren-gateway/v1)",
@@ -12,7 +12,7 @@
     "test": "tsx --test test/*.test.mjs"
   },
   "dependencies": {
-    "@audren-xyz/sdk": "^2.0.27",
+    "@audren-xyz/sdk": "^2.0.28",
     "@noble/curves": "^2.4.0",
     "@noble/hashes": "^2.4.0"
   },
