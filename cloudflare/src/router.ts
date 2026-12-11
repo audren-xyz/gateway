@@ -3759,6 +3759,27 @@ async function handleSubmit(
         }
       }
       let draft = hooked.draft
+      // Claude R20 #2: Mirror `/v1/fee-quote` hook-output bounds validation on `/v1/relay/submit`
+      // so an operator `onQuoteFee` hook returning out-of-range `feeBps`/`maxFeeBps` fails closed 500.
+      if (
+        typeof draft.feeBps !== 'number' ||
+        !Number.isInteger(draft.feeBps) ||
+        draft.feeBps < 0 ||
+        draft.feeBps > 10_000 ||
+        (draft.maxFeeBps !== null &&
+          (typeof draft.maxFeeBps !== 'number' ||
+            !Number.isInteger(draft.maxFeeBps) ||
+            draft.maxFeeBps < 0 ||
+            draft.maxFeeBps > 10_000))
+      ) {
+        return {
+          ok: false,
+          strike: false,
+          status: 500,
+          code: 'POLICY_ERROR',
+          error: 'Gateway fee hook returned out-of-range feeBps or maxFeeBps (must be integer in 0..=10000).',
+        }
+      }
       // Claude R5 M1: Match /v1/fee-quote post-hook anti-siphon parity so an onQuoteFee hook
       // sponsoring a withdrawal that creates a recipient ATA rejects identically at submit time.
       if (hasActiveWithdrawRecipientAta && draft.billingMode !== 'self_paying') {

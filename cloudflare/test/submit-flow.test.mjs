@@ -6465,3 +6465,99 @@ test('Round 19 gateway hardening: HoldingsThresholdGate safe-integer bounds (#32
     rpcMock.restore()
   }
 })
+
+test('Round 20 gateway hardening: /v1/relay/submit onQuoteFee out-of-range feeBps/maxFeeBps fails closed 500 POLICY_ERROR without strike', async () => {
+  clearGatewayRuntimeCaches()
+  const rpcMock = installMockRpc(
+    buildStandardRpcHandler({
+      slot: 500,
+      accounts: {
+        [coldFeeOwner.b58]: { lamports: 1_000_000, owner: '11111111111111111111111111111111', data: ['', 'base64'] },
+      },
+      postAccounts: {
+        [coldFeeOwner.b58]: { lamports: 21_000_000, owner: '11111111111111111111111111111111', data: ['', 'base64'] },
+      },
+    }),
+  )
+  try {
+    const env = {
+      CLUSTER: 'mainnet',
+      RPC_URL,
+      SEND_RPC_URL: RPC_URL,
+      RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+      FEE_MODEL: 'onchain',
+      FEE_OWNER_PUBKEY: coldFeeOwner.b58,
+      FEE_SCHEDULE_JSON: JSON.stringify({
+        [WSOL_MINT_STR]: { minFeeBaseUnits: '500000', bps: 25, maxFeeBps: 500 },
+      }),
+    }
+    for (const [idx, badOverride] of [
+      { feeBps: 15_000 },
+      { feeBps: -1 },
+      { maxFeeBps: 10_001 },
+      { maxFeeBps: -5 },
+    ].entries()) {
+      const { rpc } = createSqliteGuard()
+      const res = await handleGatewayRequest(
+        new Request('https://gw.test/v1/relay/submit', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            cluster: 'mainnet',
+            ...makeValidTransactPayload({
+              payerB58: signer.pubkeyB58,
+              assetMode: ASSET_MODE_PUBLIC,
+              outputMask: 0,
+              flags: WITHDRAW_FLAG_UNWRAP_WSOL,
+              publicAmountOut: 1_000_000_000n,
+              relayerFee: 5_000_000n,
+              feeRecipientB58: coldFeeOwner.b58,
+              nf0Byte: 230 + idx,
+            }),
+          }),
+        }),
+        env,
+        makeMockExecCtx(),
+        {
+          guardOverride: rpc,
+          extraHooks: [{ onQuoteFee: (_ctx, draft) => ({ ...draft, ...badOverride }) }],
+        },
+      )
+      assert.equal(res.status, 500, `Claude R20 #2 submit ${JSON.stringify(badOverride)} must fail closed with 500`)
+      const body = await res.json()
+      assert.equal(body.code, 'POLICY_ERROR')
+    }
+    // Positive control: valid onQuoteFee override on /v1/relay/submit succeeds 200
+    {
+      const { rpc } = createSqliteGuard()
+      const okRes = await handleGatewayRequest(
+        new Request('https://gw.test/v1/relay/submit', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            cluster: 'mainnet',
+            ...makeValidTransactPayload({
+              payerB58: signer.pubkeyB58,
+              assetMode: ASSET_MODE_PUBLIC,
+              outputMask: 0,
+              flags: WITHDRAW_FLAG_UNWRAP_WSOL,
+              publicAmountOut: 1_000_000_000n,
+              relayerFee: 20_000_000n,
+              feeRecipientB58: coldFeeOwner.b58,
+              nf0Byte: 235,
+            }),
+          }),
+        }),
+        env,
+        makeMockExecCtx(),
+        {
+          guardOverride: rpc,
+          extraHooks: [{ onQuoteFee: (_ctx, draft) => ({ ...draft, feeBps: 25, maxFeeBps: 500 }) }],
+        },
+      )
+      assert.equal(okRes.status, 200, 'Claude R20 #2 positive control must confirm 200')
+    }
+  } finally {
+    rpcMock.restore()
+  }
+})
