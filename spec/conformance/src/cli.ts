@@ -426,6 +426,12 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
 
   const isPlainObj = (v: unknown): v is Record<string, unknown> =>
     typeof v === 'object' && v !== null && !Array.isArray(v)
+  // Claude R19 #9: Safely decode any JSON response body to a plain object (never returning `null`,
+  // primitive, or array) so literal `null` bodies never crash Check #1, #2, #3, or #24.
+  const readJsonObject = async (res: Response): Promise<Record<string, unknown>> => {
+    const raw = await res.json().catch(() => null)
+    return isPlainObj(raw) ? raw : {}
+  }
 
   const results: CheckResult[] = []
   const record = (id: number, name: string, passed: boolean, detail: string) => {
@@ -437,7 +443,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
   let rootsPda = ''
   try {
     const res = await safeFetch(`${baseUrl}/health`)
-    const json = (await res.json()) as Record<string, unknown>
+    const json = await readJsonObject(res)
     programId = String(json.programId ?? '')
     rootsPda = String(json.rootsPda ?? '')
     const secHeadersOk =
@@ -491,7 +497,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       { headers: submitAuthHeaders },
       Boolean(options.apiKey || options.bearerToken || options.holdingsProof),
     )
-    const json = (await res.json()) as Record<string, unknown>
+    const json = await readJsonObject(res)
     relayerPubkey = typeof json.relayerPubkey === 'string' ? json.relayerPubkey : ''
     feeOwner = typeof json.feeOwner === 'string' ? json.feeOwner : ''
     const allowedPools = Array.isArray(json.allowedPoolIds) ? (json.allowedPoolIds as unknown[]) : [0]
@@ -756,13 +762,13 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     const otherCluster = options.cluster === 'mainnet' ? 'devnet' : 'mainnet'
     const r = await postSubmit({ cluster: otherCluster })
     const rInfo = await safeFetch(`${baseUrl}/v1/info?cluster=${otherCluster}`, { headers: authHeaders }, Boolean(options.apiKey || options.bearerToken))
-    const rInfoJson = (await rInfo.json().catch(() => ({}))) as Record<string, unknown>
+    const rInfoJson = await readJsonObject(rInfo)
     let quoteMismatchOk = true
     if (capabilities.includes('fee-quote')) {
       const rQuote = await safeFetch(`${baseUrl}/v1/fee-quote?op=transfer&cluster=${otherCluster}`, {
         headers: submitAuthHeaders,
       }, hasCredentials)
-      const rQuoteJson = (await rQuote.json().catch(() => ({}))) as Record<string, unknown>
+      const rQuoteJson = await readJsonObject(rQuote)
       quoteMismatchOk = rQuote.status === 400 && rQuoteJson.code === 'CLUSTER_MISMATCH'
     }
     const ok =
@@ -1270,7 +1276,19 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       return isValidErrorEnvelope(r) && VALID_402_CODES.has(String(r.json.code))
     }
     if (r.status === 422) {
-      return isValidErrorEnvelope(r) && VALID_422_CODES.has(String(r.json.code))
+      if (!isValidErrorEnvelope(r) || !VALID_422_CODES.has(String(r.json.code))) return false
+      // Codex R19 #22: Per gateway-v1.md §5 and OpenAPI 422 schema, `TRANSACTION_REVERTED`
+      // MUST carry a valid Base58 Solana transaction signature.
+      if (r.json.code === 'TRANSACTION_REVERTED') {
+        const sig = r.json.signature
+        if (typeof sig !== 'string' || sig.length < 64 || sig.length > 88) return false
+        try {
+          if (base58Decode(sig, 88).byteLength !== 64) return false
+        } catch {
+          return false
+        }
+      }
+      return true
     }
     return false
   }
@@ -1586,10 +1604,6 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
         new Set([...(acceptedFeeMints.length > 0 ? acceptedFeeMints : [WSOL_MINT]), WSOL_MINT]),
       )
       const probeAmount = '1000000000000000'
-      const readJsonObject = async (res: Response): Promise<Record<string, unknown>> => {
-        const raw = await res.json().catch(() => null)
-        return isPlainObj(raw) ? raw : {}
-      }
       const pickOpQuote = async (
         pathForMint: (mint: string) => string,
       ): Promise<{ mint: string; res: Response; json: Record<string, unknown>; sawNon429: boolean }> => {
@@ -1692,6 +1706,14 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
           !Number.isSafeInteger(j.validUntilUnix) ||
           j.validUntilUnix <= 0 ||
           typeof j.reason !== 'string'
+        ) {
+          return false
+        }
+        if (
+          j.billingMode === 'self_paying' &&
+          j.feeSide === 'shielded_cm2' &&
+          BigInt(j.relayerFee) > 0n &&
+          j.feeShieldedAddress === null
         ) {
           return false
         }
@@ -1817,14 +1839,25 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
         !qWithdrawPick.sawNon429 &&
         !qSwapPick.sawNon429 &&
         [qTransfer.status, qTransferWithAmt.status, qWithdraw.status, qSwap.status].every((s) => s === 429)
-      detail = `quote=${qTransfer.status}/${qWithdraw.status}/${qSwap.status} badOp=${qBadOp.status} ${mintSummary}${
+      // Codex R19 #24 / Claude R19 #10: Always report transferWithAmt status and enumerate every
+      // failing probe/clause when `!quoteOk` so a failure never prints an identical pass diagnostic.
+      const failReasons: string[] = []
+      if (!transferPrivacyOk) failReasons.push(`transfer(${qTransfer.status}/${qTransferWithAmt.status})`)
+      if (!withdrawOk) failReasons.push(`withdraw(${qWithdraw.status})`)
+      if (!swapOk) failReasons.push(`swap(${qSwap.status})`)
+      if (!(qBadOp.status === 400 && qBadJson.code === 'INVALID_REQUEST')) {
+        failReasons.push(`badOp(${qBadOp.status}/${String(qBadJson.code ?? 'none')})`)
+      }
+      detail = `quote=${qTransfer.status}(amt:${qTransferWithAmt.status})/${qWithdraw.status}/${qSwap.status} badOp=${qBadOp.status} ${mintSummary}${
         allRateLimited
           ? ' (all quotes rate-limited — re-run from fresh IP or with auth)'
           : !observedAnyHttp200
             ? ' (no valid 200 fee quote observed)'
             : !observedAnyValid200
               ? ` (partial/invalid 200 quote observed; transferWithAmt=${qTransferWithAmt.status})`
-              : ''
+              : failReasons.length > 0
+                ? ` (failed: ${failReasons.join(', ')})`
+                : ''
       }`
     } else {
       detail = 'fee-quote not advertised'

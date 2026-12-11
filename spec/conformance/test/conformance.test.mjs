@@ -615,7 +615,7 @@ test('Conformance suite passes 24/24 on deny-all gateway advertising allowedTarg
     const check15 = report.results.find((r) => r.id === 15)
     assert.match(check15?.detail ?? '', /in=(?:400|403) out=(?:400|403)/)
     const check24 = report.results.find((r) => r.id === 24)
-    assert.match(check24?.detail ?? '', /quote=200\/200\/403/)
+    assert.match(check24?.detail ?? '', /quote=200\(amt:200\)\/200\/403/)
   } finally {
     globalThis.fetch = origFetch
     await new Promise((resolve) => server.close(resolve))
@@ -778,7 +778,7 @@ test('Check #24 passes on non-SOL withdraw-only per-op FEE_SCHEDULE_JSON gateway
       `Expected 24/24 conformance checks on withdraw-only custom-mint gateway, failed: ${JSON.stringify(failures, null, 2)}`,
     )
     const check24 = report.results.find((r) => r.id === 24)
-    assert.match(check24?.detail ?? '', /quote=402\/200\/402/)
+    assert.match(check24?.detail ?? '', /quote=402\(amt:402\)\/200\/402/)
   } finally {
     globalThis.fetch = origFetch
     await new Promise((resolve) => server.close(resolve))
@@ -1685,7 +1685,7 @@ test('7. Round 18 conformance discovery, shielded address, mixed outcomes & null
     feeOwner: '11111111111111111111111111111111',
     feeModel: 'free',
     acceptedFeeMints: [],
-    balanceSol: 1,
+    balanceSol: null,
     lowBalance: false,
     auth: { mode: 'none', required: false, infoRequiresAuth: false },
     limits: {
@@ -1784,7 +1784,17 @@ test('7. Round 18 conformance discovery, shielded address, mixed outcomes & null
     }
   }
 
-  // 1) Codex R18 #17 (Claude F2), #20, #21: Check #2 discovery strictness
+  // 1) Codex R18 #17 (Claude F2), #20, #21 + Codex R19 #23: Positive control FIRST, then Check #2 negatives
+  const repBase = await runWithMock({
+    info: () => baseInfo(),
+    quote: (u, op, writeJson) => writeJson(200, baseQuote(op, u.searchParams.get('mint'))),
+    submit: (writeJson) => writeJson(422, { ok: false, code: 'SIMULATION_FAILED', error: 'Sim failed' }),
+  })
+  assert.equal(
+    repBase.results.find((r) => r.id === 2)?.passed,
+    true,
+    `R19 #23 positive control: clean baseInfo() MUST pass Check #2, got: ${repBase.results.find((r) => r.id === 2)?.detail}`,
+  )
   const check2Cases = [
     [
       'whitespace-only tierLabel rejected',
@@ -1910,4 +1920,209 @@ test('7. Round 18 conformance discovery, shielded address, mixed outcomes & null
     submit: (writeJson) => writeJson(422, { ok: false, code: 'SIMULATION_FAILED', error: 'Sim failed' }),
   })
   assert.equal(repNullQuote.results.find((r) => r.id === 24)?.passed, false, 'R18 #25: JSON null quote must fail Check #24 cleanly')
+})
+
+test('8. Round 19 conformance hardening: paid shielded_cm2 null address, TRANSACTION_REVERTED signature, null-JSON error bodies & 4th-probe diagnostic', async () => {
+  const ROOTS0 = 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY'
+  const USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+  const VALID_SIG64 = base58Encode(new Uint8Array(64).fill(77))
+  const baseInfo = (patch = {}) => ({
+    spec: 'audren-gateway/v1',
+    configured: true,
+    protocolVersion: 2,
+    cluster: 'devnet',
+    programId: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3',
+    rootsPda: ROOTS0,
+    allowedPoolIds: [0],
+    relayerPubkey: '11111111111111111111111111111111',
+    feeOwner: '11111111111111111111111111111111',
+    feeModel: 'free',
+    acceptedFeeMints: [],
+    balanceSol: null,
+    lowBalance: false,
+    auth: { mode: 'none', required: false, infoRequiresAuth: false },
+    limits: {
+      maxBodyBytes: 65536,
+      maxTxOutflowLamports: '1000000000',
+      maxPriorityFeeLamports: '1000000',
+      sponsoredPerIpPerHour: 10,
+      sponsoredPerIpPerDay: 50,
+      sponsoredCooldownSec: 5,
+      selfPayPerIpPer10m: 40,
+    },
+    policy: {
+      geoRestricted: false,
+      screeningEnabled: false,
+      allowPublicOnboardingSubsidy: false,
+      allowMicroSubsidy: false,
+      allowedTargetPrograms: null,
+    },
+    capabilities: ['fee-quote', 'v1-tx', 'auto-open-page'],
+    ...patch,
+  })
+  const baseQuote = (op, mint, patch = {}) => ({
+    ok: true,
+    cluster: 'devnet',
+    op,
+    relayerPubkey: '11111111111111111111111111111111',
+    feeOwner: '11111111111111111111111111111111',
+    billingMode: 'sponsored',
+    feeSide: op === 'transfer' ? 'shielded_cm2' : 'in',
+    feeMint: mint || 'So11111111111111111111111111111111111111112',
+    feeTokenProgram: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+    feeDecimals: 9,
+    feeRecipient: '11111111111111111111111111111111',
+    feeShieldedAddress: null,
+    feeRecipientExists: true,
+    needsFeeAtaSetup: false,
+    relayerFee: '0',
+    minFlatFeeUnits: '0',
+    feeBps: 0,
+    maxFeeBps: null,
+    estimatedRelayCostLamports: '5000',
+    estimatedRelayCostUsd: null,
+    validUntilUnix: Math.floor(Date.now() / 1000) + 60,
+    reason: 'Sponsored test fixture',
+    ...patch,
+  })
+  const runWithMock = async (handlers) => {
+    const srv = http.createServer((req, res) => {
+      const u = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const writeJson = (status, body, extraHeaders = {}) => {
+        res.writeHead(status, {
+          'content-type': 'application/json',
+          'x-content-type-options': 'nosniff',
+          'cache-control': 'no-store',
+          'referrer-policy': 'no-referrer',
+          ...extraHeaders,
+        })
+        res.end(JSON.stringify(body))
+      }
+      if (req.method === 'GET' && u.pathname === '/health') {
+        return writeJson(200, {
+          ok: true,
+          status: 'ok',
+          cluster: 'devnet',
+          protocolVersion: 2,
+          programId: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3',
+          rootsPda: ROOTS0,
+        })
+      }
+      if (req.method === 'GET' && u.pathname === '/v1/info') {
+        return handlers.info(u, writeJson)
+      }
+      if (req.method === 'GET' && u.pathname === '/v1/fee-quote') {
+        if (handlers.rawQuote) return handlers.rawQuote(u, writeJson)
+        const op = u.searchParams.get('op')
+        if (op !== 'transfer' && op !== 'withdraw' && op !== 'exec_escrow') {
+          return writeJson(400, { ok: false, code: 'INVALID_REQUEST', error: 'Invalid op' })
+        }
+        return handlers.quote(u, op, writeJson)
+      }
+      if (req.method === 'POST' && u.pathname === '/v1/relay/submit') {
+        return handlers.submit(writeJson)
+      }
+      return writeJson(404, { ok: false, code: 'NOT_FOUND', error: 'Not found' })
+    })
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
+    const port = srv.address().port
+    try {
+      return await runConformanceSuite({
+        url: `http://127.0.0.1:${port}`,
+        cluster: 'devnet',
+        expectSyntheticConfirm: false,
+      })
+    } finally {
+      srv.closeAllConnections?.()
+      await new Promise((resolve) => srv.close(resolve))
+    }
+  }
+
+  // 1) Codex R19 #17: paid self_paying shielded_cm2 quote with null feeShieldedAddress fails Check #24
+  const repNullPaidCm2 = await runWithMock({
+    info: (_u, writeJson) => writeJson(200, baseInfo()),
+    quote: (u, op, writeJson) =>
+      writeJson(
+        200,
+        baseQuote(op, u.searchParams.get('mint'), {
+          billingMode: 'self_paying',
+          feeSide: op === 'transfer' ? 'shielded_cm2' : 'in',
+          feeShieldedAddress: null,
+          relayerFee: '1',
+        }),
+      ),
+    submit: (writeJson) => writeJson(422, { ok: false, code: 'SIMULATION_FAILED', error: 'Sim failed' }),
+  })
+  assert.equal(
+    repNullPaidCm2.results.find((r) => r.id === 24)?.passed,
+    false,
+    'R19 #17: paid self_paying shielded_cm2 with feeShieldedAddress=null must fail Check #24',
+  )
+
+  // 2) Codex R19 #22: 422 TRANSACTION_REVERTED requires valid 64-byte Base58 signature
+  const repRevertNoSig = await runWithMock({
+    info: (_u, writeJson) => writeJson(200, baseInfo()),
+    quote: (u, op, writeJson) => writeJson(200, baseQuote(op, u.searchParams.get('mint'))),
+    submit: (writeJson) => writeJson(422, { ok: false, code: 'TRANSACTION_REVERTED', error: 'Reverted' }),
+  })
+  for (const id of [13, 14, 15]) {
+    assert.equal(
+      repRevertNoSig.results.find((r) => r.id === id)?.passed,
+      false,
+      `R19 #22: Check #${id} must reject 422 TRANSACTION_REVERTED without signature`,
+    )
+  }
+  const repRevertWithSig = await runWithMock({
+    info: (_u, writeJson) => writeJson(200, baseInfo()),
+    quote: (u, op, writeJson) => writeJson(200, baseQuote(op, u.searchParams.get('mint'))),
+    submit: (writeJson) =>
+      writeJson(422, { ok: false, code: 'TRANSACTION_REVERTED', error: 'Reverted', signature: VALID_SIG64 }),
+  })
+  for (const id of [13, 14, 15]) {
+    assert.equal(
+      repRevertWithSig.results.find((r) => r.id === id)?.passed,
+      true,
+      `R19 #22: Check #${id} must accept 422 TRANSACTION_REVERTED with valid 64-byte signature`,
+    )
+  }
+
+  // 3) Claude R19 #9: HTTP 400 with JSON `null` on /v1/info?cluster=... & /v1/fee-quote?cluster=... fails Check #3 cleanly
+  const repNullClusterErr = await runWithMock({
+    info: (u, writeJson) => {
+      if (u.searchParams.get('cluster') && u.searchParams.get('cluster') !== 'devnet') {
+        return writeJson(400, null)
+      }
+      return writeJson(200, baseInfo())
+    },
+    rawQuote: (u, writeJson) => {
+      if (u.searchParams.get('cluster') && u.searchParams.get('cluster') !== 'devnet') {
+        return writeJson(400, null)
+      }
+      const op = u.searchParams.get('op')
+      if (op !== 'transfer' && op !== 'withdraw' && op !== 'exec_escrow') {
+        return writeJson(400, { ok: false, code: 'INVALID_REQUEST', error: 'Invalid op' })
+      }
+      return writeJson(200, baseQuote(op, u.searchParams.get('mint')))
+    },
+    submit: (writeJson) => writeJson(422, { ok: false, code: 'SIMULATION_FAILED', error: 'Sim failed' }),
+  })
+  const c3 = repNullClusterErr.results.find((r) => r.id === 3)
+  assert.equal(c3?.passed, false, 'Claude R19 #9: null JSON 400 body must fail Check #3 cleanly')
+  assert.doesNotMatch(c3?.detail ?? '', /TypeError/i, 'Claude R19 #9: must not throw TypeError on null JSON')
+
+  // 4) Codex R19 #24 / Claude R19 #10: transfer-with-amount 503 fails Check #24 with distinct amt:503 & failed list
+  const repAmt503 = await runWithMock({
+    info: (_u, writeJson) => writeJson(200, baseInfo({ acceptedFeeMints: [USDC] })),
+    quote: (u, op, writeJson) => {
+      if (op === 'transfer' && u.searchParams.has('amount')) {
+        return writeJson(503, { ok: false, code: 'RPC_UNAVAILABLE', error: 'RPC down' })
+      }
+      return writeJson(200, baseQuote(op, u.searchParams.get('mint')))
+    },
+    submit: (writeJson) => writeJson(422, { ok: false, code: 'SIMULATION_FAILED', error: 'Sim failed' }),
+  })
+  const c24Amt503 = repAmt503.results.find((r) => r.id === 24)
+  assert.equal(c24Amt503?.passed, false)
+  assert.match(c24Amt503?.detail ?? '', /quote=200\(amt:503\)\/200\/200/)
+  assert.match(c24Amt503?.detail ?? '', /failed:\s*[^)]*transfer\(200\/503\)/)
 })

@@ -33,7 +33,7 @@ paths:
                   spec: { type: string, const: audren-gateway/v1 }
                   cluster: { type: string, enum: [mainnet, devnet] }
                   configured: { type: boolean }
-                  programId: { type: string }
+                  programId: { $ref: '#/components/schemas/SolanaPubkey' }
                   rootsPda: { type: string }
                   relayerPubkey: { type: [string, 'null'] }
                   endpoints:
@@ -62,7 +62,7 @@ paths:
                   configured: { type: boolean }
                   spec: { type: string, const: audren-gateway/v1 }
                   cluster: { type: string, enum: [mainnet, devnet] }
-                  programId: { type: string }
+                  programId: { $ref: '#/components/schemas/SolanaPubkey' }
                   rootsPda: { type: string }
         '503':
           description: Gateway configuration invalid (fail-closed)
@@ -206,7 +206,7 @@ paths:
           in: query
           required: false
           description: Positive u64 integer string (> 0 for withdraw and exec_escrow; ignored for private transfer)
-          schema: { type: string, pattern: '^[1-9]\d{0,19}$' }
+          schema: { $ref: '#/components/schemas/PositiveU64DecimalString' }
         - name: unwrapWsol
           in: query
           required: false
@@ -675,14 +675,15 @@ components:
         priorityFeeLamports:
           description: Optional priority fee in lamports (non-negative u64 integer or unsigned decimal integer string; defaults to 1000 and clamped to gateway cap)
           oneOf:
-            - type: string
-              pattern: '^\d{1,20}$'
+            - { $ref: '#/components/schemas/U64DecimalString' }
             - type: integer
               minimum: 0
+              maximum: 9007199254740991
         maxValidBlockHeight:
           description: Optional caller deadline block height (positive safe integer). Solana getLatestBlockhash returns lastValidBlockHeight around currentBlockHeight + 150, so set maxValidBlockHeight >= currentBlockHeight + 150 + slack. If the fresh blockhash lastValidBlockHeight exceeds this value, the gateway aborts before broadcast with HTTP 408 DEADLINE_EXCEEDED.
           type: [integer, 'null']
           minimum: 1
+          maximum: 9007199254740991
         innocenceProof: { $ref: '#/components/schemas/InnocenceProof' }
     SubmitResponse:
       type: object
@@ -739,7 +740,7 @@ components:
         configured: { type: boolean }
         protocolVersion: { type: integer, const: 2 }
         cluster: { type: string, enum: [mainnet, devnet] }
-        programId: { type: string }
+        programId: { $ref: '#/components/schemas/SolanaPubkey' }
         allowedPoolIds:
           type: array
           minItems: 1
@@ -810,13 +811,13 @@ components:
           type: object
           required: [maxBodyBytes, maxTxOutflowLamports, maxPriorityFeeLamports, sponsoredPerIpPerHour, sponsoredPerIpPerDay, sponsoredCooldownSec, selfPayPerIpPer10m]
           properties:
-            maxBodyBytes: { type: integer }
-            maxTxOutflowLamports: { type: string }
-            maxPriorityFeeLamports: { type: string }
-            sponsoredPerIpPerHour: { type: integer }
-            sponsoredPerIpPerDay: { type: integer }
-            sponsoredCooldownSec: { type: integer }
-            selfPayPerIpPer10m: { type: integer }
+            maxBodyBytes: { type: integer, minimum: 0, maximum: 9007199254740991 }
+            maxTxOutflowLamports: { $ref: '#/components/schemas/U64DecimalString' }
+            maxPriorityFeeLamports: { $ref: '#/components/schemas/U64DecimalString' }
+            sponsoredPerIpPerHour: { type: integer, minimum: 0, maximum: 9007199254740991 }
+            sponsoredPerIpPerDay: { type: integer, minimum: 0, maximum: 9007199254740991 }
+            sponsoredCooldownSec: { type: integer, minimum: 0, maximum: 9007199254740991 }
+            selfPayPerIpPer10m: { type: integer, minimum: 0, maximum: 9007199254740991 }
         policy:
           type: object
           required: [geoRestricted, screeningEnabled, allowPublicOnboardingSubsidy, allowMicroSubsidy, allowedTargetPrograms]
@@ -869,6 +870,16 @@ components:
         termsUrl: { type: [string, 'null'] }
         policyUrl: { type: [string, 'null'] }
       allOf:
+        - if:
+            properties:
+              configured: { const: true }
+            required: [configured]
+          then:
+            properties:
+              capabilities:
+                allOf:
+                  - contains: { const: auto-open-page }
+                  - contains: { const: v1-tx }
         - if:
             properties:
               capabilities:
@@ -947,24 +958,34 @@ components:
               $ref: '#/components/schemas/U64DecimalString'
         validUntilUnix: { type: integer, minimum: 1, maximum: 9007199254740991 }
         reason: { type: string }
+      allOf:
+        - if:
+            properties:
+              billingMode: { const: self_paying }
+              feeSide: { const: shielded_cm2 }
+              relayerFee: { $ref: '#/components/schemas/PositiveU64DecimalString' }
+            required: [billingMode, feeSide, relayerFee]
+          then:
+            properties:
+              feeShieldedAddress: { $ref: '#/components/schemas/AudrenShieldedAddress' }
     SolanaPubkey:
       type: string
       minLength: 32
       maxLength: 44
-      pattern: '^[1-9A-HJ-NP-Za-km-z]{32,44}$'
+      pattern: '^[1-9A-HJ-NP-Za-km-z]{32,44}(?!\n)$'
       description: Base58-encoded 32-byte Solana public key (runtimes additionally verify exact 32-byte Base58 decode)
     AudrenShieldedAddress:
       type: string
-      pattern: '^aud(?:pq)?1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]+$'
-      description: Canonical Bech32m Audren shielded address (`aud1...` compact or `audpq1...` full; runtimes additionally verify Bech32m checksum and payload length)
+      pattern: '^(?:aud(?:pq)?1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]+|AUD(?:PQ)?1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]+)(?!\n)$'
+      description: Canonical Bech32m Audren shielded address (`aud1...` compact or `audpq1...` full, all-lowercase or all-uppercase per BIP-350; runtimes additionally verify Bech32m checksum and payload length)
     U64DecimalString:
       type: string
-      pattern: '^(0|[1-9]\d{0,18}|1([0-7]\d{18}|8([0-3]\d{17}|4([0-3]\d{16}|4([0-5]\d{15}|6([0-6]\d{14}|7([0-3]\d{13}|4([0-3]\d{12}|4(0([0-6]\d{10}|7([0-2]\d{9}|3([0-6]\d{8}|7(0([0-8]\d{6}|9([0-4]\d{5}|5([0-4]\d{4}|5(0\d{3}|1([0-5]\d{2}|6(0\d{1}|1([0-5]))))))))))))))))))))$'
-      description: Canonical base-10 unsigned 64-bit integer string (`0..=18446744073709551615`, no leading zeros)
+      pattern: '^(0|[1-9][0-9]{0,18}|1([0-7][0-9]{18}|8([0-3][0-9]{17}|4([0-3][0-9]{16}|4([0-5][0-9]{15}|6([0-6][0-9]{14}|7([0-3][0-9]{13}|4([0-3][0-9]{12}|4(0([0-6][0-9]{10}|7([0-2][0-9]{9}|3([0-6][0-9]{8}|7(0([0-8][0-9]{6}|9([0-4][0-9]{5}|5([0-4][0-9]{4}|5(0[0-9]{3}|1([0-5][0-9]{2}|6(0[0-9]{1}|1([0-5]))))))))))))))))))))(?!\n)$'
+      description: Canonical ASCII base-10 unsigned 64-bit integer string (`0..=18446744073709551615`, no leading zeros)
     PositiveU64DecimalString:
       type: string
-      pattern: '^([1-9]\d{0,18}|1([0-7]\d{18}|8([0-3]\d{17}|4([0-3]\d{16}|4([0-5]\d{15}|6([0-6]\d{14}|7([0-3]\d{13}|4([0-3]\d{12}|4(0([0-6]\d{10}|7([0-2]\d{9}|3([0-6]\d{8}|7(0([0-8]\d{6}|9([0-4]\d{5}|5([0-4]\d{4}|5(0\d{3}|1([0-5]\d{2}|6(0\d{1}|1([0-5]))))))))))))))))))))$'
-      description: Canonical base-10 positive unsigned 64-bit integer string (`1..=18446744073709551615`, no leading zeros)
+      pattern: '^([1-9][0-9]{0,18}|1([0-7][0-9]{18}|8([0-3][0-9]{17}|4([0-3][0-9]{16}|4([0-5][0-9]{15}|6([0-6][0-9]{14}|7([0-3][0-9]{13}|4([0-3][0-9]{12}|4(0([0-6][0-9]{10}|7([0-2][0-9]{9}|3([0-6][0-9]{8}|7(0([0-8][0-9]{6}|9([0-4][0-9]{5}|5([0-4][0-9]{4}|5(0[0-9]{3}|1([0-5][0-9]{2}|6(0[0-9]{1}|1([0-5]))))))))))))))))))))(?!\n)$'
+      description: Canonical ASCII base-10 positive unsigned 64-bit integer string (`1..=18446744073709551615`, no leading zeros)
     UnprocessableSubmitErrorResponse:
       allOf:
         - $ref: '#/components/schemas/ErrorResponse'
@@ -973,6 +994,18 @@ components:
             code:
               type: string
               enum: [SIMULATION_FAILED, TRANSACTION_REVERTED]
+        - if:
+            properties:
+              code: { const: TRANSACTION_REVERTED }
+            required: [code]
+          then:
+            required: [signature]
+            properties:
+              signature:
+                type: string
+                minLength: 64
+                maxLength: 88
+                pattern: '^[1-9A-HJ-NP-Za-km-z]{64,88}(?!\n)$'
     ErrorResponse:
       type: object
       required: [error, code]

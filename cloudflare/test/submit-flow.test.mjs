@@ -6371,3 +6371,97 @@ test('Round 11 Gateway regressions: #10 submit genesis before cache, #11 custom-
     halfMock.restore()
   }
 })
+
+test('Round 19 gateway hardening: HoldingsThresholdGate safe-integer bounds (#32/#12) & onQuoteFee feeBps fail-closed (#13)', async () => {
+  clearGatewayRuntimeCaches()
+  const { createHoldingsThresholdGateHook } = await import('../src/hooks/examples/holdings-threshold-gate.ts')
+  const baseHoldingsCfg = {
+    mint: WSOL_MINT_STR,
+    minThreshold: 1_000_000n,
+    verifierDomain: 'gateway.audren.xyz',
+    mode: 'require_proof',
+  }
+
+  // 1) Codex R19 #32 / Claude R19 #12: reject unsafe integer (> MAX_SAFE_INTEGER) on holdings gate numeric options
+  assert.throws(
+    () => createHoldingsThresholdGateHook({ ...baseHoldingsCfg, challengeBucketSec: 2 ** 53 }),
+    /challengeBucketSec/i,
+  )
+  assert.throws(
+    () => createHoldingsThresholdGateHook({ ...baseHoldingsCfg, maxProofAgeSec: 2 ** 53 }),
+    /maxProofAgeSec/i,
+  )
+  assert.throws(
+    () => createHoldingsThresholdGateHook({ ...baseHoldingsCfg, maxVerifyAttemptsPerIpPerMin: 2 ** 53 }),
+    /maxVerifyAttemptsPerIpPerMin/i,
+  )
+  const validGate = createHoldingsThresholdGateHook({
+    ...baseHoldingsCfg,
+    challengeBucketSec: 60,
+    maxProofAgeSec: 300,
+    maxVerifyAttemptsPerIpPerMin: 30,
+  })
+  assert.equal(validGate.holdingsGateInfo?.challengeBucketSec, 60)
+
+  // 2) Claude R19 #13: onQuoteFee returning out-of-range feeBps (> 10_000) or maxFeeBps (> 10_000) fails closed 500 POLICY_ERROR
+  const rpcMock = installMockRpc(buildStandardRpcHandler({ slot: 500 }))
+  try {
+    const env = {
+      CLUSTER: 'mainnet',
+      RPC_URL,
+      RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+      FEE_MODEL: 'onchain',
+      FEE_OWNER_PUBKEY: coldFeeOwner.b58,
+      FEE_SCHEDULE_JSON: JSON.stringify({
+        [WSOL_MINT_STR]: { minFeeBaseUnits: '500000', bps: 25, maxFeeBps: 500 },
+      }),
+    }
+    const { rpc: okRpc } = createSqliteGuard()
+    const okRes = await handleGatewayRequest(
+      new Request(
+        `https://gw.test/v1/fee-quote?cluster=mainnet&op=withdraw&mint=${WSOL_MINT_STR}&amount=1000000000`,
+        { method: 'GET' },
+      ),
+      env,
+      makeMockExecCtx(),
+      {
+        guardOverride: okRpc,
+        extraHooks: [{ onQuoteFee: (_ctx, draft) => ({ ...draft, feeBps: 50, maxFeeBps: 500 }) }],
+      },
+    )
+    const okBodyText = await okRes.text()
+    assert.equal(okRes.status, 200, `Claude R19 #13 positive control: expected 200, got ${okRes.status}: ${okBodyText}`)
+    for (const badOverride of [
+      { feeBps: 15_000 },
+      { feeBps: -1 },
+      { maxFeeBps: 10_001 },
+      { maxFeeBps: -5 },
+    ]) {
+      const { rpc } = createSqliteGuard()
+      const res = await handleGatewayRequest(
+        new Request(
+          `https://gw.test/v1/fee-quote?cluster=mainnet&op=withdraw&mint=${WSOL_MINT_STR}&amount=1000000000`,
+          { method: 'GET' },
+        ),
+        env,
+        makeMockExecCtx(),
+        {
+          guardOverride: rpc,
+          extraHooks: [
+            {
+              onQuoteFee: (_ctx, draft) => ({
+                ...draft,
+                ...badOverride,
+              }),
+            },
+          ],
+        },
+      )
+      assert.equal(res.status, 500, `Claude R19 #13: ${JSON.stringify(badOverride)} must fail closed with 500`)
+      const body = await res.json()
+      assert.equal(body.code, 'POLICY_ERROR')
+    }
+  } finally {
+    rpcMock.restore()
+  }
+})

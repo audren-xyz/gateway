@@ -1836,11 +1836,34 @@ async function handleFeeQuote(
   }
 
   let effectiveBillingMode = finalDraft.billingMode
+  // Claude R19 #13: Validate hook-mutated feeBps/maxFeeBps bounds before emitting a quote so
+  // an operator hook cannot emit out-of-spec values (> 10,000 bps or negative/non-integer).
+  if (
+    typeof finalDraft.feeBps !== 'number' ||
+    !Number.isInteger(finalDraft.feeBps) ||
+    finalDraft.feeBps < 0 ||
+    finalDraft.feeBps > 10_000 ||
+    (finalDraft.maxFeeBps !== null &&
+      (typeof finalDraft.maxFeeBps !== 'number' ||
+        !Number.isInteger(finalDraft.maxFeeBps) ||
+        finalDraft.maxFeeBps < 0 ||
+        finalDraft.maxFeeBps > 10_000))
+  ) {
+    return respondQuote(
+      errorResponse(
+        request,
+        cfg,
+        500,
+        'POLICY_ERROR',
+        'Gateway fee hook returned out-of-range feeBps or maxFeeBps (must be integer in 0..=10000).',
+      ),
+    )
+  }
   let effectiveMaxFeeBps: number | null = finalDraft.maxFeeBps
   let effectiveFeeBps =
     finalDraft.maxFeeBps !== null
-      ? Math.min(Math.max(0, Math.trunc(finalDraft.feeBps)), finalDraft.maxFeeBps)
-      : Math.max(0, Math.trunc(finalDraft.feeBps))
+      ? Math.min(finalDraft.feeBps, finalDraft.maxFeeBps)
+      : finalDraft.feeBps
   let effectiveReason = finalDraft.reason
   let relayerFee = effectiveBillingMode === 'sponsored' ? 0n : finalDraft.requiredNetUnits
   const rawMinFlatFeeUnits = finalDraft.minFlatFeeUnits

@@ -306,18 +306,21 @@ export function createHoldingsThresholdGateHook(
   const effectiveRateLimitPerMin = options.rateLimitPerMin ?? 30
   const maxVerifyAttemptsPerIpPerMin =
     options.maxVerifyAttemptsPerIpPerMin ?? Math.max(60, effectiveRateLimitPerMin * 2)
-  if (!Number.isInteger(maxVerifyAttemptsPerIpPerMin) || maxVerifyAttemptsPerIpPerMin < 0) {
+  if (
+    options.maxVerifyAttemptsPerIpPerMin !== undefined &&
+    (!Number.isSafeInteger(maxVerifyAttemptsPerIpPerMin) || maxVerifyAttemptsPerIpPerMin < 0)
+  ) {
     throw new RangeError(
-      `HoldingsThresholdGateOptions.maxVerifyAttemptsPerIpPerMin must be a non-negative integer, got ${String(options.maxVerifyAttemptsPerIpPerMin)}`,
+      `HoldingsThresholdGateOptions.maxVerifyAttemptsPerIpPerMin must be a non-negative safe integer, got ${String(options.maxVerifyAttemptsPerIpPerMin)}`,
     )
   }
   if (
     options.maxProofAgeSec !== undefined &&
     options.maxProofAgeSec !== null &&
-    (!Number.isInteger(options.maxProofAgeSec) || options.maxProofAgeSec < 1)
+    (!Number.isSafeInteger(options.maxProofAgeSec) || options.maxProofAgeSec < 1)
   ) {
     throw new RangeError(
-      `HoldingsThresholdGateOptions.maxProofAgeSec must be a positive integer or null, got ${String(options.maxProofAgeSec)}`,
+      `HoldingsThresholdGateOptions.maxProofAgeSec must be a positive safe integer or null, got ${String(options.maxProofAgeSec)}`,
     )
   }
   const maxProofAgeSec = options.maxProofAgeSec ?? null
@@ -331,10 +334,10 @@ export function createHoldingsThresholdGateHook(
   const routes = new Set<GatewayRequestContext['route']>(options.protectedRoutes ?? defaultRoutes)
   if (
     options.challengeBucketSec !== undefined &&
-    (!Number.isInteger(options.challengeBucketSec) || options.challengeBucketSec <= 0)
+    (!Number.isSafeInteger(options.challengeBucketSec) || options.challengeBucketSec <= 0)
   ) {
     throw new RangeError(
-      `HoldingsThresholdGateOptions.challengeBucketSec must be a positive integer, got ${String(options.challengeBucketSec)}`,
+      `HoldingsThresholdGateOptions.challengeBucketSec must be a positive safe integer, got ${String(options.challengeBucketSec)}`,
     )
   }
   const bucketSec =
