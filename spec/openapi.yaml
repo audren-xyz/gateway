@@ -431,7 +431,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ErrorResponse'
+                $ref: '#/components/schemas/UnprocessableSubmitErrorResponse'
         '429':
           description: Rate limit (including per-IP `policy_throttle_1m` throttle on repeated paused/outflow-cap denials), per-mint VaultGuard outflow cap (`OUTFLOW_CAP_EXCEEDED`), or revert-burn circuit breaker triggered
           headers:
@@ -749,44 +749,54 @@ components:
           type: array
           minItems: 1
           items: { type: integer, minimum: 0, maximum: 15 }
-        rootsPda: { type: string }
+        rootsPda:
+          $ref: '#/components/schemas/SolanaPubkey'
         rootHistory:
           type: object
           description: Active GlobalRootHistory PDA and PoolState verifying-key ID (`vk_id`; `null` if PoolState is currently unreachable) for the first configured allowed pool (default Pool #0).
           required: [poolId, pda, rootsPda, vkId]
           properties:
             poolId: { type: integer, minimum: 0, maximum: 4294967295 }
-            pda: { type: string }
-            rootsPda: { type: string }
+            pda: { $ref: '#/components/schemas/SolanaPubkey' }
+            rootsPda: { $ref: '#/components/schemas/SolanaPubkey' }
             vkId: { type: [integer, 'null'], minimum: 0, maximum: 255 }
             slotCount: { type: integer, minimum: 0, maximum: 104 }
             epochCount: { type: integer, minimum: 0, maximum: 44 }
             latestSlot:
               oneOf:
                 - { type: integer, minimum: 0, maximum: 9007199254740991 }
-                - { type: string, pattern: '^(0|[1-9]\d*)$' }
+                - { $ref: '#/components/schemas/U64DecimalString' }
             stableSlot:
               oneOf:
                 - { type: integer, minimum: 0, maximum: 9007199254740991 }
-                - { type: string, pattern: '^(0|[1-9]\d*)$' }
+                - { $ref: '#/components/schemas/U64DecimalString' }
             stableEpochId:
               oneOf:
                 - { type: integer, minimum: 0, maximum: 9007199254740991 }
-                - { type: string, pattern: '^(0|[1-9]\d*)$' }
+                - { $ref: '#/components/schemas/U64DecimalString' }
             epochInterval:
               oneOf:
                 - { type: integer, minimum: 0, maximum: 9007199254740991 }
-                - { type: string, pattern: '^(0|[1-9]\d*)$' }
-        relayerPubkey: { type: [string, 'null'] }
+                - { $ref: '#/components/schemas/U64DecimalString' }
+        relayerPubkey:
+          oneOf:
+            - { $ref: '#/components/schemas/SolanaPubkey' }
+            - { type: 'null' }
         relayerPubkeys:
           type: array
-          items: { type: string }
-        feeOwner: { type: [string, 'null'] }
-        relayerShieldedAddress: { type: [string, 'null'] }
+          items: { $ref: '#/components/schemas/SolanaPubkey' }
+        feeOwner:
+          oneOf:
+            - { $ref: '#/components/schemas/SolanaPubkey' }
+            - { type: 'null' }
+        relayerShieldedAddress:
+          oneOf:
+            - { $ref: '#/components/schemas/AudrenShieldedAddress' }
+            - { type: 'null' }
         feeModel: { type: string, enum: [free, offchain, onchain, hybrid] }
         acceptedFeeMints:
           type: array
-          items: { type: string }
+          items: { $ref: '#/components/schemas/SolanaPubkey' }
         balanceSol: { type: 'null' }
         lowBalance: { type: boolean }
         auth:
@@ -816,25 +826,30 @@ components:
             allowPublicOnboardingSubsidy: { type: boolean }
             allowMicroSubsidy: { type: boolean }
             allowedTargetPrograms:
-              type: [array, 'null']
-              items: { type: string }
+              oneOf:
+                - type: array
+                  items: { $ref: '#/components/schemas/SolanaPubkey' }
+                - type: 'null'
             holdingsGate:
               type: object
               description: Optional public Mode 3 holdings-gate discovery summary when a holdings threshold gate hook is active
               required: [mode, mint, minThreshold, verifierDomain, poolId, requireExpiry, challengeBucketSec, grantFeeExempt, tierLabel]
               properties:
                 mode: { type: string, enum: [sponsor_if_proven, require_proof] }
-                mint: { type: string, minLength: 32, maxLength: 44 }
-                minThreshold: { type: string, pattern: '^[1-9]\d*$' }
+                mint: { $ref: '#/components/schemas/SolanaPubkey' }
+                minThreshold: { $ref: '#/components/schemas/PositiveU64DecimalString' }
                 verifierDomain: { type: string, minLength: 1, maxLength: 128 }
                 poolId: { type: integer, minimum: 0, maximum: 4294967295 }
                 requireExpiry: { type: boolean }
-                challengeBucketSec: { type: [integer, 'null'], minimum: 60 }
+                challengeBucketSec: { type: [integer, 'null'], minimum: 60, maximum: 9007199254740991 }
                 grantFeeExempt: { type: boolean }
-                tierLabel: { type: string, minLength: 1 }
+                tierLabel: { type: string, minLength: 1, pattern: '\S' }
                 maxSubProofs: { type: integer, minimum: 1, maximum: 8 }
-                maxProofAgeSec: { type: [integer, 'null'], minimum: 1 }
-                maxRootAgeSlots: { type: [string, 'null'], pattern: '^(0|[1-9]\d*)$' }
+                maxProofAgeSec: { type: [integer, 'null'], minimum: 1, maximum: 9007199254740991 }
+                maxRootAgeSlots:
+                  oneOf:
+                    - { $ref: '#/components/schemas/U64DecimalString' }
+                    - { type: 'null' }
                 commitment: { type: string, enum: [confirmed, finalized] }
         capabilities:
           type: array
@@ -845,14 +860,30 @@ components:
           type: [object, 'null']
           required: [nullifierRentLamports, nfPageRentPerNfLamports, noteRentPerLeafLamports, kemRentPerCapsuleLamports, ataRentLamports, swapBaselineLamports]
           properties:
-            nullifierRentLamports: { type: string }
-            nfPageRentPerNfLamports: { type: string }
-            noteRentPerLeafLamports: { type: string }
-            kemRentPerCapsuleLamports: { type: string }
-            ataRentLamports: { type: string }
-            swapBaselineLamports: { type: string }
+            nullifierRentLamports: { $ref: '#/components/schemas/U64DecimalString' }
+            nfPageRentPerNfLamports: { $ref: '#/components/schemas/U64DecimalString' }
+            noteRentPerLeafLamports: { $ref: '#/components/schemas/U64DecimalString' }
+            kemRentPerCapsuleLamports: { $ref: '#/components/schemas/U64DecimalString' }
+            ataRentLamports: { $ref: '#/components/schemas/U64DecimalString' }
+            swapBaselineLamports: { $ref: '#/components/schemas/U64DecimalString' }
         termsUrl: { type: [string, 'null'] }
         policyUrl: { type: [string, 'null'] }
+      allOf:
+        - if:
+            properties:
+              capabilities:
+                contains:
+                  const: holdings-gate
+            required: [capabilities]
+          then:
+            properties:
+              policy:
+                required: [holdingsGate]
+          else:
+            properties:
+              policy:
+                not:
+                  required: [holdingsGate]
     FeeQuoteResponse:
       type: object
       required:
@@ -861,31 +892,48 @@ components:
         ok: { type: boolean }
         cluster: { type: string, enum: [mainnet, devnet] }
         op: { type: string, enum: [transfer, withdraw, exec_escrow] }
-        relayerPubkey: { type: [string, 'null'] }
-        feeOwner: { type: [string, 'null'] }
+        relayerPubkey:
+          oneOf:
+            - { $ref: '#/components/schemas/SolanaPubkey' }
+            - { type: 'null' }
+        feeOwner:
+          oneOf:
+            - { $ref: '#/components/schemas/SolanaPubkey' }
+            - { type: 'null' }
         billingMode:
           type: string
           enum: [self_paying, sponsored]
           description: Active billing mode for this quote; in `hybrid` mode falls back to `self_paying` on sponsored-quota exhaustion when the mint/op is self-pay-eligible (requires `RELAYER_FVK_JSON` for private transfers and coverable basis amount for public exits/swaps), otherwise returning `429 RATE_LIMITED`
         feeSide: { type: string, enum: [in, out, shielded_cm2] }
-        feeMint: { type: string }
-        feeTokenProgram: { type: [string, 'null'] }
+        feeMint: { $ref: '#/components/schemas/SolanaPubkey' }
+        feeTokenProgram:
+          oneOf:
+            - { $ref: '#/components/schemas/SolanaPubkey' }
+            - { type: 'null' }
         feeDecimals:
           type: integer
           minimum: 0
           maximum: 255
-        feeRecipient: { type: [string, 'null'] }
-        feeShieldedAddress: { type: [string, 'null'] }
+        feeRecipient:
+          oneOf:
+            - { $ref: '#/components/schemas/SolanaPubkey' }
+            - { type: 'null' }
+        feeShieldedAddress:
+          oneOf:
+            - { $ref: '#/components/schemas/AudrenShieldedAddress' }
+            - { type: 'null' }
         feeRecipientExists: { type: boolean }
         needsFeeAtaSetup: { type: boolean }
-        relayerFee: { type: string }
-        minFlatFeeUnits: { type: string }
-        feeBps: { type: integer }
+        relayerFee: { $ref: '#/components/schemas/U64DecimalString' }
+        minFlatFeeUnits: { $ref: '#/components/schemas/U64DecimalString' }
+        feeBps: { type: integer, minimum: 0, maximum: 10000 }
         maxFeeBps:
           type: [integer, 'null']
+          minimum: 0
+          maximum: 10000
           description: Maximum percentage fee cap in basis points, or `null` for uncapped flat-floor quotes (such as `hybrid` sponsored-quota fallback)
-        estimatedRelayCostLamports: { type: string }
-        estimatedRelayCostUsd: { type: [number, 'null'] }
+        estimatedRelayCostLamports: { $ref: '#/components/schemas/U64DecimalString' }
+        estimatedRelayCostUsd: { type: [number, 'null'], minimum: 0 }
         feeMintTransferFee:
           type: [object, 'null']
           description: Worst-case Token-2022 transfer fee config for `feeMint` (when `feeMint` is a Token-2022 mint with a TransferFeeConfig extension, `null` otherwise) so relayed wallets never need pinpoint RPC lookups
@@ -896,10 +944,35 @@ components:
               minimum: 0
               maximum: 10000
             maxFee:
-              type: string
-              pattern: '^(0|[1-9]\d*)$'
-        validUntilUnix: { type: integer }
+              $ref: '#/components/schemas/U64DecimalString'
+        validUntilUnix: { type: integer, minimum: 1, maximum: 9007199254740991 }
         reason: { type: string }
+    SolanaPubkey:
+      type: string
+      minLength: 32
+      maxLength: 44
+      pattern: '^[1-9A-HJ-NP-Za-km-z]{32,44}$'
+      description: Base58-encoded 32-byte Solana public key (runtimes additionally verify exact 32-byte Base58 decode)
+    AudrenShieldedAddress:
+      type: string
+      pattern: '^aud(?:pq)?1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]+$'
+      description: Canonical Bech32m Audren shielded address (`aud1...` compact or `audpq1...` full; runtimes additionally verify Bech32m checksum and payload length)
+    U64DecimalString:
+      type: string
+      pattern: '^(0|[1-9]\d{0,18}|1([0-7]\d{18}|8([0-3]\d{17}|4([0-3]\d{16}|4([0-5]\d{15}|6([0-6]\d{14}|7([0-3]\d{13}|4([0-3]\d{12}|4(0([0-6]\d{10}|7([0-2]\d{9}|3([0-6]\d{8}|7(0([0-8]\d{6}|9([0-4]\d{5}|5([0-4]\d{4}|5(0\d{3}|1([0-5]\d{2}|6(0\d{1}|1([0-5]))))))))))))))))))))$'
+      description: Canonical base-10 unsigned 64-bit integer string (`0..=18446744073709551615`, no leading zeros)
+    PositiveU64DecimalString:
+      type: string
+      pattern: '^([1-9]\d{0,18}|1([0-7]\d{18}|8([0-3]\d{17}|4([0-3]\d{16}|4([0-5]\d{15}|6([0-6]\d{14}|7([0-3]\d{13}|4([0-3]\d{12}|4(0([0-6]\d{10}|7([0-2]\d{9}|3([0-6]\d{8}|7(0([0-8]\d{6}|9([0-4]\d{5}|5([0-4]\d{4}|5(0\d{3}|1([0-5]\d{2}|6(0\d{1}|1([0-5]))))))))))))))))))))$'
+      description: Canonical base-10 positive unsigned 64-bit integer string (`1..=18446744073709551615`, no leading zeros)
+    UnprocessableSubmitErrorResponse:
+      allOf:
+        - $ref: '#/components/schemas/ErrorResponse'
+        - type: object
+          properties:
+            code:
+              type: string
+              enum: [SIMULATION_FAILED, TRANSACTION_REVERTED]
     ErrorResponse:
       type: object
       required: [error, code]

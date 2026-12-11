@@ -1669,3 +1669,245 @@ test('R17 hardening: 3-way rootHistory/holdingsGate/allowedTargetPrograms parity
   assert.equal(c24Partial?.passed, false)
   assert.doesNotMatch(c24Partial?.detail ?? '', /all quotes rate-limited/i, 'R17 #23: must not claim all quotes rate-limited when transfer+amount returned 200')
 })
+
+test('7. Round 18 conformance discovery, shielded address, mixed outcomes & null quote hardening', async () => {
+  const ROOTS0 = 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY'
+  const USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+  const baseInfo = (patch = {}) => ({
+    spec: 'audren-gateway/v1',
+    configured: true,
+    protocolVersion: 2,
+    cluster: 'devnet',
+    programId: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3',
+    rootsPda: ROOTS0,
+    allowedPoolIds: [0],
+    relayerPubkey: '11111111111111111111111111111111',
+    feeOwner: '11111111111111111111111111111111',
+    feeModel: 'free',
+    acceptedFeeMints: [],
+    balanceSol: 1,
+    lowBalance: false,
+    auth: { mode: 'none', required: false, infoRequiresAuth: false },
+    limits: {
+      maxBodyBytes: 65536,
+      maxTxOutflowLamports: '1000000000',
+      maxPriorityFeeLamports: '1000000',
+      sponsoredPerIpPerHour: 10,
+      sponsoredPerIpPerDay: 50,
+      sponsoredCooldownSec: 5,
+      selfPayPerIpPer10m: 40,
+    },
+    policy: {
+      geoRestricted: false,
+      screeningEnabled: false,
+      allowPublicOnboardingSubsidy: false,
+      allowMicroSubsidy: false,
+      allowedTargetPrograms: null,
+    },
+    capabilities: ['fee-quote', 'v1-tx', 'auto-open-page'],
+    ...patch,
+  })
+  const baseQuote = (op, mint, patch = {}) => ({
+    ok: true,
+    cluster: 'devnet',
+    op,
+    relayerPubkey: '11111111111111111111111111111111',
+    feeOwner: '11111111111111111111111111111111',
+    billingMode: 'sponsored',
+    feeSide: op === 'transfer' ? 'shielded_cm2' : 'in',
+    feeMint: mint || 'So11111111111111111111111111111111111111112',
+    feeTokenProgram: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+    feeDecimals: 9,
+    feeRecipient: '11111111111111111111111111111111',
+    feeShieldedAddress: null,
+    feeRecipientExists: true,
+    needsFeeAtaSetup: false,
+    relayerFee: '0',
+    minFlatFeeUnits: '0',
+    feeBps: 0,
+    maxFeeBps: null,
+    estimatedRelayCostLamports: '5000',
+    estimatedRelayCostUsd: null,
+    validUntilUnix: Math.floor(Date.now() / 1000) + 60,
+    reason: 'Sponsored test fixture',
+    ...patch,
+  })
+  const runWithMock = async (handlers) => {
+    const srv = http.createServer((req, res) => {
+      const u = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const writeJson = (status, body, extraHeaders = {}) => {
+        res.writeHead(status, {
+          'content-type': 'application/json',
+          'x-content-type-options': 'nosniff',
+          'cache-control': 'no-store',
+          'referrer-policy': 'no-referrer',
+          ...extraHeaders,
+        })
+        res.end(JSON.stringify(body))
+      }
+      if (req.method === 'GET' && u.pathname === '/health') {
+        return writeJson(200, {
+          ok: true,
+          status: 'ok',
+          cluster: 'devnet',
+          protocolVersion: 2,
+          programId: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3',
+          rootsPda: ROOTS0,
+        })
+      }
+      if (req.method === 'GET' && u.pathname === '/v1/info') {
+        return writeJson(200, handlers.info())
+      }
+      if (req.method === 'GET' && u.pathname === '/v1/fee-quote') {
+        const op = u.searchParams.get('op')
+        if (op !== 'transfer' && op !== 'withdraw' && op !== 'exec_escrow') {
+          return writeJson(400, { ok: false, code: 'INVALID_REQUEST', error: 'Invalid op' })
+        }
+        return handlers.quote(u, op, writeJson)
+      }
+      if (req.method === 'POST' && u.pathname === '/v1/relay/submit') {
+        return handlers.submit(writeJson)
+      }
+      return writeJson(404, { ok: false, code: 'NOT_FOUND', error: 'Not found' })
+    })
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
+    const port = srv.address().port
+    try {
+      return await runConformanceSuite({
+        url: `http://127.0.0.1:${port}`,
+        cluster: 'devnet',
+        expectSyntheticConfirm: false,
+      })
+    } finally {
+      srv.closeAllConnections?.()
+      await new Promise((resolve) => srv.close(resolve))
+    }
+  }
+
+  // 1) Codex R18 #17 (Claude F2), #20, #21: Check #2 discovery strictness
+  const check2Cases = [
+    [
+      'whitespace-only tierLabel rejected',
+      {
+        capabilities: ['fee-quote', 'v1-tx', 'auto-open-page', 'holdings-gate'],
+        policy: {
+          geoRestricted: false,
+          screeningEnabled: false,
+          allowPublicOnboardingSubsidy: false,
+          allowMicroSubsidy: false,
+          allowedTargetPrograms: null,
+          holdingsGate: {
+            mode: 'require_proof',
+            verifierDomain: '127.0.0.1',
+            poolId: 0,
+            mint: USDC,
+            minThreshold: '100',
+            requireExpiry: true,
+            challengeBucketSec: 60,
+            grantFeeExempt: false,
+            tierLabel: '   ',
+          },
+        },
+      },
+    ],
+    [
+      'holdings-gate capability without policy.holdingsGate rejected',
+      { capabilities: ['fee-quote', 'v1-tx', 'auto-open-page', 'holdings-gate'] },
+    ],
+    [
+      'policy.holdingsGate without holdings-gate capability rejected',
+      {
+        capabilities: ['fee-quote', 'v1-tx', 'auto-open-page'],
+        policy: {
+          geoRestricted: false,
+          screeningEnabled: false,
+          allowPublicOnboardingSubsidy: false,
+          allowMicroSubsidy: false,
+          allowedTargetPrograms: null,
+          holdingsGate: {
+            mode: 'require_proof',
+            verifierDomain: '127.0.0.1',
+            poolId: 0,
+            mint: USDC,
+            minThreshold: '100',
+            requireExpiry: true,
+            challengeBucketSec: 60,
+            grantFeeExempt: false,
+            tierLabel: 'VIP',
+          },
+        },
+      },
+    ],
+    ['invalid relayerShieldedAddress rejected', { relayerShieldedAddress: 'x' }],
+  ]
+  for (const [label, patch] of check2Cases) {
+    const rep = await runWithMock({
+      info: () => baseInfo(patch),
+      quote: (u, op, writeJson) => writeJson(200, baseQuote(op, u.searchParams.get('mint'))),
+      submit: (writeJson) => writeJson(422, { ok: false, code: 'SIMULATION_FAILED', error: 'Sim failed' }),
+    })
+    assert.equal(rep.results.find((r) => r.id === 2)?.passed, false, `R18 Check #2 (${label}) must fail`)
+  }
+
+  // 2) Codex R18 #20: Check #24 rejects unusable feeShieldedAddress="x" on paid shielded_cm2 quote
+  const repBadFeeAddr = await runWithMock({
+    info: () => baseInfo(),
+    quote: (u, op, writeJson) =>
+      writeJson(
+        200,
+        baseQuote(op, u.searchParams.get('mint'), {
+          billingMode: 'self_paying',
+          feeSide: op === 'transfer' ? 'shielded_cm2' : 'in',
+          feeShieldedAddress: op === 'transfer' ? 'x' : null,
+          relayerFee: '1',
+        }),
+      ),
+    submit: (writeJson) => writeJson(422, { ok: false, code: 'SIMULATION_FAILED', error: 'Sim failed' }),
+  })
+  assert.equal(
+    repBadFeeAddr.results.find((r) => r.id === 24)?.passed,
+    false,
+    'R18 #20: Check #24 must reject unusable feeShieldedAddress="x"',
+  )
+
+  // 3) Codex R18 #24:
+  // (a) valid transfer-with-amount 200 + three 429s must NOT report "no valid 200 fee quote observed"
+  const repMixed200 = await runWithMock({
+    info: () => baseInfo(),
+    quote: (u, op, writeJson) => {
+      if (op === 'transfer' && u.searchParams.has('amount')) {
+        return writeJson(200, baseQuote(op, u.searchParams.get('mint')))
+      }
+      return writeJson(429, { ok: false, code: 'RATE_LIMITED', error: 'Slow down' }, { 'retry-after': '10' })
+    },
+    submit: (writeJson) => writeJson(422, { ok: false, code: 'SIMULATION_FAILED', error: 'Sim failed' }),
+  })
+  const c24Mixed200 = repMixed200.results.find((r) => r.id === 24)
+  assert.equal(c24Mixed200?.passed, false)
+  assert.doesNotMatch(c24Mixed200?.detail ?? '', /no valid 200 fee quote observed/i)
+  assert.doesNotMatch(c24Mixed200?.detail ?? '', /all quotes rate-limited/i)
+
+  // (b) two candidate mints where mint1 returns 402 and mint2 returns 429 must NOT claim "all quotes rate-limited"
+  const rep402Then429 = await runWithMock({
+    info: () => baseInfo({ acceptedFeeMints: [USDC] }),
+    quote: (u, _op, writeJson) => {
+      const m = u.searchParams.get('mint')
+      if (m === USDC) {
+        return writeJson(402, { ok: false, code: 'FEE_REQUIRED', error: 'Fee required' })
+      }
+      return writeJson(429, { ok: false, code: 'RATE_LIMITED', error: 'Slow down' }, { 'retry-after': '10' })
+    },
+    submit: (writeJson) => writeJson(422, { ok: false, code: 'SIMULATION_FAILED', error: 'Sim failed' }),
+  })
+  const c24_402_429 = rep402Then429.results.find((r) => r.id === 24)
+  assert.equal(c24_402_429?.passed, false)
+  assert.doesNotMatch(c24_402_429?.detail ?? '', /all quotes rate-limited/i)
+
+  // 4) Codex R18 #25: HTTP 200 with JSON `null` body fails Check #24 cleanly without throwing TypeError
+  const repNullQuote = await runWithMock({
+    info: () => baseInfo(),
+    quote: (_u, _op, writeJson) => writeJson(200, null),
+    submit: (writeJson) => writeJson(422, { ok: false, code: 'SIMULATION_FAILED', error: 'Sim failed' }),
+  })
+  assert.equal(repNullQuote.results.find((r) => r.id === 24)?.passed, false, 'R18 #25: JSON null quote must fail Check #24 cleanly')
+})

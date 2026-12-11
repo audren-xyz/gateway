@@ -38,6 +38,7 @@ import {
   deriveNullifierPdaSync,
   derivePoolPdaSync,
   deriveRentVaultPdaSync,
+  isValidAudrenAddress,
   deriveRootsPdaSync,
   deriveSiblingPdaSync,
   deriveSubrootPdaSync,
@@ -525,6 +526,10 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       typeof json.relayerShieldedAddress === 'string' && json.relayerShieldedAddress.length > 0
         ? json.relayerShieldedAddress
         : null
+    const relayerShieldedAddressOk =
+      json.relayerShieldedAddress === undefined ||
+      json.relayerShieldedAddress === null ||
+      (typeof json.relayerShieldedAddress === 'string' && isValidAudrenAddress(json.relayerShieldedAddress))
     screeningEnabled = Boolean(pol?.screeningEnabled)
     allowPublicOnboardingSubsidy = Boolean(pol?.allowPublicOnboardingSubsidy)
     allowedTargetPrograms = Array.isArray(pol?.allowedTargetPrograms)
@@ -534,7 +539,9 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
     const holdingsGatePresent = rawHoldingsGate !== undefined
     holdingsGate = isPlainObj(rawHoldingsGate) ? rawHoldingsGate : null
     const U64_MAX_BI = 0xffff_ffff_ffff_ffffn
-    let holdingsGateOk = !holdingsGatePresent
+    // Codex R18 #21: Biconditional check — `capabilities` includes `'holdings-gate'` iff
+    // `policy.holdingsGate` is present and valid (`gateway-v1.md:131`).
+    let holdingsGateOk = !holdingsGatePresent && !capabilities.includes('holdings-gate')
     if (holdingsGate) {
       const hgMode = holdingsGate.mode
       const hgMint = holdingsGate.mint
@@ -587,7 +594,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
           (typeof hgBucket === 'number' && Number.isSafeInteger(hgBucket) && hgBucket >= 60)) &&
         typeof holdingsGate.grantFeeExempt === 'boolean' &&
         typeof holdingsGate.tierLabel === 'string' &&
-        holdingsGate.tierLabel.length > 0 &&
+        holdingsGate.tierLabel.trim().length > 0 &&
         (holdingsGate.maxSubProofs === undefined ||
           (typeof holdingsGate.maxSubProofs === 'number' &&
             Number.isInteger(holdingsGate.maxSubProofs) &&
@@ -718,6 +725,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       validFeeModels.has(feeModel) &&
       isValidPubkeyStr(relayerPubkey) &&
       relayerPubkeysOk &&
+      relayerShieldedAddressOk &&
       isValidPubkeyStr(feeOwner) &&
       json.balanceSol === null &&
       acceptedFeeMintsOk &&
@@ -1578,20 +1586,26 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
         new Set([...(acceptedFeeMints.length > 0 ? acceptedFeeMints : [WSOL_MINT]), WSOL_MINT]),
       )
       const probeAmount = '1000000000000000'
+      const readJsonObject = async (res: Response): Promise<Record<string, unknown>> => {
+        const raw = await res.json().catch(() => null)
+        return isPlainObj(raw) ? raw : {}
+      }
       const pickOpQuote = async (
         pathForMint: (mint: string) => string,
-      ): Promise<{ mint: string; res: Response; json: Record<string, unknown> }> => {
+      ): Promise<{ mint: string; res: Response; json: Record<string, unknown>; sawNon429: boolean }> => {
         let first: { mint: string; res: Response; json: Record<string, unknown> } | null = null
+        let sawNon429 = false
         for (const m of candidateMints) {
           const res = await safeFetch(pathForMint(m), { headers: submitAuthHeaders }, hasCredentials)
-          const json = (await res.json().catch(() => ({}))) as Record<string, unknown>
+          const json = await readJsonObject(res)
+          if (res.status !== 429) sawNon429 = true
           if (!first) first = { mint: m, res, json }
-          if (res.status === 200) return { mint: m, res, json }
+          if (res.status === 200) return { mint: m, res, json, sawNon429 }
           if (res.status !== 402 || json.code !== 'FEE_REQUIRED') {
-            return { mint: m, res, json }
+            return { mint: m, res, json, sawNon429 }
           }
         }
-        return first!
+        return { ...first!, sawNon429 }
       }
       const qTransferPick = await pickOpQuote((m) => `${baseUrl}/v1/fee-quote?op=transfer&mint=${m}`)
       const qTransfer = qTransferPick.res
@@ -1601,7 +1615,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
         { headers: submitAuthHeaders },
         hasCredentials,
       )
-      const qtAmtJson = (await qTransferWithAmt.json().catch(() => ({}))) as Record<string, unknown>
+      const qtAmtJson = await readJsonObject(qTransferWithAmt)
       const qWithdrawPick = await pickOpQuote(
         (m) => `${baseUrl}/v1/fee-quote?op=withdraw&mint=${m}&amount=${probeAmount}`,
       )
@@ -1616,13 +1630,14 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       const qBadOp = await safeFetch(`${baseUrl}/v1/fee-quote?op=invalid_op`, {
         headers: submitAuthHeaders,
       }, hasCredentials)
-      const qBadJson = (await qBadOp.json().catch(() => ({}))) as Record<string, unknown>
+      const qBadJson = await readJsonObject(qBadOp)
       const hasRequiredQuoteFields = (
         j: Record<string, unknown>,
         expectedOp: 'transfer' | 'withdraw' | 'exec_escrow',
         reqAmt: bigint | null,
         expectedMint: string | null,
       ) => {
+        if (!isPlainObj(j)) return false
         if (
           j.ok !== true ||
           j.cluster !== options.cluster ||
@@ -1645,7 +1660,7 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
           (j.feeRecipient !== null && !isValidPubkeyStr(j.feeRecipient)) ||
           !('feeShieldedAddress' in j) ||
           (j.feeShieldedAddress !== null &&
-            (typeof j.feeShieldedAddress !== 'string' || j.feeShieldedAddress.trim().length === 0)) ||
+            (typeof j.feeShieldedAddress !== 'string' || !isValidAudrenAddress(j.feeShieldedAddress))) ||
           typeof j.feeRecipientExists !== 'boolean' ||
           typeof j.needsFeeAtaSetup !== 'boolean' ||
           typeof j.relayerFee !== 'string' ||
@@ -1775,7 +1790,14 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
             (allowSponsoredQuota429 && isValidQuotaExhausted429(qSwap, qsJson)) ||
             isPerOpUnpriced402(qSwap, qsJson)))
       const observedAnyValid200 =
-        transferValid200 || qWithdraw.status === 200 || qSwap.status === 200
+        transferValid200 ||
+        (qWithdraw.status === 200 && hasRequiredQuoteFields(qwJson, 'withdraw', probeAmtBig, qWithdrawPick.mint)) ||
+        (qSwap.status === 200 && hasRequiredQuoteFields(qsJson, 'exec_escrow', probeAmtBig, qSwapPick.mint))
+      const observedAnyHttp200 =
+        qTransfer.status === 200 ||
+        qTransferWithAmt.status === 200 ||
+        qWithdraw.status === 200 ||
+        qSwap.status === 200
       quoteOk =
         observedAnyValid200 &&
         transferPrivacyOk &&
@@ -1787,15 +1809,22 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
         qTransferPick.mint === qWithdrawPick.mint && qWithdrawPick.mint === qSwapPick.mint
           ? `mint=${qTransferPick.mint.slice(0, 6)}...`
           : `mints=${qTransferPick.mint.slice(0, 6)}/${qWithdrawPick.mint.slice(0, 6)}/${qSwapPick.mint.slice(0, 6)}`
+      // Codex R18 #24: Only report "all quotes rate-limited" when every probe AND every tried
+      // candidate mint returned 429; accurately distinguish partial/mixed 200 outcomes.
       const allRateLimited =
-        !observedAnyValid200 &&
+        !observedAnyHttp200 &&
+        !qTransferPick.sawNon429 &&
+        !qWithdrawPick.sawNon429 &&
+        !qSwapPick.sawNon429 &&
         [qTransfer.status, qTransferWithAmt.status, qWithdraw.status, qSwap.status].every((s) => s === 429)
       detail = `quote=${qTransfer.status}/${qWithdraw.status}/${qSwap.status} badOp=${qBadOp.status} ${mintSummary}${
         allRateLimited
           ? ' (all quotes rate-limited — re-run from fresh IP or with auth)'
-          : !observedAnyValid200
+          : !observedAnyHttp200
             ? ' (no valid 200 fee quote observed)'
-            : ''
+            : !observedAnyValid200
+              ? ` (partial/invalid 200 quote observed; transferWithAmt=${qTransferWithAmt.status})`
+              : ''
       }`
     } else {
       detail = 'fee-quote not advertised'
