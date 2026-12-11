@@ -28,20 +28,28 @@ jobs:
           import json, pathlib, re, sys, yaml
 
           spec = yaml.safe_load(pathlib.Path("spec/openapi.yaml").read_text())
-          assert spec.get("openapi") == "3.1.0", f"unexpected openapi version: {spec.get('openapi')}"
+          if not isinstance(spec, dict) or spec.get("openapi") != "3.1.0":
+              sys.exit(f"unexpected openapi version: {spec.get('openapi') if isinstance(spec, dict) else type(spec).__name__}")
           for p in ("/", "/health", "/v1/info", "/v1/fee-quote", "/v1/relay/submit", "/v1/stats", "/v1/admin/refill"):
-              assert p in spec["paths"], f"missing path {p}"
+              if p not in spec["paths"]:
+                  sys.exit(f"missing path {p}")
           err_codes = spec["components"]["schemas"]["ErrorResponse"]["properties"]["code"]["enum"]
-          assert "ENDPOINT_RETIRED" not in err_codes, "removed ENDPOINT_RETIRED must not be in OpenAPI"
+          if "ENDPOINT_RETIRED" in err_codes:
+              sys.exit("removed ENDPOINT_RETIRED must not be in OpenAPI")
           info_pol = spec["components"]["schemas"]["InfoResponse"]["properties"]["policy"]
-          assert "addressScreening" not in info_pol["properties"], "duplicate policy.addressScreening must not be in OpenAPI"
-          assert "tierLabel" in info_pol["properties"]["holdingsGate"]["required"], "holdingsGate.tierLabel must be required"
+          if "addressScreening" in info_pol["properties"]:
+              sys.exit("duplicate policy.addressScreening must not be in OpenAPI")
+          if "tierLabel" not in info_pol["properties"]["holdingsGate"]["required"]:
+              sys.exit("holdingsGate.tierLabel must be required")
           info_rent = spec["components"]["schemas"]["InfoResponse"]["properties"]["rentSchedule"]
-          assert "pageRentPerNoteLamports" not in info_rent["properties"], "duplicate pageRentPerNoteLamports must not be in OpenAPI"
+          if "pageRentPerNoteLamports" in info_rent["properties"]:
+              sys.exit("duplicate pageRentPerNoteLamports must not be in OpenAPI")
           fee_params = [param["name"] for param in spec["paths"]["/v1/fee-quote"]["get"]["parameters"]]
-          assert "action" not in fee_params and "op" in fee_params, "/v1/fee-quote must expose op only (no action alias)"
+          if "action" in fee_params or "op" not in fee_params:
+              sys.exit("/v1/fee-quote must expose op only (no action alias)")
           stats_props = spec["paths"]["/v1/stats"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"]["stats"]["properties"]
-          assert "exemptLamports" in stats_props, "/v1/stats must include exemptLamports"
+          if "exemptLamports" not in stats_props:
+              sys.exit("/v1/stats must include exemptLamports")
 
           cf_dir = pathlib.Path("cloudflare").resolve()
           local_spec_re = re.compile(r"^(file:|workspace:|link:|\.\.?/)", re.IGNORECASE)
@@ -49,7 +57,8 @@ jobs:
               pkg_obj = json.loads(pathlib.Path(pkg_rel).read_text())
               for dep_section in ("dependencies", "peerDependencies", "optionalDependencies"):
                   for dep_name, dep_val in (pkg_obj.get(dep_section) or {}).items():
-                      assert not local_spec_re.match(str(dep_val)), f"{pkg_rel} {dep_section}.{dep_name} must not use local specifier: {dep_val}"
+                      if local_spec_re.match(str(dep_val)):
+                          sys.exit(f"{pkg_rel} {dep_section}.{dep_name} must not use local specifier: {dep_val}")
 
           import_re = re.compile(r"""(?:from|import)\s+['"](\.\.?/[^'"]+)['"]""")
           for ts in (cf_dir / "src").rglob("*.ts"):
@@ -121,9 +130,11 @@ jobs:
           python3 - "$OUT" <<'PY'
           import re, sys
           m = re.search(r"gzip:\s*([0-9.]+)\s*KiB", sys.argv[1])
-          assert m, "Could not parse gzipped bundle size from wrangler output"
+          if not m:
+              sys.exit("Could not parse gzipped bundle size from wrangler output")
           kb = float(m.group(1))
-          assert kb < 150.0, f"Worker gzipped bundle {kb} KiB exceeds 150 KiB cap"
+          if kb >= 150.0:
+              sys.exit(f"Worker gzipped bundle {kb} KiB exceeds 150 KiB cap")
           print(f"Worker gzipped bundle verified: {kb} KiB (< 150 KiB)")
           PY
       - run: pnpm --dir spec/conformance install --frozen-lockfile
