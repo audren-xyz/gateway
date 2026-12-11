@@ -170,8 +170,8 @@ test('CLI merges OFAC XML + extra feed, enforces --min-addresses guard, and writ
   }
 })
 
-test('screening-publisher blocks SSRF URLs, enforces redirect:manual, caps streaming response bytes, and sends User-Agent 2.0.22', async () => {
-  assert.equal(PUBLISHER_USER_AGENT, 'audren-gateway-screening-publisher/2.0.22')
+test('screening-publisher blocks SSRF URLs, enforces redirect:manual, caps streaming response bytes, and sends User-Agent 2.0.23', async () => {
+  assert.equal(PUBLISHER_USER_AGENT, 'audren-gateway-screening-publisher/2.0.23')
   assert.equal(MAX_REMOTE_FEED_BYTES, 50 * 1024 * 1024)
 
   // 1. SSRF URL checks
@@ -196,7 +196,7 @@ test('screening-publisher blocks SSRF URLs, enforces redirect:manual, caps strea
     await assert.rejects(() => loadExtraFeed(unsafeUrl), /safe public https:\/\/ URL/i)
   }
 
-  // 2. redirect: 'manual' + 3xx rejection + User-Agent 2.0.22
+  // 2. redirect: 'manual' + 3xx rejection + User-Agent 2.0.23
   const origFetch = globalThis.fetch
   const observedInits = []
   try {
@@ -215,7 +215,7 @@ test('screening-publisher blocks SSRF URLs, enforces redirect:manual, caps strea
     assert.equal(observedInits.length, 2)
     for (const obs of observedInits) {
       assert.equal(obs.init?.redirect, 'manual')
-      assert.equal(obs.init?.headers?.['user-agent'], 'audren-gateway-screening-publisher/2.0.22')
+      assert.equal(obs.init?.headers?.['user-agent'], 'audren-gateway-screening-publisher/2.0.23')
     }
 
     // 3. Bounded streaming response body byte cap (both content-length and chunked stream without content-length)
