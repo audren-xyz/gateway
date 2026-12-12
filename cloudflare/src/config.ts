@@ -701,21 +701,22 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
 
   const rawTrustedTargetsCsv = env.TRUSTED_TARGET_PROGRAMS?.trim() ?? ''
   const rawAuditedRoutersCsv = env.AUDITED_SWAP_ROUTER_PROGRAMS?.trim() ?? ''
+  // Explicit precedence: when TRUSTED_TARGET_PROGRAMS is set, it is the sole authoritative
+  // trusted-target list (so removing a program from TRUSTED_TARGET_PROGRAMS never leaves it
+  // silently trusted via a legacy AUDITED_SWAP_ROUTER_PROGRAMS variable). Fall back to the
+  // legacy alias only when TRUSTED_TARGET_PROGRAMS is unset/empty.
   const hasExplicitTrustedTargets =
     rawTrustedTargetsCsv.length > 0 || rawAuditedRoutersCsv.length > 0
+  const activeTrustedVar =
+    rawTrustedTargetsCsv.length > 0 ? 'TRUSTED_TARGET_PROGRAMS' : 'AUDITED_SWAP_ROUTER_PROGRAMS'
+  const activeTrustedCsv =
+    rawTrustedTargetsCsv.length > 0 ? rawTrustedTargetsCsv : rawAuditedRoutersCsv
   const validAuditedRouters: string[] = []
-  for (const tok of parseCsvList(rawTrustedTargetsCsv)) {
+  for (const tok of parseCsvList(activeTrustedCsv)) {
     if (isValidPubkey32(tok)) {
       validAuditedRouters.push(tok)
     } else {
-      configErrors.push(`Invalid TRUSTED_TARGET_PROGRAMS entry "${tok}"`)
-    }
-  }
-  for (const tok of parseCsvList(rawAuditedRoutersCsv)) {
-    if (isValidPubkey32(tok)) {
-      validAuditedRouters.push(tok)
-    } else {
-      configErrors.push(`Invalid AUDITED_SWAP_ROUTER_PROGRAMS entry "${tok}"`)
+      configErrors.push(`Invalid ${activeTrustedVar} entry "${tok}"`)
     }
   }
   // Fail closed: if operator set TRUSTED_TARGET_PROGRAMS or AUDITED_SWAP_ROUTER_PROGRAMS explicitly,

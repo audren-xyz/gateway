@@ -1,4 +1,8 @@
-import { MAX_VAULT_GUARD_WINDOW_SLOTS, decodeAudrenProgramError } from '@audren-xyz/sdk'
+import {
+  MAX_VAULT_GUARD_WINDOW_SLOTS,
+  decodeAudrenProgramError,
+  decodeSiblingPage,
+} from '@audren-xyz/sdk'
 import { sha256 } from '@noble/hashes/sha2.js'
 import {
   GATEWAY_SPEC_VERSION,
@@ -166,23 +170,57 @@ export function computeExecSimGrossOutBasisFromBalances(params: {
   feeOnOutput: boolean
   minAmountOut: bigint
   simFeeDelta: bigint
+  /**
+   * Exact on-chain `net_refund` stamped into `SiblingRecord::ExecViaEscrow` when
+   * `vaultOut === vaultIn` and `EXEC_FLAG_REFUND_LEFTOVER` is active (mixed-mode WSOL SPL/native-SOL
+   * partial fills return unused principal to the same vault as swap proceeds).
+   */
+  simNetRefund?: bigint
 }): bigint {
   // On same-mint ExecViaEscrow (vaultOut === vaultIn), on-chain funding transfers `amountIn`
   // (plus `relayerFeeAmount` when fee is paid on the input leg) out of the vault BEFORE the
   // external CPI returns settlement proceeds (program/src/lib.rs:2429-2455, 2743).
-  // Rebase `preVaultOut` by `-totalInOutflow` so whole-tx simulation matches on-chain grossOut.
+  // Rebase `preVaultOut` by `-totalInOutflow` and deduct any refunded principal (`simNetRefund`)
+  // so whole-tx simulation matches on-chain grossOut exactly.
   const sameVault = params.vaultOut === params.vaultIn
   const totalInOutflow = params.amountIn + (params.feeOnOutput ? 0n : params.relayerFeeAmount)
   const effectivePreVaultOut =
     sameVault && params.preVaultOut >= totalInOutflow
       ? params.preVaultOut - totalInOutflow
       : params.preVaultOut
-  const vaultOutDelta =
+  const rawVaultOutDelta =
     params.postVaultOut > effectivePreVaultOut ? params.postVaultOut - effectivePreVaultOut : 0n
+  const refundDeduct = sameVault && params.simNetRefund && params.simNetRefund > 0n ? params.simNetRefund : 0n
+  const vaultOutDelta = rawVaultOutDelta > refundDeduct ? rawVaultOutDelta - refundDeduct : 0n
   // Only add `simFeeDelta` to output-mint grossOut when the fee was actually deducted from the output leg.
   const outputFeeDelta = params.feeOnOutput ? params.simFeeDelta : 0n
   const simGrossOut = vaultOutDelta + outputFeeDelta
   return simGrossOut > params.minAmountOut ? simGrossOut : params.minAmountOut
+}
+
+export function extractSimExecNetRefundFromSiblingPages(
+  nf0Bytes: Uint8Array,
+  siblingPages: readonly (Uint8Array | undefined)[],
+): bigint {
+  for (const raw of siblingPages) {
+    if (!raw || raw.byteLength === 0) continue
+    try {
+      const page = decodeSiblingPage(raw)
+      for (let i = page.records.length - 1; i >= 0; i--) {
+        const rec = page.records[i]!
+        if (
+          rec.kind === 'exec' &&
+          rec.nf0.length === nf0Bytes.length &&
+          rec.nf0.every((b, idx) => b === nf0Bytes[idx])
+        ) {
+          return rec.netRefund
+        }
+      }
+    } catch {
+      // Ignore uninitialized or unrelated page bytes; caller fails closed if sibling watch was missing.
+    }
+  }
+  return 0n
 }
 
 export function clearGatewayRuntimeCaches(): void {
@@ -3187,8 +3225,18 @@ async function handleSubmit(
         verdict.execMeta &&
           (verdict.execMeta.feeOnOutput || fallbackToOutputFeeMint || zeroFeeExecAltOutMint !== null),
       )
+      const shouldWatchExecSameVaultRefund = Boolean(
+        shouldWatchExecVaultOut &&
+          verdict.execMeta &&
+          verdict.execMeta.vaultOut === verdict.execMeta.vaultIn &&
+          verdict.execMeta.refundLeftover,
+      )
       if (shouldWatchExecVaultOut && verdict.execMeta) {
         watchSet.add(verdict.execMeta.vaultOut)
+      }
+      if (shouldWatchExecSameVaultRefund) {
+        if (verdict.pages.siblingPage) watchSet.add(verdict.pages.siblingPage)
+        if (verdict.pages.nextSibling) watchSet.add(verdict.pages.nextSibling)
       }
       for (const s of activeSetupAtas) watchSet.add(base58Encode(s.ata))
       for (const ix of [...activeExactOpenIxs, ...activeProactiveIxs]) {
@@ -3469,11 +3517,20 @@ async function handleSubmit(
       verdict.execMeta &&
         (verdict.execMeta.feeOnOutput || fallbackToOutputFeeMint || zeroFeeExecAltOutMint !== null),
     )
+    const shouldWatchExecSameVaultRefund = Boolean(
+      shouldWatchExecVaultOut &&
+        verdict.execMeta &&
+        verdict.execMeta.vaultOut === verdict.execMeta.vaultIn &&
+        verdict.execMeta.refundLeftover,
+    )
     if (
       verdict.opKind === 'exec_escrow' &&
       verdict.execMeta &&
       shouldWatchExecVaultOut &&
-      !postSimMap.get(verdict.execMeta.vaultOut)
+      (!postSimMap.get(verdict.execMeta.vaultOut) ||
+        (shouldWatchExecSameVaultRefund &&
+          !postSimMap.get(verdict.pages.siblingPage ?? '') &&
+          !postSimMap.get(verdict.pages.nextSibling ?? '')))
     ) {
       await releaseAll(false)
       emitRejectedOutcome(502, 'SIMULATION_INCOMPLETE')
@@ -3695,6 +3752,16 @@ async function handleSubmit(
             return postF > preF ? postF - preF : 0n
           })()
         : 0n
+      const execNf0 = verdict.ixData.byteLength >= 235 ? verdict.ixData.subarray(203, 235) : null
+      const simNetRefund =
+        verdict.execMeta.vaultOut === verdict.execMeta.vaultIn &&
+        verdict.execMeta.refundLeftover &&
+        execNf0
+          ? extractSimExecNetRefundFromSiblingPages(execNf0, [
+              verdict.pages.siblingPage ? postSimMap.get(verdict.pages.siblingPage)?.bytes : undefined,
+              verdict.pages.nextSibling ? postSimMap.get(verdict.pages.nextSibling)?.bytes : undefined,
+            ])
+          : 0n
       return computeExecSimGrossOutBasisFromBalances({
         preVaultOut,
         postVaultOut,
@@ -3705,6 +3772,7 @@ async function handleSubmit(
         feeOnOutput: verdict.execMeta.feeOnOutput,
         minAmountOut: verdict.execMeta.minAmountOut,
         simFeeDelta,
+        simNetRefund,
       })
     }
 

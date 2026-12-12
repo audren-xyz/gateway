@@ -6686,4 +6686,24 @@ test('computeExecSimGrossOutBasisFromBalances handles same-mint rebasing and inp
     }),
     250n,
   )
+
+  // 5. Same-mint mixed-mode WSOL partial fill with REFUND_LEFTOVER (vaultOut === vaultIn), feeOnOutput=true:
+  // preVault=1000, amountIn=100 leaves vault -> effectivePre=900; 20 principal refunded + 70 gross proceeds
+  // (5 fee -> relayer, 65 net -> vault) => postVault = 900 + 20 + 65 = 985.
+  // Deducting exact SiblingRecord netRefund (20) yields (985 - 900 - 20) + 5 = 70 (NOT 90!).
+  assert.equal(
+    computeExecSimGrossOutBasisFromBalances({
+      preVaultOut: 1000n,
+      postVaultOut: 985n,
+      vaultIn: vaultA,
+      vaultOut: vaultA,
+      amountIn: 100n,
+      relayerFeeAmount: 5n,
+      feeOnOutput: true,
+      minAmountOut: 1n,
+      simFeeDelta: 5n,
+      simNetRefund: 20n,
+    }),
+    70n,
+  )
 })

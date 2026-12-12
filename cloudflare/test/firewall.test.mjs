@@ -963,16 +963,31 @@ test('OpenPage rollover lookahead thresholds match audren-core v2 (bundle, sibli
   }
 })
 
-test('TRUSTED_TARGET_PROGRAMS grants trusted-CPI status to custom Solana programs and fails closed on typos', () => {
+test('TRUSTED_TARGET_PROGRAMS grants trusted-CPI status to custom Solana programs, takes precedence over legacy AUDITED_SWAP_ROUTER_PROGRAMS, and fails closed on typos', () => {
   const customProg = base58Encode(new Uint8Array(32).fill(0x7a))
+  const legacyProg = base58Encode(new Uint8Array(32).fill(0x7b))
   const cfgTrusted = loadGatewayConfig({
     CLUSTER: 'mainnet',
     RPC_URL: 'https://rpc.example.com',
     ALLOWED_TARGET_PROGRAMS: customProg,
     TRUSTED_TARGET_PROGRAMS: customProg,
+    AUDITED_SWAP_ROUTER_PROGRAMS: legacyProg,
   })
   assert.equal(cfgTrusted.configErrors.length, 0)
   assert.equal(cfgTrusted.auditedSwapRouters.has(customProg), true)
+  assert.equal(
+    cfgTrusted.auditedSwapRouters.has(legacyProg),
+    false,
+    'setting TRUSTED_TARGET_PROGRAMS must take precedence instead of silently retaining legacy AUDITED_SWAP_ROUTER_PROGRAMS',
+  )
+
+  const cfgLegacyOnly = loadGatewayConfig({
+    CLUSTER: 'mainnet',
+    RPC_URL: 'https://rpc.example.com',
+    AUDITED_SWAP_ROUTER_PROGRAMS: legacyProg,
+  })
+  assert.equal(cfgLegacyOnly.configErrors.length, 0)
+  assert.equal(cfgLegacyOnly.auditedSwapRouters.has(legacyProg), true)
 
   const cfgBad = loadGatewayConfig({
     CLUSTER: 'mainnet',

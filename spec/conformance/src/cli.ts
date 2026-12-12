@@ -652,6 +652,23 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       validAuthModes.has(authObj.mode) &&
       typeof authObj.required === 'boolean' &&
       typeof authObj.infoRequiresAuth === 'boolean'
+    const preIxRulesOk =
+      pol !== null &&
+      (pol.allowedPreIxRules === undefined ||
+        (Array.isArray(pol.allowedPreIxRules) &&
+          pol.allowedPreIxRules.every(
+            (r) =>
+              r !== null &&
+              typeof r === 'object' &&
+              !Array.isArray(r) &&
+              isValidPubkeyStr((r as Record<string, unknown>).programId) &&
+              typeof (r as Record<string, unknown>).discriminatorPrefixHex === 'string' &&
+              ((r as Record<string, unknown>).discriminatorPrefixHex as string).length > 0 &&
+              ((r as Record<string, unknown>).discriminatorPrefixHex as string).length % 2 === 0 &&
+              /^[0-9a-fA-F]+$/.test((r as Record<string, unknown>).discriminatorPrefixHex as string) &&
+              isNonNegInt((r as Record<string, unknown>).maxDataLen) &&
+              ((r as Record<string, unknown>).maxDataLen as number) > 0,
+          )))
     const policyOk =
       pol !== null &&
       typeof pol.geoRestricted === 'boolean' &&
@@ -660,7 +677,8 @@ export async function runConformanceSuite(options: ConformanceOptions): Promise<
       typeof pol.allowMicroSubsidy === 'boolean' &&
       (pol.allowedTargetPrograms === null ||
         (Array.isArray(pol.allowedTargetPrograms) &&
-          pol.allowedTargetPrograms.every((p) => isValidPubkeyStr(p))))
+          pol.allowedTargetPrograms.every((p) => isValidPubkeyStr(p)))) &&
+      preIxRulesOk
     // Codex R11 #14: Validate all required GatewayInfo.limits fields matching openapi.yaml:751 & SDK relayer.ts:1163.
     const limitsOk =
       limitsObj !== null &&
