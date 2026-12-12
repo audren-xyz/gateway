@@ -45,7 +45,7 @@
     "test": "pnpm build && node --test test/*.test.mjs"
   },
   "dependencies": {
-    "@audren-xyz/sdk": "^2.0.30",
+    "@audren-xyz/sdk": "^2.0.31",
     "@noble/curves": "^2.4.0",
     "@noble/hashes": "^2.4.0"
   },

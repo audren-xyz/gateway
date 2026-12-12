@@ -81,8 +81,15 @@ When deploying a dedicated Gateway for your own Solana program (`<YOUR_PROGRAM_I
     //    can preflight compatibility before proving.
     "ALLOWED_PRE_IX_RULES_JSON": "[{\"programId\":\"<YOUR_PROGRAM_ID>\",\"discriminatorPrefixHex\":\"<hex>\",\"maxDataLen\":64}]",
 
-    // 4. Optional: point PRICE_FEED_URL at any compatible HTTPS JSON feed (`GET <url>?ids=m1,m2` returning
-    //    `{ [mint]: { usdPrice | price } }` or `{ data: ... }`) for non-WSOL self-pay fee conversion.
+    // 4. Non-WSOL self-pay fee mints require TWO distinct settings:
+    //    (a) Mint eligibility: list EVERY mint you want to accept in SELF_PAY_FEE_MINTS (or FEE_SCHEDULE_JSON).
+    //        Setting PRICE_FEED_URL alone still defaults `acceptedFeeMints` to WSOL only, and setting
+    //        SELF_PAY_FEE_MINTS="<USDC>" without WSOL replaces the WSOL fallback — include WSOL too if you
+    //        want both WSOL and USDC accepted.
+    //    (b) Price conversion: point PRICE_FEED_URL at a compatible HTTPS JSON feed (`GET <url>?ids=m1,m2`
+    //        returning `{ [mint]: { usdPrice | price } }` or `{ data: ... }`) unless every non-WSOL mint has
+    //        a positive static floor in FEE_SCHEDULE_JSON. Verify the final `acceptedFeeMints` list on GET /v1/info.
+    "SELF_PAY_FEE_MINTS": "So11111111111111111111111111111111111111112,EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
     "PRICE_FEED_URL": "https://prices.your-protocol.example.com/v1/price"
   }
 }
@@ -101,7 +108,7 @@ When `sendTransaction` succeeds (or times out ambiguously after broadcast) witho
 
 ## 6. Solana 2027 Post-Quantum Roadmap Touchpoints (`SIMD-0742` & `SIMD-0759`)
 
-Audren's on-chain `v2.0.0` program is already **100% immune** to Solana's 2027 transaction-format upgrades (it reads only runtime `is_signer()` privileges, never raw signatures or transaction sizes). Off-chain Gateway components have three clean, isolated upgrade touchpoints to track as Solana's 2027 SIMDs finalize:
+Audren's on-chain `v2.0.0` program relies on Solana's runtime `is_signer()` checks rather than hardcoding Ed25519 signature verification or transaction sizes. Current SDKs and Gateways submit Transaction v1 with Ed25519 signatures; both `SIMD-0742` and `SIMD-0759` remain proposals. Off-chain Gateway components have three clean, isolated upgrade touchpoints to track as Solana's 2027 SIMDs finalize:
 
 - **`SIMD-0742` (`8,192 B` Tx v1, merged `2026-11-30`, Draft, activation unscheduled):** `cloudflare/src/solana/codec.ts` imports `SOLANA_TX_V1_MAX_SIZE` directly from `@audren-xyz/sdk` (single source of truth; currently `4_096 B` matching live Mainnet). When `SIMD-0742` activates, raising the SDK constant and `firewall.ts` payload byte ceiling enables 8 KB envelopes.
 - **`SIMD-0759` (`Typed Transaction Signers`, open PR):** Proposes a v2 typed-signer envelope enabling `Ed25519` and `ML-DSA-44` initially (with `Falcon-512` / `SLH-DSA-128s` deferred to future proposals), with a separate unresolved Solana discussion on replacing 64-byte Ed25519 signature tx IDs with 32-byte message-hash tx IDs. Touchpoints to update together once finalized: `cloudflare/src/solana/codec.ts` (`RELAYER_SECRETS_JSON` signing & tx-ID derivation), `spec/openapi.yaml` (`signature` pattern), and `spec/conformance/src/cli.ts`.
