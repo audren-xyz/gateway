@@ -10,7 +10,11 @@ import {
   canonicalScreeningSigningBytes,
   clearScreeningCache,
 } from '../src/hooks/screen.ts'
-import { clearGatewayRuntimeCaches, handleGatewayRequest } from '../src/router.ts'
+import {
+  clearGatewayRuntimeCaches,
+  computeExecSimGrossOutBasisFromBalances,
+  handleGatewayRequest,
+} from '../src/router.ts'
 import { SolanaRpcJsonError, clearGenesisHashCacheForTests } from '../src/solana/rpc.ts'
 import {
   ASSET_MODE_PUBLIC,
@@ -6560,4 +6564,126 @@ test('Round 20 gateway hardening: /v1/relay/submit onQuoteFee out-of-range feeBp
   } finally {
     rpcMock.restore()
   }
+})
+
+test('GET /v1/info advertises policy.allowedPreIxRules for pre-prove client compatibility checks', async () => {
+  clearGatewayRuntimeCaches()
+  const customProg = base58Encode(new Uint8Array(32).fill(0x6c))
+  const rpcMock = installMockRpc(
+    buildStandardRpcHandler({ genesisHash: 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG' }),
+  )
+  try {
+    const { rpc } = createSqliteGuard()
+    const baseEnv = {
+      CLUSTER: 'devnet',
+      RPC_URL: RPC_URL,
+      RELAYER_SECRETS_JSON: JSON.stringify([signer.secretB64]),
+      FEE_OWNER_PUBKEY: coldFeeOwner.b58,
+    }
+    // 1. Default stock gateway advertises empty allowedPreIxRules: []
+    const resEmpty = await handleGatewayRequest(
+      new Request('https://gw.test/v1/info'),
+      baseEnv,
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(resEmpty.status, 200)
+    const infoEmpty = await resEmpty.json()
+    assert.deepEqual(infoEmpty.policy.allowedPreIxRules, [])
+
+    // 2. Custom gateway with ALLOWED_PRE_IX_RULES_JSON advertises exact rules
+    const resRules = await handleGatewayRequest(
+      new Request('https://gw.test/v1/info'),
+      {
+        ...baseEnv,
+        ALLOWED_PRE_IX_RULES_JSON: JSON.stringify([
+          { programId: customProg, discriminatorPrefixHex: 'aabbccdd', maxDataLen: 64 },
+        ]),
+      },
+      makeMockExecCtx(),
+      { guardOverride: rpc },
+    )
+    assert.equal(resRules.status, 200)
+    const infoRules = await resRules.json()
+    assert.deepEqual(infoRules.policy.allowedPreIxRules, [
+      { programId: customProg, discriminatorPrefixHex: 'aabbccdd', maxDataLen: 64 },
+    ])
+  } finally {
+    rpcMock.restore()
+  }
+})
+
+test('computeExecSimGrossOutBasisFromBalances handles same-mint rebasing and input-vs-output fee legs accurately', () => {
+  const vaultA = 'VaultA1111111111111111111111111111111111111'
+  const vaultB = 'VaultB1111111111111111111111111111111111111'
+
+  // 1. Same-mint (vaultOut === vaultIn), feeOnOutput=true:
+  // preVault=1000, amountIn=400 leaves vault -> effectivePre=600; router yields 390 gross (10 fee -> relayer, 380 -> vault => postVault=980).
+  // Without rebasing, postVault < preVault would clamp vaultOutDelta to 0 (missing 380!). With rebasing, grossOut = 380 + 10 = 390.
+  assert.equal(
+    computeExecSimGrossOutBasisFromBalances({
+      preVaultOut: 1000n,
+      postVaultOut: 980n,
+      vaultIn: vaultA,
+      vaultOut: vaultA,
+      amountIn: 400n,
+      relayerFeeAmount: 10n,
+      feeOnOutput: true,
+      minAmountOut: 1n,
+      simFeeDelta: 10n,
+    }),
+    390n,
+  )
+
+  // 2. Same-mint (vaultOut === vaultIn), feeOnOutput=false:
+  // preVault=1000, totalInOutflow = 400 + 10 = 410 leaves vault -> effectivePre=590; router returns 395 -> postVault=985.
+  // simFeeDelta=10 came from the input leg, NOT output, so grossOut = 985 - 590 = 395.
+  assert.equal(
+    computeExecSimGrossOutBasisFromBalances({
+      preVaultOut: 1000n,
+      postVaultOut: 985n,
+      vaultIn: vaultA,
+      vaultOut: vaultA,
+      amountIn: 400n,
+      relayerFeeAmount: 10n,
+      feeOnOutput: false,
+      minAmountOut: 1n,
+      simFeeDelta: 10n,
+    }),
+    395n,
+  )
+
+  // 3. Cross-mint (vaultOut !== vaultIn), feeOnOutput=true:
+  // preVaultOut=500, router yields 250 gross (15 fee -> relayer, 235 -> vaultOut => postVaultOut=735). grossOut = 235 + 15 = 250.
+  assert.equal(
+    computeExecSimGrossOutBasisFromBalances({
+      preVaultOut: 500n,
+      postVaultOut: 735n,
+      vaultIn: vaultA,
+      vaultOut: vaultB,
+      amountIn: 400n,
+      relayerFeeAmount: 15n,
+      feeOnOutput: true,
+      minAmountOut: 1n,
+      simFeeDelta: 15n,
+    }),
+    250n,
+  )
+
+  // 4. Cross-mint (vaultOut !== vaultIn), feeOnOutput=false:
+  // simFeeDelta=99 is in input-mint units (vaultA), MUST NOT be added to output-mint (vaultB) grossOut!
+  assert.equal(
+    computeExecSimGrossOutBasisFromBalances({
+      preVaultOut: 500n,
+      postVaultOut: 750n,
+      vaultIn: vaultA,
+      vaultOut: vaultB,
+      amountIn: 400n,
+      relayerFeeAmount: 99n,
+      feeOnOutput: false,
+      minAmountOut: 1n,
+      simFeeDelta: 99n,
+    }),
+    250n,
+  )
 })

@@ -2,6 +2,8 @@
 
 Standalone open-source repository for the **Audren Gateway v1** specification (`audren-gateway/v1`), 24-check conformance CLI (`@audren-xyz/gateway-conformance`), signed OFAC/multi-feed screening publisher (`tools/screening-publisher/`), and 100% standalone Cloudflare Workers reference implementation (`cloudflare/`).
 
+For architecture rationale (`ctx_hash` zero-custody boundary, `TreeState` contention vs. Agave `v4.5` dynamic CU reconciliation, `open_page_locks`, custom-program `TRUSTED_TARGET_PROGRAMS` setup, and `SIMD-0742`/`0759` touchpoints), read [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`audren-xyz/audren/docs/ENGINEERING_REVIEW.md`](https://github.com/audren-xyz/audren/blob/main/docs/ENGINEERING_REVIEW.md).
+
 ---
 
 ## 1. Hard Architectural & Security Invariants
@@ -9,8 +11,10 @@ Standalone open-source repository for the **Audren Gateway v1** specification (`
 1. **Strict Standalone Boundary (`cloudflare/`):**
    - `cloudflare/` MUST remain 100% self-contained so the Cloudflare one-click Deploy button (`https://deploy.workers.cloudflare.com/?url=https://github.com/audren-xyz/gateway/tree/main/cloudflare`) works on a fresh subdirectory clone.
    - NEVER add `workspace:*`, `file:..`, or any relative import escaping `cloudflare/` (no `../` pointing above `cloudflare/`).
-   - `cloudflare/package.json`, `packages/gateway-core/package.json`, and `spec/conformance/package.json` all depend on published `"@audren-xyz/sdk": "^2.0.28"` from npm (`PROTOCOL_VERSION = 2`, BLS12-381 Groth16, X-Wing hybrid memos).
+   - `cloudflare/package.json`, `packages/gateway-core/package.json`, and `spec/conformance/package.json` all depend on published `"@audren-xyz/sdk": "^2.0.29"` from npm (`PROTOCOL_VERSION = 2`, BLS12-381 Groth16, X-Wing hybrid memos).
    - Keep `wrangler deploy --dry-run` gzipped Worker bundle strictly **`< 150 KiB`**.
+   - **Empirical Scaling & Contention Boundary (do not misstate):** Running multiple Gateways scales availability, censorship resistance, and policy diversity — **not** parallel `TreeState` on-chain throughput (`TreeState` + `RentVault` are written by every `Deposit`, `Transact`, and `ExecViaEscrow`; 16 escrow shards isolate DeFi custody/ATA contention). Agave `v4.5` dynamically reconciles CU reservations (`57.6M > 40M` proved in 1 local slot), and uncoordinated `KemEnvelopePage` (`9/page`, `slot >= 6`) burst retries (`KemPageFull 6037`) settle next-slot with **zero client re-proving** because `ctx_hash` excludes page PDAs and rollover flags.
+   - **Protocol-Neutral Custom Targets:** Always pair `ALLOWED_TARGET_PROGRAMS` with `TRUSTED_TARGET_PROGRAMS` (backward-compatible alias: `AUDITED_SWAP_ROUTER_PROGRAMS`) when deploying a Gateway for custom non-swap Solana programs so callers are not throttled as `hasUntrustedCpiTarget`; `GET /v1/info` advertises `policy.allowedPreIxRules` so clients preflight preparatory instructions before proving.
 2. **Strict Solana Terminology:**
    - Never use EVM fee terminology anywhere in code, config keys, tests, error messages, or docs.
    - Always use **transaction fees**, **priority fees**, **rent**, **fee-sponsored**, **zero-SOL UX**, and **`costMultiplierBps`**.

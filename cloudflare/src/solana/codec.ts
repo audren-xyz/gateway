@@ -1,6 +1,7 @@
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID as ASSOCIATED_TOKEN_PROGRAM_ID_STR,
   CLASSIC_TOKEN_PROGRAM_ID as CLASSIC_TOKEN_PROGRAM_ID_STR,
+  SOLANA_TX_V1_MAX_SIZE,
   SYSTEM_PROGRAM_ID as SYSTEM_PROGRAM_ID_STR,
   TOKEN_2022_PROGRAM_ID as TOKEN_2022_PROGRAM_ID_STR,
   WSOL_MINT as WSOL_MINT_STR,
@@ -19,6 +20,7 @@ import type { SolanaInstruction } from '../types'
 export {
   ASSOCIATED_TOKEN_PROGRAM_ID_STR,
   CLASSIC_TOKEN_PROGRAM_ID_STR,
+  SOLANA_TX_V1_MAX_SIZE,
   SYSTEM_PROGRAM_ID_STR,
   TOKEN_2022_PROGRAM_ID_STR,
   WSOL_MINT_STR,
@@ -30,7 +32,8 @@ export const CLASSIC_TOKEN_PROGRAM_ID = sdkBase58Decode(CLASSIC_TOKEN_PROGRAM_ID
 export const TOKEN_2022_PROGRAM_ID = sdkBase58Decode(TOKEN_2022_PROGRAM_ID_STR)
 export const WSOL_MINT = sdkBase58Decode(WSOL_MINT_STR)
 
-export const SOLANA_TX_V1_MAX_SIZE = 4_096
+// Re-exported from `@audren-xyz/sdk` (`4_096 B` live Mainnet Tx v1; `SIMD-0742` targets `8_192 B`
+// behind a future feature gate; `SIMD-0759` proposes a separate v2 typed-signer envelope).
 export const SOLANA_TX_V1_MAX_ACCOUNTS = 64
 
 const UTF8_ENC = new TextEncoder()

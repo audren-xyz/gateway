@@ -70,9 +70,10 @@
     // "SPONSORED_PER_IP_PER_DAY": "",         // Defaults: mainnet 12/d, devnet 150/d
     // "SPONSORED_COOLDOWN_SEC": "",           // Defaults: mainnet 15s, devnet 2s
     // "SELF_PAY_PER_IP_PER_10M": "40",
-    // "AUDITED_SWAP_ROUTER_PROGRAMS": "",
+    // "TRUSTED_TARGET_PROGRAMS": "",          // Custom ExecViaEscrow programs trusted for full priority fee & self-pay rate limits (replaces default 7 swap routers; alias of AUDITED_SWAP_ROUTER_PROGRAMS)
+    // "AUDITED_SWAP_ROUTER_PROGRAMS": "",     // Backward-compatible alias for TRUSTED_TARGET_PROGRAMS
     // "ALLOWED_PRE_IX_RULES_JSON": "[]",
-    // "ALLOWED_TARGET_PROGRAMS": "",
+    // "ALLOWED_TARGET_PROGRAMS": "",          // Restricts ExecViaEscrow targets; pair with TRUSTED_TARGET_PROGRAMS if listing custom non-swap programs
     // "CORS_EXTRA_ALLOW_HEADERS": "",         // e.g. "x-audren-holdings-proof" or "payment-signature"
     // "BLOCKED_COUNTRIES": "",                // e.g. "CU,IR,KP,SY"
     // "BLOCKED_US_STATES": "",

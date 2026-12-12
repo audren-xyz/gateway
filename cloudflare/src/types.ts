@@ -310,6 +310,8 @@ export interface GatewayEnv {
   SPONSORED_PER_IP_PER_DAY?: string
   SPONSORED_COOLDOWN_SEC?: string
   SELF_PAY_PER_IP_PER_10M?: string
+  /** Preferred protocol-neutral alias for `AUDITED_SWAP_ROUTER_PROGRAMS` (exempts allowlisted custom programs from untrusted-CPI fee clamping & sponsored-tier IP throttling). */
+  TRUSTED_TARGET_PROGRAMS?: string
   AUDITED_SWAP_ROUTER_PROGRAMS?: string
   ALLOWED_PRE_IX_RULES_JSON?: string
   ALLOWED_TARGET_PROGRAMS?: string

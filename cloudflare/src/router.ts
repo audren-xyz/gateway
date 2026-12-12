@@ -156,6 +156,35 @@ interface BalanceCacheEntry {
 const PAYER_BALANCE_CACHE = new Map<string, BalanceCacheEntry>()
 const PAYER_BALANCE_INFLIGHT = new Map<string, Promise<Map<string, bigint>>>()
 
+export function computeExecSimGrossOutBasisFromBalances(params: {
+  preVaultOut: bigint
+  postVaultOut: bigint
+  vaultIn: string
+  vaultOut: string
+  amountIn: bigint
+  relayerFeeAmount: bigint
+  feeOnOutput: boolean
+  minAmountOut: bigint
+  simFeeDelta: bigint
+}): bigint {
+  // On same-mint ExecViaEscrow (vaultOut === vaultIn), on-chain funding transfers `amountIn`
+  // (plus `relayerFeeAmount` when fee is paid on the input leg) out of the vault BEFORE the
+  // external CPI returns settlement proceeds (program/src/lib.rs:2429-2455, 2743).
+  // Rebase `preVaultOut` by `-totalInOutflow` so whole-tx simulation matches on-chain grossOut.
+  const sameVault = params.vaultOut === params.vaultIn
+  const totalInOutflow = params.amountIn + (params.feeOnOutput ? 0n : params.relayerFeeAmount)
+  const effectivePreVaultOut =
+    sameVault && params.preVaultOut >= totalInOutflow
+      ? params.preVaultOut - totalInOutflow
+      : params.preVaultOut
+  const vaultOutDelta =
+    params.postVaultOut > effectivePreVaultOut ? params.postVaultOut - effectivePreVaultOut : 0n
+  // Only add `simFeeDelta` to output-mint grossOut when the fee was actually deducted from the output leg.
+  const outputFeeDelta = params.feeOnOutput ? params.simFeeDelta : 0n
+  const simGrossOut = vaultOutDelta + outputFeeDelta
+  return simGrossOut > params.minAmountOut ? simGrossOut : params.minAmountOut
+}
+
 export function clearGatewayRuntimeCaches(): void {
   PAYER_BALANCE_CACHE.clear()
   PAYER_BALANCE_INFLIGHT.clear()
@@ -1272,6 +1301,11 @@ async function handleInfo(
         allowedTargetPrograms: cfg.allowedTargetPrograms
           ? Array.from(cfg.allowedTargetPrograms)
           : null,
+        allowedPreIxRules: cfg.allowedPreIxRules.map((r) => ({
+          programId: r.programId,
+          discriminatorPrefixHex: r.discriminatorPrefixHex,
+          maxDataLen: r.maxDataLen,
+        })),
         ...(holdingsGateInfo ? { holdingsGate: holdingsGateInfo } : {}),
       },
       capabilities,
@@ -3654,7 +3688,6 @@ async function handleSubmit(
       if (!verdict.execMeta) return 0n
       const preVaultOut = readSplTokenAccountAmount(finalPreMap.get(verdict.execMeta.vaultOut)?.bytes)
       const postVaultOut = readSplTokenAccountAmount(postSimMap.get(verdict.execMeta.vaultOut)?.bytes)
-      const vaultOutDelta = postVaultOut > preVaultOut ? postVaultOut - preVaultOut : 0n
       const simFeeDelta = verdict.watchedRelayerFeeAta
         ? (() => {
             const preF = readSplTokenAccountAmount(finalPreMap.get(verdict.watchedRelayerFeeAta)?.bytes)
@@ -3662,8 +3695,17 @@ async function handleSubmit(
             return postF > preF ? postF - preF : 0n
           })()
         : 0n
-      const simGrossOut = vaultOutDelta + simFeeDelta
-      return simGrossOut > verdict.execMeta.minAmountOut ? simGrossOut : verdict.execMeta.minAmountOut
+      return computeExecSimGrossOutBasisFromBalances({
+        preVaultOut,
+        postVaultOut,
+        vaultIn: verdict.execMeta.vaultIn,
+        vaultOut: verdict.execMeta.vaultOut,
+        amountIn: verdict.execMeta.amountIn,
+        relayerFeeAmount: verdict.execMeta.relayerFee,
+        feeOnOutput: verdict.execMeta.feeOnOutput,
+        minAmountOut: verdict.execMeta.minAmountOut,
+        simFeeDelta,
+      })
     }
 
     // For ExecViaEscrow with feeOnOutput=true, use max(minAmountOut, simulatedGrossOut) to block

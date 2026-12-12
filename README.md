@@ -20,12 +20,16 @@ An **Audren Gateway** simply acts as that optional fee payer (`accounts[0]`). Us
 
 Because Audren `v2.0.0` updates `GlobalRootHistory` (`AUDQRT01`) inline on every note-appending write and any caller can prepend idempotent `Tag 0x11 OpenPage` instructions across all 6 page kinds, **zero background protocol cranks** are required for liveness.
 
+> **Architecture & Trust Boundary:** Read [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for why Gateways are cryptographically zero-custody (`ctx_hash` proof boundary), how `TreeState` contention & Agave `v4.5` dynamic CU reconciliation work ([`ENGINEERING_REVIEW.md`](https://github.com/audren-xyz/audren/blob/main/docs/ENGINEERING_REVIEW.md)), how to configure a Gateway for **any custom Solana program** (`ALLOWED_TARGET_PROGRAMS` + `TRUSTED_TARGET_PROGRAMS` + `ALLOWED_PRE_IX_RULES_JSON` + custom `PRICE_FEED_URL`), and how clients recover `202 sent_unconfirmed` broadcasts.
+
 ---
 
 ## Repository Layout
 
 ```text
 gateway/
+├── docs/
+│   └── ARCHITECTURE.md            # ctx_hash zero-custody boundary, Agave 4.5 CU/TreeState model, custom-program recipe & SIMD-0742/0759 roadmap
 ├── spec/
 │   ├── gateway-v1.md              # Normative HTTP & 15-invariant Core Firewall specification
 │   ├── openapi.yaml               # OpenAPI 3.1.0 schema
@@ -193,7 +197,7 @@ Schedule snapshot refreshes well within `SCREENING_MAX_AGE_SEC` (e.g. `.github/w
 - **Edge transport (`TLS 1.3 + X25519MLKEM768`) & non-P-256 CA chain:** Enforce **Minimum TLS Version = `1.3`** and **Always Use HTTPS** (disabling TLS 1.2 `kRSA`), verify hybrid post-quantum `X25519MLKEM768` (IETF RFC 10024) key exchange negotiates for supporting clients, and avoid Workers Custom Domains that auto-provision Google `WE1` `P-256` intermediates ahead of the February 23, 2027 (Windows) and March 15, 2027 (Chrome & Edge) `P-256` CA distrust deadlines (routing via **Workers Routes (`<host>/*` + proxied `AAAA 100::`)** currently serves the observed Let's Encrypt `YE2` `P-384` CA chain on `gateway.audren.xyz` and `devnet-gateway.audren.xyz`; because Cloudflare manages Universal SSL issuer selection, use Cloudflare Advanced Certificate Manager if you require pinning a specific CA issuer).
 - **`VaultGuard` pre-flight & `Tag 0x18` / `Tag 0x19` isolation:** Core Firewall enforces canonical writable `VaultGuard` PDAs on every `Tag 0x14` public withdrawal and `Tag 0x15 ExecViaEscrow`, pre-flights rolling outflow caps (including `windowSlots` protocol bounds) before simulation (`429 OUTFLOW_CAP_EXCEEDED`, zero abuse strike), enforces active `PoolState.vk_id` parity (for seamless in-place `RotateVk`), and rejects `PoolGuardian`, `VaultGuard`, permissionless `Tag 0x18 TripSoundnessCanary`, `Tag 0x19 ArchiveRoot`, and unrecognized instruction tags from relayed traffic.
 - **Inbound auth (`T1` vs. `T3` guardrail):** Pin `JWT_ALLOWED_ALGS="EdDSA,ES256"` only when removing RSA-2048 (`T1`). Under a 256-bit ECC / CNSA 2.0 advisory (`T3`), switch to **`AUTH_MODE="apikey"`** (constant-time SHA-256, zero ECC) or RSA-3072+ `RS256` rather than pinning `EdDSA`/`ES256`.
-- **Cold custody & zero-downtime key rotation:** Route accumulated revenue to a cold hardware/multisig `FEE_OWNER_PUBKEY`, rotate `RELAYER_SECRETS_JSON` via draining overlap (step 1: deploy `["<NEW>","<OLD>"]` with `DRAINING_RELAYER_PUBKEYS="<OLD_PUBKEY>"` so `/v1/info` and `/v1/fee-quote` stop quoting `<OLD>` immediately while `/v1/relay/submit` still signs in-flight quotes -> step 2: wait `>= 90s` (`> 60s` quote TTL) -> step 3: deploy `["<NEW>"]` with `DRAINING_RELAYER_PUBKEYS=""` and wait `120s` for `refill_locks` expiry), roll `SCREENING_SIGNING_PUBKEY_HEX` via versioned R2 object keys, and plan Solana PQ Recovery Keys registration (targeted Q1 2027) on `FEE_OWNER_PUBKEY`. Full `T1`–`T5` incident playbooks & OpenSSL 3 verification commands: [`audren-xyz/audren/docs/CRYPTOGRAPHIC_RESPONSE.md`](https://github.com/audren-xyz/audren/blob/main/docs/CRYPTOGRAPHIC_RESPONSE.md).
+- **Cold custody, zero-downtime key rotation & 2027 Solana PQ roadmap:** Route accumulated revenue to a cold hardware/multisig `FEE_OWNER_PUBKEY`, rotate `RELAYER_SECRETS_JSON` via draining overlap (step 1: deploy `["<NEW>","<OLD>"]` with `DRAINING_RELAYER_PUBKEYS="<OLD_PUBKEY>"` so `/v1/info` and `/v1/fee-quote` stop quoting `<OLD>` immediately while `/v1/relay/submit` still signs in-flight quotes -> step 2: wait `>= 90s` (`> 60s` quote TTL) -> step 3: deploy `["<NEW>"]` with `DRAINING_RELAYER_PUBKEYS=""` and wait `120s` for `refill_locks` expiry), roll `SCREENING_SIGNING_PUBKEY_HEX` via versioned R2 object keys (planning future dual Ed25519 + `ML-DSA-44` `audren-gateway-screen-v2`), register Solana **PQ Key Registry** (native PQ recovery keys, targeted March 31, 2027) on `FEE_OWNER_PUBKEY`, and track `SIMD-0742` (`8,192 B` Tx v1) and `SIMD-0759` (typed PQ signers / tx-ID evolution; see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)). Full `T1`–`T5` incident playbooks & OpenSSL 3 verification commands: [`audren-xyz/audren/docs/CRYPTOGRAPHIC_RESPONSE.md`](https://github.com/audren-xyz/audren/blob/main/docs/CRYPTOGRAPHIC_RESPONSE.md).
 
 ---
 

@@ -962,3 +962,23 @@ test('OpenPage rollover lookahead thresholds match audren-core v2 (bundle, sibli
     assert.equal(plan.ok, ok, `nextNf at ${nf}/600 expected ok=${ok}`)
   }
 })
+
+test('TRUSTED_TARGET_PROGRAMS grants trusted-CPI status to custom Solana programs and fails closed on typos', () => {
+  const customProg = base58Encode(new Uint8Array(32).fill(0x7a))
+  const cfgTrusted = loadGatewayConfig({
+    CLUSTER: 'mainnet',
+    RPC_URL: 'https://rpc.example.com',
+    ALLOWED_TARGET_PROGRAMS: customProg,
+    TRUSTED_TARGET_PROGRAMS: customProg,
+  })
+  assert.equal(cfgTrusted.configErrors.length, 0)
+  assert.equal(cfgTrusted.auditedSwapRouters.has(customProg), true)
+
+  const cfgBad = loadGatewayConfig({
+    CLUSTER: 'mainnet',
+    RPC_URL: 'https://rpc.example.com',
+    TRUSTED_TARGET_PROGRAMS: 'not-a-valid-pubkey!!!',
+  })
+  assert.ok(cfgBad.configErrors.some((e) => /TRUSTED_TARGET_PROGRAMS/.test(e)))
+  assert.equal(cfgBad.auditedSwapRouters.size, 0, 'invalid TRUSTED_TARGET_PROGRAMS must fail closed to empty set')
+})

@@ -190,9 +190,10 @@ export function resolveShieldedCm2Fees(
 }
 
 /**
- * Calibrated tight per-op Compute Unit bounds, protecting `GlobalRootHistory`'s
- * per-account write-lock block ceiling while granting full headroom for multi-hop `ExecViaEscrow`
- * routes, `OpenPage` bumps, and `setupAtas`.
+ * Calibrated tight per-op Compute Unit bounds, keeping scheduler reservation overhead lean on
+ * Pool #0's shared `TreeState` / `RentVault` writable locks (complementing Agave v4.5 dynamic CU
+ * reconciliation) while granting full headroom for multi-hop `ExecViaEscrow` routes, `OpenPage`
+ * bumps, and `setupAtas`.
  */
 export function computeCalibratedAudrenCu(
   verdict: FirewallVerdict,

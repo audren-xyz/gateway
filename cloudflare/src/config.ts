@@ -699,19 +699,29 @@ export function loadGatewayConfig(env: GatewayEnv): GatewayConfig {
         ? maxDailySponsoredLamports
         : defaultRevertFloor
 
+  const rawTrustedTargetsCsv = env.TRUSTED_TARGET_PROGRAMS?.trim() ?? ''
   const rawAuditedRoutersCsv = env.AUDITED_SWAP_ROUTER_PROGRAMS?.trim() ?? ''
-  const rawAuditedRouterTokens = parseCsvList(rawAuditedRoutersCsv)
+  const hasExplicitTrustedTargets =
+    rawTrustedTargetsCsv.length > 0 || rawAuditedRoutersCsv.length > 0
   const validAuditedRouters: string[] = []
-  for (const tok of rawAuditedRouterTokens) {
+  for (const tok of parseCsvList(rawTrustedTargetsCsv)) {
+    if (isValidPubkey32(tok)) {
+      validAuditedRouters.push(tok)
+    } else {
+      configErrors.push(`Invalid TRUSTED_TARGET_PROGRAMS entry "${tok}"`)
+    }
+  }
+  for (const tok of parseCsvList(rawAuditedRoutersCsv)) {
     if (isValidPubkey32(tok)) {
       validAuditedRouters.push(tok)
     } else {
       configErrors.push(`Invalid AUDITED_SWAP_ROUTER_PROGRAMS entry "${tok}"`)
     }
   }
-  // Fail closed: if operator set AUDITED_SWAP_ROUTER_PROGRAMS explicitly, never fall back open to defaults.
+  // Fail closed: if operator set TRUSTED_TARGET_PROGRAMS or AUDITED_SWAP_ROUTER_PROGRAMS explicitly,
+  // never fall back open to defaults.
   const auditedSwapRouters = new Set<string>(
-    rawAuditedRoutersCsv.length > 0 ? validAuditedRouters : AUDREN_AUDITED_SWAP_ROUTERS,
+    hasExplicitTrustedTargets ? validAuditedRouters : AUDREN_AUDITED_SWAP_ROUTERS,
   )
 
   const rawTargetsCsv = env.ALLOWED_TARGET_PROGRAMS?.trim() ?? ''

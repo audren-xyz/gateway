@@ -831,6 +831,16 @@ components:
                 - type: array
                   items: { $ref: '#/components/schemas/SolanaPubkey' }
                 - type: 'null'
+            allowedPreIxRules:
+              type: array
+              description: Advertised zero-signer preparatory instruction allowlist permitted before ExecViaEscrow (empty when none permitted)
+              items:
+                type: object
+                required: [programId, discriminatorPrefixHex, maxDataLen]
+                properties:
+                  programId: { $ref: '#/components/schemas/SolanaPubkey' }
+                  discriminatorPrefixHex: { type: string }
+                  maxDataLen: { type: integer, minimum: 1 }
             holdingsGate:
               type: object
               description: Optional public Mode 3 holdings-gate discovery summary when a holdings threshold gate hook is active
@@ -1003,6 +1013,7 @@ components:
             properties:
               signature:
                 type: string
+                description: Canonical 64-byte Base58 Ed25519 Solana transaction signature (single-site upgrade point if a future Solana SIMD adopts 32-byte message-hash transaction IDs)
                 minLength: 64
                 maxLength: 88
                 pattern: '^[1-9A-HJ-NP-Za-km-z]{64,88}(?!\n)$'
