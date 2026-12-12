@@ -39,11 +39,11 @@
     }
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261128.1",
+    "@cloudflare/workers-types": "^5.20261203.1",
     "@types/node": "^22.15.0",
     "tsx": "^4.21.0",
     "typescript": "^5.9.3",
-    "wrangler": "^4.166.0"
+    "wrangler": "^4.171.1"
   },
   "engines": {
     "node": ">=22.13"
