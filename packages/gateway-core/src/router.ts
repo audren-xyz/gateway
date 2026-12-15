@@ -62,6 +62,7 @@ export interface RelayResult {
 export interface RelayExecutor {
   readonly isOperatorSigned?: boolean;
   getOperatorBalanceLamports?(): Promise<bigint | undefined>;
+  findMissingAccounts?(addresses: string[]): Promise<string[]>;
   countMissingBuffers?(addresses: string[]): Promise<number | undefined>;
   relayVault(params: RelayVaultParams): Promise<RelayResult>;
   relayCard(params: {
@@ -241,28 +242,77 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
 
       if (req.method === "GET" && path === "/v1/health") {
         const snap = await deps.sync.sync();
-        const opBalance = deps.executor.getOperatorBalanceLamports
-          ? await deps.executor.getOperatorBalanceLamports()
-          : undefined;
-        const missingBuffers = deps.executor.countMissingBuffers
-          ? await deps.executor.countMissingBuffers(deps.pool.getBufferAddresses())
-          : undefined;
         const blockers: string[] = [...deps.policy.config.configBlockers];
+        let opBalance: bigint | undefined;
+        if (deps.executor.getOperatorBalanceLamports) {
+          try {
+            opBalance = await deps.executor.getOperatorBalanceLamports();
+          } catch (err) {
+            blockers.push(
+              `Unable to verify operator SOL balance from RPC: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+        const bufferAddrs = deps.pool.getBufferAddresses();
+        let missingBuffers: number | undefined;
+        let missingSeededBuffers = 0;
+        let missingExplicitBuffers = 0;
+        if (deps.executor.findMissingAccounts) {
+          try {
+            const missingList = await deps.executor.findMissingAccounts(bufferAddrs);
+            missingBuffers = missingList.length;
+            for (const addr of missingList) {
+              if (deps.pool.getSeedSpec(addr)) missingSeededBuffers += 1;
+              else missingExplicitBuffers += 1;
+            }
+          } catch (err) {
+            blockers.push(
+              `Unable to verify pooled proof buffers from RPC: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        } else if (deps.executor.countMissingBuffers) {
+          try {
+            missingBuffers = await deps.executor.countMissingBuffers(bufferAddrs);
+            if (missingBuffers !== undefined && missingBuffers > 0) {
+              const seededCount = bufferAddrs.filter((a) => Boolean(deps.pool.getSeedSpec(a))).length;
+              if (seededCount === 0) {
+                missingExplicitBuffers = missingBuffers;
+              } else {
+                missingSeededBuffers = Math.min(missingBuffers, seededCount);
+                missingExplicitBuffers = Math.max(0, missingBuffers - seededCount);
+              }
+            }
+          } catch (err) {
+            blockers.push(
+              `Unable to verify pooled proof buffers from RPC: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
         if (!deps.executor.isOperatorSigned) {
           blockers.push("RELAYER_SECRET_KEY is not configured (gateway is running in passthrough/read-only mode).");
         }
         if (deps.pool.totalCount() === 0) {
           blockers.push("No pooled 36 KB ProofBuffers configured or derived (set RELAYER_SECRET_KEY or POOLED_BUFFERS).");
         }
+        if (missingExplicitBuffers > 0) {
+          blockers.push(
+            `${missingExplicitBuffers} explicit POOLED_BUFFERS account(s) do not exist on-chain and cannot be auto-provisioned; initialize them on-chain or remove POOLED_BUFFERS to use automatic seeded buffers.`,
+          );
+        }
+        if (missingSeededBuffers > 0 && !deps.policy.config.autoProvisionBuffers) {
+          blockers.push(
+            `${missingSeededBuffers} seeded proof buffer(s) do not exist on-chain while AUTO_PROVISION_BUFFERS is disabled.`,
+          );
+        }
         const bufferRentEach = 93_153_200n;
-        const requiredLamports =
-          BigInt(missingBuffers ?? 0) * bufferRentEach + 20_000_000n;
+        const autoProvCount = deps.policy.config.autoProvisionBuffers ? missingSeededBuffers : 0;
+        const requiredLamports = BigInt(autoProvCount) * bufferRentEach + 20_000_000n;
         if (opBalance !== undefined && opBalance < requiredLamports) {
           const neededSol = (Number(requiredLamports) / 1e9).toFixed(3);
           const haveSol = (Number(opBalance) / 1e9).toFixed(4);
           blockers.push(
-            missingBuffers && missingBuffers > 0
-              ? `Operator fee-payer ${deps.policy.config.feePayer} has ${haveSol} SOL, below the ${neededSol} SOL needed to auto-provision ${missingBuffers} proof buffer(s) (~0.0932 SOL refundable rent each) plus gas.`
+            autoProvCount > 0
+              ? `Operator fee-payer ${deps.policy.config.feePayer} has ${haveSol} SOL, below the ${neededSol} SOL needed to auto-provision ${autoProvCount} proof buffer(s) (~0.0932 SOL refundable rent each) plus gas.`
               : `Operator fee-payer ${deps.policy.config.feePayer} has low SOL balance (${haveSol} SOL). Fund at least ${neededSol} SOL for working gas and page rent.`,
           );
         }
@@ -401,7 +451,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
             pubInputsBytes,
             feeOwner: deps.policy.config.feeOwner,
           });
-          // Count deduplicated non-fee ATAs requested/required (fee ATA is already inspected inside quoteAsync!)
+          // Count ONLY non-fee ATAs that do NOT already exist on-chain (fee ATA is already inspected inside quoteAsync!)
           const nonFeeAtas = new Set<string>();
           for (const a of plan.autoAtas) {
             if (a.role !== "fee_ata") nonFeeAtas.add(a.ata);
@@ -417,6 +467,19 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
               // Ignored during execution too
             }
           }
+          let missingAtaCount = nonFeeAtas.size;
+          if (nonFeeAtas.size > 0 && deps.executor.findMissingAccounts) {
+            try {
+              const missingAtas = await deps.executor.findMissingAccounts([...nonFeeAtas]);
+              missingAtaCount = missingAtas.length;
+            } catch (err) {
+              throw new GatewayHttpError(
+                503,
+                "RPC_UNAVAILABLE",
+                `Unable to inspect token account existence on Solana RPC: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          }
           await deps.policy.enforceVaultRelayPolicy({
             operation: plan.operation,
             quoteId: body.quoteId,
@@ -426,7 +489,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
             feeAmount: plan.feeAmount,
             nOut: plan.nOut,
             kemCount: plan.kemCount,
-            missingAtaCount: nonFeeAtas.size,
+            missingAtaCount,
           });
         }
 
@@ -536,7 +599,31 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
           }
         }
         const cardBytes = fromB64(rawB64);
-        const cardAtaCount = Math.min(2, body.ensureAtas?.length ?? 0);
+        const cardAtaSpecs = (body.ensureAtas ?? []).slice(0, 2).filter((s) => Boolean(s?.owner && s?.mint));
+        let cardAtaCount = cardAtaSpecs.length;
+        if (cardAtaCount > 0 && deps.executor.findMissingAccounts) {
+          const derived = new Set<string>();
+          for (const spec of cardAtaSpecs) {
+            try {
+              derived.add(deriveAssociatedTokenAddress(spec.owner, spec.mint, spec.tokenProgram ?? SPL_TOKEN_PROGRAM_ID));
+            } catch {
+              // Ignored during execution too
+            }
+          }
+          if (derived.size > 0) {
+            try {
+              cardAtaCount = (await deps.executor.findMissingAccounts([...derived])).length;
+            } catch (err) {
+              throw new GatewayHttpError(
+                503,
+                "RPC_UNAVAILABLE",
+                `Unable to inspect card recipient token account on Solana RPC: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          } else {
+            cardAtaCount = 0;
+          }
+        }
         if (deps.executor.isOperatorSigned && body.accounts && body.accounts.length > 0) {
           const opByte = cardBytes[0];
           if (cardBytes.length === 0 || (opByte !== 0x13 && opByte !== 0x14 && opByte !== 0x15 && opByte !== 0x16)) {

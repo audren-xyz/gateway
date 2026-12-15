@@ -1,6 +1,6 @@
 {
   "name": "@audren-xyz/gateway-conformance",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "type": "module",
   "description": "Live HTTP conformance suite for any audren-gateway/v1 endpoint.",
   "publishConfig": {

@@ -913,4 +913,189 @@ test("Multi-asset & zero-config hardening: Token-2022 TLV, unpriced 422, subsidi
     }),
   );
   assert.equal(badCardAta.status, 402);
+
+  // 12. Partial SPL & Token-2022 withdrawal with EXISTING recipient ATA passes (counts ONLY missing ATAs on-chain!)
+  //     while genuinely missing recipient ATA under a 1-ATA quote still fails 422 QUOTE_SCOPE_MISMATCH!
+  const escOwner = parseOperatorSecretKey(JSON.stringify(Array.from({ length: 32 }, (_, i) => 0x41 + i))).publicKey;
+  const dstOwner = parseOperatorSecretKey(JSON.stringify(Array.from({ length: 32 }, (_, i) => 0x51 + i))).publicKey;
+  const existingSet = new Set([
+    deriveAssociatedTokenAddress(dstOwner, usdcMint, SPL_TOKEN_PROGRAM_ID),
+    deriveAssociatedTokenAddress(dstOwner, customT22Mint, TOKEN_2022_PROGRAM_ID),
+  ]);
+  const ataAwareHandler = createGatewayHandler({
+    sync,
+    pool: new ProofBufferPool([], 120_000, detBufs),
+    policy: costPolicy,
+    executor: {
+      isOperatorSigned: true,
+      async getOperatorBalanceLamports() {
+        return 500_000_000n;
+      },
+      async findMissingAccounts(addresses) {
+        return addresses.filter((a) => !existingSet.has(a));
+      },
+      async relayVault() {
+        return { status: "confirmed", signatures: ["s-esc"], finalSignature: "s-esc", slot: 99 };
+      },
+      async relayCard() {
+        return { status: "confirmed", signatures: ["c-esc"], finalSignature: "c-esc", slot: 100 };
+      },
+    },
+  });
+  for (const tc of [
+    { label: "USDC", mint: usdcMint, tp: SPL_TOKEN_PROGRAM_ID, flags: 0x04 | 0x20 },
+    { label: "T22", mint: customT22Mint, tp: TOKEN_2022_PROGRAM_ID, flags: 0x04 | 0x20 },
+  ]) {
+    const qEsc = await (
+      await ataAwareHandler(
+        new Request("https://gw.test/v1/quote", {
+          method: "POST",
+          body: JSON.stringify({
+            operation: "swap",
+            mint: tc.mint,
+            createRecipientAta: false,
+            createEscrowAta: true,
+          }),
+        }),
+      )
+    ).json();
+    const escInAta = deriveAssociatedTokenAddress(escOwner, tc.mint, tc.tp);
+    const dstAta = deriveAssociatedTokenAddress(dstOwner, tc.mint, tc.tp);
+    const escPub = new Uint8Array(272);
+    new DataView(escPub.buffer).setBigUint64(232, BigInt(qEsc.totalFeeAtomic), true);
+    // 0x0A ExecViaEscrow: [0x0A, mode, shard, flags(HAS_FEE|ZERO_OUTPUT), ...body]
+    const escIx = new Uint8Array([0x0a, 2, 0, tc.flags, ...new Uint8Array(256)]);
+    // 20 fixed 0x0A accounts + trailing router accounts (dstAta at index 22)
+    const escAccs = [
+      { pubkey: opSigner.publicKey, isSigner: true, isWritable: true }, // 0 payer
+      { pubkey: addrs.poolPda, isSigner: false, isWritable: true }, // 1 pool
+      { pubkey: pid, isSigner: false, isWritable: true }, // 2 ticket
+      { pubkey: opSigner.publicKey, isSigner: false, isWritable: true }, // 3 ticket_owner
+      { pubkey: pid, isSigner: false, isWritable: false }, // 4 vault_auth
+      { pubkey: escOwner, isSigner: false, isWritable: true }, // 5 escrow
+      { pubkey: pid, isSigner: false, isWritable: true }, // 6 vault_in
+      { pubkey: escInAta, isSigner: false, isWritable: true }, // 7 esc_in
+      { pubkey: tc.mint, isSigner: false, isWritable: false }, // 8 mint_in
+      { pubkey: tc.tp, isSigner: false, isWritable: false }, // 9 tp_in
+      { pubkey: pid, isSigner: false, isWritable: true }, // 10 vault_out_or_dst
+      { pubkey: pid, isSigner: false, isWritable: true }, // 11 esc_out
+      { pubkey: tc.mint, isSigner: false, isWritable: false }, // 12 mint_out
+      { pubkey: tc.tp, isSigner: false, isWritable: false }, // 13 tp_out
+      { pubkey: qEsc.feeAta, isSigner: false, isWritable: true }, // 14 fee_ata
+      { pubkey: pid, isSigner: false, isWritable: true }, // 15 guard_in
+      { pubkey: pid, isSigner: false, isWritable: true }, // 16 guard_out
+      { pubkey: addrs.ledgerPagePda(0), isSigner: false, isWritable: true }, // 17 ledger_page
+      { pubkey: "11111111111111111111111111111111", isSigner: false, isWritable: false }, // 18 system
+      { pubkey: tc.tp, isSigner: false, isWritable: false }, // 19 router_prog
+      { pubkey: escInAta, isSigner: false, isWritable: true }, // 20 router acc 0
+      { pubkey: tc.mint, isSigner: false, isWritable: false }, // 21 router acc 1
+      { pubkey: dstAta, isSigner: false, isWritable: true }, // 22 router acc 2 (dstAta!)
+      { pubkey: escOwner, isSigner: false, isWritable: true }, // 23 router acc 3
+    ];
+    const relayPayload = {
+      kind: "escrow",
+      mode: 2,
+      quoteId: qEsc.quoteId,
+      proofBase64: Buffer.from(new Uint8Array(64)).toString("base64"),
+      pubInputsBase64: Buffer.from(escPub).toString("base64"),
+      settlementIxBase64: Buffer.from(escIx).toString("base64"),
+      settlementAccounts: escAccs,
+      ensureAtas: [
+        { owner: escOwner, mint: tc.mint, tokenProgram: tc.tp },
+        { owner: dstOwner, mint: tc.mint, tokenProgram: tc.tp },
+      ],
+    };
+    const rOk = await ataAwareHandler(
+      new Request("https://gw.test/v1/relay/vault", {
+        method: "POST",
+        body: JSON.stringify(relayPayload),
+      }),
+    );
+    assert.equal(rOk.status, 200, `${tc.label} partial withdrawal with EXISTING dst ATA MUST succeed!`);
+
+    // Now remove dstAta from on-chain existingSet -> genuinely 2 missing ATAs vs 1-ATA quote MUST fail 422!
+    existingSet.delete(dstAta);
+    const rFail = await ataAwareHandler(
+      new Request("https://gw.test/v1/relay/vault", {
+        method: "POST",
+        body: JSON.stringify(relayPayload),
+      }),
+    );
+    assert.equal(rFail.status, 422, `${tc.label} partial withdrawal with MISSING dst ATA under 1-ATA quote MUST fail 422!`);
+    assert.equal((await rFail.json()).error, "QUOTE_SCOPE_MISMATCH");
+    existingSet.add(dstAta);
+  }
+
+  // 13. JupiterPriceOracle partial-response fallback: endpoint 1 returns SOL only, endpoint 2 fills missing token!
+  const partialOracle = new JupiterPriceOracle({
+    endpoints: ["https://ep1.test/price/v3", "https://ep2.test/price/v3"],
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.startsWith("https://ep1.test")) {
+        return new Response(JSON.stringify({ [WSOL_MINT]: { usdPrice: 56.25 } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ [unpricedSplMint]: { usdPrice: 0.42 } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+  const mergedPrices = await partialOracle.getUsdPrices([WSOL_MINT, unpricedSplMint]);
+  assert.equal(mergedPrices[WSOL_MINT]?.priceUsd, 56.25);
+  assert.equal(mergedPrices[unpricedSplMint]?.priceUsd, 0.42);
+
+  // 14. /v1/health fails closed on missing explicit POOLED_BUFFERS and on RPC balance/buffer errors!
+  const explicitMissingBuf = parseOperatorSecretKey(JSON.stringify(Array.from({ length: 32 }, (_, i) => 0x77 + i))).publicKey;
+  const explicitMissingHandler = createGatewayHandler({
+    sync,
+    pool: new ProofBufferPool([explicitMissingBuf], 120_000),
+    policy: costPolicy,
+    executor: {
+      isOperatorSigned: true,
+      async getOperatorBalanceLamports() {
+        return 5_000_000_000n; // plenty of SOL, still cannot auto-provision explicit POOLED_BUFFERS!
+      },
+      async findMissingAccounts(addrsIn) {
+        return addrsIn;
+      },
+      async relayVault() {
+        return { status: "confirmed", signatures: ["s"], finalSignature: "s" };
+      },
+      async relayCard() {
+        return { status: "confirmed", signatures: ["c"], finalSignature: "c" };
+      },
+    },
+  });
+  const hExp = await (await explicitMissingHandler(new Request("https://gw.test/v1/health"))).json();
+  assert.equal(hExp.ready, false);
+  assert.equal(hExp.unprovisionedBuffers, 1);
+  assert.ok(hExp.blockers.some((b) => /POOLED_BUFFERS/i.test(b)));
+
+  const rpcErrHealthHandler = createGatewayHandler({
+    sync,
+    pool: new ProofBufferPool([], 120_000, detBufs),
+    policy: costPolicy,
+    executor: {
+      isOperatorSigned: true,
+      async getOperatorBalanceLamports() {
+        throw new Error("RPC timeout");
+      },
+      async findMissingAccounts() {
+        throw new Error("RPC timeout");
+      },
+      async relayVault() {
+        return { status: "confirmed", signatures: ["s"], finalSignature: "s" };
+      },
+      async relayCard() {
+        return { status: "confirmed", signatures: ["c"], finalSignature: "c" };
+      },
+    },
+  });
+  const hErr = await (await rpcErrHealthHandler(new Request("https://gw.test/v1/health"))).json();
+  assert.equal(hErr.ready, false);
+  assert.ok(hErr.blockers.some((b) => /balance/i.test(b)));
+  assert.ok(hErr.blockers.some((b) => /buffer/i.test(b)));
 });

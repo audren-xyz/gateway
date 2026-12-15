@@ -456,9 +456,11 @@ export class JupiterPriceOracle implements PriceOracle {
       else missing.push(m);
     }
     if (missing.length === 0) return out;
+    let remaining = [...missing];
     for (const endpoint of this.endpoints) {
+      if (remaining.length === 0) break;
       try {
-        const url = `${endpoint}?ids=${encodeURIComponent(missing.join(","))}`;
+        const url = `${endpoint}?ids=${encodeURIComponent(remaining.join(","))}`;
         const resp = await this.fetchImpl(url, { headers: { accept: "application/json" } });
         if (!resp.ok) continue;
         const body = (await resp.json()) as Record<string, unknown> | null;
@@ -467,8 +469,7 @@ export class JupiterPriceOracle implements PriceOracle {
           "data" in body && body.data && typeof body.data === "object"
             ? (body.data as Record<string, Record<string, unknown> | null>)
             : null;
-        let foundAny = false;
-        for (const m of missing) {
+        for (const m of remaining) {
           const v3Entry = (body as Record<string, Record<string, unknown> | null>)[m];
           const v2Entry = nested?.[m];
           const rawPrice = v3Entry?.usdPrice ?? v3Entry?.price ?? v2Entry?.usdPrice ?? v2Entry?.price;
@@ -477,10 +478,9 @@ export class JupiterPriceOracle implements PriceOracle {
             const rec = { priceUsd: p, timestampMs: now };
             this.cache.set(m, rec);
             out[m] = rec;
-            foundAny = true;
           }
         }
-        if (foundAny) break;
+        remaining = remaining.filter((m) => !(m in out));
       } catch {
         // Try next endpoint; fail safely without mispricing
       }

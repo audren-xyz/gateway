@@ -15,7 +15,15 @@ export interface ConformanceReport {
 const WSOL_MINT = "So11111111111111111111111111111111111111112";
 const VALID_DENOMS = new Set(["lamports", "micro-usdc", "atomic"]);
 
-export async function runGatewayConformance(baseUrl: string): Promise<ConformanceReport> {
+export interface ConformanceOptions {
+  /** When true, fail if `/v1/health` reports `ready !== true` or non-empty `blockers[]`. */
+  requireReady?: boolean;
+}
+
+export async function runGatewayConformance(
+  baseUrl: string,
+  opts?: ConformanceOptions,
+): Promise<ConformanceReport> {
   const url = baseUrl.replace(/\/+$/, "");
   const checks: ConformanceReport["checks"] = [];
   const run = async (name: string, fn: () => Promise<void>) => {
@@ -60,6 +68,15 @@ export async function runGatewayConformance(baseUrl: string): Promise<Conformanc
     }
     if (j.ready !== undefined && typeof j.ready !== "boolean") {
       throw new Error(`health.ready must be boolean when present, got ${typeof j.ready}`);
+    }
+    if (opts?.requireReady) {
+      if (j.ready !== true) {
+        const blockers = Array.isArray(j.blockers) ? j.blockers.join("; ") : "unknown";
+        throw new Error(`gateway health.ready must be true when --require-ready is set (blockers: ${blockers})`);
+      }
+      if (Array.isArray(j.blockers) && j.blockers.length > 0) {
+        throw new Error(`gateway reported health blockers: ${j.blockers.join("; ")}`);
+      }
     }
   });
 

@@ -124,8 +124,9 @@ export function createNodeGatewayDeps(opts: {
 export function startNodeGatewayServer(
   deps: GatewayRouterDeps,
   port = 8787,
-  opts?: { preopenSubmitter?: PreopenSubmitter; preopenIntervalMs?: number },
+  opts?: { host?: string; preopenSubmitter?: PreopenSubmitter; preopenIntervalMs?: number },
 ): Promise<{ server: http.Server; url: string; stop: () => void }> {
+  const bindHost = opts?.host ?? "127.0.0.1";
   const handler = createGatewayHandler(deps);
   const timer = opts?.preopenSubmitter
     ? setInterval(async () => {
@@ -162,12 +163,13 @@ export function startNodeGatewayServer(
   });
 
   return new Promise((resolve) => {
-    server.listen(port, "127.0.0.1", () => {
+    server.listen(port, bindHost, () => {
       const addr = server.address();
       const actualPort = typeof addr === "object" && addr ? addr.port : port;
+      const displayHost = bindHost === "0.0.0.0" ? "127.0.0.1" : bindHost;
       resolve({
         server,
-        url: `http://127.0.0.1:${actualPort}`,
+        url: `http://${displayHost}:${actualPort}`,
         stop: () => {
           if (timer) clearInterval(timer);
           server.close();
@@ -199,6 +201,21 @@ function parseNodeJsonRecord<T>(raw: string | undefined, name: string, blockers:
   return {};
 }
 
+function parseNodeFiniteNumberEnv(
+  raw: string | undefined,
+  varName: string,
+  opts: { fallback: number; min: number; max: number; integer?: boolean },
+  blockers: string[],
+): number {
+  if (raw === undefined || raw.trim() === "") return opts.fallback;
+  const n = Number(raw.trim());
+  if (!Number.isFinite(n) || n < opts.min || n > opts.max) {
+    blockers.push(`${varName} must be a finite number between ${opts.min} and ${opts.max} (got "${raw.trim()}").`);
+    return opts.fallback;
+  }
+  return opts.integer ? Math.floor(n) : n;
+}
+
 export function createNodeGatewayDepsFromEnv(
   env: NodeJS.ProcessEnv,
   fetchImpl?: typeof fetch,
@@ -220,19 +237,34 @@ export function createNodeGatewayDepsFromEnv(
       : env.MINT_POLICY === "allowlist" || (env.MINT_POLICY === undefined && supportedMints.length > 0)
         ? "allowlist"
         : "any";
-  const maxDailySolRaw = env.MAX_DAILY_SPONSORED_SOL?.trim() ? Number(env.MAX_DAILY_SPONSORED_SOL) : 0.25;
-  const maxDailySponsoredLamports = BigInt(
-    Math.max(0, Math.round((Number.isFinite(maxDailySolRaw) ? maxDailySolRaw : 0.25) * 1e9)),
+  const maxDailySol = parseNodeFiniteNumberEnv(
+    env.MAX_DAILY_SPONSORED_SOL,
+    "MAX_DAILY_SPONSORED_SOL",
+    { fallback: 0.25, min: 0, max: 1000 },
+    configBlockers,
   );
-  const solPriceRaw = env.SOL_PRICE_USD?.trim() ? Number(env.SOL_PRICE_USD) : undefined;
-  const solPriceUsd = solPriceRaw !== undefined && Number.isFinite(solPriceRaw) && solPriceRaw > 0 ? solPriceRaw : undefined;
-  const marginBpsRaw = env.MARGIN_BPS?.trim() ? Number(env.MARGIN_BPS) : undefined;
-  const marginBps =
-    marginBpsRaw !== undefined && Number.isFinite(marginBpsRaw)
-      ? Math.max(0, Math.min(5000, Math.floor(marginBpsRaw)))
-      : undefined;
-  const bufferCountRaw = env.POOL_BUFFER_COUNT?.trim() ? Number(env.POOL_BUFFER_COUNT) : 2;
-  const poolBufferCount = Number.isFinite(bufferCountRaw) ? Math.max(1, Math.min(16, Math.floor(bufferCountRaw))) : 2;
+  const maxDailySponsoredLamports = BigInt(Math.max(0, Math.round(maxDailySol * 1e9)));
+  let solPriceUsd: number | undefined;
+  if (env.SOL_PRICE_USD?.trim()) {
+    const parsed = Number(env.SOL_PRICE_USD.trim());
+    if (Number.isFinite(parsed) && parsed > 0) {
+      solPriceUsd = parsed;
+    } else {
+      configBlockers.push(`SOL_PRICE_USD must be a positive number (got "${env.SOL_PRICE_USD.trim()}").`);
+    }
+  }
+  const marginBps = parseNodeFiniteNumberEnv(
+    env.MARGIN_BPS,
+    "MARGIN_BPS",
+    { fallback: 500, min: 0, max: 5000, integer: true },
+    configBlockers,
+  );
+  const poolBufferCount = parseNodeFiniteNumberEnv(
+    env.POOL_BUFFER_COUNT,
+    "POOL_BUFFER_COUNT",
+    { fallback: 2, min: 1, max: 16, integer: true },
+    configBlockers,
+  );
 
   return createNodeGatewayDeps({
     rpcUrl:
@@ -267,9 +299,10 @@ export function createNodeGatewayDepsFromEnv(
 if (import.meta.url === `file://${process.argv[1]}`) {
   const deps = createNodeGatewayDepsFromEnv(process.env);
   const port = Number(process.env.PORT ?? "8787");
-  startNodeGatewayServer(deps, port, { preopenSubmitter: deps.preopenSubmitter }).then(({ url }) =>
+  const host = process.env.HOST?.trim() || "0.0.0.0";
+  startNodeGatewayServer(deps, port, { host, preopenSubmitter: deps.preopenSubmitter }).then(({ url }) =>
     console.log(
-      `Audren Gateway (zero-indexer gMA, ${deps.executor.isOperatorSigned ? "operator-signed" : "passthrough"}, ${deps.policy.config.pricingMode}, mints=${deps.policy.config.mintPolicy}) listening on ${url}`,
+      `Audren Gateway (zero-indexer gMA, ${deps.executor.isOperatorSigned ? "operator-signed" : "passthrough"}, ${deps.policy.config.pricingMode}, mints=${deps.policy.config.mintPolicy}) listening on ${host}:${port} (${url})`,
     ),
   );
 }

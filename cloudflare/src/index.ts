@@ -110,6 +110,21 @@ function parseBoolEnv(raw: string | undefined, fallback: boolean): boolean {
   return fallback;
 }
 
+function parseFiniteNumberEnv(
+  raw: string | undefined,
+  varName: string,
+  opts: { fallback: number; min: number; max: number; integer?: boolean },
+  blockers: string[],
+): number {
+  if (raw === undefined || raw.trim() === "") return opts.fallback;
+  const n = Number(raw.trim());
+  if (!Number.isFinite(n) || n < opts.min || n > opts.max) {
+    blockers.push(`${varName} must be a finite number between ${opts.min} and ${opts.max} (got "${raw.trim()}").`);
+    return opts.fallback;
+  }
+  return opts.integer ? Math.floor(n) : n;
+}
+
 function buildRuntime(env: Env, fetchImpl?: typeof fetch): CachedRuntime {
   const cluster = env.CLUSTER ?? "mainnet-beta";
   const rpcUrl = env.SOLANA_RPC_URL?.trim() || (cluster === "devnet" ? DEFAULT_DEVNET_RPC : DEFAULT_MAINNET_RPC);
@@ -131,15 +146,36 @@ function buildRuntime(env: Env, fetchImpl?: typeof fetch): CachedRuntime {
       ? "allowlist"
       : "any";
 
-  const solPriceParsed = env.SOL_PRICE_USD?.trim() ? Number(env.SOL_PRICE_USD.trim()) : undefined;
-  const solPriceUsd = solPriceParsed !== undefined && Number.isFinite(solPriceParsed) && solPriceParsed > 0 ? solPriceParsed : undefined;
+  const configBlockers: string[] = [];
+  let solPriceUsd: number | undefined;
+  if (env.SOL_PRICE_USD?.trim()) {
+    const parsed = Number(env.SOL_PRICE_USD.trim());
+    if (Number.isFinite(parsed) && parsed > 0) {
+      solPriceUsd = parsed;
+    } else {
+      configBlockers.push(`SOL_PRICE_USD must be a positive number (got "${env.SOL_PRICE_USD.trim()}").`);
+    }
+  }
   const priceOracleMode = env.PRICE_ORACLE ?? (cluster === "mainnet-beta" ? "jupiter" : "static");
-  const marginBps = env.MARGIN_BPS?.trim() ? Math.max(0, Math.min(5000, Math.floor(Number(env.MARGIN_BPS)))) : 500;
-  const bufferCount = env.POOL_BUFFER_COUNT?.trim()
-    ? Math.max(1, Math.min(16, Math.floor(Number(env.POOL_BUFFER_COUNT))))
-    : 2;
-  const maxDailySol = env.MAX_DAILY_SPONSORED_SOL?.trim() ? Number(env.MAX_DAILY_SPONSORED_SOL) : 0.25;
-  const maxDailySponsoredLamports = BigInt(Math.max(0, Math.round((Number.isFinite(maxDailySol) ? maxDailySol : 0.25) * 1e9)));
+  const marginBps = parseFiniteNumberEnv(
+    env.MARGIN_BPS,
+    "MARGIN_BPS",
+    { fallback: 500, min: 0, max: 5000, integer: true },
+    configBlockers,
+  );
+  const bufferCount = parseFiniteNumberEnv(
+    env.POOL_BUFFER_COUNT,
+    "POOL_BUFFER_COUNT",
+    { fallback: 2, min: 1, max: 16, integer: true },
+    configBlockers,
+  );
+  const maxDailySol = parseFiniteNumberEnv(
+    env.MAX_DAILY_SPONSORED_SOL,
+    "MAX_DAILY_SPONSORED_SOL",
+    { fallback: 0.25, min: 0, max: 1000 },
+    configBlockers,
+  );
+  const maxDailySponsoredLamports = BigInt(Math.max(0, Math.round(maxDailySol * 1e9)));
   const autoCreateAtas = parseBoolEnv(env.AUTO_CREATE_ATAS, true);
   const autoProvisionBuffers = parseBoolEnv(env.AUTO_PROVISION_BUFFERS, true);
   const corsOrigins = (env.CORS_ORIGINS ?? "*")
@@ -159,15 +195,15 @@ function buildRuntime(env: Env, fetchImpl?: typeof fetch): CachedRuntime {
     env.FEE_ATA_USDC ?? "",
     env.FEE_ATAS_JSON ?? "",
     env.POOLED_BUFFERS ?? "",
-    bufferCount,
+    env.POOL_BUFFER_COUNT ?? "",
     pricingMode,
     mintPolicy,
     rawSupported.join(","),
     env.MINT_RATES_JSON ?? "",
     priceOracleMode,
-    solPriceUsd ?? "",
-    marginBps,
-    maxDailySponsoredLamports.toString(),
+    env.SOL_PRICE_USD ?? "",
+    env.MARGIN_BPS ?? "",
+    env.MAX_DAILY_SPONSORED_SOL ?? "",
     autoCreateAtas,
     autoProvisionBuffers,
     corsOrigins.join(","),
@@ -192,7 +228,6 @@ function buildRuntime(env: Env, fetchImpl?: typeof fetch): CachedRuntime {
       : undefined;
   const pool = new ProofBufferPool(explicitBuffers, 120_000, derivedSpecs);
 
-  const configBlockers: string[] = [];
   const feeAtas: Record<string, string> = { ...parseJsonRecord<string>(env.FEE_ATAS_JSON, "FEE_ATAS_JSON", configBlockers) };
   if (env.FEE_ATA_WSOL?.trim()) feeAtas[WSOL_MINT] = env.FEE_ATA_WSOL.trim();
   if (env.FEE_ATA_USDC?.trim()) feeAtas[usdcMint] = env.FEE_ATA_USDC.trim();

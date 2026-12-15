@@ -85,7 +85,7 @@
     },
     "/v1/relay/card": {
       "post": {
-        "summary": "Relay a 1-TX Everyday Spending Card payment (0x13) or swap (0x14) and confirm on-chain",
+        "summary": "Relay a 1-TX Everyday Spending Card instruction (0x13 CardPay, 0x14 CardSwap, 0x15 CardSweepClose, 0x16 EmergencySweepCard) and confirm on-chain",
         "requestBody": {
           "required": true,
           "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RelayCardRequest" } } }
@@ -95,9 +95,14 @@
             "description": "Confirmed or submitted card receipt",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RelayResponse" } } }
           },
+          "202": {
+            "description": "Duplicate operationId still in progress",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RelayResponse" } } }
+          },
           "400": { "description": "Invalid payload, disallowed opcode (only 0x13..=0x16 permitted), or on-chain rejection" },
           "402": { "description": "Unpaid card ATA creation rejected on cost-recovery gateway" },
-          "429": { "description": "Rate limit or daily subsidized sponsorship cap reached" }
+          "429": { "description": "Rate limit or daily subsidized sponsorship cap reached" },
+          "503": { "description": "Solana RPC temporarily unavailable for ATA inspection" }
         }
       }
     },
@@ -115,7 +120,7 @@
         "responses": {
           "200": {
             "description": "Recorded operation status and signatures",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RelayResponse" } } }
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OperationStatusResponse" } } }
           },
           "404": { "description": "Unknown operationId" }
         }
@@ -165,6 +170,12 @@
           "ok": { "type": "boolean" },
           "ready": { "type": "boolean" },
           "blockers": { "type": "array", "items": { "type": "string" } },
+          "relayMode": { "type": "string", "enum": ["operator-signed", "passthrough"] },
+          "pricingMode": { "type": "string", "enum": ["cost-recovery", "subsidized"] },
+          "mintPolicy": { "type": "string", "enum": ["any", "allowlist"] },
+          "pooledBuffersTotal": { "type": "integer" },
+          "pooledBuffersAvailable": { "type": "integer" },
+          "unprovisionedBuffers": { "type": "integer" },
           "operatorBalanceLamports": { "type": "string" },
           "cmRootHex": { "type": "string", "minLength": 64, "maxLength": 64 },
           "nfRootHex": { "type": "string", "minLength": 64, "maxLength": 64 },
@@ -186,7 +197,7 @@
           "nOut": { "type": "integer", "enum": [1, 2, 3] },
           "createRecipientAta": { "type": "boolean" },
           "createEscrowAta": { "type": "boolean" },
-          "extraAtaCount": { "type": "integer", "minimum": 0, "maximum": 3 }
+          "extraAtaCount": { "type": "integer", "minimum": 0, "maximum": 4 }
         }
       },
       "QuoteResponse": {
@@ -194,6 +205,7 @@
         "required": ["quoteId", "expiresAtMs", "baseFeeLamports", "amortizedLedgerRentLamports", "amortizedKemRentLamports", "quotedLamportsTotal", "feeDenomination", "totalFeeAtomic", "feeMint", "feeAta"],
         "properties": {
           "quoteId": { "type": "string" },
+          "operation": { "type": "string", "enum": ["transact", "swap", "exit", "card_pay", "card_swap", "emergency_sweep"] },
           "expiresAtMs": { "type": "integer" },
           "baseFeeLamports": { "type": "string" },
           "amortizedLedgerRentLamports": { "type": "string" },
@@ -207,6 +219,7 @@
           "feeAtaExists": { "type": "boolean" },
           "mintDecimals": { "type": "integer" },
           "tokenProgram": { "type": "string" },
+          "transferFeeBps": { "type": "integer" },
           "pricingMode": { "type": "string", "enum": ["cost-recovery", "subsidized"] },
           "pricingSource": { "type": "string", "enum": ["native-sol", "stablecoin", "operator-rate", "jupiter-price", "subsidized"] },
           "priceTimestampMs": { "type": "integer" }
@@ -266,22 +279,55 @@
       "RelayCardRequest": {
         "type": "object",
         "properties": {
-          "instructionBase64": { "type": "string", "description": "Raw 0x13/0x14 instruction bytes (preferred for operator-signed mode)." },
+          "operationId": { "type": "string" },
+          "instructionBase64": { "type": "string", "description": "Raw 0x13 CardPay, 0x14 CardSwap, 0x15 CardSweepClose, or 0x16 EmergencySweepCard instruction bytes (preferred for operator-signed mode)." },
           "serializedTxBase64": { "type": "string", "description": "Pre-signed serialized transaction (passthrough mode) or alias for instructionBase64." },
           "accounts": { "type": "array", "items": { "$ref": "#/components/schemas/AccountMeta" } },
-          "computeUnitLimit": { "type": "integer" }
+          "computeUnitLimit": { "type": "integer" },
+          "ensureAtas": {
+            "type": "array",
+            "maxItems": 2,
+            "items": {
+              "type": "object",
+              "required": ["owner", "mint"],
+              "properties": {
+                "owner": { "type": "string" },
+                "mint": { "type": "string" },
+                "tokenProgram": { "type": "string" }
+              }
+            }
+          }
         }
       },
       "RelayResponse": {
         "type": "object",
-        "required": ["ok", "status", "signatures", "finalSignature"],
+        "required": ["ok", "status", "signatures"],
         "properties": {
           "ok": { "type": "boolean", "const": true },
-          "status": { "type": "string", "enum": ["confirmed", "submitted"] },
+          "operationId": { "type": "string" },
+          "idempotentReplay": { "type": "boolean" },
+          "status": { "type": "string", "enum": ["confirmed", "submitted", "in_progress"] },
           "signatures": { "type": "array", "items": { "type": "string" } },
           "finalSignature": { "type": "string" },
           "slot": { "type": "integer" },
           "uploadTxCount": { "type": "integer" }
+        }
+      },
+      "OperationStatusResponse": {
+        "type": "object",
+        "required": ["ok", "operationId", "kind", "status", "signatures", "createdAtMs", "updatedAtMs"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "operationId": { "type": "string" },
+          "kind": { "type": "string", "enum": ["transact", "escrow", "exit", "card"] },
+          "status": { "type": "string", "enum": ["in_progress", "submitted", "confirmed", "failed"] },
+          "signatures": { "type": "array", "items": { "type": "string" } },
+          "finalSignature": { "type": "string" },
+          "slot": { "type": "integer" },
+          "uploadTxCount": { "type": "integer" },
+          "error": { "type": "string" },
+          "createdAtMs": { "type": "integer" },
+          "updatedAtMs": { "type": "integer" }
         }
       }
     }

@@ -610,15 +610,14 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
 
   async getOperatorBalanceLamports(): Promise<bigint | undefined> {
     if (!this.signer) return undefined;
-    try {
-      const r = await this.rpcCall<{ value: number }>("getBalance", [
-        this.signer.publicKey,
-        { commitment: "confirmed" },
-      ]);
-      return BigInt(r?.value ?? 0);
-    } catch {
-      return undefined;
+    const r = await this.rpcCall<{ value: number }>("getBalance", [
+      this.signer.publicKey,
+      { commitment: "confirmed" },
+    ]);
+    if (typeof r?.value !== "number" || !Number.isFinite(r.value) || r.value < 0) {
+      throw new Error("RPC getBalance returned invalid operator balance");
     }
+    return BigInt(r.value);
   }
 
   async getBufferRentLamports(): Promise<bigint> {
@@ -1145,18 +1144,23 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     };
   }
 
+  async findMissingAccounts(addresses: string[]): Promise<string[]> {
+    if (addresses.length === 0) return [];
+    const missing: string[] = [];
+    for (let off = 0; off < addresses.length; off += 100) {
+      const batch = addresses.slice(off, off + 100);
+      const infos = await this.getMultipleAccountsRaw(batch);
+      for (let i = 0; i < batch.length; i++) {
+        if (infos[i] === null) missing.push(batch[i]);
+      }
+    }
+    return missing;
+  }
+
   async countMissingBuffers(addresses: string[]): Promise<number | undefined> {
     if (addresses.length === 0) return 0;
-    try {
-      const infos = await this.getMultipleAccountsRaw(addresses);
-      let missing = 0;
-      for (const info of infos) {
-        if (info === null) missing += 1;
-      }
-      return missing;
-    } catch {
-      return undefined;
-    }
+    const missing = await this.findMissingAccounts(addresses);
+    return missing.length;
   }
 
   async relayCard(params: {
