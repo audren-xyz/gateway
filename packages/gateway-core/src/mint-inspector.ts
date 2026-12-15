@@ -31,6 +31,8 @@ export interface OnChainMintInfo {
   hasTransferFee: boolean;
   transferFeeBps: number;
   transferFeeMax: bigint;
+  /** True iff `TransferFeeConfig` has distinct older/newer fees at `newerEpoch > 0` and no Solana epoch was supplied. */
+  transferFeeEpochUnknown?: boolean;
   hasTransferHook: boolean;
   /** Exact canonical ATA byte length (`165` SPL, `170`/`182`/`187` Token-2022 with extensions). */
   ataSpace: number;
@@ -73,7 +75,7 @@ export function parseOnChainMintData(
   mint: string,
   owner: string,
   data: Uint8Array,
-  currentEpoch?: number,
+  currentEpoch?: number | bigint,
 ): OnChainMintInfo {
   const isToken2022 = owner === TOKEN_2022_PROGRAM_ID;
   if (owner !== SPL_TOKEN_PROGRAM_ID && !isToken2022) {
@@ -89,6 +91,7 @@ export function parseOnChainMintData(
       hasTransferFee: false,
       transferFeeBps: 0,
       transferFeeMax: 0n,
+      transferFeeEpochUnknown: false,
       hasTransferHook: false,
       ataSpace: 165,
       unsupportedReason: `Account is owned by ${owner}, not Classic SPL Token or Token-2022.`,
@@ -107,6 +110,7 @@ export function parseOnChainMintData(
       hasTransferFee: false,
       transferFeeBps: 0,
       transferFeeMax: 0n,
+      transferFeeEpochUnknown: false,
       hasTransferHook: false,
       ataSpace: isToken2022 ? 170 : 165,
       unsupportedReason: `Mint account data too short (${data.length} bytes).`,
@@ -120,6 +124,7 @@ export function parseOnChainMintData(
   let hasTransferFee = false;
   let transferFeeBps = 0;
   let transferFeeMax = 0n;
+  let transferFeeEpochUnknown = false;
   let hasTransferHook = false;
 
   if (isToken2022 && data.length > 166 && data[165] === 1) {
@@ -152,15 +157,32 @@ export function parseOnChainMintData(
         hasTransferFee = true;
         const olderMax = dv.getBigUint64(valStart + 72 + 8, true);
         const olderBps = dv.getUint16(valStart + 72 + 16, true);
-        const newerEpoch = Number(dv.getBigUint64(valStart + 90, true));
+        const newerEpoch = dv.getBigUint64(valStart + 90, true);
         const newerMax = dv.getBigUint64(valStart + 90 + 8, true);
         const newerBps = dv.getUint16(valStart + 90 + 16, true);
-        if (currentEpoch !== undefined && currentEpoch < newerEpoch) {
-          transferFeeBps = olderBps;
-          transferFeeMax = olderMax;
-        } else {
+        const hasScheduledChange = (olderBps !== newerBps || olderMax !== newerMax) && newerEpoch > 0n;
+        const validEpoch =
+          typeof currentEpoch === "bigint"
+            ? currentEpoch >= 0n
+            : typeof currentEpoch === "number" && Number.isInteger(currentEpoch) && currentEpoch >= 0;
+        if (validEpoch) {
+          const ep = typeof currentEpoch === "bigint" ? currentEpoch : BigInt(currentEpoch!);
+          if (ep < newerEpoch) {
+            transferFeeBps = olderBps;
+            transferFeeMax = olderMax;
+          } else {
+            transferFeeBps = newerBps;
+            transferFeeMax = newerMax;
+          }
+          transferFeeEpochUnknown = false;
+        } else if (!hasScheduledChange) {
           transferFeeBps = newerBps;
           transferFeeMax = newerMax;
+          transferFeeEpochUnknown = false;
+        } else {
+          transferFeeBps = olderBps;
+          transferFeeMax = olderMax;
+          transferFeeEpochUnknown = true;
         }
       }
       off = valEnd;
@@ -197,6 +219,7 @@ export function parseOnChainMintData(
     hasTransferFee,
     transferFeeBps,
     transferFeeMax,
+    transferFeeEpochUnknown,
     hasTransferHook,
     ataSpace,
     unsupportedReason,
@@ -332,14 +355,23 @@ export class SolanaRpcMintInspector implements MintAndAccountInspector {
     if (this.epochCache && now - this.epochCache.fetchedAtMs < 60_000) return this.epochCache.epoch;
     try {
       const r = await this.rpcCall<{ epoch: number }>("getEpochInfo", [{ commitment: "confirmed" }]);
-      if (typeof r?.epoch === "number") {
+      if (typeof r?.epoch === "number" && Number.isInteger(r.epoch) && r.epoch >= 0) {
         this.epochCache = { epoch: r.epoch, fetchedAtMs: now };
         return r.epoch;
       }
     } catch {
-      // Optional for Classic SPL mints
+      // Optional for Classic SPL and epoch-independent Token-2022 mints
     }
     return undefined;
+  }
+
+  private async requireCurrentEpoch(mint: string): Promise<number> {
+    const r = await this.rpcCall<{ epoch: number }>("getEpochInfo", [{ commitment: "confirmed" }]);
+    if (typeof r?.epoch === "number" && Number.isInteger(r.epoch) && r.epoch >= 0) {
+      this.epochCache = { epoch: r.epoch, fetchedAtMs: Date.now() };
+      return r.epoch;
+    }
+    throw new Error(`Unable to determine current Solana epoch for Token-2022 mint ${mint} with a scheduled transfer-fee change.`);
   }
 
   async getAccountInfo(address: string): Promise<RawAccountInfo | null> {
@@ -401,8 +433,14 @@ export class SolanaRpcMintInspector implements MintAndAccountInspector {
       };
     }
     const epoch = raw.owner === TOKEN_2022_PROGRAM_ID ? await this.getCurrentEpoch() : undefined;
-    const info = parseOnChainMintData(mint, raw.owner, raw.data, epoch);
-    this.mintCache.set(mint, { info, fetchedAtMs: now });
+    let info = parseOnChainMintData(mint, raw.owner, raw.data, epoch);
+    if (info.transferFeeEpochUnknown) {
+      const strictEpoch = await this.requireCurrentEpoch(mint);
+      info = parseOnChainMintData(mint, raw.owner, raw.data, strictEpoch);
+    }
+    if (!info.transferFeeEpochUnknown) {
+      this.mintCache.set(mint, { info, fetchedAtMs: now });
+    }
     return info;
   }
 

@@ -21,6 +21,7 @@ import {
   buildCreateAccountWithSeedIx,
   measureV1TxSize,
   parseOnChainMintData,
+  SolanaRpcMintInspector,
   grossUpForToken2022Fee,
   computeToken2022TransferFee,
   JupiterPriceOracle,
@@ -1132,4 +1133,60 @@ test("Multi-asset & zero-config hardening: Token-2022 TLV, unpriced 422, subsidi
   assert.equal(downHealth.ok, false);
   assert.equal(downHealth.ready, false);
   assert.ok(downHealth.blockers.some((b) => /sync pool state/i.test(b)));
+
+  // 16. Token-2022 TransferFeeConfig epoch selection & fail-closed SolanaRpcMintInspector
+  const buildScheduledT22 = (olderBps, olderMax, newerEpoch, newerBps, newerMax) => {
+    const buf = new Uint8Array(166 + 4 + 108);
+    buf[44] = 6;
+    buf[45] = 1;
+    buf[165] = 1;
+    const dv = new DataView(buf.buffer);
+    dv.setUint16(166, 1, true);
+    dv.setUint16(168, 108, true);
+    dv.setBigUint64(170 + 72, 0n, true);
+    dv.setBigUint64(170 + 80, olderMax, true);
+    dv.setUint16(170 + 88, olderBps, true);
+    dv.setBigUint64(170 + 90, newerEpoch, true);
+    dv.setBigUint64(170 + 98, newerMax, true);
+    dv.setUint16(170 + 106, newerBps, true);
+    return buf;
+  };
+  const schedBytes = buildScheduledT22(500, 1_000_000n, 900n, 1000, 1_000_000n);
+  const equalBytes = buildScheduledT22(500, 1_000_000n, 900n, 500, 1_000_000n);
+  assert.equal(parseOnChainMintData(customT22Mint, TOKEN_2022_PROGRAM_ID, schedBytes, 899).transferFeeBps, 500);
+  assert.equal(parseOnChainMintData(customT22Mint, TOKEN_2022_PROGRAM_ID, schedBytes, 900).transferFeeBps, 1000);
+  assert.equal(parseOnChainMintData(customT22Mint, TOKEN_2022_PROGRAM_ID, schedBytes).transferFeeEpochUnknown, true);
+  assert.equal(parseOnChainMintData(customT22Mint, TOKEN_2022_PROGRAM_ID, equalBytes).transferFeeEpochUnknown, false);
+
+  const makeInspector = (bytes, epochFn) => {
+    const b64 = Buffer.from(bytes).toString("base64");
+    let calls = 0;
+    return new SolanaRpcMintInspector("https://rpc.test", async (_u, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      if (body.method === "getAccountInfo") {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { value: { owner: TOKEN_2022_PROGRAM_ID, lamports: 1_500_000, data: [b64, "base64"] } },
+          }),
+          { status: 200 },
+        );
+      }
+      if (body.method === "getEpochInfo") {
+        calls += 1;
+        const val = epochFn(calls);
+        if (val === "fail") {
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32005, message: "epoch RPC down" } }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { epoch: val } }), { status: 200 });
+      }
+      throw new Error(`unexpected ${body.method}`);
+    });
+  };
+  assert.equal((await makeInspector(schedBytes, () => 899).inspectMint(customT22Mint)).transferFeeBps, 500);
+  assert.equal((await makeInspector(schedBytes, () => 900).inspectMint(customT22Mint)).transferFeeBps, 1000);
+  assert.equal((await makeInspector(schedBytes, (c) => (c === 1 ? "fail" : 899)).inspectMint(customT22Mint)).transferFeeBps, 500);
+  await assert.rejects(() => makeInspector(schedBytes, () => "fail").inspectMint(customT22Mint), /epoch RPC down/);
+  assert.equal((await makeInspector(equalBytes, () => "fail").inspectMint(customT22Mint)).transferFeeBps, 500);
 });
