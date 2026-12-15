@@ -203,22 +203,24 @@ export function parseOnChainMintData(
   };
 }
 
-/** Exact SPL Token-2022 transfer fee ceiling calculation (`ceil(gross * bps / 10_000)` capped at `maxFee`). */
-export function computeToken2022TransferFee(gross: bigint, feeBps: number, maxFee: bigint): bigint {
+/** Exact SPL Token-2022 transfer fee ceiling calculation (`ceil(gross * bps / 10_000)` capped at `maxFee`; `maxFee === 0n` caps fee at `0n`). */
+export function computeToken2022TransferFee(gross: bigint, feeBps: number, maxFee?: bigint): bigint {
   if (gross <= 0n || feeBps <= 0) return 0n;
+  if (maxFee !== undefined && maxFee <= 0n) return 0n;
   const bps = BigInt(Math.min(10_000, Math.max(0, feeBps)));
-  if (bps === 10_000n) return maxFee > 0n && gross > maxFee ? maxFee : gross;
+  if (bps === 10_000n) return maxFee !== undefined && gross > maxFee ? maxFee : gross;
   const raw = (gross * bps + 9_999n) / 10_000n;
-  return maxFee > 0n && raw > maxFee ? maxFee : raw;
+  return maxFee !== undefined && raw > maxFee ? maxFee : raw;
 }
 
 /** Gross-up helper so after a Token-2022 transfer fee, the recipient receives at least `desiredNet`. */
-export function grossUpForToken2022Fee(desiredNet: bigint, feeBps: number, maxFee: bigint): bigint {
+export function grossUpForToken2022Fee(desiredNet: bigint, feeBps: number, maxFee?: bigint): bigint {
   if (desiredNet <= 0n || feeBps <= 0) return desiredNet;
+  if (maxFee !== undefined && maxFee <= 0n) return desiredNet;
   const bps = BigInt(Math.min(9_999, Math.max(0, feeBps)));
   const denom = 10_000n - bps;
   let gross = (desiredNet * 10_000n + denom - 1n) / denom;
-  if (maxFee > 0n && gross - desiredNet > maxFee) {
+  if (maxFee !== undefined && gross - desiredNet > maxFee) {
     gross = desiredNet + maxFee;
   }
   while (gross - computeToken2022TransferFee(gross, feeBps, maxFee) < desiredNet) {
@@ -425,18 +427,22 @@ export interface PriceOracle {
 }
 
 /**
- * Live Jupiter Price API v2 oracle with 60-second TTL cache and strict sanity bounds.
- * Used only when operator enables `PRICE_ORACLE=jupiter` (or for live SOL/USD lookup).
+ * Live Jupiter Price API v3 oracle (`lite-api.jup.ag/price/v3` with `api.jup.ag/price/v3` fallback)
+ * with 60-second TTL cache and strict sanity bounds. Also accepts v2-shaped custom oracle payloads.
  */
 export class JupiterPriceOracle implements PriceOracle {
   private readonly fetchImpl: typeof fetch;
-  private readonly endpoint: string;
+  private readonly endpoints: string[];
   private readonly ttlMs: number;
   private readonly cache = new Map<string, { priceUsd: number; timestampMs: number }>();
 
-  constructor(opts?: { fetch?: typeof fetch; endpoint?: string; ttlMs?: number }) {
+  constructor(opts?: { fetch?: typeof fetch; endpoint?: string; endpoints?: string[]; ttlMs?: number }) {
     this.fetchImpl = opts?.fetch ?? globalThis.fetch.bind(globalThis);
-    this.endpoint = opts?.endpoint ?? "https://api.jup.ag/price/v2";
+    this.endpoints = opts?.endpoints?.length
+      ? [...opts.endpoints]
+      : opts?.endpoint
+        ? [opts.endpoint]
+        : ["https://lite-api.jup.ag/price/v3", "https://api.jup.ag/price/v3"];
     this.ttlMs = opts?.ttlMs ?? 60_000;
   }
 
@@ -450,23 +456,34 @@ export class JupiterPriceOracle implements PriceOracle {
       else missing.push(m);
     }
     if (missing.length === 0) return out;
-    try {
-      const url = `${this.endpoint}?ids=${encodeURIComponent(missing.join(","))}`;
-      const resp = await this.fetchImpl(url, { headers: { accept: "application/json" } });
-      if (!resp.ok) return out;
-      const body = (await resp.json()) as { data?: Record<string, { price?: string | number } | null> };
-      const data = body?.data ?? {};
-      for (const m of missing) {
-        const entry = data[m];
-        const p = entry?.price !== undefined ? Number(entry.price) : NaN;
-        if (Number.isFinite(p) && p > 0 && p < 10_000_000) {
-          const rec = { priceUsd: p, timestampMs: now };
-          this.cache.set(m, rec);
-          out[m] = rec;
+    for (const endpoint of this.endpoints) {
+      try {
+        const url = `${endpoint}?ids=${encodeURIComponent(missing.join(","))}`;
+        const resp = await this.fetchImpl(url, { headers: { accept: "application/json" } });
+        if (!resp.ok) continue;
+        const body = (await resp.json()) as Record<string, unknown> | null;
+        if (!body || typeof body !== "object") continue;
+        const nested =
+          "data" in body && body.data && typeof body.data === "object"
+            ? (body.data as Record<string, Record<string, unknown> | null>)
+            : null;
+        let foundAny = false;
+        for (const m of missing) {
+          const v3Entry = (body as Record<string, Record<string, unknown> | null>)[m];
+          const v2Entry = nested?.[m];
+          const rawPrice = v3Entry?.usdPrice ?? v3Entry?.price ?? v2Entry?.usdPrice ?? v2Entry?.price;
+          const p = rawPrice !== undefined ? Number(rawPrice) : NaN;
+          if (Number.isFinite(p) && p > 0 && p < 10_000_000) {
+            const rec = { priceUsd: p, timestampMs: now };
+            this.cache.set(m, rec);
+            out[m] = rec;
+            foundAny = true;
+          }
         }
+        if (foundAny) break;
+      } catch {
+        // Try next endpoint; fail safely without mispricing
       }
-    } catch {
-      // Fail safely — unpriced mint returns explicit 422 UNPRICED_MINT rather than silently mispricing!
     }
     return out;
   }

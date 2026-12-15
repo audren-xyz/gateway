@@ -12,7 +12,7 @@
 
 import type { GmaSyncEngine } from "./gma-sync.js";
 import { hexToBytes } from "./imt.js";
-import type { DeterministicProofBuffer } from "./pda.js";
+import { deriveAssociatedTokenAddress, SPL_TOKEN_PROGRAM_ID, type DeterministicProofBuffer } from "./pda.js";
 import {
   GatewayHttpError,
   type GatewayOperation,
@@ -62,6 +62,7 @@ export interface RelayResult {
 export interface RelayExecutor {
   readonly isOperatorSigned?: boolean;
   getOperatorBalanceLamports?(): Promise<bigint | undefined>;
+  countMissingBuffers?(addresses: string[]): Promise<number | undefined>;
   relayVault(params: RelayVaultParams): Promise<RelayResult>;
   relayCard(params: {
     serializedTxBytes: Uint8Array;
@@ -243,16 +244,26 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
         const opBalance = deps.executor.getOperatorBalanceLamports
           ? await deps.executor.getOperatorBalanceLamports()
           : undefined;
-        const blockers: string[] = [];
+        const missingBuffers = deps.executor.countMissingBuffers
+          ? await deps.executor.countMissingBuffers(deps.pool.getBufferAddresses())
+          : undefined;
+        const blockers: string[] = [...deps.policy.config.configBlockers];
         if (!deps.executor.isOperatorSigned) {
           blockers.push("RELAYER_SECRET_KEY is not configured (gateway is running in passthrough/read-only mode).");
         }
         if (deps.pool.totalCount() === 0) {
           blockers.push("No pooled 36 KB ProofBuffers configured or derived (set RELAYER_SECRET_KEY or POOLED_BUFFERS).");
         }
-        if (opBalance !== undefined && opBalance < 15_000_000n) {
+        const bufferRentEach = 93_153_200n;
+        const requiredLamports =
+          BigInt(missingBuffers ?? 0) * bufferRentEach + 20_000_000n;
+        if (opBalance !== undefined && opBalance < requiredLamports) {
+          const neededSol = (Number(requiredLamports) / 1e9).toFixed(3);
+          const haveSol = (Number(opBalance) / 1e9).toFixed(4);
           blockers.push(
-            `Operator fee-payer ${deps.policy.config.feePayer} has low SOL balance (${(Number(opBalance) / 1e9).toFixed(4)} SOL). Fund at least 0.15 SOL to cover auto-provisioned buffers and page rent.`,
+            missingBuffers && missingBuffers > 0
+              ? `Operator fee-payer ${deps.policy.config.feePayer} has ${haveSol} SOL, below the ${neededSol} SOL needed to auto-provision ${missingBuffers} proof buffer(s) (~0.0932 SOL refundable rent each) plus gas.`
+              : `Operator fee-payer ${deps.policy.config.feePayer} has low SOL balance (${haveSol} SOL). Fund at least ${neededSol} SOL for working gas and page rent.`,
           );
         }
         return json({
@@ -264,6 +275,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
           mintPolicy: deps.policy.config.mintPolicy,
           pooledBuffersTotal: deps.pool.totalCount(),
           pooledBuffersAvailable: deps.pool.availableCount(),
+          ...(missingBuffers !== undefined ? { unprovisionedBuffers: missingBuffers } : {}),
           ...(opBalance !== undefined ? { operatorBalanceLamports: opBalance.toString() } : {}),
           cmRootHex: snap.cmRootHex,
           nfRootHex: snap.nfRootHex,
@@ -389,6 +401,22 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
             pubInputsBytes,
             feeOwner: deps.policy.config.feeOwner,
           });
+          // Count deduplicated non-fee ATAs requested/required (fee ATA is already inspected inside quoteAsync!)
+          const nonFeeAtas = new Set<string>();
+          for (const a of plan.autoAtas) {
+            if (a.role !== "fee_ata") nonFeeAtas.add(a.ata);
+          }
+          for (const spec of (body.ensureAtas ?? []).slice(0, 4)) {
+            if (!spec?.owner || !spec?.mint) continue;
+            try {
+              const ata = deriveAssociatedTokenAddress(spec.owner, spec.mint, spec.tokenProgram ?? SPL_TOKEN_PROGRAM_ID);
+              if (ata !== plan.feeAta && plan.allowedRecipientOrTokenAccounts.has(ata)) {
+                nonFeeAtas.add(ata);
+              }
+            } catch {
+              // Ignored during execution too
+            }
+          }
           await deps.policy.enforceVaultRelayPolicy({
             operation: plan.operation,
             quoteId: body.quoteId,
@@ -398,7 +426,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
             feeAmount: plan.feeAmount,
             nOut: plan.nOut,
             kemCount: plan.kemCount,
-            missingAtaCount: body.ensureAtas?.length ?? 0,
+            missingAtaCount: nonFeeAtas.size,
           });
         }
 
@@ -507,8 +535,28 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
             }
           }
         }
+        const cardBytes = fromB64(rawB64);
+        const cardAtaCount = Math.min(2, body.ensureAtas?.length ?? 0);
+        if (deps.executor.isOperatorSigned && body.accounts && body.accounts.length > 0) {
+          const opByte = cardBytes[0];
+          if (cardBytes.length === 0 || (opByte !== 0x13 && opByte !== 0x14 && opByte !== 0x15 && opByte !== 0x16)) {
+            throw new GatewayHttpError(
+              400,
+              "INVALID_CARD_INSTRUCTION",
+              "Card relay only signs Audren Spending Card instructions (0x13 CardPay, 0x14 CardSwap, 0x15 CardSweepClose, 0x16 EmergencySweepCard).",
+            );
+          }
+          if (cardAtaCount > 0 && deps.policy.config.pricingMode !== "subsidized") {
+            throw new GatewayHttpError(
+              402,
+              "CARD_ATA_SPONSORSHIP_DISABLED",
+              "This cost-recovery gateway does not sponsor free ATA creation on 0-fee card relays. Create the recipient ATA directly or use a subsidized gateway.",
+            );
+          }
+        }
         if (deps.policy.config.pricingMode === "subsidized" && deps.executor.isOperatorSigned) {
-          deps.policy.reserveSponsoredLamports(10_000n);
+          const perAtaRent = BigInt(165 + 128) * BigInt(deps.policy.config.lamportsPerByte);
+          deps.policy.reserveSponsoredLamports(10_000n + BigInt(cardAtaCount) * perAtaRent);
         }
         const startedAt = Date.now();
         if (opId) {
@@ -523,7 +571,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
         }
         try {
           const res = await deps.executor.relayCard({
-            serializedTxBytes: fromB64(rawB64),
+            serializedTxBytes: cardBytes,
             accounts: body.accounts,
             computeUnitLimit: body.computeUnitLimit,
             ensureAtas: body.ensureAtas,

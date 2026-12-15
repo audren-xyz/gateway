@@ -177,6 +177,8 @@ export interface GatewayPolicyConfig {
   corsOrigins?: string[];
   autoCreateAtas?: boolean;
   autoProvisionBuffers?: boolean;
+  /** Optional configuration warnings/errors surfaced directly in `/v1/health` (`ready: false`). */
+  configBlockers?: string[];
   inspector?: MintAndAccountInspector;
   priceOracle?: PriceOracle;
 }
@@ -250,8 +252,21 @@ function convertLamportsToTokenAtomic(totalLamports: bigint, tokensPerSol: numbe
   return converted < 1n ? 1n : converted;
 }
 
+const VALID_OPERATIONS = new Set<GatewayOperation>([
+  "transact",
+  "swap",
+  "exit",
+  "card_pay",
+  "card_swap",
+  "emergency_sweep",
+]);
+
 interface StoredQuote {
   quote: FeeQuoteResult;
+  operation: GatewayOperation;
+  kemCount: number;
+  nOut: 1 | 2 | 3;
+  extraAtaCount: number;
   minRequiredAtomic: bigint;
   expectedFeeAta: string;
 }
@@ -278,6 +293,7 @@ export interface ResolvedGatewayPolicyConfig {
   corsOrigins: string[];
   autoCreateAtas: boolean;
   autoProvisionBuffers: boolean;
+  configBlockers: string[];
 }
 
 export class GatewayPolicyEngine {
@@ -350,6 +366,7 @@ export class GatewayPolicyEngine {
       corsOrigins: cfg.corsOrigins && cfg.corsOrigins.length > 0 ? [...cfg.corsOrigins] : ["*"],
       autoCreateAtas: cfg.autoCreateAtas ?? true,
       autoProvisionBuffers: cfg.autoProvisionBuffers ?? true,
+      configBlockers: [...(cfg.configBlockers ?? [])],
     };
   }
 
@@ -436,10 +453,17 @@ export class GatewayPolicyEngine {
     }
   }
 
-  private recordQuote(quote: FeeQuoteResult): void {
+  private recordQuote(
+    quote: FeeQuoteResult,
+    meta: { kemCount: number; nOut: 1 | 2 | 3; extraAtaCount: number },
+  ): void {
     const now = Date.now();
     this.storedQuotes.set(quote.quoteId, {
       quote,
+      operation: quote.operation,
+      kemCount: meta.kemCount,
+      nOut: meta.nOut,
+      extraAtaCount: meta.extraAtaCount,
       minRequiredAtomic: BigInt(quote.totalFeeAtomic),
       expectedFeeAta: quote.feeAta,
     });
@@ -486,14 +510,47 @@ export class GatewayPolicyEngine {
     return this.dailySponsored.dayKey === dayKey ? this.dailySponsored.lamports : 0n;
   }
 
+  private normalizeQuoteParams(params: QuoteRequestParams): {
+    kemCount: number;
+    nOut: 1 | 2 | 3;
+    extraAtaCount: number;
+  } {
+    if (!VALID_OPERATIONS.has(params.operation)) {
+      throw new GatewayHttpError(
+        400,
+        "INVALID_REQUEST",
+        `Unsupported operation "${String(params.operation)}". Expected one of: transact, swap, exit, card_pay, card_swap, emergency_sweep.`,
+      );
+    }
+    if (!params.mint || typeof params.mint !== "string" || params.mint.length < 32 || params.mint.length > 48) {
+      throw new GatewayHttpError(400, "INVALID_REQUEST", "mint must be a valid Solana base58 public key.");
+    }
+    const rawKem = params.kemCount ?? 0;
+    if (typeof rawKem !== "number" || !Number.isInteger(rawKem) || rawKem < 0 || rawKem > 2) {
+      throw new GatewayHttpError(400, "INVALID_REQUEST", "kemCount must be an integer between 0 and 2.");
+    }
+    const rawNOut = params.nOut ?? 2;
+    if (typeof rawNOut !== "number" || !Number.isInteger(rawNOut) || rawNOut < 1 || rawNOut > 3) {
+      throw new GatewayHttpError(400, "INVALID_REQUEST", "nOut must be an integer between 1 and 3.");
+    }
+    const rawExtra = params.extraAtaCount ?? 0;
+    if (typeof rawExtra !== "number" || !Number.isInteger(rawExtra) || rawExtra < 0 || rawExtra > 4) {
+      throw new GatewayHttpError(400, "INVALID_REQUEST", "extraAtaCount must be an integer between 0 and 4.");
+    }
+    const extraAtaCount =
+      (params.createRecipientAta ? 1 : 0) + (params.createEscrowAta ? 1 : 0) + rawExtra;
+    return { kemCount: rawKem, nOut: rawNOut as 1 | 2 | 3, extraAtaCount };
+  }
+
   /**
    * Synchronous quote helper (preserves backwards compatibility for offline callers/tests).
    * Rejects unpriced unknown mints with `422 UNPRICED_MINT` instead of mispricing lamports as token units!
    */
   quote(params: QuoteRequestParams, nowMs = Date.now()): FeeQuoteResult {
+    const norm = this.normalizeQuoteParams(params);
     this.assertMintAllowedByPolicy(params.mint);
     const mintInfo = offlineFallbackMintInfo(params.mint);
-    return this.buildFinalQuote(params, mintInfo, true, 0n, null, nowMs);
+    return this.buildFinalQuote({ ...params, ...norm }, mintInfo, true, 0n, null, nowMs, norm);
   }
 
   /**
@@ -501,6 +558,7 @@ export class GatewayPolicyEngine {
    * PermanentDelegate/NonTransferable rejection, missing ATA rent accounting, and live oracle pricing.
    */
   async quoteAsync(params: QuoteRequestParams, nowMs = Date.now()): Promise<FeeQuoteResult> {
+    const norm = this.normalizeQuoteParams(params);
     this.assertMintAllowedByPolicy(params.mint);
 
     // 1. Inspect mint on-chain when RPC inspector is configured
@@ -535,16 +593,11 @@ export class GatewayPolicyEngine {
       params.operation !== "emergency_sweep";
 
     let feeAtaExists = true;
-    let missingAtaCount = 0;
+    let missingAtaCount = norm.extraAtaCount;
     if (needsFeeLeg && this.inspector && this.config.autoCreateAtas) {
       const feeAcc = await this.inspector.getAccountInfo(feeAta);
       feeAtaExists = feeAcc !== null;
       if (!feeAtaExists) missingAtaCount += 1;
-    }
-    if (params.createRecipientAta) missingAtaCount += 1;
-    if (params.createEscrowAta) missingAtaCount += 1;
-    if (params.extraAtaCount && params.extraAtaCount > 0) {
-      missingAtaCount += Math.min(3, Math.floor(params.extraAtaCount));
     }
 
     let ataRentLamports = 0n;
@@ -555,23 +608,30 @@ export class GatewayPolicyEngine {
       ataRentLamports = perAtaRent * BigInt(missingAtaCount);
     }
 
-    // 3. Resolve live market prices when needed (never required for WSOL or subsidized mode)
+    // 3. Resolve live market prices when needed (including SOL/USD for stablecoins AND usdPrice custom rates!)
     let livePrices: Record<string, { priceUsd: number; timestampMs: number }> | null = null;
     const stableSet = verifiedUsdStablecoinsForCluster(this.config.cluster);
-    const hasCustomRate = Boolean(this.config.mintRates[params.mint]);
+    const customRate = this.config.mintRates[params.mint];
+    const customNeedsSolUsd =
+      Boolean(customRate) &&
+      customRate.flatFeeAtomic === undefined &&
+      customRate.tokensPerSol === undefined &&
+      customRate.usdPrice !== undefined &&
+      this.config.solPriceUsd === undefined;
+    const stableNeedsSolUsd = !customRate && stableSet.has(params.mint) && this.config.solPriceUsd === undefined;
+    const marketMintNeedsBoth = !customRate && !stableSet.has(params.mint);
     const needsLivePrice =
       this.config.pricingMode === "cost-recovery" &&
       params.mint !== WSOL_MINT &&
-      !hasCustomRate &&
-      (this.priceOracle !== undefined) &&
-      (stableSet.has(params.mint) ? this.config.solPriceUsd === undefined : true);
+      this.priceOracle !== undefined &&
+      (customNeedsSolUsd || stableNeedsSolUsd || marketMintNeedsBoth);
 
     if (needsLivePrice && this.priceOracle) {
-      const lookupMints = stableSet.has(params.mint) ? [WSOL_MINT] : [WSOL_MINT, params.mint];
+      const lookupMints = marketMintNeedsBoth ? [WSOL_MINT, params.mint] : [WSOL_MINT];
       livePrices = await this.priceOracle.getUsdPrices(lookupMints);
     }
 
-    return this.buildFinalQuote(params, mintInfo, feeAtaExists, ataRentLamports, livePrices, nowMs);
+    return this.buildFinalQuote({ ...params, ...norm }, mintInfo, feeAtaExists, ataRentLamports, livePrices, nowMs, norm);
   }
 
   private buildFinalQuote(
@@ -581,6 +641,7 @@ export class GatewayPolicyEngine {
     ataRentLamports: bigint,
     livePrices: Record<string, { priceUsd: number; timestampMs: number }> | null,
     nowMs: number,
+    norm: { kemCount: number; nOut: 1 | 2 | 3; extraAtaCount: number },
   ): FeeQuoteResult {
     const { baseFee, ledgerAmort, kemAmort, ataRent, totalLamports } = this.computeLamportComponents({
       operation: params.operation,
@@ -616,7 +677,7 @@ export class GatewayPolicyEngine {
         pricingSource: "subsidized",
         ...(mintInfo.transferFeeBps > 0 ? { transferFeeBps: mintInfo.transferFeeBps } : {}),
       };
-      this.recordQuote(quote);
+      this.recordQuote(quote, norm);
       return quote;
     }
 
@@ -723,13 +784,14 @@ export class GatewayPolicyEngine {
       priceTimestampMs,
       ...(mintInfo.transferFeeBps > 0 ? { transferFeeBps: mintInfo.transferFeeBps } : {}),
     };
-    this.recordQuote(quote);
+    this.recordQuote(quote, norm);
     return quote;
   }
 
   /**
    * Pre-upload fee & fee-account policy enforcement for `/v1/relay/vault`!
-   * Prevents modified clients from draining operator SOL with `fee = 0` or wrong `fee_ata`.
+   * Binds quote scope strictly to (operation, mint, feeAta, kemCount, nOut, extraAtaCount)
+   * so cheap quotes (e.g. `card_pay` or fewer KEMs/ATAs) cannot subsidize expensive relays.
    */
   async enforceVaultRelayPolicy(params: {
     operation: "transact" | "swap" | "exit";
@@ -742,16 +804,20 @@ export class GatewayPolicyEngine {
     kemCount?: number;
     missingAtaCount?: number;
   }): Promise<void> {
+    const actualKem = Math.max(0, Math.min(2, params.kemCount ?? 0));
+    const actualNOut = (params.nOut ?? 1) as 1 | 2 | 3;
+    const actualExtraAtas = Math.max(0, Math.min(4, params.missingAtaCount ?? 0));
+
     if (this.config.pricingMode === "subsidized") {
       // Enforce daily SOL sponsorship cap (amortized + base + any missing ATAs)
       const ataRent =
-        params.missingAtaCount && params.missingAtaCount > 0
-          ? BigInt(params.missingAtaCount) * BigInt(187 + 128) * BigInt(this.config.lamportsPerByte)
+        actualExtraAtas > 0
+          ? BigInt(actualExtraAtas) * BigInt(187 + 128) * BigInt(this.config.lamportsPerByte)
           : 0n;
       const { totalLamports } = this.computeLamportComponents({
         operation: params.operation,
-        kemCount: params.kemCount,
-        nOut: params.nOut,
+        kemCount: actualKem,
+        nOut: actualNOut,
         ataCreationRentLamports: ataRent,
       });
       this.reserveSponsoredLamports(totalLamports);
@@ -767,15 +833,29 @@ export class GatewayPolicyEngine {
       );
     }
 
-    // 1. Check bound quote if supplied
+    // 1. Check bound quote if supplied — enforce FULL scope parity (operation, mint, feeAta, kemCount, nOut, extraAtas)!
     if (params.quoteId) {
       const bound = this.getStoredQuote(params.quoteId);
       if (bound) {
+        if (bound.operation !== params.operation) {
+          throw new GatewayHttpError(
+            422,
+            "QUOTE_OPERATION_MISMATCH",
+            `Quote ${params.quoteId} was issued for "${bound.operation}", not "${params.operation}". Request a fresh quote.`,
+          );
+        }
         if (bound.quote.feeMint !== params.feeMint) {
           throw new GatewayHttpError(
             422,
             "QUOTE_MINT_MISMATCH",
             `Quote ${params.quoteId} was issued for ${bound.quote.feeMint}, not ${params.feeMint}. Request a fresh quote.`,
+          );
+        }
+        if (bound.kemCount < actualKem || bound.nOut < actualNOut || bound.extraAtaCount < actualExtraAtas) {
+          throw new GatewayHttpError(
+            422,
+            "QUOTE_SCOPE_MISMATCH",
+            `Quote ${params.quoteId} does not cover this relay's parameters (kem=${actualKem}, nOut=${actualNOut}, extraAtas=${actualExtraAtas}). Request a fresh quote.`,
           );
         }
         if (bound.expectedFeeAta !== params.feeAta) {
@@ -796,13 +876,13 @@ export class GatewayPolicyEngine {
       }
     }
 
-    // 2. Fallback: verify against live policy quote for this mint & operation
+    // 2. Fallback: verify against live policy quote for this exact mint, operation, KEMs, outputs, and extra ATAs
     const liveQuote = await this.quoteAsync({
       operation: params.operation,
       mint: params.feeMint,
-      kemCount: params.kemCount,
-      nOut: params.nOut,
-      extraAtaCount: params.missingAtaCount,
+      kemCount: actualKem,
+      nOut: actualNOut,
+      extraAtaCount: actualExtraAtas,
     });
     const expectedFeeAta = this.resolveFeeAta(params.feeMint, params.feeTokenProgram ?? liveQuote.tokenProgram);
     if (params.feeAta !== expectedFeeAta && params.feeAta !== liveQuote.feeAta) {

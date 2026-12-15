@@ -88,15 +88,16 @@ interface CachedRuntime {
 
 let cached: CachedRuntime | null = null;
 
-function parseJsonRecord<T>(raw?: string): Record<string, T> {
+function parseJsonRecord<T>(raw: string | undefined, varName: string, blockers: string[]): Record<string, T> {
   if (!raw?.trim()) return {};
   try {
     const parsed = JSON.parse(raw) as unknown;
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return parsed as Record<string, T>;
     }
-  } catch {
-    // Ignore malformed optional override JSON rather than crashing worker boot
+    blockers.push(`${varName} must be a JSON object (e.g. {"<mint>": ...}).`);
+  } catch (err) {
+    blockers.push(`${varName} contains invalid JSON: ${err instanceof Error ? err.message : String(err)}`);
   }
   return {};
 }
@@ -191,11 +192,12 @@ function buildRuntime(env: Env, fetchImpl?: typeof fetch): CachedRuntime {
       : undefined;
   const pool = new ProofBufferPool(explicitBuffers, 120_000, derivedSpecs);
 
-  const feeAtas: Record<string, string> = { ...parseJsonRecord<string>(env.FEE_ATAS_JSON) };
+  const configBlockers: string[] = [];
+  const feeAtas: Record<string, string> = { ...parseJsonRecord<string>(env.FEE_ATAS_JSON, "FEE_ATAS_JSON", configBlockers) };
   if (env.FEE_ATA_WSOL?.trim()) feeAtas[WSOL_MINT] = env.FEE_ATA_WSOL.trim();
   if (env.FEE_ATA_USDC?.trim()) feeAtas[usdcMint] = env.FEE_ATA_USDC.trim();
 
-  const mintRates = parseJsonRecord<CustomMintRate>(env.MINT_RATES_JSON);
+  const mintRates = parseJsonRecord<CustomMintRate>(env.MINT_RATES_JSON, "MINT_RATES_JSON", configBlockers);
   const inspector = new SolanaRpcMintInspector(rpcUrl, fetchImpl);
   const priceOracle = priceOracleMode === "jupiter" ? new JupiterPriceOracle({ fetch: fetchImpl }) : undefined;
 
@@ -218,6 +220,7 @@ function buildRuntime(env: Env, fetchImpl?: typeof fetch): CachedRuntime {
     corsOrigins,
     autoCreateAtas,
     autoProvisionBuffers,
+    configBlockers,
     inspector,
     priceOracle,
   });

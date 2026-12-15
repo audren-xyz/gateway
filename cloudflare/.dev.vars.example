@@ -6,10 +6,10 @@
 CLUSTER=mainnet-beta
 SOLANA_RPC_URL=https://api.mainnet-beta.solana.com
 PROGRAM_ID=AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De
-# RELAYER_SECRET_KEY=[...64-byte Solana Ed25519 keypair JSON array...]
-# PRICING_MODE=cost-recovery
-# MINT_POLICY=any
-# POOL_BUFFER_COUNT=2
+RELAYER_SECRET_KEY=
+PRICING_MODE=cost-recovery
+MINT_POLICY=any
+POOL_BUFFER_COUNT=2
 # Optional advanced overrides:
 # FEE_OWNER=<cold-wallet-pubkey>
 # MARGIN_BPS=500

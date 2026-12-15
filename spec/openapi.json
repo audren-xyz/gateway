@@ -40,7 +40,9 @@
             "description": "Fee quote",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/QuoteResponse" } } }
           },
-          "400": { "description": "Invalid request or unsupported mint" }
+          "400": { "description": "Invalid request parameters (invalid operation, mint, kemCount, or nOut)" },
+          "422": { "description": "Unsupported mint (PermanentDelegate/NonTransferable/DefaultFrozen), allowlist rejection, or unpriced mint (UNPRICED_MINT)" },
+          "503": { "description": "Live SOL/USD price temporarily unavailable" }
         }
       }
     },
@@ -72,7 +74,11 @@
             "description": "Confirmed or submitted relay receipts",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RelayResponse" } } }
           },
-          "400": { "description": "Invalid payload or on-chain rejection" },
+          "202": { "description": "Duplicate operationId still in progress" },
+          "400": { "description": "Invalid payload, mismatched settlement opcode, or on-chain rejection" },
+          "402": { "description": "Missing or insufficient relay fee for cost-recovery gateway" },
+          "422": { "description": "Quote scope/mint mismatch or invalid operator fee account" },
+          "429": { "description": "Rate limit or daily subsidized sponsorship cap reached" },
           "503": { "description": "All pooled ProofBuffers currently leased" }
         }
       }
@@ -89,7 +95,29 @@
             "description": "Confirmed or submitted card receipt",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RelayResponse" } } }
           },
-          "400": { "description": "Invalid payload or on-chain rejection" }
+          "400": { "description": "Invalid payload, disallowed opcode (only 0x13..=0x16 permitted), or on-chain rejection" },
+          "402": { "description": "Unpaid card ATA creation rejected on cost-recovery gateway" },
+          "429": { "description": "Rate limit or daily subsidized sponsorship cap reached" }
+        }
+      }
+    },
+    "/v1/operations/{operationId}": {
+      "get": {
+        "summary": "Look up an idempotent relay operation status and transaction signatures by client operationId",
+        "parameters": [
+          {
+            "name": "operationId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Recorded operation status and signatures",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RelayResponse" } } }
+          },
+          "404": { "description": "Unknown operationId" }
         }
       }
     }

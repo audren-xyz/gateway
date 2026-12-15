@@ -23,6 +23,7 @@ import {
   parseOnChainMintData,
   grossUpForToken2022Fee,
   computeToken2022TransferFee,
+  JupiterPriceOracle,
   bytesToHex,
   hexToBytes,
   POOL_LEN,
@@ -408,11 +409,16 @@ test("Pass 2 hardening: missing KEM page fails closed, HTTP 503 fails closed, ov
         sessionId: 1,
         proofBytes: new Uint8Array(28_586),
         pubInputsBytes: new Uint8Array(272),
-        settlementIxBytes: new Uint8Array(4_000),
-        settlementAccounts: [
-          { pubkey: opSigner.publicKey, isSigner: true, isWritable: true },
-          { pubkey: addrs.poolPda, isSigner: false, isWritable: true },
-        ],
+        settlementIxBytes: (() => {
+          const b = new Uint8Array(4_000);
+          b[0] = 0x0a;
+          return b;
+        })(),
+        settlementAccounts: Array.from({ length: 20 }, (_, i) => ({
+          pubkey: i === 0 ? opSigner.publicKey : i === 1 ? addrs.poolPda : DEFAULT_PROGRAM_ID,
+          isSigner: i === 0,
+          isWritable: true,
+        })),
       }),
     /requires.*4096|exceeds.*4,096|4096/i,
   );
@@ -718,4 +724,193 @@ test("Multi-asset & zero-config hardening: Token-2022 TLV, unpriced 422, subsidi
   });
   assert.equal(huge.fits, false);
   assert.ok(huge.wireLength > 4096);
+
+  // 6. Token-2022 maximumFee === 0n caps transfer fee to exact 0n (never treats 0n as uncapped!)
+  assert.equal(computeToken2022TransferFee(1_000_000n, 500, 0n), 0n);
+  assert.equal(grossUpForToken2022Fee(10_000n, 500, 0n), 10_000n);
+
+  // 7. Strict quote parameter validation & quote-scope binding (rejects kemCount=-1 and cheap card_pay quote on transact!)
+  const badKem = await costHandler(
+    new Request("https://gw.test/v1/quote", {
+      method: "POST",
+      body: JSON.stringify({ operation: "transact", mint: WSOL_MINT, kemCount: -1 }),
+    }),
+  );
+  assert.equal(badKem.status, 400);
+  const qCard = await (
+    await costHandler(
+      new Request("https://gw.test/v1/quote", {
+        method: "POST",
+        body: JSON.stringify({ operation: "card_pay", mint: WSOL_MINT }),
+      }),
+    )
+  ).json();
+  const wsolFeeAta = deriveAssociatedTokenAddress(opSigner.publicKey, WSOL_MINT, SPL_TOKEN_PROGRAM_ID);
+  const cheapPub = new Uint8Array(272);
+  new DataView(cheapPub.buffer).setBigUint64(232, BigInt(qCard.totalFeeAtomic), true);
+  const txWithFeeIx = new Uint8Array([0x09, 2, 1, 0x04, ...new Uint8Array(26 + 2080)]);
+  const rCheapSub = await costHandler(
+    new Request("https://gw.test/v1/relay/vault", {
+      method: "POST",
+      body: JSON.stringify({
+        kind: "transact",
+        mode: 2,
+        quoteId: qCard.quoteId,
+        proofBase64: Buffer.from(new Uint8Array(64)).toString("base64"),
+        pubInputsBase64: Buffer.from(cheapPub).toString("base64"),
+        settlementIxBase64: Buffer.from(txWithFeeIx).toString("base64"),
+        settlementAccounts: [
+          { pubkey: opSigner.publicKey, isSigner: true, isWritable: true },
+          { pubkey: addrs.poolPda, isSigner: false, isWritable: true },
+          { pubkey: pid, isSigner: false, isWritable: true },
+          { pubkey: opSigner.publicKey, isSigner: false, isWritable: true },
+          { pubkey: addrs.ledgerPagePda(0), isSigner: false, isWritable: true },
+          { pubkey: "11111111111111111111111111111111", isSigner: false, isWritable: false },
+          { pubkey: addrs.kemPagePda(0), isSigner: false, isWritable: true },
+          { pubkey: "11111111111111111111111111111111", isSigner: false, isWritable: false },
+          { pubkey: pid, isSigner: false, isWritable: false },
+          { pubkey: pid, isSigner: false, isWritable: true },
+          { pubkey: WSOL_MINT, isSigner: false, isWritable: false },
+          { pubkey: wsolFeeAta, isSigner: false, isWritable: true },
+          { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+          { pubkey: pid, isSigner: false, isWritable: true },
+        ],
+      }),
+    }),
+  );
+  assert.equal(rCheapSub.status, 422);
+  assert.equal((await rCheapSub.json()).error, "QUOTE_OPERATION_MISMATCH");
+
+  // 8. Paid 0x0B Full Exit flag parity (`EXIT_FLAG_HAS_FEE=0x08`, `EXIT_FLAG_NEXT_LEDGER=0x10`, `EXIT_FLAG_TOKEN_2022=0x20`, `EXIT_FLAG_UNWRAP_SOL=0x40`)
+  //    MUST succeed across SOL (UNWRAP_SOL | HAS_FEE), USDC (HAS_FEE), AND Token-2022 (TOKEN_2022 | HAS_FEE)!
+  const usdcMint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+  for (const tc of [
+    { label: "SOL", mint: WSOL_MINT, tp: SPL_TOKEN_PROGRAM_ID, flags: 0x08 | 0x40, unwrap: true },
+    { label: "USDC", mint: usdcMint, tp: SPL_TOKEN_PROGRAM_ID, flags: 0x08, unwrap: false },
+    { label: "T22", mint: customT22Mint, tp: TOKEN_2022_PROGRAM_ID, flags: 0x08 | 0x20, unwrap: false },
+  ]) {
+    const qExit = await (
+      await costHandler(
+        new Request("https://gw.test/v1/quote", {
+          method: "POST",
+          body: JSON.stringify({ operation: "exit", mint: tc.mint }),
+        }),
+      )
+    ).json();
+    const exitPub = new Uint8Array(272);
+    new DataView(exitPub.buffer).setBigUint64(232, BigInt(qExit.totalFeeAtomic), true);
+    const exitIx = new Uint8Array([0x0b, tc.flags, 2, ...new Uint8Array(64)]);
+    const exitAccs = [
+      { pubkey: opSigner.publicKey, isSigner: true, isWritable: true },
+      { pubkey: addrs.poolPda, isSigner: false, isWritable: true },
+      { pubkey: detBufs[0].address, isSigner: false, isWritable: true },
+      { pubkey: pid, isSigner: false, isWritable: false },
+      { pubkey: pid, isSigner: false, isWritable: true },
+      { pubkey: tc.mint, isSigner: false, isWritable: false },
+      { pubkey: opSigner.publicKey, isSigner: false, isWritable: true },
+      { pubkey: tc.tp, isSigner: false, isWritable: false },
+      { pubkey: pid, isSigner: false, isWritable: true },
+      { pubkey: addrs.ledgerPagePda(0), isSigner: false, isWritable: true },
+      { pubkey: "11111111111111111111111111111111", isSigner: false, isWritable: false },
+    ];
+    if (tc.unwrap) {
+      exitAccs.push(
+        { pubkey: pid, isSigner: false, isWritable: true },
+        { pubkey: pid, isSigner: false, isWritable: true },
+      );
+    }
+    exitAccs.push({ pubkey: qExit.feeAta, isSigner: false, isWritable: true });
+    const rExit = await costHandler(
+      new Request("https://gw.test/v1/relay/vault", {
+        method: "POST",
+        body: JSON.stringify({
+          kind: "exit",
+          mode: 2,
+          quoteId: qExit.quoteId,
+          proofBase64: Buffer.from(new Uint8Array(64)).toString("base64"),
+          pubInputsBase64: Buffer.from(exitPub).toString("base64"),
+          settlementIxBase64: Buffer.from(exitIx).toString("base64"),
+          settlementAccounts: exitAccs,
+        }),
+      }),
+    );
+    assert.equal(rExit.status, 200, `${tc.label} paid 0x0B Exit MUST pass pre-upload validation!`);
+  }
+
+  // 9. JupiterPriceOracle v3 schema (`{ [mint]: { usdPrice } }`) + custom usdPrice rate fetches live SOL price!
+  const v3Oracle = new JupiterPriceOracle({
+    fetch: async () =>
+      new Response(
+        JSON.stringify({
+          [WSOL_MINT]: { usdPrice: 55.5, decimals: 9 },
+          [unpricedSplMint]: { usdPrice: 0.25, decimals: 6 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+  });
+  const livePolicy = new GatewayPolicyEngine({
+    cluster: "mainnet-beta",
+    programId: pid,
+    poolPda: addrs.poolPda,
+    feePayer: opSigner.publicKey,
+    mintPolicy: "any",
+    pricingMode: "cost-recovery",
+    mintRates: { [customT22Mint]: { usdPrice: 1.0 } }, // NO fixed solPriceUsd!
+    inspector: mockInspector,
+    priceOracle: v3Oracle,
+  });
+  const qCustomLive = await livePolicy.quoteAsync({ operation: "transact", mint: customT22Mint });
+  assert.equal(qCustomLive.pricingSource, "operator-rate");
+  assert.ok(BigInt(qCustomLive.totalFeeAtomic) > 0n);
+  const qMarketLive = await livePolicy.quoteAsync({ operation: "transact", mint: unpricedSplMint });
+  assert.equal(qMarketLive.pricingSource, "jupiter-price");
+  assert.ok(BigInt(qMarketLive.totalFeeAtomic) > 0n);
+
+  // 10. Health readiness accounts for unprovisioned buffer rent (0.02 SOL + 2 missing buffers => ready=false!)
+  const lowBalHandler = createGatewayHandler({
+    sync,
+    pool: new ProofBufferPool([], 120_000, detBufs),
+    policy: costPolicy,
+    executor: {
+      isOperatorSigned: true,
+      async getOperatorBalanceLamports() {
+        return 20_000_000n; // 0.020 SOL — NOT enough for 2 x 0.0932 SOL buffers!
+      },
+      async countMissingBuffers() {
+        return 2;
+      },
+      async relayVault() {
+        return { status: "confirmed", signatures: ["s"], finalSignature: "s" };
+      },
+      async relayCard() {
+        return { status: "confirmed", signatures: ["c"], finalSignature: "c" };
+      },
+    },
+  });
+  const lowHealth = await (await lowBalHandler(new Request("https://gw.test/v1/health"))).json();
+  assert.equal(lowHealth.ready, false);
+  assert.ok(lowHealth.blockers.some((b) => b.includes("auto-provision 2 proof buffer")));
+
+  // 11. /v1/relay/card rejects non-card opcode (e.g. 0x0C CloseProofBuf!) AND unpaid ensureAtas in cost-recovery!
+  const badCardOp = await costHandler(
+    new Request("https://gw.test/v1/relay/card", {
+      method: "POST",
+      body: JSON.stringify({
+        instructionBase64: Buffer.from([0x0c]).toString("base64"),
+        accounts: [{ pubkey: opSigner.publicKey, isSigner: true, isWritable: true }],
+      }),
+    }),
+  );
+  assert.equal(badCardOp.status, 400);
+  const badCardAta = await costHandler(
+    new Request("https://gw.test/v1/relay/card", {
+      method: "POST",
+      body: JSON.stringify({
+        instructionBase64: Buffer.from([0x13, 0, 0, 0, 0]).toString("base64"),
+        accounts: [{ pubkey: opSigner.publicKey, isSigner: true, isWritable: true }],
+        ensureAtas: [{ owner: opSigner.publicKey, mint: usdcMint }],
+      }),
+    }),
+  );
+  assert.equal(badCardAta.status, 402);
 });

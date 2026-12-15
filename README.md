@@ -2,7 +2,7 @@
 
 **Zero-database, zero-indexer, zero-manual-ATA, non-custodial relay & witness gateway for Audren (`v1.0.0`) on Solana.**
 
-Deploy to **Cloudflare Workers** (`106.03 KiB` raw / `~36.6 KiB` gzipped) or self-host on **Node 22+**. Gateways are **100% optional**—users and developers can always submit directly to Solana without any gateway. Any operator can run an independent, multi-asset gateway in three steps using only a funded Solana keypair and an ordinary Solana HTTPS RPC endpoint—no Postgres, no Geyser plugin, no manual fee ATAs, and no manual ProofBuffer scripts.
+Deploy to **Cloudflare Workers** (`109.88 KiB` raw / `~37.9 KiB` gzipped) or self-host on **Node 22+**. Gateways are **100% optional**—users and developers can always submit directly to Solana without any gateway. Any operator can run an independent, multi-asset gateway in three steps using only a funded Solana keypair and an ordinary Solana HTTPS RPC endpoint—no Postgres, no Geyser plugin, no manual fee ATAs, and no manual ProofBuffer scripts.
 
 ---
 
@@ -10,10 +10,10 @@ Deploy to **Cloudflare Workers** (`106.03 KiB` raw / `~36.6 KiB` gzipped) or sel
 
 | Directory | Package | Role |
 |---|---|---|
-| [`packages/gateway-core/`](packages/gateway-core/) | `@audren-xyz/gateway-core@1.4.0` | Direct `gMA` sync engine (Depth-31 CM + Depth-30 IMT), deterministic `CreateAccountWithSeed` `ProofBufferPool`, on-chain Classic SPL & Token-2022 mint inspector, atomic `CreateAssociatedTokenAccountIdempotent` auto-creator, pre-upload fee enforcement, `CORS_ORIGINS`, idempotent `operationId` store, Fetch-API `/v1/*` router |
+| [`packages/gateway-core/`](packages/gateway-core/) | `@audren-xyz/gateway-core@1.4.1` | Direct `gMA` sync engine (Depth-31 CM + Depth-30 IMT), deterministic `CreateAccountWithSeed` `ProofBufferPool`, on-chain Classic SPL & Token-2022 mint inspector, Jupiter v3 price oracle, atomic `CreateAssociatedTokenAccountIdempotent` auto-creator, pre-upload quote-bound fee enforcement, `CORS_ORIGINS`, idempotent `operationId` store, Fetch-API `/v1/*` router |
 | [`cloudflare/`](cloudflare/) | `@audren-xyz/gateway-cloudflare@1.0.0` | Cloudflare Workers entrypoint (`wrangler.jsonc`, isolate warm cache, cron pre-open, live Miniflare Rung-0 test suite) |
 | [`node/`](node/) | `audren-gateway-node@1.0.0` | Self-hosted Node 22+ HTTP server |
-| [`tools/conformance/`](tools/conformance/) | `@audren-xyz/gateway-conformance@1.2.0` | Black-box HTTP conformance suite for any `audren-gateway/v1` deployment (cost-recovery or subsidized, arbitrary SPL & Token-2022 mints) |
+| [`tools/conformance/`](tools/conformance/) | `@audren-xyz/gateway-conformance@1.2.1` | Black-box HTTP conformance suite for any `audren-gateway/v1` deployment (cost-recovery or subsidized, arbitrary SPL & Token-2022 mints) |
 | [`spec/openapi.json`](spec/openapi.json) | OpenAPI 3.1 | Canonical `audren-gateway/v1` API contract |
 
 ## HTTP API (`audren-gateway/v1`)
@@ -38,7 +38,7 @@ CI=1 npx --yes pnpm@10 --dir cloudflare deploy:dry-run
 
 ## Deploy to Cloudflare Workers in 3 Steps (Zero Manual ATAs or Buffers)
 
-1. Generate (or reuse) a dedicated Solana operator keypair and fund it with **~0.25 SOL** (`~0.186 SOL` refundable rent for 2 auto-provisioned `36 KB` buffers + operating liquidity).
+1. Generate (or reuse) a dedicated Solana operator keypair and fund it with **~0.22 SOL** (`~0.186 SOL` refundable rent for 2 auto-provisioned `36 KB` buffers + `>= 0.020 SOL` operating liquidity).
 2. Clone this repository, install dependencies, and attach your secrets (never commit them):
    ```bash
    git clone https://github.com/audren-xyz/gateway.git && cd gateway

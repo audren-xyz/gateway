@@ -52,6 +52,7 @@ export function createNodeGatewayDeps(opts: {
   corsOrigins?: string[];
   autoCreateAtas?: boolean;
   autoProvisionBuffers?: boolean;
+  configBlockers?: string[];
   fetch?: typeof fetch;
 }): GatewayRouterDeps & { preopenSubmitter?: PreopenSubmitter } {
   const cluster = opts.cluster ?? "mainnet-beta";
@@ -92,6 +93,7 @@ export function createNodeGatewayDeps(opts: {
     corsOrigins: opts.corsOrigins,
     autoCreateAtas: opts.autoCreateAtas ?? true,
     autoProvisionBuffers,
+    configBlockers: opts.configBlockers,
     inspector,
     priceOracle,
   });
@@ -175,40 +177,95 @@ export function startNodeGatewayServer(
   });
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
-  const cluster = (process.env.CLUSTER as "mainnet-beta" | "devnet" | "localnet") ?? "mainnet-beta";
-  const programId = process.env.PROGRAM_ID ?? DEFAULT_PROGRAM_ID;
+function parseNodeBoolEnv(raw: string | undefined, fallback: boolean): boolean {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const v = raw.trim().toLowerCase();
+  if (v === "false" || v === "0" || v === "no") return false;
+  if (v === "true" || v === "1" || v === "yes") return true;
+  return fallback;
+}
+
+function parseNodeJsonRecord<T>(raw: string | undefined, name: string, blockers: string[]): Record<string, T> {
+  if (!raw?.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, T>;
+    }
+    blockers.push(`${name} must be a JSON object.`);
+  } catch (err) {
+    blockers.push(`${name} contains invalid JSON: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  return {};
+}
+
+export function createNodeGatewayDepsFromEnv(
+  env: NodeJS.ProcessEnv,
+  fetchImpl?: typeof fetch,
+): GatewayRouterDeps & { preopenSubmitter?: PreopenSubmitter } {
+  const cluster = (env.CLUSTER as "mainnet-beta" | "devnet" | "localnet") ?? "mainnet-beta";
+  const programId = env.PROGRAM_ID?.trim() || DEFAULT_PROGRAM_ID;
   const usdcMint = defaultUsdcMintForCluster(cluster);
-  const feeAtas: Record<string, string> = process.env.FEE_ATAS_JSON ? JSON.parse(process.env.FEE_ATAS_JSON) : {};
-  if (process.env.FEE_ATA_WSOL) feeAtas[WSOL_MINT] = process.env.FEE_ATA_WSOL;
-  if (process.env.FEE_ATA_USDC) feeAtas[usdcMint] = process.env.FEE_ATA_USDC;
-  const supportedMints = (process.env.SUPPORTED_MINTS ?? "")
+  const configBlockers: string[] = [];
+  const feeAtas = parseNodeJsonRecord<string>(env.FEE_ATAS_JSON, "FEE_ATAS_JSON", configBlockers);
+  if (env.FEE_ATA_WSOL?.trim()) feeAtas[WSOL_MINT] = env.FEE_ATA_WSOL.trim();
+  if (env.FEE_ATA_USDC?.trim()) feeAtas[usdcMint] = env.FEE_ATA_USDC.trim();
+  const supportedMints = (env.SUPPORTED_MINTS ?? "")
     .split(",")
     .map((s) => s.trim())
     .filter((s) => s.length > 0 && s !== "*");
-  const deps = createNodeGatewayDeps({
+  const mintPolicy: GatewayMintPolicy =
+    env.MINT_POLICY === "any"
+      ? "any"
+      : env.MINT_POLICY === "allowlist" || (env.MINT_POLICY === undefined && supportedMints.length > 0)
+        ? "allowlist"
+        : "any";
+  const maxDailySolRaw = env.MAX_DAILY_SPONSORED_SOL?.trim() ? Number(env.MAX_DAILY_SPONSORED_SOL) : 0.25;
+  const maxDailySponsoredLamports = BigInt(
+    Math.max(0, Math.round((Number.isFinite(maxDailySolRaw) ? maxDailySolRaw : 0.25) * 1e9)),
+  );
+  const solPriceRaw = env.SOL_PRICE_USD?.trim() ? Number(env.SOL_PRICE_USD) : undefined;
+  const solPriceUsd = solPriceRaw !== undefined && Number.isFinite(solPriceRaw) && solPriceRaw > 0 ? solPriceRaw : undefined;
+  const marginBpsRaw = env.MARGIN_BPS?.trim() ? Number(env.MARGIN_BPS) : undefined;
+  const marginBps =
+    marginBpsRaw !== undefined && Number.isFinite(marginBpsRaw)
+      ? Math.max(0, Math.min(5000, Math.floor(marginBpsRaw)))
+      : undefined;
+  const bufferCountRaw = env.POOL_BUFFER_COUNT?.trim() ? Number(env.POOL_BUFFER_COUNT) : 2;
+  const poolBufferCount = Number.isFinite(bufferCountRaw) ? Math.max(1, Math.min(16, Math.floor(bufferCountRaw))) : 2;
+
+  return createNodeGatewayDeps({
     rpcUrl:
-      process.env.SOLANA_RPC_URL?.trim() ||
+      env.SOLANA_RPC_URL?.trim() ||
       (cluster === "devnet" ? "https://api.devnet.solana.com" : "https://api.mainnet-beta.solana.com"),
     cluster,
     programId,
-    poolPda: process.env.POOL_PDA,
-    feePayer: process.env.FEE_PAYER,
-    feeOwner: process.env.FEE_OWNER,
-    feeAta: process.env.FEE_ATA,
+    poolPda: env.POOL_PDA?.trim() || undefined,
+    feePayer: env.FEE_PAYER?.trim() || undefined,
+    feeOwner: env.FEE_OWNER?.trim() || undefined,
+    feeAta: env.FEE_ATA?.trim() || undefined,
     feeAtas,
-    pooledBuffers: (process.env.POOLED_BUFFERS ?? "").split(",").filter(Boolean),
-    poolBufferCount: process.env.POOL_BUFFER_COUNT ? Number(process.env.POOL_BUFFER_COUNT) : 2,
-    relayerSecretKey: process.env.RELAYER_SECRET_KEY,
-    pricingMode: process.env.PRICING_MODE === "subsidized" ? "subsidized" : "cost-recovery",
-    mintPolicy: process.env.MINT_POLICY === "allowlist" ? "allowlist" : supportedMints.length > 0 ? "allowlist" : "any",
+    pooledBuffers: (env.POOLED_BUFFERS ?? "").split(",").map((s) => s.trim()).filter(Boolean),
+    poolBufferCount,
+    relayerSecretKey: env.RELAYER_SECRET_KEY?.trim() || undefined,
+    pricingMode: env.PRICING_MODE === "subsidized" ? "subsidized" : "cost-recovery",
+    mintPolicy,
     supportedMints: supportedMints.length > 0 ? supportedMints : undefined,
-    mintRates: process.env.MINT_RATES_JSON ? JSON.parse(process.env.MINT_RATES_JSON) : undefined,
-    priceOracle: process.env.PRICE_ORACLE === "static" ? "static" : cluster === "mainnet-beta" ? "jupiter" : "static",
-    solPriceUsd: process.env.SOL_PRICE_USD ? Number(process.env.SOL_PRICE_USD) : undefined,
-    marginBps: process.env.MARGIN_BPS ? Number(process.env.MARGIN_BPS) : undefined,
-    corsOrigins: process.env.CORS_ORIGINS ? process.env.CORS_ORIGINS.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
+    mintRates: parseNodeJsonRecord<CustomMintRate>(env.MINT_RATES_JSON, "MINT_RATES_JSON", configBlockers),
+    priceOracle: env.PRICE_ORACLE === "static" ? "static" : env.PRICE_ORACLE === "jupiter" ? "jupiter" : cluster === "mainnet-beta" ? "jupiter" : "static",
+    solPriceUsd,
+    marginBps,
+    maxDailySponsoredLamports,
+    autoCreateAtas: parseNodeBoolEnv(env.AUTO_CREATE_ATAS, true),
+    autoProvisionBuffers: parseNodeBoolEnv(env.AUTO_PROVISION_BUFFERS, true),
+    corsOrigins: env.CORS_ORIGINS ? env.CORS_ORIGINS.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
+    configBlockers,
+    fetch: fetchImpl,
   });
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  const deps = createNodeGatewayDepsFromEnv(process.env);
   const port = Number(process.env.PORT ?? "8787");
   startNodeGatewayServer(deps, port, { preopenSubmitter: deps.preopenSubmitter }).then(({ url }) =>
     console.log(

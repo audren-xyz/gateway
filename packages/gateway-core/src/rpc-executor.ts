@@ -25,6 +25,7 @@ import {
   TOKEN_2022_PROGRAM_ID,
   type DeterministicProofBuffer,
 } from "./pda.js";
+import { GatewayHttpError } from "./pool-and-policy.js";
 import type { EnsureAtaSpec, RelayAccountMeta, RelayExecutor, RelayResult, RelayVaultParams } from "./router.js";
 
 const SOLANA_TX_V1_PREFIX = 0x81;
@@ -47,8 +48,10 @@ const ESCROW_FLAG_ZERO_OUTPUT = 0x20;
 const ESCROW_FLAG_NATIVE_SOL_IN = 0x40;
 const ESCROW_FLAG_NATIVE_SOL_OUT = 0x80;
 const EXIT_FLAG_HAS_FEE = 0x08;
-const EXIT_FLAG_UNWRAP_SOL = 0x10;
-const EXIT_FLAG_NEXT_LEDGER = 0x20;
+const EXIT_FLAG_NEXT_LEDGER = 0x10;
+const EXIT_FLAG_TOKEN_2022 = 0x20;
+const EXIT_FLAG_UNWRAP_SOL = 0x40;
+const VALID_CARD_RELAY_OPCODES = new Set([0x13, 0x14, 0x15, 0x16]);
 const MAX_PROOF_AND_AUX_BYTES = 36_000;
 const MAGIC_PROOF_BUF = new Uint8Array([0x41, 0x55, 0x44, 0x52, 0x50, 0x42, 0x55, 0x46]); // "AUDRPBUF"
 const TE = new TextEncoder();
@@ -468,9 +471,10 @@ export function parseSettlementPlan(params: {
     const hasFee = (flags & EXIT_FLAG_HAS_FEE) !== 0;
     const unwrapSol = (flags & EXIT_FLAG_UNWRAP_SOL) !== 0;
     const hasNextL = (flags & EXIT_FLAG_NEXT_LEDGER) !== 0;
+    const isT22 = (flags & EXIT_FLAG_TOKEN_2022) !== 0;
     const mint = accs[5].pubkey;
     const dst = accs[6].pubkey;
-    const tp = accs[7].pubkey;
+    const tp = isT22 ? TOKEN_2022_PROGRAM_ID : accs[7].pubkey;
     const feeIdx = 11 + (unwrapSol ? 2 : 0) + (hasNextL ? 1 : 0);
     const feeAta = hasFee && accs.length > feeIdx ? accs[feeIdx].pubkey : undefined;
 
@@ -495,13 +499,11 @@ export function parseSettlementPlan(params: {
     };
   }
 
-  return {
-    operation: params.kind === "escrow" ? "swap" : params.kind,
-    feeAmount: piFee,
-    kemCount: 0,
-    autoAtas,
-    allowedRecipientOrTokenAccounts: allowedTargets,
-  };
+  throw new GatewayHttpError(
+    400,
+    "INVALID_SETTLEMENT_IX",
+    `Settlement instruction does not match expected Audren ${params.kind} wire format or opcode.`,
+  );
 }
 
 export type VaultTxCompiler = (params: RelayVaultParams) => Promise<Uint8Array[]>;
@@ -1143,6 +1145,20 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     };
   }
 
+  async countMissingBuffers(addresses: string[]): Promise<number | undefined> {
+    if (addresses.length === 0) return 0;
+    try {
+      const infos = await this.getMultipleAccountsRaw(addresses);
+      let missing = 0;
+      for (const info of infos) {
+        if (info === null) missing += 1;
+      }
+      return missing;
+    } catch {
+      return undefined;
+    }
+  }
+
   async relayCard(params: {
     serializedTxBytes: Uint8Array;
     accounts?: RelayAccountMeta[];
@@ -1150,6 +1166,13 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     ensureAtas?: EnsureAtaSpec[];
   }): Promise<RelayResult> {
     if (this.signer && this.programId && params.accounts && params.accounts.length > 0) {
+      if (params.serializedTxBytes.length === 0 || !VALID_CARD_RELAY_OPCODES.has(params.serializedTxBytes[0])) {
+        throw new GatewayHttpError(
+          400,
+          "INVALID_CARD_INSTRUCTION",
+          "Card relay only signs Audren Spending Card instructions (0x13 CardPay, 0x14 CardSwap, 0x15 CardSweepClose, 0x16 EmergencySweepCard).",
+        );
+      }
       const op = this.signer.publicKey;
       const accs = params.accounts.map((a) => ({ ...a }));
       accs[0] = { pubkey: op, isSigner: true, isWritable: true };
