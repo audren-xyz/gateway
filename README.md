@@ -10,7 +10,7 @@ Deploy to **Cloudflare Workers** (`112.33 KiB` raw / `~39 KiB` gzipped) or self-
 
 | Directory | Package | Role |
 |---|---|---|
-| [`packages/gateway-core/`](packages/gateway-core/) | `@audren-xyz/gateway-core@1.4.4` | Direct `gMA` sync engine (Depth-31 CM + Depth-30 IMT), deterministic `CreateAccountWithSeed` `ProofBufferPool`, on-chain Classic SPL & Token-2022 mint inspector, Jupiter v3 price oracle, atomic `CreateAssociatedTokenAccountIdempotent` auto-creator, pre-upload quote-bound fee enforcement, `CORS_ORIGINS`, idempotent `operationId` store, Fetch-API `/v1/*` router |
+| [`packages/gateway-core/`](packages/gateway-core/) | `@audren-xyz/gateway-core@1.4.5` | Direct `gMA` sync engine (Depth-31 CM + Depth-30 IMT), deterministic `CreateAccountWithSeed` `ProofBufferPool`, on-chain Classic SPL & Token-2022 mint inspector, Jupiter v3 price oracle, atomic `CreateAssociatedTokenAccountIdempotent` auto-creator, pre-upload quote-bound fee enforcement, `CORS_ORIGINS`, idempotent `operationId` store, Fetch-API `/v1/*` router |
 | [`cloudflare/`](cloudflare/) | `@audren-xyz/gateway-cloudflare@1.0.0` | Cloudflare Workers entrypoint (`wrangler.jsonc`, isolate warm cache, cron pre-open, live Miniflare Rung-0 test suite) |
 | [`node/`](node/) | `audren-gateway-node@1.0.0` | Self-hosted Node 22+ HTTP server |
 | [`tools/conformance/`](tools/conformance/) | `@audren-xyz/gateway-conformance@1.2.3` | Black-box HTTP conformance suite for any `audren-gateway/v1` deployment (cost-recovery or subsidized, arbitrary SPL & Token-2022 mints, optional `--require-ready`) |

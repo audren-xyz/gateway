@@ -331,7 +331,6 @@ export class SolanaRpcMintInspector implements MintAndAccountInspector {
   private readonly fetchImpl: typeof fetch;
   private readonly mintCache = new Map<string, { info: OnChainMintInfo; fetchedAtMs: number }>();
   private readonly rentCache = new Map<number, bigint>();
-  private epochCache: { epoch: number; fetchedAtMs: number } | null = null;
 
   constructor(rpcUrl: string, fetchImpl?: typeof fetch) {
     this.rpcUrl = rpcUrl;
@@ -350,25 +349,9 @@ export class SolanaRpcMintInspector implements MintAndAccountInspector {
     return j.result as T;
   }
 
-  private async getCurrentEpoch(): Promise<number | undefined> {
-    const now = Date.now();
-    if (this.epochCache && now - this.epochCache.fetchedAtMs < 60_000) return this.epochCache.epoch;
-    try {
-      const r = await this.rpcCall<{ epoch: number }>("getEpochInfo", [{ commitment: "confirmed" }]);
-      if (typeof r?.epoch === "number" && Number.isInteger(r.epoch) && r.epoch >= 0) {
-        this.epochCache = { epoch: r.epoch, fetchedAtMs: now };
-        return r.epoch;
-      }
-    } catch {
-      // Optional for Classic SPL and epoch-independent Token-2022 mints
-    }
-    return undefined;
-  }
-
   private async requireCurrentEpoch(mint: string): Promise<number> {
     const r = await this.rpcCall<{ epoch: number }>("getEpochInfo", [{ commitment: "confirmed" }]);
     if (typeof r?.epoch === "number" && Number.isInteger(r.epoch) && r.epoch >= 0) {
-      this.epochCache = { epoch: r.epoch, fetchedAtMs: Date.now() };
       return r.epoch;
     }
     throw new Error(`Unable to determine current Solana epoch for Token-2022 mint ${mint} with a scheduled transfer-fee change.`);
@@ -410,8 +393,10 @@ export class SolanaRpcMintInspector implements MintAndAccountInspector {
   async inspectMint(mint: string): Promise<OnChainMintInfo> {
     const now = Date.now();
     const hit = this.mintCache.get(mint);
-    // Token-2022 transfer fee epochs can roll; cache for 5 minutes (immutable SPL mints also safe).
-    if (hit && now - hit.fetchedAtMs < 300_000) return hit.info;
+    // Cache mints without Token-2022 TransferFeeConfig (immutable decimals/extensions) for 5 minutes.
+    // Transfer-fee mints are ALWAYS read live with a live epoch lookup so epoch rollovers and on-chain
+    // `set_transfer_fee` updates take effect immediately with 0 ms staleness.
+    if (hit && !hit.info.hasTransferFee && now - hit.fetchedAtMs < 300_000) return hit.info;
 
     const raw = await this.getAccountInfo(mint);
     if (!raw) {
@@ -427,18 +412,24 @@ export class SolanaRpcMintInspector implements MintAndAccountInspector {
         hasTransferFee: false,
         transferFeeBps: 0,
         transferFeeMax: 0n,
+        transferFeeEpochUnknown: false,
         hasTransferHook: false,
         ataSpace: 165,
         unsupportedReason: `Mint ${mint} does not exist on this cluster.`,
       };
     }
-    const epoch = raw.owner === TOKEN_2022_PROGRAM_ID ? await this.getCurrentEpoch() : undefined;
-    let info = parseOnChainMintData(mint, raw.owner, raw.data, epoch);
+    let info = parseOnChainMintData(mint, raw.owner, raw.data, undefined);
     if (info.transferFeeEpochUnknown) {
-      const strictEpoch = await this.requireCurrentEpoch(mint);
-      info = parseOnChainMintData(mint, raw.owner, raw.data, strictEpoch);
+      let liveEpoch: number;
+      try {
+        liveEpoch = await this.requireCurrentEpoch(mint);
+      } catch {
+        // Retry once on transient RPC error before failing closed
+        liveEpoch = await this.requireCurrentEpoch(mint);
+      }
+      info = parseOnChainMintData(mint, raw.owner, raw.data, liveEpoch);
     }
-    if (!info.transferFeeEpochUnknown) {
+    if (!info.hasTransferFee && !info.transferFeeEpochUnknown) {
       this.mintCache.set(mint, { info, fetchedAtMs: now });
     }
     return info;

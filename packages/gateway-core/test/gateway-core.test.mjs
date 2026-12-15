@@ -1189,4 +1189,28 @@ test("Multi-asset & zero-config hardening: Token-2022 TLV, unpriced 422, subsidi
   assert.equal((await makeInspector(schedBytes, (c) => (c === 1 ? "fail" : 899)).inspectMint(customT22Mint)).transferFeeBps, 500);
   await assert.rejects(() => makeInspector(schedBytes, () => "fail").inspectMint(customT22Mint), /epoch RPC down/);
   assert.equal((await makeInspector(equalBytes, () => "fail").inspectMint(customT22Mint)).transferFeeBps, 500);
+
+  // 17. Same reused SolanaRpcMintInspector + GatewayPolicyEngine reflects epoch 899 -> 900 IMMEDIATELY (0 ms cache lag!)
+  let liveEpoch = 899;
+  const sharedInspector = makeInspector(schedBytes, () => liveEpoch);
+  const sharedPolicy = new GatewayPolicyEngine({
+    cluster: "mainnet-beta",
+    programId: pid,
+    poolPda: addrs.poolPda,
+    feePayer: opSigner.publicKey,
+    feeOwner: opSigner.publicKey,
+    pricingMode: "cost-recovery",
+    mintPolicy: "any",
+    mintRates: { [customT22Mint]: { flatFeeAtomic: "10000" } },
+    solPriceUsd: 180,
+    inspector: sharedInspector,
+  });
+  const qEp899 = await sharedPolicy.quoteAsync({ operation: "exit", mint: customT22Mint });
+  assert.equal(qEp899.transferFeeBps, 500);
+  assert.equal(qEp899.totalFeeAtomic, "10527"); // ceil(10000 / 0.95)
+  // Epoch flips 1 ms later on the SAME reused inspector/policy instance -> MUST update immediately!
+  liveEpoch = 900;
+  const qEp900 = await sharedPolicy.quoteAsync({ operation: "exit", mint: customT22Mint });
+  assert.equal(qEp900.transferFeeBps, 1000);
+  assert.equal(qEp900.totalFeeAtomic, "11112"); // ceil(10000 / 0.90)
 });
