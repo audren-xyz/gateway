@@ -49,10 +49,9 @@ export class ProofBufferPool {
     return true;
   }
 
-  release(bufferAddress: string, sessionId?: number): void {
+  release(bufferAddress: string, sessionId: number): void {
     const cur = this.leases.get(bufferAddress);
-    if (!cur) return;
-    if (sessionId !== undefined && cur.sessionId !== sessionId) return;
+    if (!cur || cur.sessionId !== sessionId) return;
     this.leases.delete(bufferAddress);
   }
 

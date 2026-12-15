@@ -267,6 +267,21 @@ test("Pass 2 hardening: missing KEM page fails closed, HTTP 503 fails closed, ov
     addrs,
   );
   await assert.rejects(() => missingKemSync.sync(), /Missing KemPage #1/);
+  // C2 (page 0): Missing KemPage #0 even when kemSeq == 0 MUST reject when pool has bundles!
+  const { pool: pool1, page: page1 } = makeFullPoolAndPages(200, 1);
+  const missingKem0Sync = new GmaSyncEngine(
+    {
+      async getMultipleAccounts(list) {
+        return list.map((a) => {
+          if (a === addrs.poolPda) return pool1;
+          if (a === addrs.ledgerPagePda(0)) return page1;
+          return null;
+        });
+      },
+    },
+    addrs,
+  );
+  await assert.rejects(() => missingKem0Sync.sync(), /Missing KemPage #0/);
 
   // C3: Confirmation HTTP 503 MUST reject (NEVER falsely succeed)!
   const failConfirmExec = new SolanaRpcRelayExecutor({

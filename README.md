@@ -10,10 +10,10 @@ Deploy to **Cloudflare Workers** (`~26 KiB` gzipped) or self-host on **Node 22+*
 
 | Directory | Package | Role |
 |---|---|---|
-| [`packages/gateway-core/`](packages/gateway-core/) | `@audren-xyz/gateway-core@1.0.0` | Direct `gMA` sync engine (Depth-31 CM + Depth-30 IMT), `ProofBufferPool`, `PagePreopener`, fee policy engine, Fetch-API `/v1/*` router |
+| [`packages/gateway-core/`](packages/gateway-core/) | `@audren-xyz/gateway-core@1.2.1` | Direct `gMA` sync engine (Depth-31 CM + Depth-30 IMT), `ProofBufferPool`, `PagePreopener`, fee policy engine, Fetch-API `/v1/*` router |
 | [`cloudflare/`](cloudflare/) | `@audren-xyz/gateway-cloudflare@1.0.0` | Cloudflare Workers entrypoint (`wrangler.jsonc`, isolate warm cache, cron pre-open, live Miniflare test suite) |
 | [`node/`](node/) | `audren-gateway-node@1.0.0` | Self-hosted Node 22+ HTTP server |
-| [`tools/conformance/`](tools/conformance/) | `@audren-xyz/gateway-conformance@1.0.0` | Black-box HTTP conformance suite for any `audren-gateway/v1` deployment |
+| [`tools/conformance/`](tools/conformance/) | `@audren-xyz/gateway-conformance@1.1.2` | Black-box HTTP conformance suite for any `audren-gateway/v1` deployment |
 | [`spec/openapi.json`](spec/openapi.json) | OpenAPI 3.1 | Canonical `audren-gateway/v1` API contract |
 
 ## HTTP API (`audren-gateway/v1`)

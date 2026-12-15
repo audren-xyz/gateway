@@ -75,6 +75,7 @@ export class GmaSyncEngine {
   private kemFillPct = 0;
   private totalRecords = 0;
   private totalKems = 0;
+  private minExpectedKems = 0;
 
   constructor(provider: GmaAccountProvider, addrs: GmaAddressDeriver) {
     this.provider = provider;
@@ -151,6 +152,7 @@ export class GmaSyncEngine {
     this.syncedKemCursors.clear();
     this.totalRecords = 0;
     this.totalKems = 0;
+    this.minExpectedKems = 0;
     this.ledgerFillPct = 0;
     this.kemFillPct = 0;
   }
@@ -195,7 +197,7 @@ export class GmaSyncEngine {
       }
     }
 
-    // 2. Sync ALL KemPages `#start..kemPageSeq` (fail closed on missing pages when kemPageSeq > 0!)
+    // 2. Sync ALL KemPages `#start..kemPageSeq` (fail closed whenever pool has activity or KEMs!)
     const startKem = Math.max(0, this.syncedKemSeq);
     const kemTargets: { seq: number; addr: string }[] = [];
     for (let s = startKem; s <= this.kemPageSeq; s++) {
@@ -207,13 +209,18 @@ export class GmaSyncEngine {
       for (let j = 0; j < batch.length; j++) {
         const raw = accs[j];
         if (!raw) {
-          if (this.kemPageSeq > 0) {
+          if (this.kemPageSeq > 0 || this.minExpectedKems > 0 || this.nextBundleIdx > 0n) {
             throw new Error(`Missing KemPage #${batch[j].seq} from RPC response`);
           }
           continue;
         }
         this.applyKemPageDelta(batch[j].seq, raw);
       }
+    }
+    if (this.totalKems < this.minExpectedKems) {
+      throw new Error(
+        `Incomplete KEM recovery: verified ledger references at least ${this.minExpectedKems} X-Wing capsules, synced only ${this.totalKems}`,
+      );
     }
 
     if (!bytesEqual(this.cmTree.rootBytes(), onchainCmRoot) || !bytesEqual(this.imt.root(), onchainNfRoot)) {
@@ -252,6 +259,7 @@ export class GmaSyncEngine {
         this.cmTree.appendBundleBytes(rec.subarray(1, 33), ZERO_32, ZERO_32);
       } else if (kind === 2) {
         const nOut = rec[1] & 0x03;
+        this.minExpectedKems += (rec[1] >> 2) & 0x03;
         this.imt.insert(rec.slice(2, 34));
         this.imt.insert(rec.slice(34, 66));
         const c0 = nOut >= 1 ? rec.subarray(66, 98) : ZERO_32;
