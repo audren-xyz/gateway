@@ -13,6 +13,16 @@ import {
   DEFAULT_PROGRAM_ID,
   WSOL_MINT,
   USDC_MINT_MAINNET,
+  USDT_MINT_MAINNET,
+  SPL_TOKEN_PROGRAM_ID,
+  TOKEN_2022_PROGRAM_ID,
+  deriveAssociatedTokenAddress,
+  deriveDeterministicProofBuffers,
+  buildCreateAccountWithSeedIx,
+  measureV1TxSize,
+  parseOnChainMintData,
+  grossUpForToken2022Fee,
+  computeToken2022TransferFee,
   bytesToHex,
   hexToBytes,
   POOL_LEN,
@@ -191,6 +201,24 @@ test("GmaSyncEngine uses base58 PDAs, verifies BOTH cm_root & nf_root, syncs ALL
       if (body.method === "getLatestBlockhash") {
         return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: { blockhash: WSOL_MINT } } }), { status: 200 });
       }
+      if (body.method === "getAccountInfo") {
+        const buf = new Uint8Array(36_048);
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { value: { owner: DEFAULT_PROGRAM_ID, lamports: 93_153_200, data: [Buffer.from(buf).toString("base64"), "base64"] } },
+          }),
+          { status: 200 },
+        );
+      }
+      if (body.method === "getMultipleAccounts") {
+        const ks = body.params?.[0] ?? [];
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: ks.map(() => ({ owner: SPL_TOKEN_PROGRAM_ID, lamports: 2039280, data: ["", "base64"] })) } }),
+          { status: 200 },
+        );
+      }
       if (body.method === "sendTransaction") {
         const raw = Uint8Array.from(atob(body.params[0]), (c) => c.charCodeAt(0));
         assert.equal(raw[0], 0x81, "Operator must compile Solana Tx v1 (0x81)");
@@ -353,6 +381,21 @@ test("Pass 2 hardening: missing KEM page fails closed, HTTP 503 fails closed, ov
     async fetch(_url, init) {
       const body = JSON.parse(String(init?.body ?? "{}"));
       if (body.method === "sendTransaction") sends++;
+      if (body.method === "getAccountInfo") {
+        const buf = new Uint8Array(36_048);
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { value: { owner: DEFAULT_PROGRAM_ID, lamports: 93_153_200, data: [Buffer.from(buf).toString("base64"), "base64"] } },
+          }),
+          { status: 200 },
+        );
+      }
+      if (body.method === "getMultipleAccounts") {
+        const ks = body.params?.[0] ?? [];
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: ks.map(() => null) } }), { status: 200 });
+      }
       return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: { blockhash: WSOL_MINT } } }), { status: 200 });
     },
   });
@@ -371,7 +414,7 @@ test("Pass 2 hardening: missing KEM page fails closed, HTTP 503 fails closed, ov
           { pubkey: addrs.poolPda, isSigner: false, isWritable: true },
         ],
       }),
-    /exceeds.*4,096|4096/i,
+    /requires.*4096|exceeds.*4,096|4096/i,
   );
   assert.equal(sends, 0, "Oversized settlement MUST fail BEFORE any upload sendTransaction!");
 });
@@ -449,4 +492,230 @@ test("Idempotent operationId prevents duplicate relay submissions and exposes GE
   assert.equal(cardCalls, 1);
   assert.equal(c1.finalSignature, "c1");
   assert.equal(c2.idempotentReplay, true);
+});
+
+test("Multi-asset & zero-config hardening: Token-2022 TLV, unpriced 422, subsidized cap, pre-upload fee enforcement, CORS, atomic seeded buffer + ATA", async () => {
+  const pid = DEFAULT_PROGRAM_ID;
+  const addrs = createGmaAddressDeriver(pid);
+  const opSigner = parseOperatorSecretKey("33".repeat(32));
+  const { pool, page, kemPages } = makeFullPoolAndPages(200, 1);
+  const sync = new GmaSyncEngine(
+    {
+      async getMultipleAccounts(list) {
+        return list.map((a) => {
+          if (a === addrs.poolPda) return pool;
+          if (a === addrs.ledgerPagePda(0)) return page;
+          if (a === addrs.kemPagePda(0)) return kemPages[0];
+          return null;
+        });
+      },
+    },
+    addrs,
+  );
+  await sync.sync();
+
+  // 1. Token-2022 mint TLV parser: PermanentDelegate rejected, 5% TransferFee parsed + gross-up exact!
+  const permDelData = new Uint8Array(166 + 4 + 32);
+  permDelData[44] = 6;
+  permDelData[45] = 1;
+  permDelData[165] = 1;
+  new DataView(permDelData.buffer).setUint16(166, 12, true); // PermanentDelegate
+  new DataView(permDelData.buffer).setUint16(168, 32, true);
+  permDelData[170] = 7; // non-zero delegate pubkey
+  const pdMint = parseOnChainMintData("PermDelMint11111111111111111111111111111111", TOKEN_2022_PROGRAM_ID, permDelData);
+  assert.equal(pdMint.hasPermanentDelegate, true);
+  assert.ok(pdMint.unsupportedReason?.includes("PermanentDelegate"));
+
+  const feeData = new Uint8Array(166 + 4 + 108);
+  feeData[44] = 6;
+  feeData[45] = 1;
+  feeData[165] = 1;
+  const fdv = new DataView(feeData.buffer);
+  fdv.setUint16(166, 1, true); // TransferFeeConfig
+  fdv.setUint16(168, 108, true);
+  fdv.setBigUint64(170 + 90 + 8, 1_000_000_000n, true); // newer max fee
+  fdv.setUint16(170 + 90 + 16, 500, true); // 5% = 500 bps
+  const t22FeeMint = parseOnChainMintData("FeeMint111111111111111111111111111111111111", TOKEN_2022_PROGRAM_ID, feeData);
+  assert.equal(t22FeeMint.hasPermanentDelegate, false);
+  assert.equal(t22FeeMint.transferFeeBps, 500);
+  assert.equal(t22FeeMint.ataSpace, 182);
+  const gross = grossUpForToken2022Fee(10_000n, 500, 1_000_000_000n);
+  assert.ok(gross - computeToken2022TransferFee(gross, 500, 1_000_000_000n) >= 10_000n);
+
+  // 2. Deterministic CreateAccountWithSeed buffers + exact 104-byte instruction layout
+  const detBufs = deriveDeterministicProofBuffers(opSigner.publicKey, pid, 2);
+  assert.equal(detBufs.length, 2);
+  assert.notEqual(detBufs[0].address, detBufs[1].address);
+  const seedIx = buildCreateAccountWithSeedIx({
+    payer: opSigner.publicKey,
+    newAccount: detBufs[0].address,
+    base: detBufs[0].base,
+    seed: detBufs[0].seed,
+    lamports: 93_153_200n,
+    space: 36_048,
+    owner: pid,
+  });
+  assert.equal(seedIx.data.length, 104); // 4+32+8+12+8+8+32 = 104 B!
+
+  // 3. Cost-recovery policy with mock inspector:
+  //    - rejects PermanentDelegate (422 UNSUPPORTED_MINT)
+  //    - rejects unpriced unknown mint (422 UNPRICED_MINT — NO silent lamports fallback!)
+  //    - quotes Token-2022 TransferFee mint when priced via operator rate, deriving Token-2022 ATA + gross-up!
+  //    - enforces fee & feeAta BEFORE uploading chunk 0 (402 FEE_REQUIRED / 402 INSUFFICIENT_FEE / 422 INVALID_FEE_ACCOUNT)
+  const customT22Mint = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"; // valid 32B base58
+  const unpricedSplMint = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
+  const mockInspector = {
+    async inspectMint(m) {
+      if (m === pdMint.mint) return pdMint;
+      if (m === customT22Mint) return { ...t22FeeMint, mint: customT22Mint };
+      if (m === WSOL_MINT) return parseOnChainMintData(WSOL_MINT, SPL_TOKEN_PROGRAM_ID, Object.assign(new Uint8Array(82), { 44: 9, 45: 1 }));
+      return parseOnChainMintData(m, SPL_TOKEN_PROGRAM_ID, Object.assign(new Uint8Array(82), { 44: 6, 45: 1 }));
+    },
+    async getAccountInfo() {
+      return null; // Simulate missing fee ATA to verify ATA rent inclusion!
+    },
+    async getMultipleAccountInfos(xs) {
+      return xs.map(() => null);
+    },
+    async getBalanceLamports() {
+      return 500_000_000n;
+    },
+    async getMinimumBalanceForRentExemption(space) {
+      return BigInt(space + 128) * 2575n;
+    },
+  };
+
+  let relayExecCalls = 0;
+  const costPolicy = new GatewayPolicyEngine({
+    cluster: "mainnet-beta",
+    programId: pid,
+    poolPda: addrs.poolPda,
+    feePayer: opSigner.publicKey,
+    mintPolicy: "any",
+    pricingMode: "cost-recovery",
+    solPriceUsd: 160,
+    mintRates: { [customT22Mint]: { usdPrice: 1.0 } },
+    corsOrigins: ["https://audren.xyz"],
+    inspector: mockInspector,
+  });
+
+  const costHandler = createGatewayHandler({
+    sync,
+    pool: new ProofBufferPool([], 120_000, detBufs),
+    policy: costPolicy,
+    executor: {
+      isOperatorSigned: true,
+      async getOperatorBalanceLamports() {
+        return 500_000_000n;
+      },
+      async relayVault() {
+        relayExecCalls++;
+        return { status: "confirmed", signatures: ["s1"], finalSignature: "s1", slot: 77 };
+      },
+      async relayCard() {
+        return { status: "confirmed", signatures: ["c1"], finalSignature: "c1", slot: 78 };
+      },
+    },
+  });
+
+  // CORS enforcement blocks disallowed origin with 403
+  const badOrigin = await costHandler(new Request("https://gw.test/v1/info", { headers: { origin: "https://evil.test" } }));
+  assert.equal(badOrigin.status, 403);
+  const okOrigin = await costHandler(new Request("https://gw.test/v1/info", { headers: { origin: "https://audren.xyz" } }));
+  assert.equal(okOrigin.status, 200);
+  assert.equal(okOrigin.headers.get("access-control-allow-origin"), "https://audren.xyz");
+
+  // Health reports ready=true & balance
+  const h = await (await costHandler(new Request("https://gw.test/v1/health"))).json();
+  assert.equal(h.ready, true);
+  assert.deepEqual(h.blockers, []);
+  assert.equal(h.operatorBalanceLamports, "500000000");
+
+  // PermanentDelegate mint rejected 422 UNSUPPORTED_MINT
+  const rPd = await costHandler(
+    new Request("https://gw.test/v1/quote", {
+      method: "POST",
+      body: JSON.stringify({ operation: "transact", mint: pdMint.mint }),
+    }),
+  );
+  assert.equal(rPd.status, 422);
+  assert.equal((await rPd.json()).error, "UNSUPPORTED_MINT");
+
+  // Unpriced SPL mint rejected 422 UNPRICED_MINT (never mispriced as lamports!)
+  const rUn = await costHandler(
+    new Request("https://gw.test/v1/quote", {
+      method: "POST",
+      body: JSON.stringify({ operation: "transact", mint: unpricedSplMint }),
+    }),
+  );
+  assert.equal(rUn.status, 422);
+  assert.equal((await rUn.json()).error, "UNPRICED_MINT");
+
+  // Token-2022 TransferFee mint priced cleanly with Token-2022 ATA + missing ATA rent!
+  const rT22 = await costHandler(
+    new Request("https://gw.test/v1/quote", {
+      method: "POST",
+      body: JSON.stringify({ operation: "transact", mint: customT22Mint, createRecipientAta: true }),
+    }),
+  );
+  assert.equal(rT22.status, 200);
+  const qT22 = await rT22.json();
+  assert.equal(qT22.tokenProgram, TOKEN_2022_PROGRAM_ID);
+  assert.equal(qT22.feeAta, deriveAssociatedTokenAddress(opSigner.publicKey, customT22Mint, TOKEN_2022_PROGRAM_ID));
+  assert.equal(qT22.feeAtaExists, false);
+  assert.ok(BigInt(qT22.ataCreationRentLamports) > 0n);
+  assert.equal(qT22.feeDenomination, "atomic");
+  assert.equal(qT22.transferFeeBps, 500);
+
+  // Pre-upload fee enforcement: modified client sending fee=0 to cost-recovery gateway is REJECTED 402 BEFORE relay!
+  const zeroFeePub = new Uint8Array(272);
+  const zeroFeeIx = new Uint8Array([0x09, 2, 0, 0, ...new Uint8Array(26 + 2080)]);
+  const rBypass = await costHandler(
+    new Request("https://gw.test/v1/relay/vault", {
+      method: "POST",
+      body: JSON.stringify({
+        kind: "transact",
+        mode: 2,
+        proofBase64: Buffer.from(new Uint8Array(64)).toString("base64"),
+        pubInputsBase64: Buffer.from(zeroFeePub).toString("base64"),
+        settlementIxBase64: Buffer.from(zeroFeeIx).toString("base64"),
+        settlementAccounts: [
+          { pubkey: opSigner.publicKey, isSigner: true, isWritable: true },
+          { pubkey: addrs.poolPda, isSigner: false, isWritable: true },
+          { pubkey: pid, isSigner: false, isWritable: true },
+          { pubkey: opSigner.publicKey, isSigner: false, isWritable: true },
+          { pubkey: addrs.ledgerPagePda(0), isSigner: false, isWritable: true },
+          { pubkey: "11111111111111111111111111111111", isSigner: false, isWritable: false },
+        ],
+      }),
+    }),
+  );
+  assert.equal(rBypass.status, 402);
+  assert.equal(relayExecCalls, 0, "Fee bypass MUST be rejected BEFORE calling executor!");
+
+  // 4. Subsidized policy accepts ANY compatible mint (even unpriced!) at totalFeeAtomic="0" and enforces daily SOL cap!
+  const subPolicy = new GatewayPolicyEngine({
+    cluster: "devnet",
+    programId: pid,
+    poolPda: addrs.poolPda,
+    feePayer: opSigner.publicKey,
+    mintPolicy: "any",
+    pricingMode: "subsidized",
+    maxDailySponsoredLamports: 1_000_000n,
+    inspector: mockInspector,
+  });
+  const qSub = await subPolicy.quoteAsync({ operation: "transact", mint: unpricedSplMint, kemCount: 1 });
+  assert.equal(qSub.totalFeeAtomic, "0");
+  assert.equal(qSub.pricingSource, "subsidized");
+  assert.ok(BigInt(qSub.amortizedKemRentLamports) > 0n, "Transparent underlying rent still reported in subsidized mode");
+  subPolicy.reserveSponsoredLamports(900_000n);
+  assert.throws(() => subPolicy.reserveSponsoredLamports(200_000n), /daily sponsorship budget/i);
+
+  // 5. measureV1TxSize does not throw even above 4,096 B
+  const huge = measureV1TxSize({
+    feePayer: opSigner.publicKey,
+    instructions: [{ programId: pid, keys: [], data: new Uint8Array(5000) }],
+  });
+  assert.equal(huge.fits, false);
+  assert.ok(huge.wireLength > 4096);
 });

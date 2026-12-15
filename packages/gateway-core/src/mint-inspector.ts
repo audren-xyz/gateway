@@ -1,0 +1,473 @@
+/**
+ * On-Chain Mint Inspector, Token-2022 Extension Parser, Exact Transfer-Fee Math & Price Oracle
+ * for Arbitrary SPL & Token-2022 Support in `audren-gateway/v1`.
+ */
+
+import {
+  SPL_TOKEN_PROGRAM_ID,
+  TOKEN_2022_PROGRAM_ID,
+  USDC_MINT_DEVNET,
+  USDC_MINT_MAINNET,
+  USDS_MINT_MAINNET,
+  USDT_MINT_MAINNET,
+  WSOL_MINT,
+} from "./pda.js";
+
+const T22_EXT_TRANSFER_FEE_CONFIG = 1;
+const T22_EXT_DEFAULT_ACCOUNT_STATE = 6;
+const T22_EXT_NON_TRANSFERABLE = 9;
+const T22_EXT_PERMANENT_DELEGATE = 12;
+const T22_EXT_TRANSFER_HOOK = 14;
+
+export interface OnChainMintInfo {
+  mint: string;
+  tokenProgram: string;
+  isToken2022: boolean;
+  decimals: number;
+  initialized: boolean;
+  hasPermanentDelegate: boolean;
+  isNonTransferable: boolean;
+  defaultFrozen: boolean;
+  hasTransferFee: boolean;
+  transferFeeBps: number;
+  transferFeeMax: bigint;
+  hasTransferHook: boolean;
+  /** Exact canonical ATA byte length (`165` SPL, `170`/`182`/`187` Token-2022 with extensions). */
+  ataSpace: number;
+  /** Non-empty when the on-chain Audren Vault rejects this mint (`7036` / non-transferable / frozen). */
+  unsupportedReason?: string;
+}
+
+export interface RawAccountInfo {
+  owner: string;
+  lamports: bigint;
+  data: Uint8Array;
+}
+
+export interface MintPriceQuote {
+  /** Atomic units of `mint` equivalent to `1.0 SOL` (`1_000_000_000` lamports), scaled by `10^decimals`. */
+  usdPrice?: number;
+  solUsdPrice?: number;
+  tokensPerSol?: number;
+  flatFeeAtomic?: bigint;
+  source: "native-sol" | "stablecoin" | "operator-rate" | "jupiter-price" | "subsidized";
+  priceTimestampMs: number;
+}
+
+function fromB64(s: string): Uint8Array {
+  return Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+}
+
+function isNonZero32(slice: Uint8Array): boolean {
+  for (let i = 0; i < 32 && i < slice.length; i++) {
+    if (slice[i] !== 0) return true;
+  }
+  return false;
+}
+
+/**
+ * Pure parser for Classic SPL (`Tokenkeg...`) and Token-2022 (`TokenzQd...`) mint accounts.
+ * Mirrors `program/src/token.rs::load_mint_info` + adds NonTransferable / TransferFeeConfig / ATA sizing.
+ */
+export function parseOnChainMintData(
+  mint: string,
+  owner: string,
+  data: Uint8Array,
+  currentEpoch?: number,
+): OnChainMintInfo {
+  const isToken2022 = owner === TOKEN_2022_PROGRAM_ID;
+  if (owner !== SPL_TOKEN_PROGRAM_ID && !isToken2022) {
+    return {
+      mint,
+      tokenProgram: owner,
+      isToken2022: false,
+      decimals: 0,
+      initialized: false,
+      hasPermanentDelegate: false,
+      isNonTransferable: false,
+      defaultFrozen: false,
+      hasTransferFee: false,
+      transferFeeBps: 0,
+      transferFeeMax: 0n,
+      hasTransferHook: false,
+      ataSpace: 165,
+      unsupportedReason: `Account is owned by ${owner}, not Classic SPL Token or Token-2022.`,
+    };
+  }
+  if (data.length < 82) {
+    return {
+      mint,
+      tokenProgram: owner,
+      isToken2022,
+      decimals: 0,
+      initialized: false,
+      hasPermanentDelegate: false,
+      isNonTransferable: false,
+      defaultFrozen: false,
+      hasTransferFee: false,
+      transferFeeBps: 0,
+      transferFeeMax: 0n,
+      hasTransferHook: false,
+      ataSpace: isToken2022 ? 170 : 165,
+      unsupportedReason: `Mint account data too short (${data.length} bytes).`,
+    };
+  }
+  const decimals = data[44];
+  const initialized = data[45] === 1;
+  let hasPermanentDelegate = false;
+  let isNonTransferable = false;
+  let defaultFrozen = false;
+  let hasTransferFee = false;
+  let transferFeeBps = 0;
+  let transferFeeMax = 0n;
+  let hasTransferHook = false;
+
+  if (isToken2022 && data.length > 166 && data[165] === 1) {
+    const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    let off = 166;
+    while (off + 4 <= data.length) {
+      const extType = dv.getUint16(off, true);
+      const extLen = dv.getUint16(off + 2, true);
+      const valStart = off + 4;
+      const valEnd = valStart + extLen;
+      if (extType === 0 && extLen === 0) break;
+      if (valEnd > data.length) break;
+
+      if (extType === T22_EXT_PERMANENT_DELEGATE && extLen >= 32) {
+        if (isNonZero32(data.subarray(valStart, valStart + 32))) {
+          hasPermanentDelegate = true;
+        }
+      } else if (extType === T22_EXT_NON_TRANSFERABLE) {
+        isNonTransferable = true;
+      } else if (extType === T22_EXT_DEFAULT_ACCOUNT_STATE && extLen >= 1) {
+        if (data[valStart] === 2) defaultFrozen = true;
+      } else if (extType === T22_EXT_TRANSFER_HOOK && extLen >= 64) {
+        if (isNonZero32(data.subarray(valStart + 32, valStart + 64))) {
+          hasTransferHook = true;
+        }
+      } else if (extType === T22_EXT_TRANSFER_FEE_CONFIG && extLen >= 108) {
+        // Layout: 32B feeConfigAuth, 32B withdrawAuth, 8B withheld,
+        // olderTransferFee: [8B epoch, 8B maxFee, 2B bps],
+        // newerTransferFee: [8B epoch, 8B maxFee, 2B bps]
+        hasTransferFee = true;
+        const olderMax = dv.getBigUint64(valStart + 72 + 8, true);
+        const olderBps = dv.getUint16(valStart + 72 + 16, true);
+        const newerEpoch = Number(dv.getBigUint64(valStart + 90, true));
+        const newerMax = dv.getBigUint64(valStart + 90 + 8, true);
+        const newerBps = dv.getUint16(valStart + 90 + 16, true);
+        if (currentEpoch !== undefined && currentEpoch < newerEpoch) {
+          transferFeeBps = olderBps;
+          transferFeeMax = olderMax;
+        } else {
+          transferFeeBps = newerBps;
+          transferFeeMax = newerMax;
+        }
+      }
+      off = valEnd;
+    }
+  }
+
+  let ataSpace = 165;
+  if (isToken2022) {
+    // ImmutableOwner (170 B) + TransferFeeAmount (+12 B = 182 B) + TransferHookAccount (+5 B = 187 B)
+    ataSpace = 170 + (hasTransferFee ? 12 : 0) + (hasTransferHook ? 5 : 0);
+  }
+
+  let unsupportedReason: string | undefined;
+  if (!initialized) {
+    unsupportedReason = "Mint account is not initialized.";
+  } else if (hasPermanentDelegate) {
+    unsupportedReason =
+      "This Token-2022 mint has an active PermanentDelegate (its issuer can debit accounts), so the Audren Vault blocks it for custody safety.";
+  } else if (isNonTransferable) {
+    unsupportedReason = "This Token-2022 mint is NonTransferable (soulbound) and cannot be moved into or out of the Vault.";
+  } else if (defaultFrozen) {
+    unsupportedReason = "New token accounts for this mint initialize as Frozen by default and cannot settle automatically.";
+  }
+
+  return {
+    mint,
+    tokenProgram: owner,
+    isToken2022,
+    decimals,
+    initialized,
+    hasPermanentDelegate,
+    isNonTransferable,
+    defaultFrozen,
+    hasTransferFee,
+    transferFeeBps,
+    transferFeeMax,
+    hasTransferHook,
+    ataSpace,
+    unsupportedReason,
+  };
+}
+
+/** Exact SPL Token-2022 transfer fee ceiling calculation (`ceil(gross * bps / 10_000)` capped at `maxFee`). */
+export function computeToken2022TransferFee(gross: bigint, feeBps: number, maxFee: bigint): bigint {
+  if (gross <= 0n || feeBps <= 0) return 0n;
+  const bps = BigInt(Math.min(10_000, Math.max(0, feeBps)));
+  if (bps === 10_000n) return maxFee > 0n && gross > maxFee ? maxFee : gross;
+  const raw = (gross * bps + 9_999n) / 10_000n;
+  return maxFee > 0n && raw > maxFee ? maxFee : raw;
+}
+
+/** Gross-up helper so after a Token-2022 transfer fee, the recipient receives at least `desiredNet`. */
+export function grossUpForToken2022Fee(desiredNet: bigint, feeBps: number, maxFee: bigint): bigint {
+  if (desiredNet <= 0n || feeBps <= 0) return desiredNet;
+  const bps = BigInt(Math.min(9_999, Math.max(0, feeBps)));
+  const denom = 10_000n - bps;
+  let gross = (desiredNet * 10_000n + denom - 1n) / denom;
+  if (maxFee > 0n && gross - desiredNet > maxFee) {
+    gross = desiredNet + maxFee;
+  }
+  while (gross - computeToken2022TransferFee(gross, feeBps, maxFee) < desiredNet) {
+    gross += 1n;
+  }
+  return gross;
+}
+
+/** Verified USD-pegged stablecoins WITHOUT PermanentDelegate on each cluster. */
+export function verifiedUsdStablecoinsForCluster(cluster: "mainnet-beta" | "devnet" | "localnet"): Set<string> {
+  if (cluster === "mainnet-beta") {
+    return new Set([USDC_MINT_MAINNET, USDT_MINT_MAINNET, USDS_MINT_MAINNET]);
+  }
+  return new Set([USDC_MINT_DEVNET]);
+}
+
+/** Well-known fallback mint info for offline unit tests (never overrides live RPC when an inspector is attached). */
+export function offlineFallbackMintInfo(mint: string): OnChainMintInfo {
+  if (mint === WSOL_MINT) {
+    return {
+      mint,
+      tokenProgram: SPL_TOKEN_PROGRAM_ID,
+      isToken2022: false,
+      decimals: 9,
+      initialized: true,
+      hasPermanentDelegate: false,
+      isNonTransferable: false,
+      defaultFrozen: false,
+      hasTransferFee: false,
+      transferFeeBps: 0,
+      transferFeeMax: 0n,
+      hasTransferHook: false,
+      ataSpace: 165,
+    };
+  }
+  if (
+    mint === USDC_MINT_MAINNET ||
+    mint === USDT_MINT_MAINNET ||
+    mint === USDS_MINT_MAINNET ||
+    mint === USDC_MINT_DEVNET
+  ) {
+    return {
+      mint,
+      tokenProgram: SPL_TOKEN_PROGRAM_ID,
+      isToken2022: false,
+      decimals: 6,
+      initialized: true,
+      hasPermanentDelegate: false,
+      isNonTransferable: false,
+      defaultFrozen: false,
+      hasTransferFee: false,
+      transferFeeBps: 0,
+      transferFeeMax: 0n,
+      hasTransferHook: false,
+      ataSpace: 165,
+    };
+  }
+  return {
+    mint,
+    tokenProgram: SPL_TOKEN_PROGRAM_ID,
+    isToken2022: false,
+    decimals: 6,
+    initialized: true,
+    hasPermanentDelegate: false,
+    isNonTransferable: false,
+    defaultFrozen: false,
+    hasTransferFee: false,
+    transferFeeBps: 0,
+    transferFeeMax: 0n,
+    hasTransferHook: false,
+    ataSpace: 165,
+  };
+}
+
+export interface MintAndAccountInspector {
+  inspectMint(mint: string): Promise<OnChainMintInfo>;
+  getAccountInfo(address: string): Promise<RawAccountInfo | null>;
+  getMultipleAccountInfos(addresses: string[]): Promise<Array<RawAccountInfo | null>>;
+  getBalanceLamports(address: string): Promise<bigint>;
+  getMinimumBalanceForRentExemption(space: number): Promise<bigint>;
+}
+
+export class SolanaRpcMintInspector implements MintAndAccountInspector {
+  private readonly rpcUrl: string;
+  private readonly fetchImpl: typeof fetch;
+  private readonly mintCache = new Map<string, { info: OnChainMintInfo; fetchedAtMs: number }>();
+  private readonly rentCache = new Map<number, bigint>();
+  private epochCache: { epoch: number; fetchedAtMs: number } | null = null;
+
+  constructor(rpcUrl: string, fetchImpl?: typeof fetch) {
+    this.rpcUrl = rpcUrl;
+    this.fetchImpl = fetchImpl ?? globalThis.fetch.bind(globalThis);
+  }
+
+  private async rpcCall<T>(method: string, params: unknown[]): Promise<T> {
+    const resp = await this.fetchImpl(this.rpcUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    if (!resp.ok) throw new Error(`RPC ${method} HTTP ${resp.status}`);
+    const j = (await resp.json()) as { result?: T; error?: { message?: string } };
+    if (j.error) throw new Error(j.error.message ?? `RPC ${method} error`);
+    return j.result as T;
+  }
+
+  private async getCurrentEpoch(): Promise<number | undefined> {
+    const now = Date.now();
+    if (this.epochCache && now - this.epochCache.fetchedAtMs < 60_000) return this.epochCache.epoch;
+    try {
+      const r = await this.rpcCall<{ epoch: number }>("getEpochInfo", [{ commitment: "confirmed" }]);
+      if (typeof r?.epoch === "number") {
+        this.epochCache = { epoch: r.epoch, fetchedAtMs: now };
+        return r.epoch;
+      }
+    } catch {
+      // Optional for Classic SPL mints
+    }
+    return undefined;
+  }
+
+  async getAccountInfo(address: string): Promise<RawAccountInfo | null> {
+    const r = await this.rpcCall<{ value: { owner: string; lamports: number; data: [string, string] } | null }>(
+      "getAccountInfo",
+      [address, { encoding: "base64", commitment: "confirmed" }],
+    );
+    if (!r?.value) return null;
+    return {
+      owner: r.value.owner,
+      lamports: BigInt(r.value.lamports),
+      data: fromB64(r.value.data[0]),
+    };
+  }
+
+  async getMultipleAccountInfos(addresses: string[]): Promise<Array<RawAccountInfo | null>> {
+    if (addresses.length === 0) return [];
+    const out: Array<RawAccountInfo | null> = [];
+    for (let i = 0; i < addresses.length; i += 100) {
+      const slice = addresses.slice(i, i + 100);
+      const r = await this.rpcCall<{
+        value: Array<{ owner: string; lamports: number; data: [string, string] } | null>;
+      }>("getMultipleAccounts", [slice, { encoding: "base64", commitment: "confirmed" }]);
+      const vals = r?.value ?? [];
+      if (vals.length !== slice.length) {
+        throw new Error(`RPC getMultipleAccounts returned ${vals.length} entries for ${slice.length} keys`);
+      }
+      for (const v of vals) {
+        if (!v) out.push(null);
+        else out.push({ owner: v.owner, lamports: BigInt(v.lamports), data: fromB64(v.data[0]) });
+      }
+    }
+    return out;
+  }
+
+  async inspectMint(mint: string): Promise<OnChainMintInfo> {
+    const now = Date.now();
+    const hit = this.mintCache.get(mint);
+    // Token-2022 transfer fee epochs can roll; cache for 5 minutes (immutable SPL mints also safe).
+    if (hit && now - hit.fetchedAtMs < 300_000) return hit.info;
+
+    const raw = await this.getAccountInfo(mint);
+    if (!raw) {
+      return {
+        mint,
+        tokenProgram: SPL_TOKEN_PROGRAM_ID,
+        isToken2022: false,
+        decimals: 0,
+        initialized: false,
+        hasPermanentDelegate: false,
+        isNonTransferable: false,
+        defaultFrozen: false,
+        hasTransferFee: false,
+        transferFeeBps: 0,
+        transferFeeMax: 0n,
+        hasTransferHook: false,
+        ataSpace: 165,
+        unsupportedReason: `Mint ${mint} does not exist on this cluster.`,
+      };
+    }
+    const epoch = raw.owner === TOKEN_2022_PROGRAM_ID ? await this.getCurrentEpoch() : undefined;
+    const info = parseOnChainMintData(mint, raw.owner, raw.data, epoch);
+    this.mintCache.set(mint, { info, fetchedAtMs: now });
+    return info;
+  }
+
+  async getBalanceLamports(address: string): Promise<bigint> {
+    const r = await this.rpcCall<{ value: number }>("getBalance", [address, { commitment: "confirmed" }]);
+    return BigInt(r?.value ?? 0);
+  }
+
+  async getMinimumBalanceForRentExemption(space: number): Promise<bigint> {
+    const hit = this.rentCache.get(space);
+    if (hit !== undefined) return hit;
+    const r = await this.rpcCall<number>("getMinimumBalanceForRentExemption", [space]);
+    const val = BigInt(r);
+    this.rentCache.set(space, val);
+    return val;
+  }
+}
+
+export interface PriceOracle {
+  /** Returns USD price per 1 whole token (or `null` if unavailable / unpriced / stale). */
+  getUsdPrices(mints: string[]): Promise<Record<string, { priceUsd: number; timestampMs: number }>>;
+}
+
+/**
+ * Live Jupiter Price API v2 oracle with 60-second TTL cache and strict sanity bounds.
+ * Used only when operator enables `PRICE_ORACLE=jupiter` (or for live SOL/USD lookup).
+ */
+export class JupiterPriceOracle implements PriceOracle {
+  private readonly fetchImpl: typeof fetch;
+  private readonly endpoint: string;
+  private readonly ttlMs: number;
+  private readonly cache = new Map<string, { priceUsd: number; timestampMs: number }>();
+
+  constructor(opts?: { fetch?: typeof fetch; endpoint?: string; ttlMs?: number }) {
+    this.fetchImpl = opts?.fetch ?? globalThis.fetch.bind(globalThis);
+    this.endpoint = opts?.endpoint ?? "https://api.jup.ag/price/v2";
+    this.ttlMs = opts?.ttlMs ?? 60_000;
+  }
+
+  async getUsdPrices(mints: string[]): Promise<Record<string, { priceUsd: number; timestampMs: number }>> {
+    const now = Date.now();
+    const out: Record<string, { priceUsd: number; timestampMs: number }> = {};
+    const missing: string[] = [];
+    for (const m of new Set(mints)) {
+      const hit = this.cache.get(m);
+      if (hit && now - hit.timestampMs < this.ttlMs) out[m] = hit;
+      else missing.push(m);
+    }
+    if (missing.length === 0) return out;
+    try {
+      const url = `${this.endpoint}?ids=${encodeURIComponent(missing.join(","))}`;
+      const resp = await this.fetchImpl(url, { headers: { accept: "application/json" } });
+      if (!resp.ok) return out;
+      const body = (await resp.json()) as { data?: Record<string, { price?: string | number } | null> };
+      const data = body?.data ?? {};
+      for (const m of missing) {
+        const entry = data[m];
+        const p = entry?.price !== undefined ? Number(entry.price) : NaN;
+        if (Number.isFinite(p) && p > 0 && p < 10_000_000) {
+          const rec = { priceUsd: p, timestampMs: now };
+          this.cache.set(m, rec);
+          out[m] = rec;
+        }
+      }
+    } catch {
+      // Fail safely — unpriced mint returns explicit 422 UNPRICED_MINT rather than silently mispricing!
+    }
+    return out;
+  }
+}

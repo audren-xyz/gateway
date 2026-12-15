@@ -115,8 +115,14 @@
           "programId": { "type": "string" },
           "poolPda": { "type": "string" },
           "feePayer": { "type": "string" },
+          "feeOwner": { "type": "string" },
           "feeAtas": { "type": "object", "additionalProperties": { "type": "string" } },
           "supportedMints": { "type": "array", "items": { "type": "string" } },
+          "mintPolicy": { "type": "string", "enum": ["any", "allowlist"] },
+          "pricingMode": { "type": "string", "enum": ["cost-recovery", "subsidized"] },
+          "autoCreateAtas": { "type": "boolean" },
+          "autoProvisionBuffers": { "type": "boolean" },
+          "pooledBuffersTotal": { "type": "integer" },
           "pooledBuffersAvailable": { "type": "integer" },
           "ledgerPageSeq": { "type": "integer" },
           "kemPageSeq": { "type": "integer" },
@@ -129,6 +135,9 @@
         "required": ["ok", "cmRootHex", "nfRootHex", "nextBundleIdx", "ledgerPageSeq", "kemPageSeq"],
         "properties": {
           "ok": { "type": "boolean" },
+          "ready": { "type": "boolean" },
+          "blockers": { "type": "array", "items": { "type": "string" } },
+          "operatorBalanceLamports": { "type": "string" },
           "cmRootHex": { "type": "string", "minLength": 64, "maxLength": 64 },
           "nfRootHex": { "type": "string", "minLength": 64, "maxLength": 64 },
           "nextBundleIdx": { "type": "string" },
@@ -146,7 +155,10 @@
           "operation": { "type": "string", "enum": ["transact", "swap", "exit", "card_pay", "card_swap", "emergency_sweep"] },
           "mint": { "type": "string" },
           "kemCount": { "type": "integer", "minimum": 0, "maximum": 2 },
-          "nOut": { "type": "integer", "enum": [1, 2, 3] }
+          "nOut": { "type": "integer", "enum": [1, 2, 3] },
+          "createRecipientAta": { "type": "boolean" },
+          "createEscrowAta": { "type": "boolean" },
+          "extraAtaCount": { "type": "integer", "minimum": 0, "maximum": 3 }
         }
       },
       "QuoteResponse": {
@@ -159,10 +171,17 @@
           "amortizedLedgerRentLamports": { "type": "string" },
           "amortizedKemRentLamports": { "type": "string" },
           "quotedLamportsTotal": { "type": "string" },
-          "feeDenomination": { "type": "string", "enum": ["lamports", "micro-usdc"] },
+          "ataCreationRentLamports": { "type": "string" },
+          "feeDenomination": { "type": "string", "enum": ["lamports", "micro-usdc", "atomic"] },
           "totalFeeAtomic": { "type": "string" },
           "feeMint": { "type": "string" },
-          "feeAta": { "type": "string" }
+          "feeAta": { "type": "string" },
+          "feeAtaExists": { "type": "boolean" },
+          "mintDecimals": { "type": "integer" },
+          "tokenProgram": { "type": "string" },
+          "pricingMode": { "type": "string", "enum": ["cost-recovery", "subsidized"] },
+          "pricingSource": { "type": "string", "enum": ["native-sol", "stablecoin", "operator-rate", "jupiter-price", "subsidized"] },
+          "priceTimestampMs": { "type": "integer" }
         }
       },
       "WitnessRequest": {
@@ -189,6 +208,8 @@
         "type": "object",
         "required": ["kind", "mode", "proofBase64", "pubInputsBase64", "settlementIxBase64"],
         "properties": {
+          "operationId": { "type": "string" },
+          "quoteId": { "type": "string" },
           "kind": { "type": "string", "enum": ["transact", "escrow", "exit"] },
           "mode": { "type": "integer", "minimum": 0, "maximum": 4 },
           "proofBase64": { "type": "string" },
@@ -198,7 +219,20 @@
           "settlementAccounts": { "type": "array", "items": { "$ref": "#/components/schemas/AccountMeta" } },
           "ticketAccountIndex": { "type": "integer" },
           "bufferAccountIndex": { "type": "integer" },
-          "computeUnitLimit": { "type": "integer" }
+          "computeUnitLimit": { "type": "integer" },
+          "ensureAtas": {
+            "type": "array",
+            "maxItems": 4,
+            "items": {
+              "type": "object",
+              "required": ["owner", "mint"],
+              "properties": {
+                "owner": { "type": "string" },
+                "mint": { "type": "string" },
+                "tokenProgram": { "type": "string" }
+              }
+            }
+          }
         }
       },
       "RelayCardRequest": {

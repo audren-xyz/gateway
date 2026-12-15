@@ -1,11 +1,12 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  // Open-source, zero-database Cloudflare Workers template for Audren Gateway (`audren-gateway/v1`).
+  // Open-source, zero-database, zero-manual-ATA Cloudflare Workers template for Audren Gateway (`audren-gateway/v1`).
   //
   // Out-of-the-gate Starter (1-Click Cloudflare Deploy or CLI):
-  //   - Pre-configured with zero external database, zero indexer, and public Mainnet RPC.
-  //   - Copy this file to a gitignored `wrangler.prod.jsonc` (or generate one at https://audren.xyz/gateways/)
-  //     to attach your custom domain, private RPC, hot fee-payer secrets, and custom fee policy.
+  //   - Pool PDA, fee-payer address, per-mint fee ATAs (Classic SPL & Token-2022), and deterministic
+  //     36,048 B ProofBuffers are derived and auto-provisioned automatically from `RELAYER_SECRET_KEY`.
+  //   - Attach `RELAYER_SECRET_KEY` (and an optional private `SOLANA_RPC_URL`) via `wrangler secret put`.
+  //   - Generate custom policy configs at https://audren.xyz/gateways/
   "name": "audren-gateway",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
@@ -19,15 +20,8 @@
   },
   "vars": {
     "CLUSTER": "mainnet-beta",
-    "SOLANA_RPC_URL": "https://api.mainnet-beta.solana.com",
-    "PROGRAM_ID": "AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De",
-    "POOL_PDA": "",
-    "FEE_PAYER": "11111111111111111111111111111111",
-    "FEE_ATA": "11111111111111111111111111111111",
-    "FEE_ATA_WSOL": "",
-    "FEE_ATA_USDC": "",
-    "POOLED_BUFFERS": "",
-    "SOL_PRICE_USD": "180",
-    "CORS_ORIGINS": "*"
+    "PRICING_MODE": "cost-recovery",
+    "MINT_POLICY": "any",
+    "POOL_BUFFER_COUNT": "2"
   }
 }

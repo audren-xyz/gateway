@@ -14,6 +14,7 @@ for (let i = 0; i < B58.length; i++) B58_MAP[B58.charCodeAt(i)] = i;
 const TE = new TextEncoder();
 const PDA_MARKER = TE.encode("ProgramDerivedAddress");
 const SEED_POOL = TE.encode("audren_pool");
+const SEED_VAULT = TE.encode("audren_vault");
 const SEED_LEDGER = TE.encode("audren_ledger");
 const SEED_KEM = TE.encode("audren_kem");
 const SEED_TICKET = TE.encode("audren_ticket");
@@ -21,10 +22,15 @@ const SEED_TICKET = TE.encode("audren_ticket");
 export const DEFAULT_PROGRAM_ID = "AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De";
 export const SYSTEM_PROGRAM_ID = "11111111111111111111111111111111";
 export const SPL_TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+export const TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 export const ASSOCIATED_TOKEN_PROGRAM_ID = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 export const WSOL_MINT = "So11111111111111111111111111111111111111112";
 export const USDC_MINT_MAINNET = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+export const USDT_MINT_MAINNET = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
+export const USDS_MINT_MAINNET = "USDSwr9ApdHk5bvJKMjzff41FfuX8bSxdKcR81vTwcA";
 export const USDC_MINT_DEVNET = "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU";
+export const PROOF_BUFFER_SPACE = 36_048;
+export const MAX_CREATE_WITH_SEED_LEN = 32;
 
 function concat(...parts: Uint8Array[]): Uint8Array {
   let len = 0;
@@ -103,6 +109,7 @@ function u64le(v: bigint): Uint8Array {
 }
 
 export const derivePoolPda = (programId: string): string => findProgramAddress([SEED_POOL], programId).address;
+export const deriveVaultAuthPda = (programId: string): string => findProgramAddress([SEED_VAULT], programId).address;
 export const deriveLedgerPagePda = (programId: string, seq: number): string =>
   findProgramAddress([SEED_LEDGER, u32le(seq)], programId).address;
 export const deriveKemPagePda = (programId: string, seq: number): string =>
@@ -116,6 +123,53 @@ export const deriveAssociatedTokenAddress = (
 ): string =>
   findProgramAddress([base58Decode(owner), base58Decode(tokenProgramId), base58Decode(mint)], ASSOCIATED_TOKEN_PROGRAM_ID)
     .address;
+
+/**
+ * Exact Solana `Pubkey::create_with_seed(base, seed, owner)` derivation:
+ * `SHA-256(base[32] || utf8(seed) || owner[32])` (no PDA marker or bump).
+ */
+export function deriveAddressWithSeed(base: string, seed: string, owner: string): string {
+  const baseBytes = base58Decode(base);
+  const ownerBytes = base58Decode(owner);
+  const seedBytes = TE.encode(seed);
+  if (baseBytes.length !== 32) throw new Error(`Invalid base pubkey length ${baseBytes.length}`);
+  if (ownerBytes.length !== 32) throw new Error(`Invalid owner pubkey length ${ownerBytes.length}`);
+  if (seedBytes.length > MAX_CREATE_WITH_SEED_LEN) {
+    throw new Error(`Seed '${seed}' exceeds Solana 32-byte limit (${seedBytes.length} bytes)`);
+  }
+  return base58Encode(sha256(concat(baseBytes, seedBytes, ownerBytes)));
+}
+
+export interface DeterministicProofBuffer {
+  address: string;
+  base: string;
+  seed: string;
+  owner: string;
+}
+
+/**
+ * Derives `count` deterministic `36,048 B` pooled ProofBuffer addresses owned by `programId`
+ * directly from the operator's `feePayer` key — zero manual `POOLED_BUFFERS` config required!
+ */
+export function deriveDeterministicProofBuffers(
+  feePayer: string,
+  programId: string,
+  count: number,
+  seedPrefix = "audren_buf_",
+): DeterministicProofBuffer[] {
+  const n = Math.max(0, Math.min(16, Math.floor(count)));
+  const out: DeterministicProofBuffer[] = [];
+  for (let i = 0; i < n; i++) {
+    const seed = `${seedPrefix}${i}`;
+    out.push({
+      address: deriveAddressWithSeed(feePayer, seed, programId),
+      base: feePayer,
+      seed,
+      owner: programId,
+    });
+  }
+  return out;
+}
 
 /** Canonical `GmaAddressDeriver` deriving exact Solana base58 PDAs for any Audren program ID. */
 export function createGmaAddressDeriver(programId: string, poolPdaOverride?: string): GmaAddressDeriver {

@@ -1,34 +1,66 @@
 /**
- * Production Operator-Signed Solana Transaction v1 (`0x81`, `4,096 B`) Relay Executor
- * & `0x03 OpenPage` Pre-Opener for `audren-gateway/v1`.
+ * Production Operator-Signed Solana Transaction v1 (`0x81`, `4,096 B`) Relay Executor,
+ * Atomic Seeded ProofBuffer Auto-Provisioner, Atomic Auto-ATA Creator, and `0x03 OpenPage` Pre-Opener
+ * for `audren-gateway/v1`.
  *
  * Works identically on Cloudflare Workers AND Node 22+ using `@noble/curves/ed25519` + `fetch`:
- * - Operator-signed Vault relay: streams `0x04 InitOrResetBuf` + `0x05 WriteChunk` uploads,
- *   confirms uploads, submits fused `0x08 VerifyAndMintTicket` (for `transact`/`escrow`) + confirms,
- *   then submits & confirms final `0x09 Transact` / `0x0A ExecViaEscrow` / fused `0x0B Exit`!
- * - Operator-signed Card relay: signs & confirms 1-TX `0x13 CardPay` / `0x14 CardSwap`!
- * - Passthrough relay: broadcasts pre-signed transactions & confirms via `getSignatureStatuses`!
- * - Operator `0x03 OpenPage` pre-opener: signs & confirms page rollover when pages hit 85%!
+ * - Auto-provisions deterministic `CreateAccountWithSeed` `36,048 B` ProofBuffers atomically with `0x04 InitOrResetBuf`
+ * - Auto-creates missing fee / escrow / vault / recipient ATAs (`CreateAssociatedTokenAccountIdempotent`, Classic SPL & Token-2022)
+ *   strictly AFTER proof verification (or atomically inside fused `0x0B Exit` so invalid proofs never burn ATA rent!)
+ * - Refreshes Depth-30 IMT non-membership witnesses right before settlement so concurrent users never collide
+ * - Reclaims `VerifyTicket` rent via `0x0D CloseTicket` if a post-verification settlement fails
  */
 
 import { ed25519 } from "@noble/curves/ed25519.js";
 import type { PagePreopenAction, PreopenSubmitter } from "./gma-sync.js";
-import { base58Decode, base58Encode, deriveTicketPda, SYSTEM_PROGRAM_ID } from "./pda.js";
-import type { RelayAccountMeta, RelayExecutor, RelayResult, RelayVaultParams } from "./router.js";
+import {
+  ASSOCIATED_TOKEN_PROGRAM_ID,
+  base58Decode,
+  base58Encode,
+  deriveAssociatedTokenAddress,
+  deriveTicketPda,
+  PROOF_BUFFER_SPACE,
+  SPL_TOKEN_PROGRAM_ID,
+  SYSTEM_PROGRAM_ID,
+  TOKEN_2022_PROGRAM_ID,
+  type DeterministicProofBuffer,
+} from "./pda.js";
+import type { EnsureAtaSpec, RelayAccountMeta, RelayExecutor, RelayResult, RelayVaultParams } from "./router.js";
 
 const SOLANA_TX_V1_PREFIX = 0x81;
 const SOLANA_TX_V1_MAX_SIZE = 4_096;
+const SOLANA_TX_V1_MAX_ACCOUNTS = 64;
 const SOLANA_TX_V1_DEFAULT_LOADED_DATA = 64 * 1024 * 1024;
 const CONFIG_MASK_PRIORITY_FEE = 0b11;
 const CONFIG_MASK_COMPUTE_UNIT_LIMIT = 0b100;
 const CONFIG_MASK_LOADED_DATA = 0b1000;
 const FLAG_KEEP_BUFFER_OPEN = 0x80;
 const VERIFY_FLAG_HAS_AUX = 0x40;
+const TX_FLAG_NEXT_LEDGER = 0x01;
+const TX_FLAG_NEXT_KEM = 0x02;
+const TX_FLAG_HAS_FEE = 0x04;
+const ESCROW_FLAG_IS_PUBLIC_OUT = 0x01;
+const ESCROW_FLAG_OUT_KEM_CAPSULE = 0x02;
+const ESCROW_FLAG_HAS_FEE = 0x04;
+const ESCROW_FLAG_FEE_ON_OUTPUT = 0x08;
+const ESCROW_FLAG_ZERO_OUTPUT = 0x20;
+const ESCROW_FLAG_NATIVE_SOL_IN = 0x40;
+const ESCROW_FLAG_NATIVE_SOL_OUT = 0x80;
+const EXIT_FLAG_HAS_FEE = 0x08;
+const EXIT_FLAG_UNWRAP_SOL = 0x10;
+const EXIT_FLAG_NEXT_LEDGER = 0x20;
+const MAX_PROOF_AND_AUX_BYTES = 36_000;
+const MAGIC_PROOF_BUF = new Uint8Array([0x41, 0x55, 0x44, 0x52, 0x50, 0x42, 0x55, 0x46]); // "AUDRPBUF"
+const TE = new TextEncoder();
 
 function toB64(b: Uint8Array): string {
   let s = "";
   for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
   return btoa(s);
+}
+
+function fromB64(s: string): Uint8Array {
+  return Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 }
 
 function concat(...parts: Uint8Array[]): Uint8Array {
@@ -59,6 +91,16 @@ function u64le(n: bigint): Uint8Array {
   const b = new Uint8Array(8);
   new DataView(b.buffer).setBigUint64(0, n, true);
   return b;
+}
+
+function readU64Le(bytes: Uint8Array, off: number): bigint {
+  return new DataView(bytes.buffer, bytes.byteOffset + off, 8).getBigUint64(0, true);
+}
+
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
 }
 
 export interface OperatorSigner {
@@ -93,10 +135,113 @@ export function parseOperatorSecretKey(raw: string): OperatorSigner {
   };
 }
 
-interface CompiledIx {
+export interface CompiledIx {
   programId: string;
   keys: RelayAccountMeta[];
   data: Uint8Array;
+}
+
+/** Exact Solana `SystemInstruction::CreateAccountWithSeed` (tag `3`) for deterministic ProofBuffers. */
+export function buildCreateAccountWithSeedIx(params: {
+  payer: string;
+  newAccount: string;
+  base: string;
+  seed: string;
+  lamports: bigint;
+  space: number;
+  owner: string;
+}): CompiledIx {
+  const seedBytes = TE.encode(params.seed);
+  if (seedBytes.length > 32) throw new Error(`Seed '${params.seed}' exceeds 32 bytes`);
+  const data = concat(
+    u32le(3), // SystemInstruction::CreateAccountWithSeed
+    base58Decode(params.base),
+    u64le(BigInt(seedBytes.length)),
+    seedBytes,
+    u64le(params.lamports),
+    u64le(BigInt(params.space)),
+    base58Decode(params.owner),
+  );
+  const keys: RelayAccountMeta[] = [
+    { pubkey: params.payer, isSigner: true, isWritable: true },
+    { pubkey: params.newAccount, isSigner: false, isWritable: true },
+  ];
+  if (params.base !== params.payer) {
+    keys.push({ pubkey: params.base, isSigner: true, isWritable: false });
+  }
+  return { programId: SYSTEM_PROGRAM_ID, keys, data };
+}
+
+/** Exact Solana `SystemInstruction::AllocateWithSeed` (tag `9`) + `AssignWithSeed` (tag `10`) for prefunded seeded buffers. */
+export function buildAllocateAndAssignWithSeedIxs(params: {
+  payer: string;
+  account: string;
+  base: string;
+  seed: string;
+  space: number;
+  owner: string;
+}): CompiledIx[] {
+  const seedBytes = TE.encode(params.seed);
+  const keys: RelayAccountMeta[] = [
+    { pubkey: params.account, isSigner: false, isWritable: true },
+    { pubkey: params.base, isSigner: true, isWritable: false },
+  ];
+  const allocData = concat(
+    u32le(9), // SystemInstruction::AllocateWithSeed
+    base58Decode(params.base),
+    u64le(BigInt(seedBytes.length)),
+    seedBytes,
+    u64le(BigInt(params.space)),
+    base58Decode(params.owner),
+  );
+  return [{ programId: SYSTEM_PROGRAM_ID, keys, data: allocData }];
+}
+
+/** Exact SPL Associated Token Account `CreateIdempotent` instruction (`[1]`, works for Classic SPL & Token-2022). */
+export function buildCreateAtaIdempotentIx(params: {
+  payer: string;
+  ata: string;
+  owner: string;
+  mint: string;
+  tokenProgram?: string;
+}): CompiledIx {
+  const tp = params.tokenProgram ?? SPL_TOKEN_PROGRAM_ID;
+  return {
+    programId: ASSOCIATED_TOKEN_PROGRAM_ID,
+    keys: [
+      { pubkey: params.payer, isSigner: true, isWritable: true },
+      { pubkey: params.ata, isSigner: false, isWritable: true },
+      { pubkey: params.owner, isSigner: false, isWritable: false },
+      { pubkey: params.mint, isSigner: false, isWritable: false },
+      { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: tp, isSigner: false, isWritable: false },
+    ],
+    data: new Uint8Array([1]),
+  };
+}
+
+/** Non-throwing Solana Transaction v1 (`0x81`) envelope sizer for dynamic tail splitting and atomic ATA packing. */
+export function measureV1TxSize(params: {
+  feePayer: string;
+  instructions: CompiledIx[];
+  priorityFeeLamports?: bigint;
+}): { wireLength: number; accountCount: number; fits: boolean } {
+  const unique = new Set<string>([params.feePayer]);
+  let ixBytes = 0;
+  for (const ix of params.instructions) {
+    unique.add(ix.programId);
+    for (const k of ix.keys) unique.add(k.pubkey);
+    ixBytes += 4 + ix.keys.length + ix.data.byteLength;
+  }
+  const hasPrio = params.priorityFeeLamports !== undefined && params.priorityFeeLamports > 0n;
+  const cfgBytes = (hasPrio ? 8 : 0) + 4 + 4;
+  // 4B hdr + 4B mask + 32B blockhash + 2B counts + N*32B keys + cfgBytes + ixBytes + 64B Ed25519 sig
+  const wireLength = 4 + 4 + 32 + 2 + unique.size * 32 + cfgBytes + ixBytes + 64;
+  return {
+    wireLength,
+    accountCount: unique.size,
+    fits: wireLength <= SOLANA_TX_V1_MAX_SIZE && unique.size <= SOLANA_TX_V1_MAX_ACCOUNTS,
+  };
 }
 
 export function compileAndSignV1Tx(params: {
@@ -135,7 +280,9 @@ export function compileAndSignV1Tx(params: {
     const r = (m: { isSigner: boolean; isWritable: boolean }) => (m.isSigner ? 0 : 2) + (m.isWritable ? 0 : 1);
     return r(a) - r(b) || cmp32(a.pk, b.pk);
   });
-  if (metas.length > 64) throw new Error(`V1 tx account count ${metas.length} > 64`);
+  if (metas.length > SOLANA_TX_V1_MAX_ACCOUNTS) {
+    throw new Error(`V1 tx account count ${metas.length} > ${SOLANA_TX_V1_MAX_ACCOUNTS}`);
+  }
   const numReqSigs = metas.filter((m) => m.isSigner).length;
   if (numReqSigs !== 1) throw new Error(`Operator-signed V1 tx must have exactly 1 signer, got ${numReqSigs}`);
   const numRoSigned = metas.filter((m) => m.isSigner && !m.isWritable).length;
@@ -178,45 +325,239 @@ export function compileAndSignV1Tx(params: {
   return wire;
 }
 
-export type VaultTxCompiler = (params: RelayVaultParams) => Promise<Uint8Array[]>;
+export interface ParsedSettlementPlan {
+  operation: "transact" | "swap" | "exit";
+  feeAmount: bigint;
+  feeMint?: string;
+  feeAta?: string;
+  feeTokenProgram?: string;
+  nOut?: 1 | 2 | 3;
+  kemCount: number;
+  /** Auto-discovered canonical ATAs whose owners are already explicit in `settlementAccounts`. */
+  autoAtas: Array<{ ata: string; owner: string; mint: string; tokenProgram: string; role: string }>;
+  /** All token-account addresses in `settlementAccounts` eligible for caller-supplied `ensureAtas` matching. */
+  allowedRecipientOrTokenAccounts: Set<string>;
+}
 
+function isSupportedTokenProgram(pk?: string): boolean {
+  return pk === SPL_TOKEN_PROGRAM_ID || pk === TOKEN_2022_PROGRAM_ID;
+}
+
+/**
+ * Exact canonical wire decoder for Audren `0x09 Transact`, `0x0A ExecViaEscrow`, and `0x0B Exit`.
+ * Extracts real fee amount, fee mint, fee ATA, and typed ATA roles BEFORE uploading a single chunk!
+ */
+export function parseSettlementPlan(params: {
+  kind: "transact" | "escrow" | "exit";
+  settlementIxBytes: Uint8Array;
+  settlementAccounts?: RelayAccountMeta[];
+  pubInputsBytes: Uint8Array;
+  feeOwner?: string;
+}): ParsedSettlementPlan {
+  const accs = params.settlementAccounts ?? [];
+  const data = params.settlementIxBytes;
+  const piFee = params.pubInputsBytes.length >= 240 ? readU64Le(params.pubInputsBytes, 232) : 0n;
+  const autoAtas: ParsedSettlementPlan["autoAtas"] = [];
+  const allowedTargets = new Set<string>();
+
+  if (params.kind === "transact" && data.length >= 4 && data[0] === 0x09) {
+    const nOut = Math.min(3, Math.max(1, data[1])) as 1 | 2 | 3;
+    const nKem = data[2];
+    const flags = data[3];
+    const hasNextL = (flags & TX_FLAG_NEXT_LEDGER) !== 0;
+    const hasNextK = (flags & TX_FLAG_NEXT_KEM) !== 0;
+    const hasFee = (flags & TX_FLAG_HAS_FEE) !== 0;
+    let cur = 6 + (hasNextL ? 1 : 0);
+    if (nKem > 0) cur += 2 + (hasNextK ? 1 : 0);
+    let feeMint: string | undefined;
+    let feeAta: string | undefined;
+    let feeTokenProgram: string | undefined;
+    if (hasFee && accs.length >= cur + 6) {
+      feeMint = accs[cur + 2].pubkey;
+      feeAta = accs[cur + 3].pubkey;
+      feeTokenProgram = accs[cur + 4].pubkey;
+      allowedTargets.add(feeAta);
+      if (piFee > 0n && params.feeOwner && isSupportedTokenProgram(feeTokenProgram)) {
+        const derived = deriveAssociatedTokenAddress(params.feeOwner, feeMint, feeTokenProgram);
+        if (derived === feeAta) {
+          autoAtas.push({ ata: feeAta, owner: params.feeOwner, mint: feeMint, tokenProgram: feeTokenProgram, role: "fee_ata" });
+        }
+      }
+    }
+    return {
+      operation: "transact",
+      feeAmount: hasFee ? piFee : 0n,
+      feeMint,
+      feeAta,
+      feeTokenProgram,
+      nOut,
+      kemCount: nKem,
+      autoAtas,
+      allowedRecipientOrTokenAccounts: allowedTargets,
+    };
+  }
+
+  if (params.kind === "escrow" && data.length >= 23 && data[0] === 0x0a && accs.length >= 20) {
+    const flags = data[3];
+    const isPub = (flags & ESCROW_FLAG_IS_PUBLIC_OUT) != 0;
+    const hasOutKem = (flags & ESCROW_FLAG_OUT_KEM_CAPSULE) != 0;
+    const hasFee = (flags & ESCROW_FLAG_HAS_FEE) != 0;
+    const feeOnOut = (flags & ESCROW_FLAG_FEE_ON_OUTPUT) != 0;
+    const zeroOut = (flags & ESCROW_FLAG_ZERO_OUTPUT) != 0;
+    const natIn = (flags & ESCROW_FLAG_NATIVE_SOL_IN) != 0;
+    const natOut = (flags & ESCROW_FLAG_NATIVE_SOL_OUT) != 0;
+    const outFeeParam = readU64Le(data, 7);
+
+    const vaultAuth = accs[4].pubkey;
+    const escrow = accs[5].pubkey;
+    const escIn = accs[7].pubkey;
+    const mintIn = accs[8].pubkey;
+    const tpIn = accs[9].pubkey;
+    const vaultOutOrDst = accs[10].pubkey;
+    const escOut = accs[11].pubkey;
+    const mintOut = accs[12].pubkey;
+    const tpOut = accs[13].pubkey;
+    const feeAta = accs[14].pubkey;
+
+    const feeMint = feeOnOut ? mintOut : mintIn;
+    const feeTokenProgram = feeOnOut ? tpOut : tpIn;
+    const feeAmount = hasFee ? (feeOnOut ? outFeeParam : piFee) : 0n;
+
+    if (!natIn && isSupportedTokenProgram(tpIn)) {
+      allowedTargets.add(escIn);
+      if (deriveAssociatedTokenAddress(escrow, mintIn, tpIn) === escIn) {
+        autoAtas.push({ ata: escIn, owner: escrow, mint: mintIn, tokenProgram: tpIn, role: "esc_in" });
+      }
+    }
+    if (!zeroOut && !natOut && isSupportedTokenProgram(tpOut)) {
+      allowedTargets.add(escOut);
+      if (deriveAssociatedTokenAddress(escrow, mintOut, tpOut) === escOut) {
+        autoAtas.push({ ata: escOut, owner: escrow, mint: mintOut, tokenProgram: tpOut, role: "esc_out" });
+      }
+      allowedTargets.add(vaultOutOrDst);
+      if (!isPub && deriveAssociatedTokenAddress(vaultAuth, mintOut, tpOut) === vaultOutOrDst) {
+        autoAtas.push({ ata: vaultOutOrDst, owner: vaultAuth, mint: mintOut, tokenProgram: tpOut, role: "vault_out" });
+      }
+    }
+    if (zeroOut) {
+      // Allow recipient ATA inside trailing router accounts (e.g. one-way SPL/Token-2022 transfer payout)
+      for (let i = 20; i < accs.length; i++) allowedTargets.add(accs[i].pubkey);
+    }
+    if (hasFee && feeAmount > 0n && isSupportedTokenProgram(feeTokenProgram)) {
+      allowedTargets.add(feeAta);
+      if (params.feeOwner && deriveAssociatedTokenAddress(params.feeOwner, feeMint, feeTokenProgram) === feeAta) {
+        autoAtas.push({ ata: feeAta, owner: params.feeOwner, mint: feeMint, tokenProgram: feeTokenProgram, role: "fee_ata" });
+      }
+    }
+
+    return {
+      operation: "swap",
+      feeAmount,
+      feeMint: hasFee ? feeMint : undefined,
+      feeAta: hasFee ? feeAta : undefined,
+      feeTokenProgram: hasFee ? feeTokenProgram : undefined,
+      nOut: zeroOut ? 1 : 2,
+      kemCount: hasOutKem ? 1 : 0,
+      autoAtas,
+      allowedRecipientOrTokenAccounts: allowedTargets,
+    };
+  }
+
+  if (params.kind === "exit" && data.length >= 2 && data[0] === 0x0b && accs.length >= 11) {
+    const flags = data[1];
+    const hasFee = (flags & EXIT_FLAG_HAS_FEE) !== 0;
+    const unwrapSol = (flags & EXIT_FLAG_UNWRAP_SOL) !== 0;
+    const hasNextL = (flags & EXIT_FLAG_NEXT_LEDGER) !== 0;
+    const mint = accs[5].pubkey;
+    const dst = accs[6].pubkey;
+    const tp = accs[7].pubkey;
+    const feeIdx = 11 + (unwrapSol ? 2 : 0) + (hasNextL ? 1 : 0);
+    const feeAta = hasFee && accs.length > feeIdx ? accs[feeIdx].pubkey : undefined;
+
+    if (!unwrapSol && isSupportedTokenProgram(tp)) {
+      allowedTargets.add(dst);
+    }
+    if (hasFee && feeAta && piFee > 0n && isSupportedTokenProgram(tp)) {
+      allowedTargets.add(feeAta);
+      if (params.feeOwner && deriveAssociatedTokenAddress(params.feeOwner, mint, tp) === feeAta) {
+        autoAtas.push({ ata: feeAta, owner: params.feeOwner, mint, tokenProgram: tp, role: "fee_ata" });
+      }
+    }
+    return {
+      operation: "exit",
+      feeAmount: hasFee ? piFee : 0n,
+      feeMint: hasFee ? mint : undefined,
+      feeAta,
+      feeTokenProgram: hasFee ? tp : undefined,
+      kemCount: 0,
+      autoAtas,
+      allowedRecipientOrTokenAccounts: allowedTargets,
+    };
+  }
+
+  return {
+    operation: params.kind === "escrow" ? "swap" : params.kind,
+    feeAmount: piFee,
+    kemCount: 0,
+    autoAtas,
+    allowedRecipientOrTokenAccounts: allowedTargets,
+  };
+}
+
+export type VaultTxCompiler = (params: RelayVaultParams) => Promise<Uint8Array[]>;
 export type ImtWitnessRefresher = (nf0: Uint8Array, nf1: Uint8Array) => Promise<[Uint8Array, Uint8Array]>;
 
 export class SolanaRpcRelayExecutor implements RelayExecutor {
   private readonly rpcUrl: string;
   private readonly programId?: string;
   private readonly signer?: OperatorSigner;
+  private readonly feeOwner?: string;
   private readonly fetchImpl: typeof fetch;
   private readonly compileVaultTxs?: VaultTxCompiler;
   private readonly confirmOnChain: boolean;
   private readonly confirmTimeoutMs: number;
   private readonly priorityFeeLamports: bigint;
   private readonly refreshImtWitnesses?: ImtWitnessRefresher;
+  private readonly autoCreateAtas: boolean;
+  private readonly autoProvisionBuffers: boolean;
+  private readonly existingAtasCache = new Set<string>();
+  private readonly readyBuffersCache = new Set<string>();
+  private bufferRentCache?: bigint;
 
   constructor(opts: {
     rpcUrl: string;
     programId?: string;
     operatorSigner?: OperatorSigner;
+    feeOwner?: string;
     fetch?: typeof fetch;
     compileVaultTxs?: VaultTxCompiler;
     confirmOnChain?: boolean;
     confirmTimeoutMs?: number;
     priorityFeeLamports?: bigint;
     refreshImtWitnesses?: ImtWitnessRefresher;
+    autoCreateAtas?: boolean;
+    autoProvisionBuffers?: boolean;
   }) {
     this.rpcUrl = opts.rpcUrl;
     this.programId = opts.programId;
     this.signer = opts.operatorSigner;
+    this.feeOwner = opts.feeOwner ?? opts.operatorSigner?.publicKey;
     this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
     this.compileVaultTxs = opts.compileVaultTxs;
     this.confirmOnChain = opts.confirmOnChain ?? true;
     this.confirmTimeoutMs = opts.confirmTimeoutMs ?? 45_000;
     this.priorityFeeLamports = opts.priorityFeeLamports ?? 1_000n;
     this.refreshImtWitnesses = opts.refreshImtWitnesses;
+    this.autoCreateAtas = opts.autoCreateAtas ?? true;
+    this.autoProvisionBuffers = opts.autoProvisionBuffers ?? true;
   }
 
   get isOperatorSigned(): boolean {
     return Boolean(this.signer && this.programId);
+  }
+
+  get operatorPublicKey(): string | undefined {
+    return this.signer?.publicKey;
   }
 
   private async rpcCall<T>(method: string, params: unknown[]): Promise<T> {
@@ -236,6 +577,53 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       { commitment: "confirmed" },
     ]);
     return r.value.blockhash;
+  }
+
+  async getAccountInfoRaw(address: string): Promise<{ owner: string; lamports: bigint; data: Uint8Array } | null> {
+    const r = await this.rpcCall<{ value: { owner: string; lamports: number; data: [string, string] } | null }>(
+      "getAccountInfo",
+      [address, { encoding: "base64", commitment: "confirmed" }],
+    );
+    if (!r?.value) return null;
+    return {
+      owner: r.value.owner,
+      lamports: BigInt(r.value.lamports),
+      data: fromB64(r.value.data[0]),
+    };
+  }
+
+  async getMultipleAccountsRaw(
+    addresses: string[],
+  ): Promise<Array<{ owner: string; lamports: bigint; data: Uint8Array } | null>> {
+    if (addresses.length === 0) return [];
+    const r = await this.rpcCall<{
+      value: Array<{ owner: string; lamports: number; data: [string, string] } | null>;
+    }>("getMultipleAccounts", [addresses, { encoding: "base64", commitment: "confirmed" }]);
+    const vals = r?.value ?? [];
+    if (vals.length !== addresses.length) {
+      throw new Error(`RPC getMultipleAccounts returned ${vals.length} entries for ${addresses.length} keys`);
+    }
+    return vals.map((v) => (v ? { owner: v.owner, lamports: BigInt(v.lamports), data: fromB64(v.data[0]) } : null));
+  }
+
+  async getOperatorBalanceLamports(): Promise<bigint | undefined> {
+    if (!this.signer) return undefined;
+    try {
+      const r = await this.rpcCall<{ value: number }>("getBalance", [
+        this.signer.publicKey,
+        { commitment: "confirmed" },
+      ]);
+      return BigInt(r?.value ?? 0);
+    } catch {
+      return undefined;
+    }
+  }
+
+  async getBufferRentLamports(): Promise<bigint> {
+    if (this.bufferRentCache !== undefined) return this.bufferRentCache;
+    const r = await this.rpcCall<number>("getMinimumBalanceForRentExemption", [PROOF_BUFFER_SPACE]);
+    this.bufferRentCache = BigInt(r);
+    return this.bufferRentCache;
   }
 
   async sendRawTransaction(txBytes: Uint8Array): Promise<string> {
@@ -291,6 +679,142 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     return { signature, slot };
   }
 
+  /**
+   * Resolves ONLY the missing ATAs strictly tied to this settlement's typed accounts (max 4 ATAs).
+   * Prevents arbitrary third-party ATA sponsorship abuse while making first-time SPL & Token-2022 flows seamless!
+   */
+  private async resolveMissingAtaIxs(params: {
+    plan: ParsedSettlementPlan;
+    callerEnsureAtas?: EnsureAtaSpec[];
+  }): Promise<CompiledIx[]> {
+    if (!this.autoCreateAtas || !this.signer) return [];
+    const candidates = new Map<string, { ata: string; owner: string; mint: string; tokenProgram: string }>();
+
+    for (const a of params.plan.autoAtas) {
+      candidates.set(a.ata, a);
+    }
+
+    const callerList = (params.callerEnsureAtas ?? []).slice(0, 4);
+    for (const spec of callerList) {
+      if (!spec?.owner || !spec?.mint) continue;
+      const tp = spec.tokenProgram ?? SPL_TOKEN_PROGRAM_ID;
+      if (!isSupportedTokenProgram(tp)) continue;
+      const derived = deriveAssociatedTokenAddress(spec.owner, spec.mint, tp);
+      if (!params.plan.allowedRecipientOrTokenAccounts.has(derived)) {
+        // Strict anti-DoS scoping: refuse creating ATAs not referenced by the settlement instruction!
+        continue;
+      }
+      if (!candidates.has(derived) && candidates.size < 4) {
+        candidates.set(derived, { ata: derived, owner: spec.owner, mint: spec.mint, tokenProgram: tp });
+      }
+    }
+
+    const toCheck = Array.from(candidates.values()).filter((c) => !this.existingAtasCache.has(c.ata));
+    if (toCheck.length === 0) return [];
+
+    const infos = await this.getMultipleAccountsRaw(toCheck.map((c) => c.ata));
+    const missingIxs: CompiledIx[] = [];
+    for (let i = 0; i < toCheck.length; i++) {
+      const c = toCheck[i];
+      if (infos[i] !== null) {
+        this.existingAtasCache.add(c.ata);
+      } else {
+        missingIxs.push(
+          buildCreateAtaIdempotentIx({
+            payer: this.signer.publicKey,
+            ata: c.ata,
+            owner: c.owner,
+            mint: c.mint,
+            tokenProgram: c.tokenProgram,
+          }),
+        );
+      }
+    }
+    return missingIxs;
+  }
+
+  /**
+   * Inspects the leased ProofBuffer on-chain and returns optional atomic `CreateAccountWithSeed`
+   * setup instructions to prepend directly to `0x04 InitOrResetBuf` (zero separate uninitialized buffer tx!).
+   */
+  private async resolveBufferSetupIxs(
+    bufferAddress: string,
+    seedSpec?: DeterministicProofBuffer,
+  ): Promise<CompiledIx[]> {
+    if (!this.signer || !this.programId) return [];
+    if (this.readyBuffersCache.has(bufferAddress)) return [];
+
+    const op = this.signer.publicKey;
+    const opBytes = this.signer.publicKeyBytes;
+    const acc = await this.getAccountInfoRaw(bufferAddress);
+
+    if (acc === null) {
+      if (!this.autoProvisionBuffers || !seedSpec) {
+        throw new Error(
+          `ProofBuffer ${bufferAddress} does not exist on-chain and autoProvisionBuffers is disabled or no seed spec was provided.`,
+        );
+      }
+      const rent = await this.getBufferRentLamports();
+      return [
+        buildCreateAccountWithSeedIx({
+          payer: op,
+          newAccount: bufferAddress,
+          base: seedSpec.base,
+          seed: seedSpec.seed,
+          lamports: rent,
+          space: PROOF_BUFFER_SPACE,
+          owner: this.programId,
+        }),
+      ];
+    }
+
+    // Handle prefunded system-owned zero-data seeded account cleanly!
+    if (acc.owner === SYSTEM_PROGRAM_ID && acc.data.length === 0 && seedSpec && this.autoProvisionBuffers) {
+      const rent = await this.getBufferRentLamports();
+      const ixs: CompiledIx[] = [];
+      if (acc.lamports < rent) {
+        const deficit = rent - acc.lamports;
+        ixs.push({
+          programId: SYSTEM_PROGRAM_ID,
+          keys: [
+            { pubkey: op, isSigner: true, isWritable: true },
+            { pubkey: bufferAddress, isSigner: false, isWritable: true },
+          ],
+          data: concat(u32le(2), u64le(deficit)), // SystemInstruction::Transfer
+        });
+      }
+      ixs.push(
+        ...buildAllocateAndAssignWithSeedIxs({
+          payer: op,
+          account: bufferAddress,
+          base: seedSpec.base,
+          seed: seedSpec.seed,
+          space: PROOF_BUFFER_SPACE,
+          owner: this.programId,
+        }),
+      );
+      return ixs;
+    }
+
+    if (acc.owner !== this.programId || acc.data.length < PROOF_BUFFER_SPACE) {
+      throw new Error(
+        `ProofBuffer ${bufferAddress} has invalid owner (${acc.owner}) or size (${acc.data.length} < ${PROOF_BUFFER_SPACE}).`,
+      );
+    }
+    const magic = acc.data.subarray(0, 8);
+    const isZeroMagic = magic.every((b) => b === 0);
+    if (!isZeroMagic) {
+      if (!bytesEqual(magic, MAGIC_PROOF_BUF)) {
+        throw new Error(`ProofBuffer ${bufferAddress} has unrecognized header magic.`);
+      }
+      if (!bytesEqual(acc.data.subarray(8, 40), opBytes)) {
+        throw new Error(`ProofBuffer ${bufferAddress} is owned by a different operator key.`);
+      }
+    }
+    this.readyBuffersCache.add(bufferAddress);
+    return [];
+  }
+
   async relayVault(params: RelayVaultParams): Promise<RelayResult> {
     // 1. Custom compiler callback takes priority
     if (this.compileVaultTxs) {
@@ -311,15 +835,32 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       };
     }
 
-    // 2. Full Operator-Signed Pooled Upload + Fused Verify + Settle Pipeline!
+    // 2. Full Operator-Signed Pooled Upload + Auto-Seeded Buffer + Auto-ATA + Fused Verify + Settle Pipeline!
     if (this.signer && this.programId && params.settlementAccounts && params.settlementAccounts.length > 0) {
       const pid = this.programId;
       const op = this.signer.publicKey;
       const payload = params.auxBytes?.length ? concat(params.proofBytes, params.auxBytes) : params.proofBytes;
       const totalLen = payload.length;
-      const bhUpload = await this.getLatestBlockhash();
+      if (totalLen > MAX_PROOF_AND_AUX_BYTES) {
+        throw new Error(`Proof + aux payload (${totalLen} B) exceeds ${MAX_PROOF_AND_AUX_BYTES} B buffer capacity.`);
+      }
 
-      // Pre-validate final settlement V1 envelope size (<= 4,096 B) BEFORE sending chunk 0!
+      const plan = parseSettlementPlan({
+        kind: params.kind,
+        settlementIxBytes: params.settlementIxBytes,
+        settlementAccounts: params.settlementAccounts,
+        pubInputsBytes: params.pubInputsBytes,
+        feeOwner: this.feeOwner,
+      });
+
+      // Check buffer setup & missing ATAs up front (note: for 0x09/0x0A, missing ATAs are NEVER created before 0x08 verifies!).
+      const [bufferSetupIxs, missingAtaIxs, bhUpload] = await Promise.all([
+        this.resolveBufferSetupIxs(params.bufferAddress, params.bufferSeedSpec),
+        this.resolveMissingAtaIxs({ plan, callerEnsureAtas: params.ensureAtas }),
+        this.getLatestBlockhash(),
+      ]);
+
+      // Pre-size final settlement V1 envelope non-throwingly BEFORE uploading chunk 0!
       const preCheckAccs = params.settlementAccounts.map((a) => ({ ...a }));
       preCheckAccs[0] = { pubkey: op, isSigner: true, isWritable: true };
       if (params.kind === "exit") {
@@ -332,24 +873,58 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
           preCheckAccs[params.bufferAccountIndex] = { pubkey: params.bufferAddress, isSigner: false, isWritable: true };
         }
       }
-      const preCheckWire = compileAndSignV1Tx({
-        signer: this.signer,
-        recentBlockhash: bhUpload,
-        instructions: [{ programId: pid, keys: preCheckAccs, data: params.settlementIxBytes }],
-        computeUnitLimit: params.computeUnitLimit ?? 1_400_000,
+
+      const exitSettleIxsPreview: CompiledIx[] =
+        params.kind === "exit"
+          ? [...missingAtaIxs, { programId: pid, keys: preCheckAccs, data: params.settlementIxBytes }]
+          : [{ programId: pid, keys: preCheckAccs, data: params.settlementIxBytes }];
+      const previewSize = measureV1TxSize({
+        feePayer: op,
+        instructions: exitSettleIxsPreview,
         priorityFeeLamports: this.priorityFeeLamports,
       });
-      const exitTailBudget = Math.max(0, Math.min(850, SOLANA_TX_V1_MAX_SIZE - preCheckWire.length - 4));
+      if (!previewSize.fits) {
+        throw new Error(
+          `Settlement transaction requires ${previewSize.wireLength} B / ${previewSize.accountCount} accounts (max ${SOLANA_TX_V1_MAX_SIZE} B / ${SOLANA_TX_V1_MAX_ACCOUNTS}).`,
+        );
+      }
+
+      const exitTailBudget = Math.max(0, Math.min(850, SOLANA_TX_V1_MAX_SIZE - previewSize.wireLength - 4));
       const maxTail = params.kind === "exit" ? exitTailBudget : 3_100;
-      const chunk0Len = Math.min(3_300, Math.max(0, totalLen - maxTail));
+
+      // Dynamically size chunk0 so atomic `CreateAccountWithSeed` + `0x04 InitOrResetBuf` ALWAYS fits <= 4,096 B!
+      const tx0BaseSize = measureV1TxSize({
+        feePayer: op,
+        instructions: [
+          ...bufferSetupIxs,
+          {
+            programId: pid,
+            keys: [
+              { pubkey: op, isSigner: true, isWritable: true },
+              { pubkey: params.bufferAddress, isSigner: false, isWritable: true },
+            ],
+            data: new Uint8Array(10),
+          },
+        ],
+        priorityFeeLamports: this.priorityFeeLamports,
+      });
+      const maxChunk0 = Math.max(0, Math.min(3_300, SOLANA_TX_V1_MAX_SIZE - tx0BaseSize.wireLength - 16));
+      const chunk0Len = Math.min(maxChunk0, Math.max(0, totalLen - maxTail));
       const uploadSigs: string[] = [];
 
-      // 2a. `0x04 InitOrResetBuf` with chunk0
-      const d04 = concat(new Uint8Array([0x04]), u32le(totalLen), u32le(params.sessionId), new Uint8Array([0]), payload.subarray(0, chunk0Len));
+      // 2a. Atomic `[CreateAccountWithSeed] + 0x04 InitOrResetBuf` with chunk0
+      const d04 = concat(
+        new Uint8Array([0x04]),
+        u32le(totalLen),
+        u32le(params.sessionId),
+        new Uint8Array([0]),
+        payload.subarray(0, chunk0Len),
+      );
       const tx04 = compileAndSignV1Tx({
         signer: this.signer,
         recentBlockhash: bhUpload,
         instructions: [
+          ...bufferSetupIxs,
           {
             programId: pid,
             keys: [
@@ -359,11 +934,12 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
             data: d04,
           },
         ],
-        computeUnitLimit: 30_000,
+        computeUnitLimit: bufferSetupIxs.length > 0 ? 60_000 : 30_000,
         priorityFeeLamports: this.priorityFeeLamports,
       });
       const sig04 = await this.sendRawTransaction(tx04);
       await this.confirmSignature(sig04);
+      if (bufferSetupIxs.length > 0) this.readyBuffersCache.add(params.bufferAddress);
       uploadSigs.push(sig04);
 
       // 2b. `0x05 WriteChunk` intermediate chunks
@@ -400,7 +976,6 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         uploadSigs.push(sig);
         off = end;
       }
-      // Confirm all uploaded chunks before verification!
       for (const cs of chunkSigs) await this.confirmSignature(cs);
 
       const tailOff = off;
@@ -429,19 +1004,21 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       };
 
       if (params.kind === "exit") {
-        // 2c-exit. Refresh IMT witnesses against live state + fused `0x0B Exit` with tail!
+        // 2c-exit. Atomic `[CreateAssociatedTokenAccountIdempotent...] + fused 0x0B Exit`!
+        // Invalid proofs revert atomically with ZERO ATA rent burned!
         const accounts = params.settlementAccounts.map((a) => ({ ...a }));
         accounts[0] = { pubkey: op, isSigner: true, isWritable: true };
         accounts[params.bufferAccountIndex ?? 2] = { pubkey: params.bufferAddress, isSigner: false, isWritable: true };
         const freshBase = await patchFreshImtWitnesses(params.settlementIxBytes);
         const exitData = tailBytes.length > 0 ? concat(freshBase, u32le(tailOff), tailBytes) : freshBase;
-        // Ensure KEEP_BUFFER_OPEN is set on pooled buffer!
         const patched = exitData.slice();
         patched[1] |= FLAG_KEEP_BUFFER_OPEN;
+
         const { signature, slot } = await this.sendAndConfirmV1(
-          [{ programId: pid, keys: accounts, data: patched }],
+          [...missingAtaIxs, { programId: pid, keys: accounts, data: patched }],
           params.computeUnitLimit ?? 1_400_000,
         );
+        for (const ix of missingAtaIxs) this.existingAtasCache.add(ix.keys[1].pubkey);
         signatures.push(signature);
         return {
           status: slot !== undefined ? "confirmed" : "submitted",
@@ -452,7 +1029,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         };
       }
 
-      // 2c-transact/escrow. Fused `0x08 VerifyAndMintTicket` -> confirm -> `0x09`/`0x0A` -> confirm!
+      // 2c-transact/escrow. Fused `0x08 VerifyAndMintTicket` FIRST -> confirm -> atomic ATA + `0x09`/`0x0A`!
       const tid = BigInt(Date.now()) * 1000n + BigInt(params.sessionId & 0x3ff);
       const tk = deriveTicketPda(pid, op, tid);
       const hasAux = Boolean(params.auxBytes && params.auxBytes.length > 0);
@@ -486,30 +1063,76 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       const settleAccs = params.settlementAccounts.map((a) => ({ ...a }));
       settleAccs[0] = { pubkey: op, isSigner: true, isWritable: true };
       settleAccs[params.ticketAccountIndex ?? 2] = { pubkey: tk.address, isSigner: false, isWritable: true };
-      settleAccs[3] = { pubkey: op, isSigner: false, isWritable: true }; // ticket_owner
+      settleAccs[3] = { pubkey: op, isSigner: false, isWritable: true };
       if (params.bufferAccountIndex !== undefined && params.bufferAccountIndex < settleAccs.length) {
         settleAccs[params.bufferAccountIndex] = { pubkey: params.bufferAddress, isSigner: false, isWritable: true };
       }
       const settleData = await patchFreshImtWitnesses(params.settlementIxBytes);
-      // Ensure pooled buffer stays open if buffer is referenced by 0x09 or 0x0A
       if (params.kind === "transact" && settleData.length > 3) settleData[3] |= FLAG_KEEP_BUFFER_OPEN;
       if (params.kind === "escrow" && settleData.length > 4) settleData[4] |= FLAG_KEEP_BUFFER_OPEN;
 
-      const setRes = await this.sendAndConfirmV1(
-        [{ programId: pid, keys: settleAccs, data: settleData }],
-        params.computeUnitLimit ?? (params.kind === "escrow" ? 800_000 : 350_000),
-      );
-      signatures.push(setRes.signature);
-      return {
-        status: setRes.slot !== undefined ? "confirmed" : "submitted",
-        signatures,
-        finalSignature: setRes.signature,
-        slot: setRes.slot,
-        uploadTxCount: uploadSigs.length,
-      };
+      const settleIx: CompiledIx = { programId: pid, keys: settleAccs, data: settleData };
+      const combinedIxs = [...missingAtaIxs, settleIx];
+      const combinedFit = measureV1TxSize({
+        feePayer: op,
+        instructions: combinedIxs,
+        priorityFeeLamports: this.priorityFeeLamports,
+      });
+
+      const baseCu = params.computeUnitLimit ?? (params.kind === "escrow" ? 800_000 : 350_000);
+      const extraAtaCu = missingAtaIxs.length * 40_000;
+
+      try {
+        let finalIxs = combinedIxs;
+        let finalCu = Math.min(1_400_000, baseCu + extraAtaCu);
+
+        // Prefer atomic single-tx ATA + settlement so failed settlement reverts ATA rent too!
+        // Only split into a setup tx if a large DeFi route + missing ATAs exceeds 4,096 B or 64 keys.
+        if (missingAtaIxs.length > 0 && !combinedFit.fits) {
+          const setupRes = await this.sendAndConfirmV1(missingAtaIxs, Math.min(400_000, 60_000 + extraAtaCu));
+          signatures.push(setupRes.signature);
+          for (const ix of missingAtaIxs) this.existingAtasCache.add(ix.keys[1].pubkey);
+          finalIxs = [settleIx];
+          finalCu = baseCu;
+        }
+
+        const setRes = await this.sendAndConfirmV1(finalIxs, finalCu);
+        if (finalIxs.length > 1) {
+          for (const ix of missingAtaIxs) this.existingAtasCache.add(ix.keys[1].pubkey);
+        }
+        signatures.push(setRes.signature);
+        return {
+          status: setRes.slot !== undefined ? "confirmed" : "submitted",
+          signatures,
+          finalSignature: setRes.signature,
+          slot: setRes.slot,
+          uploadTxCount: uploadSigs.length,
+        };
+      } catch (err) {
+        // Best-effort ticket rent reclamation (`0x0D CloseTicket`) so failed settlements never leak operator rent!
+        try {
+          await this.sendAndConfirmV1(
+            [
+              {
+                programId: pid,
+                keys: [
+                  { pubkey: op, isSigner: true, isWritable: true },
+                  { pubkey: tk.address, isSigner: false, isWritable: true },
+                  { pubkey: op, isSigner: false, isWritable: true },
+                ],
+                data: new Uint8Array([0x0d]),
+              },
+            ],
+            30_000,
+          );
+        } catch {
+          // Ignore secondary cleanup error; ticket also expires cleanly after 300 slots
+        }
+        throw err;
+      }
     }
 
-    // 3. Pre-signed passthrough transaction mode (confirmed on-chain when RPC supports getSignatureStatuses)
+    // 3. Pre-signed passthrough transaction mode
     const sig = await this.sendRawTransaction(params.settlementIxBytes);
     const slot = await this.confirmSignature(sig);
     return {
@@ -524,14 +1147,45 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     serializedTxBytes: Uint8Array;
     accounts?: RelayAccountMeta[];
     computeUnitLimit?: number;
+    ensureAtas?: EnsureAtaSpec[];
   }): Promise<RelayResult> {
     if (this.signer && this.programId && params.accounts && params.accounts.length > 0) {
+      const op = this.signer.publicKey;
       const accs = params.accounts.map((a) => ({ ...a }));
-      accs[0] = { pubkey: this.signer.publicKey, isSigner: true, isWritable: true };
+      accs[0] = { pubkey: op, isSigner: true, isWritable: true };
+      const allowed = new Set(accs.map((a) => a.pubkey));
+      const ataIxs: CompiledIx[] = [];
+      if (this.autoCreateAtas && params.ensureAtas && params.ensureAtas.length > 0) {
+        const specs = params.ensureAtas.slice(0, 2).filter((s) => s?.owner && s?.mint);
+        const derived = specs
+          .map((s) => {
+            const tp = s.tokenProgram ?? SPL_TOKEN_PROGRAM_ID;
+            return { ...s, tp, ata: deriveAssociatedTokenAddress(s.owner, s.mint, tp) };
+          })
+          .filter((x) => allowed.has(x.ata) && !this.existingAtasCache.has(x.ata));
+        if (derived.length > 0) {
+          const infos = await this.getMultipleAccountsRaw(derived.map((d) => d.ata));
+          for (let i = 0; i < derived.length; i++) {
+            if (infos[i] !== null) this.existingAtasCache.add(derived[i].ata);
+            else {
+              ataIxs.push(
+                buildCreateAtaIdempotentIx({
+                  payer: op,
+                  ata: derived[i].ata,
+                  owner: derived[i].owner,
+                  mint: derived[i].mint,
+                  tokenProgram: derived[i].tp,
+                }),
+              );
+            }
+          }
+        }
+      }
       const res = await this.sendAndConfirmV1(
-        [{ programId: this.programId, keys: accs, data: params.serializedTxBytes }],
-        params.computeUnitLimit ?? 300_000,
+        [...ataIxs, { programId: this.programId, keys: accs, data: params.serializedTxBytes }],
+        Math.min(1_400_000, (params.computeUnitLimit ?? 300_000) + ataIxs.length * 40_000),
       );
+      for (const ix of ataIxs) this.existingAtasCache.add(ix.keys[1].pubkey);
       return {
         status: res.slot !== undefined ? "confirmed" : "submitted",
         signatures: [res.signature],

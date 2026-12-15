@@ -1,24 +1,83 @@
 /**
- * Pooled `36 KB` `ProofBuffer` Lease Allocator + Amortized Rent Fee Quoter + Per-Mint Asset Denomination Policy.
+ * Pooled `36 KB` `ProofBuffer` Lease Allocator, Multi-Asset Policy & Fee Quoter,
+ * and Pre-Upload Enforcement Engine for `audren-gateway/v1`.
  */
 
-import { deriveAssociatedTokenAddress, USDC_MINT_DEVNET, USDC_MINT_MAINNET, WSOL_MINT } from "./pda.js";
+import {
+  computeToken2022TransferFee,
+  grossUpForToken2022Fee,
+  offlineFallbackMintInfo,
+  verifiedUsdStablecoinsForCluster,
+  type MintAndAccountInspector,
+  type OnChainMintInfo,
+  type PriceOracle,
+} from "./mint-inspector.js";
+import {
+  deriveAssociatedTokenAddress,
+  SPL_TOKEN_PROGRAM_ID,
+  USDC_MINT_DEVNET,
+  USDC_MINT_MAINNET,
+  USDS_MINT_MAINNET,
+  USDT_MINT_MAINNET,
+  WSOL_MINT,
+  type DeterministicProofBuffer,
+} from "./pda.js";
+
+export class GatewayHttpError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly details?: Record<string, unknown>;
+
+  constructor(status: number, code: string, message: string, details?: Record<string, unknown>) {
+    super(message);
+    this.name = "GatewayHttpError";
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
 
 export interface PooledBufferLease {
   bufferAddress: string;
   sessionId: number;
   expiresAtMs: number;
+  /** Present when the buffer was deterministically derived via `CreateAccountWithSeed` and can auto-provision. */
+  seedSpec?: DeterministicProofBuffer;
+}
+
+function randomSessionId(): number {
+  const arr = new Uint32Array(1);
+  crypto.getRandomValues(arr);
+  return (arr[0] | 1) >>> 0;
 }
 
 export class ProofBufferPool {
   private readonly buffers: string[];
+  private readonly seedSpecs = new Map<string, DeterministicProofBuffer>();
   private readonly leases = new Map<string, PooledBufferLease>();
-  private nextSessionId = 1;
   private readonly ttlMs: number;
 
-  constructor(buffers: string[], ttlMs = 120_000) {
+  constructor(buffers: string[], ttlMs = 120_000, seedSpecs?: DeterministicProofBuffer[]) {
     this.buffers = [...buffers];
     this.ttlMs = ttlMs;
+    if (seedSpecs) {
+      for (const spec of seedSpecs) {
+        this.seedSpecs.set(spec.address, spec);
+        if (!this.buffers.includes(spec.address)) this.buffers.push(spec.address);
+      }
+    }
+  }
+
+  totalCount(): number {
+    return this.buffers.length;
+  }
+
+  getBufferAddresses(): string[] {
+    return [...this.buffers];
+  }
+
+  getSeedSpec(bufferAddress: string): DeterministicProofBuffer | undefined {
+    return this.seedSpecs.get(bufferAddress);
   }
 
   availableCount(nowMs = Date.now()): number {
@@ -32,8 +91,9 @@ export class ProofBufferPool {
       if (!this.leases.has(addr)) {
         const lease: PooledBufferLease = {
           bufferAddress: addr,
-          sessionId: this.nextSessionId++,
+          sessionId: randomSessionId(),
           expiresAtMs: nowMs + this.ttlMs,
+          seedSpec: this.seedSpecs.get(addr),
         };
         this.leases.set(addr, lease);
         return lease;
@@ -70,17 +130,40 @@ export type GatewayOperation =
   | "card_swap"
   | "emergency_sweep";
 
+export type GatewayPricingMode = "cost-recovery" | "subsidized";
+export type GatewayMintPolicy = "any" | "allowlist";
+
+export interface CustomMintRate {
+  /** USD price per 1 whole token (e.g. `1.0` for a USD stablecoin, `0.00002` for BONK). */
+  usdPrice?: number;
+  /** Whole tokens per 1 SOL (e.g. `180` if 1 SOL = 180 tokens). */
+  tokensPerSol?: number;
+  /** Fixed flat fee in atomic units for this mint. */
+  flatFeeAtomic?: string;
+}
+
 export interface GatewayPolicyConfig {
   cluster: "mainnet-beta" | "devnet" | "localnet";
   programId: string;
   poolPda: string;
   feePayer: string;
-  /** Default fallback fee ATA (used when `feeAtas[mint]` is not explicitly provided). */
-  feeAta: string;
-  /** Per-mint fee settlement token accounts (`mint -> ATA`). */
+  /** Wallet receiving collected fees; defaults to `feePayer` (set to a cold wallet to separate fee custody). */
+  feeOwner?: string;
+  /** Legacy fallback fee ATA (only used if ATA derivation fails on invalid pubkeys). */
+  feeAta?: string;
+  /** Explicit per-mint fee token account overrides (`mint -> ATA`). Derived automatically for every other mint! */
   feeAtas?: Record<string, string>;
-  supportedMints: string[];
-  /** Reference SOL/USD price used to convert lamport-denominated costs into USDC micro-units (`6` decimals). */
+  /**
+   * Advertised mint list (backwards-compatible `supportedMints: string[]` on `/v1/info`).
+   * When `mintPolicy === "allowlist"`, only these mints are accepted; when `mintPolicy === "any"`,
+   * ANY compatible SPL or Token-2022 mint is accepted (subject to pricing availability in `cost-recovery`).
+   */
+  supportedMints?: string[];
+  mintPolicy?: GatewayMintPolicy;
+  pricingMode?: GatewayPricingMode;
+  /** Operator-configured custom rates for arbitrary SPL / Token-2022 mints. */
+  mintRates?: Record<string, CustomMintRate>;
+  /** Optional static SOL/USD price override (used when `priceOracle` is unset or offline). */
   solPriceUsd?: number;
   /** Live lamports-per-byte rent factor (Mainnet SIMD-0437-3 = `2,575` lpb -> `26,697,600` lam / `10,240 B` page). */
   lamportsPerByte?: number;
@@ -88,49 +171,185 @@ export interface GatewayPolicyConfig {
   marginBps?: number;
   maxRequestsPerMinute?: number;
   quoteTtlMs?: number;
+  /** Daily SOL sponsorship cap (lamports) for `pricingMode === "subsidized"` anti-drain protection. */
+  maxDailySponsoredLamports?: bigint;
+  /** Allowed CORS origins (`["*"]` by default; exact origin allowlist when configured). */
+  corsOrigins?: string[];
+  autoCreateAtas?: boolean;
+  autoProvisionBuffers?: boolean;
+  inspector?: MintAndAccountInspector;
+  priceOracle?: PriceOracle;
+}
+
+export interface QuoteRequestParams {
+  operation: GatewayOperation;
+  mint: string;
+  kemCount?: number;
+  nOut?: 1 | 2 | 3;
+  /** Set true if the recipient token account does not exist yet and should be auto-created by the Gateway. */
+  createRecipientAta?: boolean;
+  /** Set true if an escrow shard ATA does not exist yet and should be auto-created by the Gateway. */
+  createEscrowAta?: boolean;
+  /** Number of additional missing ATAs expected (0..3). */
+  extraAtaCount?: number;
 }
 
 export interface FeeQuoteResult {
   quoteId: string;
   expiresAtMs: number;
+  operation: GatewayOperation;
   baseFeeLamports: string;
   amortizedLedgerRentLamports: string;
   amortizedKemRentLamports: string;
+  ataCreationRentLamports: string;
   quotedLamportsTotal: string;
-  feeDenomination: "lamports" | "micro-usdc";
+  feeDenomination: "lamports" | "micro-usdc" | "atomic";
   totalFeeAtomic: string;
   feeMint: string;
   feeAta: string;
+  feeAtaExists: boolean;
+  mintDecimals: number;
+  tokenProgram: string;
+  pricingMode: GatewayPricingMode;
+  pricingSource: "native-sol" | "stablecoin" | "operator-rate" | "jupiter-price" | "subsidized";
+  priceTimestampMs?: number;
+  /** Non-zero when the mint is a Token-2022 TransferFeeConfig mint (totalFeeAtomic is grossed up so net fee covers costs). */
+  transferFeeBps?: number;
 }
 
 export function defaultUsdcMintForCluster(cluster: "mainnet-beta" | "devnet" | "localnet"): string {
   return cluster === "mainnet-beta" ? USDC_MINT_MAINNET : USDC_MINT_DEVNET;
 }
 
+export function defaultKnownPricedMintsForCluster(cluster: "mainnet-beta" | "devnet" | "localnet"): string[] {
+  if (cluster === "mainnet-beta") {
+    return [WSOL_MINT, USDC_MINT_MAINNET, USDT_MINT_MAINNET, USDS_MINT_MAINNET];
+  }
+  return [WSOL_MINT, USDC_MINT_DEVNET];
+}
+
+function pow10BigInt(decimals: number): bigint {
+  let out = 1n;
+  for (let i = 0; i < decimals; i++) out *= 10n;
+  return out;
+}
+
+/** Exact integer ceiling conversion from lamports to a token's atomic units given `tokensPerSol` (whole tokens per 1 SOL). */
+function convertLamportsToTokenAtomic(totalLamports: bigint, tokensPerSol: number, decimals: number): bigint {
+  if (totalLamports <= 0n) return 0n;
+  if (!Number.isFinite(tokensPerSol) || tokensPerSol <= 0) {
+    throw new GatewayHttpError(422, "UNPRICED_MINT", "Invalid positive exchange rate for token pricing.");
+  }
+  // Scale `tokensPerSol` by 1e9 for high precision (handles meme coins down to 1e-9 and BTC up to 1e9).
+  const SCALE = 1_000_000_000n;
+  const scaledRate = BigInt(Math.max(1, Math.round(tokensPerSol * 1_000_000_000)));
+  const decScale = pow10BigInt(Math.max(0, Math.min(18, decimals)));
+  const numerator = totalLamports * scaledRate * decScale;
+  const denominator = 1_000_000_000n * SCALE;
+  const converted = (numerator + denominator - 1n) / denominator;
+  return converted < 1n ? 1n : converted;
+}
+
+interface StoredQuote {
+  quote: FeeQuoteResult;
+  minRequiredAtomic: bigint;
+  expectedFeeAta: string;
+}
+
+export interface ResolvedGatewayPolicyConfig {
+  cluster: "mainnet-beta" | "devnet" | "localnet";
+  programId: string;
+  poolPda: string;
+  feePayer: string;
+  feeOwner: string;
+  feeAta: string;
+  feeAtas: Record<string, string>;
+  supportedMints: string[];
+  mintPolicy: GatewayMintPolicy;
+  pricingMode: GatewayPricingMode;
+  mintRates: Record<string, CustomMintRate>;
+  solPriceUsd?: number;
+  lamportsPerByte: number;
+  baseTxFeeLamports: bigint;
+  marginBps: number;
+  maxRequestsPerMinute: number;
+  quoteTtlMs: number;
+  maxDailySponsoredLamports: bigint;
+  corsOrigins: string[];
+  autoCreateAtas: boolean;
+  autoProvisionBuffers: boolean;
+}
+
 export class GatewayPolicyEngine {
-  readonly config: Required<GatewayPolicyConfig>;
+  readonly config: ResolvedGatewayPolicyConfig;
+  private readonly explicitFeeAtas: Record<string, string>;
+  private readonly inspector?: MintAndAccountInspector;
+  private readonly priceOracle?: PriceOracle;
   private readonly reqLog = new Map<string, number[]>();
+  private readonly storedQuotes = new Map<string, StoredQuote>();
+  private dailySponsored = { dayKey: "", lamports: 0n };
 
   constructor(cfg: GatewayPolicyConfig) {
-    const feeAtas: Record<string, string> = { ...(cfg.feeAtas ?? {}) };
-    for (const mint of cfg.supportedMints) {
+    const feeOwner = cfg.feeOwner?.trim() || cfg.feePayer;
+    const mintPolicy: GatewayMintPolicy =
+      cfg.mintPolicy ?? (cfg.supportedMints && cfg.supportedMints.length > 0 ? "allowlist" : "any");
+    const pricingMode: GatewayPricingMode = cfg.pricingMode ?? "cost-recovery";
+    const advertisedMints =
+      cfg.supportedMints && cfg.supportedMints.length > 0
+        ? [...cfg.supportedMints]
+        : [
+            ...defaultKnownPricedMintsForCluster(cfg.cluster),
+            ...Object.keys(cfg.mintRates ?? {}),
+          ].filter((v, i, a) => a.indexOf(v) === i);
+
+    const explicitFeeAtas: Record<string, string> = { ...(cfg.feeAtas ?? {}) };
+    const feeAtas: Record<string, string> = { ...explicitFeeAtas };
+    for (const mint of defaultKnownPricedMintsForCluster(cfg.cluster)) {
       if (!feeAtas[mint]) {
         try {
-          feeAtas[mint] = deriveAssociatedTokenAddress(cfg.feePayer, mint);
+          feeAtas[mint] = deriveAssociatedTokenAddress(feeOwner, mint, SPL_TOKEN_PROGRAM_ID);
         } catch {
-          feeAtas[mint] = cfg.feeAta;
+          if (cfg.feeAta) feeAtas[mint] = cfg.feeAta;
         }
       }
     }
+
+    const defaultWsolAta =
+      feeAtas[WSOL_MINT] ??
+      cfg.feeAta ??
+      (() => {
+        try {
+          return deriveAssociatedTokenAddress(feeOwner, WSOL_MINT, SPL_TOKEN_PROGRAM_ID);
+        } catch {
+          return feeOwner;
+        }
+      })();
+
+    this.explicitFeeAtas = explicitFeeAtas;
+    this.inspector = cfg.inspector;
+    this.priceOracle = cfg.priceOracle;
     this.config = {
-      lamportsPerByte: 2575,
-      baseTxFeeLamports: 10_000n,
-      marginBps: 500, // 5% operator margin on amortized rent
-      solPriceUsd: 180,
-      maxRequestsPerMinute: 120,
-      quoteTtlMs: 60_000,
-      ...cfg,
+      cluster: cfg.cluster,
+      programId: cfg.programId,
+      poolPda: cfg.poolPda,
+      feePayer: cfg.feePayer,
+      feeOwner,
+      feeAta: defaultWsolAta,
       feeAtas,
+      supportedMints: advertisedMints,
+      mintPolicy,
+      pricingMode,
+      mintRates: { ...(cfg.mintRates ?? {}) },
+      solPriceUsd: cfg.solPriceUsd,
+      lamportsPerByte: cfg.lamportsPerByte ?? 2575,
+      baseTxFeeLamports: cfg.baseTxFeeLamports ?? 10_000n,
+      marginBps: cfg.marginBps ?? 500,
+      maxRequestsPerMinute: cfg.maxRequestsPerMinute ?? 120,
+      quoteTtlMs: cfg.quoteTtlMs ?? 60_000,
+      maxDailySponsoredLamports: cfg.maxDailySponsoredLamports ?? 250_000_000n, // 0.25 SOL/day default cap
+      corsOrigins: cfg.corsOrigins && cfg.corsOrigins.length > 0 ? [...cfg.corsOrigins] : ["*"],
+      autoCreateAtas: cfg.autoCreateAtas ?? true,
+      autoProvisionBuffers: cfg.autoProvisionBuffers ?? true,
     };
   }
 
@@ -146,18 +365,28 @@ export class GatewayPolicyEngine {
     return true;
   }
 
-  /**
-   * Computes exact transparent amortized page-rollover rent + Solana base fee in the requested mint's atomic units:
-   * - WSOL: exact lamports (`9` decimals)
-   * - USDC (Mainnet or Devnet mint): converted via `solPriceUsd` into micro-USDC (`6` decimals, min `100` = `$0.0001`)
-   */
-  quote(
-    params: { operation: GatewayOperation; mint: string; kemCount?: number; nOut?: 1 | 2 | 3 },
-    nowMs = Date.now(),
-  ): FeeQuoteResult {
-    if (this.config.supportedMints.length > 0 && !this.config.supportedMints.includes(params.mint)) {
-      throw new Error(`Mint ${params.mint} not enabled by gateway policy`);
-    }
+  /** Derives or returns the exact fee settlement ATA for any mint (Classic SPL or Token-2022). */
+  resolveFeeAta(mint: string, tokenProgram = SPL_TOKEN_PROGRAM_ID): string {
+    const explicit = this.explicitFeeAtas[mint];
+    if (explicit) return explicit;
+    const derived = deriveAssociatedTokenAddress(this.config.feeOwner, mint, tokenProgram);
+    this.config.feeAtas[mint] = derived;
+    return derived;
+  }
+
+  /** Computes the underlying lamport cost components (base Solana txs + amortized ledger/KEM page rent). */
+  private computeLamportComponents(params: {
+    operation: GatewayOperation;
+    kemCount?: number;
+    nOut?: 1 | 2 | 3;
+    ataCreationRentLamports?: bigint;
+  }): {
+    baseFee: bigint;
+    ledgerAmort: bigint;
+    kemAmort: bigint;
+    ataRent: bigint;
+    totalLamports: bigint;
+  } {
     const pageRent = BigInt(10240 + 128) * BigInt(this.config.lamportsPerByte);
     let ledgerAmort = 0n;
     let kemAmort = 0n;
@@ -166,18 +395,19 @@ export class GatewayPolicyEngine {
     switch (params.operation) {
       case "card_pay":
       case "card_swap":
-        baseFee = 6_000n; // 5,000 base signature + 1,000 default priority fee
+        baseFee = 6_000n; // 1 TX (5,000 base signature + 1,000 priority fee)
         ledgerAmort = 0n;
         kemAmort = 0n;
         break;
       case "exit":
-        baseFee = 55_000n;
+        // 9 chunk uploads + 1 fused 0x0B Exit = 10 txs (~60,000 lamports at default priority)
+        baseFee = 60_000n;
         ledgerAmort = (pageRent + 151n) / 152n;
         break;
       case "transact":
       case "swap": {
-        baseFee = 60_000n;
-        // 3-output records (203 B framed) fit 50/page; 1–2-output records (158 B framed) fit 64/page
+        // 8–9 uploads + 0x08 VerifyAndMintTicket + 0x09/0x0A settlement (~65,000 lamports)
+        baseFee = 65_000n;
         const perPage = params.nOut === 3 ? 50n : 64n;
         ledgerAmort = (pageRent + perPage - 1n) / perPage;
         kemAmort = BigInt(params.kemCount ?? 0) * ((pageRent + 8n) / 9n);
@@ -185,42 +415,412 @@ export class GatewayPolicyEngine {
       }
       case "emergency_sweep":
         baseFee = 6_000n;
-        // Emergency sweep emits up to 2 Deposit records (token + shielded rent)
         ledgerAmort = 2n * ((pageRent + 181n) / 182n);
         break;
     }
 
-    const sub = baseFee + ledgerAmort + kemAmort;
+    const ataRent = params.ataCreationRentLamports ?? 0n;
+    const sub = baseFee + ledgerAmort + kemAmort + ataRent;
     const totalLamports = (sub * BigInt(10_000 + this.config.marginBps)) / 10_000n;
+    return { baseFee, ledgerAmort, kemAmort, ataRent, totalLamports };
+  }
 
-    const isUsdc = params.mint === USDC_MINT_MAINNET || params.mint === USDC_MINT_DEVNET;
-    let totalFeeAtomic = totalLamports;
-    let feeDenomination: "lamports" | "micro-usdc" = "lamports";
-    if (isUsdc) {
-      feeDenomination = "micro-usdc";
-      const priceMicroUsdPerSol = BigInt(Math.max(1, Math.round(this.config.solPriceUsd * 1_000_000)));
-      // ceil(totalLamports * priceMicroUsdPerSol / 1_000_000_000), floor 100 ($0.0001)
-      const converted = (totalLamports * priceMicroUsdPerSol + 999_999_999n) / 1_000_000_000n;
-      totalFeeAtomic = converted < 100n ? 100n : converted;
-    } else if (params.mint !== WSOL_MINT) {
-      // Unknown non-WSOL/non-USDC mint fallback: preserve lamport-equivalent atomic value
-      totalFeeAtomic = totalLamports;
+  private assertMintAllowedByPolicy(mint: string): void {
+    if (this.config.mintPolicy === "allowlist" && !this.config.supportedMints.includes(mint)) {
+      throw new GatewayHttpError(
+        422,
+        "MINT_NOT_ALLOWED",
+        `Mint ${mint} is not enabled by this gateway's allowlist (${this.config.supportedMints.join(", ")}). Submit directly on Solana (Direct Self-Pay) or choose an open-mint gateway.`,
+        { mint, supportedMints: this.config.supportedMints },
+      );
+    }
+  }
+
+  private recordQuote(quote: FeeQuoteResult): void {
+    const now = Date.now();
+    this.storedQuotes.set(quote.quoteId, {
+      quote,
+      minRequiredAtomic: BigInt(quote.totalFeeAtomic),
+      expectedFeeAta: quote.feeAta,
+    });
+    if (this.storedQuotes.size > 1024) {
+      for (const [k, v] of this.storedQuotes) {
+        if (v.quote.expiresAtMs <= now) this.storedQuotes.delete(k);
+      }
+      while (this.storedQuotes.size > 1024) {
+        const oldest = this.storedQuotes.keys().next().value;
+        if (oldest === undefined) break;
+        this.storedQuotes.delete(oldest);
+      }
+    }
+  }
+
+  getStoredQuote(quoteId: string, nowMs = Date.now()): StoredQuote | null {
+    const rec = this.storedQuotes.get(quoteId);
+    if (!rec) return null;
+    if (rec.quote.expiresAtMs <= nowMs) {
+      this.storedQuotes.delete(quoteId);
+      return null;
+    }
+    return rec;
+  }
+
+  /** Track and enforce daily SOL sponsorship cap for `subsidized` mode. */
+  reserveSponsoredLamports(lamports: bigint, nowMs = Date.now()): void {
+    const dayKey = new Date(nowMs).toISOString().slice(0, 10);
+    if (this.dailySponsored.dayKey !== dayKey) {
+      this.dailySponsored = { dayKey, lamports: 0n };
+    }
+    if (this.dailySponsored.lamports + lamports > this.config.maxDailySponsoredLamports) {
+      throw new GatewayHttpError(
+        429,
+        "DAILY_SPONSOR_CAP_REACHED",
+        `This subsidized gateway has reached its daily sponsorship budget (${Number(this.config.maxDailySponsoredLamports) / 1e9} SOL/day). Submit directly on Solana (Direct Self-Pay) or try again after UTC midnight.`,
+      );
+    }
+    this.dailySponsored.lamports += lamports;
+  }
+
+  getDailySponsoredLamports(nowMs = Date.now()): bigint {
+    const dayKey = new Date(nowMs).toISOString().slice(0, 10);
+    return this.dailySponsored.dayKey === dayKey ? this.dailySponsored.lamports : 0n;
+  }
+
+  /**
+   * Synchronous quote helper (preserves backwards compatibility for offline callers/tests).
+   * Rejects unpriced unknown mints with `422 UNPRICED_MINT` instead of mispricing lamports as token units!
+   */
+  quote(params: QuoteRequestParams, nowMs = Date.now()): FeeQuoteResult {
+    this.assertMintAllowedByPolicy(params.mint);
+    const mintInfo = offlineFallbackMintInfo(params.mint);
+    return this.buildFinalQuote(params, mintInfo, true, 0n, null, nowMs);
+  }
+
+  /**
+   * Full async multi-asset quote with on-chain mint inspection (Classic SPL & Token-2022),
+   * PermanentDelegate/NonTransferable rejection, missing ATA rent accounting, and live oracle pricing.
+   */
+  async quoteAsync(params: QuoteRequestParams, nowMs = Date.now()): Promise<FeeQuoteResult> {
+    this.assertMintAllowedByPolicy(params.mint);
+
+    // 1. Inspect mint on-chain when RPC inspector is configured
+    const mintInfo: OnChainMintInfo = this.inspector
+      ? await this.inspector.inspectMint(params.mint)
+      : offlineFallbackMintInfo(params.mint);
+
+    if (mintInfo.unsupportedReason) {
+      throw new GatewayHttpError(422, "UNSUPPORTED_MINT", mintInfo.unsupportedReason, {
+        mint: params.mint,
+        tokenProgram: mintInfo.tokenProgram,
+        hasPermanentDelegate: mintInfo.hasPermanentDelegate,
+        isNonTransferable: mintInfo.isNonTransferable,
+      });
     }
 
+    if ((params.operation === "card_pay" || params.operation === "card_swap") && mintInfo.isToken2022) {
+      throw new GatewayHttpError(
+        422,
+        "CARD_SPL_ONLY",
+        `Everyday Spending Cards support Classic SPL tokens only (Token-2022 mint ${params.mint} stays in your Private Vault).`,
+        { mint: params.mint, tokenProgram: mintInfo.tokenProgram },
+      );
+    }
+
+    // 2. Compute exact ATA existence & missing ATA rent
+    const feeAta = this.resolveFeeAta(params.mint, mintInfo.tokenProgram);
+    const needsFeeLeg =
+      this.config.pricingMode === "cost-recovery" &&
+      params.operation !== "card_pay" &&
+      params.operation !== "card_swap" &&
+      params.operation !== "emergency_sweep";
+
+    let feeAtaExists = true;
+    let missingAtaCount = 0;
+    if (needsFeeLeg && this.inspector && this.config.autoCreateAtas) {
+      const feeAcc = await this.inspector.getAccountInfo(feeAta);
+      feeAtaExists = feeAcc !== null;
+      if (!feeAtaExists) missingAtaCount += 1;
+    }
+    if (params.createRecipientAta) missingAtaCount += 1;
+    if (params.createEscrowAta) missingAtaCount += 1;
+    if (params.extraAtaCount && params.extraAtaCount > 0) {
+      missingAtaCount += Math.min(3, Math.floor(params.extraAtaCount));
+    }
+
+    let ataRentLamports = 0n;
+    if (missingAtaCount > 0) {
+      const perAtaRent = this.inspector
+        ? await this.inspector.getMinimumBalanceForRentExemption(mintInfo.ataSpace)
+        : BigInt(mintInfo.ataSpace + 128) * BigInt(this.config.lamportsPerByte);
+      ataRentLamports = perAtaRent * BigInt(missingAtaCount);
+    }
+
+    // 3. Resolve live market prices when needed (never required for WSOL or subsidized mode)
+    let livePrices: Record<string, { priceUsd: number; timestampMs: number }> | null = null;
+    const stableSet = verifiedUsdStablecoinsForCluster(this.config.cluster);
+    const hasCustomRate = Boolean(this.config.mintRates[params.mint]);
+    const needsLivePrice =
+      this.config.pricingMode === "cost-recovery" &&
+      params.mint !== WSOL_MINT &&
+      !hasCustomRate &&
+      (this.priceOracle !== undefined) &&
+      (stableSet.has(params.mint) ? this.config.solPriceUsd === undefined : true);
+
+    if (needsLivePrice && this.priceOracle) {
+      const lookupMints = stableSet.has(params.mint) ? [WSOL_MINT] : [WSOL_MINT, params.mint];
+      livePrices = await this.priceOracle.getUsdPrices(lookupMints);
+    }
+
+    return this.buildFinalQuote(params, mintInfo, feeAtaExists, ataRentLamports, livePrices, nowMs);
+  }
+
+  private buildFinalQuote(
+    params: QuoteRequestParams,
+    mintInfo: OnChainMintInfo,
+    feeAtaExists: boolean,
+    ataRentLamports: bigint,
+    livePrices: Record<string, { priceUsd: number; timestampMs: number }> | null,
+    nowMs: number,
+  ): FeeQuoteResult {
+    const { baseFee, ledgerAmort, kemAmort, ataRent, totalLamports } = this.computeLamportComponents({
+      operation: params.operation,
+      kemCount: params.kemCount,
+      nOut: params.nOut,
+      ataCreationRentLamports: ataRentLamports,
+    });
+
+    const isUsdc = params.mint === USDC_MINT_MAINNET || params.mint === USDC_MINT_DEVNET;
+    const feeAta = this.resolveFeeAta(params.mint, mintInfo.tokenProgram);
     const rand = crypto.getRandomValues(new Uint8Array(8));
     const qid = "q1_" + Array.from(rand, (b) => b.toString(16).padStart(2, "0")).join("");
 
-    return {
+    // Subsidized mode: $0 user fee on ANY valid SPL or Token-2022 mint while preserving transparent cost accounting!
+    if (this.config.pricingMode === "subsidized") {
+      const quote: FeeQuoteResult = {
+        quoteId: qid,
+        expiresAtMs: nowMs + this.config.quoteTtlMs,
+        operation: params.operation,
+        baseFeeLamports: baseFee.toString(),
+        amortizedLedgerRentLamports: ledgerAmort.toString(),
+        amortizedKemRentLamports: kemAmort.toString(),
+        ataCreationRentLamports: ataRent.toString(),
+        quotedLamportsTotal: totalLamports.toString(),
+        feeDenomination: params.mint === WSOL_MINT ? "lamports" : isUsdc ? "micro-usdc" : "atomic",
+        totalFeeAtomic: "0",
+        feeMint: params.mint,
+        feeAta,
+        feeAtaExists,
+        mintDecimals: mintInfo.decimals,
+        tokenProgram: mintInfo.tokenProgram,
+        pricingMode: "subsidized",
+        pricingSource: "subsidized",
+        ...(mintInfo.transferFeeBps > 0 ? { transferFeeBps: mintInfo.transferFeeBps } : {}),
+      };
+      this.recordQuote(quote);
+      return quote;
+    }
+
+    // Cost-recovery mode: exact integer conversion with zero dangerous unknown-mint fallback!
+    let netFeeAtomic: bigint;
+    let feeDenomination: "lamports" | "micro-usdc" | "atomic";
+    let pricingSource: FeeQuoteResult["pricingSource"];
+    let priceTimestampMs: number | undefined;
+
+    const stableSet = verifiedUsdStablecoinsForCluster(this.config.cluster);
+    const customRate = this.config.mintRates[params.mint];
+
+    if (params.mint === WSOL_MINT) {
+      netFeeAtomic = totalLamports;
+      feeDenomination = "lamports";
+      pricingSource = "native-sol";
+      priceTimestampMs = nowMs;
+    } else if (customRate) {
+      feeDenomination = isUsdc ? "micro-usdc" : "atomic";
+      pricingSource = "operator-rate";
+      priceTimestampMs = nowMs;
+      if (customRate.flatFeeAtomic !== undefined) {
+        netFeeAtomic = BigInt(customRate.flatFeeAtomic);
+      } else if (customRate.tokensPerSol !== undefined) {
+        netFeeAtomic = convertLamportsToTokenAtomic(totalLamports, customRate.tokensPerSol, mintInfo.decimals);
+      } else if (customRate.usdPrice !== undefined && customRate.usdPrice > 0) {
+        const solUsd = livePrices?.[WSOL_MINT]?.priceUsd ?? this.config.solPriceUsd;
+        if (!solUsd || solUsd <= 0) {
+          throw new GatewayHttpError(
+            503,
+            "SOL_PRICE_UNAVAILABLE",
+            `Live SOL/USD price is temporarily unavailable to price ${params.mint}. Submit directly on Solana (Direct Self-Pay) or configure SOL_PRICE_USD.`,
+          );
+        }
+        netFeeAtomic = convertLamportsToTokenAtomic(totalLamports, solUsd / customRate.usdPrice, mintInfo.decimals);
+      } else {
+        throw new GatewayHttpError(422, "UNPRICED_MINT", `Invalid operator rate entry for mint ${params.mint}.`);
+      }
+    } else if (stableSet.has(params.mint)) {
+      const liveSol = livePrices?.[WSOL_MINT];
+      const solUsd = liveSol?.priceUsd ?? this.config.solPriceUsd;
+      if (!solUsd || !Number.isFinite(solUsd) || solUsd <= 0) {
+        throw new GatewayHttpError(
+          503,
+          "SOL_PRICE_UNAVAILABLE",
+          `Live SOL/USD price is unavailable to quote stablecoin ${params.mint}. Submit directly on Solana (Direct Self-Pay) or configure SOL_PRICE_USD on the gateway.`,
+        );
+      }
+      feeDenomination = isUsdc ? "micro-usdc" : "atomic";
+      pricingSource = "stablecoin";
+      priceTimestampMs = liveSol?.timestampMs ?? nowMs;
+      const converted = convertLamportsToTokenAtomic(totalLamports, solUsd, mintInfo.decimals);
+      // Preserve micro-USDC floor of 100 ($0.0001) for 6-decimal stables
+      const minFloor = mintInfo.decimals === 6 ? 100n : 1n;
+      netFeeAtomic = converted < minFloor ? minFloor : converted;
+    } else if (livePrices?.[WSOL_MINT] && livePrices?.[params.mint]) {
+      const solUsd = livePrices[WSOL_MINT].priceUsd;
+      const tokUsd = livePrices[params.mint].priceUsd;
+      feeDenomination = "atomic";
+      pricingSource = "jupiter-price";
+      priceTimestampMs = Math.min(livePrices[WSOL_MINT].timestampMs, livePrices[params.mint].timestampMs);
+      netFeeAtomic = convertLamportsToTokenAtomic(totalLamports, solUsd / tokUsd, mintInfo.decimals);
+    } else {
+      throw new GatewayHttpError(
+        422,
+        "UNPRICED_MINT",
+        `This gateway does not have a live price rate to collect relay fees in ${params.mint}. You can submit directly on Solana (Direct Self-Pay, zero gateway needed), use a subsidized gateway, or configure MINT_RATES_JSON / PRICE_ORACLE=jupiter on your gateway.`,
+        { mint: params.mint, pricingMode: this.config.pricingMode },
+      );
+    }
+
+    // Gross up for Token-2022 TransferFeeConfig so net fee received by operator covers real SOL costs!
+    const totalFeeAtomic =
+      mintInfo.transferFeeBps > 0
+        ? grossUpForToken2022Fee(netFeeAtomic, mintInfo.transferFeeBps, mintInfo.transferFeeMax)
+        : netFeeAtomic;
+
+    // Sanity check net fee received >= netFeeAtomic
+    if (mintInfo.transferFeeBps > 0) {
+      const t22Fee = computeToken2022TransferFee(totalFeeAtomic, mintInfo.transferFeeBps, mintInfo.transferFeeMax);
+      if (totalFeeAtomic - t22Fee < netFeeAtomic) {
+        throw new GatewayHttpError(422, "UNSUPPORTED_MINT", `Transfer fee on ${params.mint} prevents net fee recovery.`);
+      }
+    }
+
+    const quote: FeeQuoteResult = {
       quoteId: qid,
       expiresAtMs: nowMs + this.config.quoteTtlMs,
+      operation: params.operation,
       baseFeeLamports: baseFee.toString(),
       amortizedLedgerRentLamports: ledgerAmort.toString(),
       amortizedKemRentLamports: kemAmort.toString(),
+      ataCreationRentLamports: ataRent.toString(),
       quotedLamportsTotal: totalLamports.toString(),
       feeDenomination,
       totalFeeAtomic: totalFeeAtomic.toString(),
       feeMint: params.mint,
-      feeAta: this.config.feeAtas[params.mint] ?? this.config.feeAta,
+      feeAta,
+      feeAtaExists,
+      mintDecimals: mintInfo.decimals,
+      tokenProgram: mintInfo.tokenProgram,
+      pricingMode: "cost-recovery",
+      pricingSource,
+      priceTimestampMs,
+      ...(mintInfo.transferFeeBps > 0 ? { transferFeeBps: mintInfo.transferFeeBps } : {}),
     };
+    this.recordQuote(quote);
+    return quote;
+  }
+
+  /**
+   * Pre-upload fee & fee-account policy enforcement for `/v1/relay/vault`!
+   * Prevents modified clients from draining operator SOL with `fee = 0` or wrong `fee_ata`.
+   */
+  async enforceVaultRelayPolicy(params: {
+    operation: "transact" | "swap" | "exit";
+    quoteId?: string;
+    feeMint?: string;
+    feeAta?: string;
+    feeTokenProgram?: string;
+    feeAmount: bigint;
+    nOut?: 1 | 2 | 3;
+    kemCount?: number;
+    missingAtaCount?: number;
+  }): Promise<void> {
+    if (this.config.pricingMode === "subsidized") {
+      // Enforce daily SOL sponsorship cap (amortized + base + any missing ATAs)
+      const ataRent =
+        params.missingAtaCount && params.missingAtaCount > 0
+          ? BigInt(params.missingAtaCount) * BigInt(187 + 128) * BigInt(this.config.lamportsPerByte)
+          : 0n;
+      const { totalLamports } = this.computeLamportComponents({
+        operation: params.operation,
+        kemCount: params.kemCount,
+        nOut: params.nOut,
+        ataCreationRentLamports: ataRent,
+      });
+      this.reserveSponsoredLamports(totalLamports);
+      return;
+    }
+
+    // Cost-recovery mode: MUST pay >= required fee to operator's fee ATA!
+    if (!params.feeMint || !params.feeAta) {
+      throw new GatewayHttpError(
+        402,
+        "FEE_REQUIRED",
+        "This cost-recovery gateway requires a fee transfer in the settlement instruction. Request POST /v1/quote first and include its feeMint, feeAta, and totalFeeAtomic (or submit directly via Direct Self-Pay).",
+      );
+    }
+
+    // 1. Check bound quote if supplied
+    if (params.quoteId) {
+      const bound = this.getStoredQuote(params.quoteId);
+      if (bound) {
+        if (bound.quote.feeMint !== params.feeMint) {
+          throw new GatewayHttpError(
+            422,
+            "QUOTE_MINT_MISMATCH",
+            `Quote ${params.quoteId} was issued for ${bound.quote.feeMint}, not ${params.feeMint}. Request a fresh quote.`,
+          );
+        }
+        if (bound.expectedFeeAta !== params.feeAta) {
+          throw new GatewayHttpError(
+            422,
+            "INVALID_FEE_ACCOUNT",
+            `Fee account ${params.feeAta} does not match this gateway's fee account ${bound.expectedFeeAta} for ${params.feeMint}.`,
+          );
+        }
+        if (params.feeAmount < bound.minRequiredAtomic) {
+          throw new GatewayHttpError(
+            402,
+            "INSUFFICIENT_FEE",
+            `Settlement fee ${params.feeAmount} is below quoted minimum ${bound.minRequiredAtomic} for ${params.feeMint}.`,
+          );
+        }
+        return;
+      }
+    }
+
+    // 2. Fallback: verify against live policy quote for this mint & operation
+    const liveQuote = await this.quoteAsync({
+      operation: params.operation,
+      mint: params.feeMint,
+      kemCount: params.kemCount,
+      nOut: params.nOut,
+      extraAtaCount: params.missingAtaCount,
+    });
+    const expectedFeeAta = this.resolveFeeAta(params.feeMint, params.feeTokenProgram ?? liveQuote.tokenProgram);
+    if (params.feeAta !== expectedFeeAta && params.feeAta !== liveQuote.feeAta) {
+      throw new GatewayHttpError(
+        422,
+        "INVALID_FEE_ACCOUNT",
+        `Fee account ${params.feeAta} does not match this gateway's fee account ${expectedFeeAta} for ${params.feeMint}.`,
+      );
+    }
+    const minRequired = BigInt(liveQuote.totalFeeAtomic);
+    // Allow 5% tolerance against minor live-oracle drift when no quoteId was supplied
+    const minTolerated = (minRequired * 95n) / 100n;
+    if (params.feeAmount < minTolerated) {
+      throw new GatewayHttpError(
+        402,
+        "INSUFFICIENT_FEE",
+        `Settlement fee ${params.feeAmount} is below required minimum ${minRequired} atomic units of ${params.feeMint}. Call POST /v1/quote first.`,
+      );
+    }
   }
 }

@@ -1,5 +1,9 @@
 /**
  * `@audren-xyz/gateway-conformance` — Black-Box HTTP Conformance Runner for `audren-gateway/v1`.
+ *
+ * Supports BOTH `cost-recovery` and `subsidized` gateways, arbitrary SPL & Token-2022 mints
+ * (`"lamports" | "micro-usdc" | "atomic"`), `mintPolicy: "any" | "allowlist"`, readiness checks,
+ * and `GET /v1/operations/:id` idempotency envelopes.
  */
 
 export interface ConformanceReport {
@@ -7,6 +11,9 @@ export interface ConformanceReport {
   failed: number;
   checks: Array<{ name: string; ok: boolean; detail?: string }>;
 }
+
+const WSOL_MINT = "So11111111111111111111111111111111111111112";
+const VALID_DENOMS = new Set(["lamports", "micro-usdc", "atomic"]);
 
 export async function runGatewayConformance(baseUrl: string): Promise<ConformanceReport> {
   const url = baseUrl.replace(/\/+$/, "");
@@ -21,8 +28,9 @@ export async function runGatewayConformance(baseUrl: string): Promise<Conformanc
   };
 
   let supportedMints: string[] = [];
+  let pricingMode = "cost-recovery";
 
-  await run("GET /v1/info advertises audren-gateway/v1, zeroIndexerGma=true, and cluster mints", async () => {
+  await run("GET /v1/info advertises audren-gateway/v1, zeroIndexerGma=true, and valid mint policy", async () => {
     const r = await fetch(`${url}/v1/info`);
     if (r.status !== 200) throw new Error(`status ${r.status}`);
     const j = (await r.json()) as Record<string, unknown>;
@@ -30,49 +38,75 @@ export async function runGatewayConformance(baseUrl: string): Promise<Conformanc
       throw new Error(`unexpected info payload: ${JSON.stringify(j)}`);
     }
     supportedMints = Array.isArray(j.supportedMints) ? (j.supportedMints as string[]) : [];
-    if (supportedMints.length === 0) throw new Error("supportedMints must be non-empty");
+    const mintPolicy = typeof j.mintPolicy === "string" ? j.mintPolicy : "allowlist";
+    if (mintPolicy !== "any" && supportedMints.length === 0) {
+      throw new Error("supportedMints must be non-empty when mintPolicy is allowlist");
+    }
+    if (typeof j.pricingMode === "string") pricingMode = j.pricingMode;
   });
 
-  await run("GET /v1/health returns verified gMA cmRoot & nfRoot", async () => {
+  await run("GET /v1/health returns verified gMA cmRoot & nfRoot plus readiness envelope", async () => {
     const r = await fetch(`${url}/v1/health`);
     if (r.status !== 200) throw new Error(`status ${r.status}`);
     const j = (await r.json()) as Record<string, unknown>;
-    if (j.ok !== true || typeof j.nfRootHex !== "string" || j.nfRootHex.length !== 64 || typeof j.cmRootHex !== "string" || j.cmRootHex.length !== 64) {
+    if (
+      j.ok !== true ||
+      typeof j.nfRootHex !== "string" ||
+      j.nfRootHex.length !== 64 ||
+      typeof j.cmRootHex !== "string" ||
+      j.cmRootHex.length !== 64
+    ) {
       throw new Error(`invalid health payload: ${JSON.stringify(j)}`);
+    }
+    if (j.ready !== undefined && typeof j.ready !== "boolean") {
+      throw new Error(`health.ready must be boolean when present, got ${typeof j.ready}`);
     }
   });
 
-  await run("POST /v1/quote enforces 0 ledger rent for card_pay, amortized rent for transact, and per-mint denomination", async () => {
-    const wsol = "So11111111111111111111111111111111111111112";
+  await run("POST /v1/quote enforces 0 ledger rent for card_pay, amortized rent for transact, and per-mint ATAs", async () => {
+    const primaryMint = supportedMints.includes(WSOL_MINT) ? WSOL_MINT : (supportedMints[0] ?? WSOL_MINT);
+
     const r1 = await fetch(`${url}/v1/quote`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ operation: "card_pay", mint: wsol }),
+      body: JSON.stringify({ operation: "card_pay", mint: primaryMint }),
     });
     if (r1.status !== 200) throw new Error(`card quote status ${r1.status}`);
-    const j1 = (await r1.json()) as Record<string, string>;
+    const j1 = (await r1.json()) as Record<string, unknown>;
     if (j1.amortizedLedgerRentLamports !== "0") throw new Error("card_pay must have 0 ledger rent");
+    if (typeof j1.feeDenomination !== "string" || !VALID_DENOMS.has(j1.feeDenomination)) {
+      throw new Error(`invalid feeDenomination: ${String(j1.feeDenomination)}`);
+    }
 
     const r2 = await fetch(`${url}/v1/quote`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ operation: "transact", mint: wsol, kemCount: 1 }),
+      body: JSON.stringify({ operation: "transact", mint: primaryMint, kemCount: 1 }),
     });
     if (r2.status !== 200) throw new Error(`tx quote status ${r2.status}`);
-    const j2 = (await r2.json()) as Record<string, string>;
-    if (BigInt(j2.amortizedKemRentLamports) <= 0n) throw new Error("1-KEM quote must include amortized KEM rent");
+    const j2 = (await r2.json()) as Record<string, unknown>;
+    if (BigInt(String(j2.amortizedKemRentLamports ?? "0")) <= 0n) {
+      throw new Error("1-KEM quote must include transparent amortized KEM rent");
+    }
+    if (pricingMode === "subsidized" && String(j2.totalFeeAtomic) !== "0") {
+      throw new Error(`subsidized gateway must quote totalFeeAtomic="0", got ${String(j2.totalFeeAtomic)}`);
+    }
 
-    const usdc = supportedMints.find((m) => m !== wsol);
-    if (usdc) {
+    const secondMint = supportedMints.find((m) => m !== primaryMint);
+    if (secondMint) {
       const r3 = await fetch(`${url}/v1/quote`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ operation: "transact", mint: usdc, kemCount: 0 }),
+        body: JSON.stringify({ operation: "transact", mint: secondMint, kemCount: 0 }),
       });
-      if (r3.status !== 200) throw new Error(`usdc quote status ${r3.status}`);
-      const j3 = (await r3.json()) as Record<string, string>;
-      if (j3.feeDenomination !== "micro-usdc") throw new Error(`expected micro-usdc denomination, got ${j3.feeDenomination}`);
-      if (j3.feeAta === j2.feeAta) throw new Error("USDC and WSOL quotes must return distinct feeAtas");
+      if (r3.status !== 200) throw new Error(`second mint (${secondMint}) quote status ${r3.status}`);
+      const j3 = (await r3.json()) as Record<string, unknown>;
+      if (typeof j3.feeDenomination !== "string" || !VALID_DENOMS.has(j3.feeDenomination)) {
+        throw new Error(`invalid second-mint feeDenomination: ${String(j3.feeDenomination)}`);
+      }
+      if (j3.feeAta === j2.feeAta) {
+        throw new Error("distinct mints must resolve to distinct per-mint feeAtas");
+      }
     }
   });
 
@@ -109,9 +143,11 @@ export async function runGatewayConformance(baseUrl: string): Promise<Conformanc
     if (r.status !== 204) throw new Error(`OPTIONS status ${r.status}`);
   });
 
-  await run("Unknown route returns 404 JSON envelope", async () => {
+  await run("Unknown route & unknown operationId return 404 JSON envelope", async () => {
     const r = await fetch(`${url}/v1/nonexistent`);
     if (r.status !== 404) throw new Error(`expected 404, got ${r.status}`);
+    const r2 = await fetch(`${url}/v1/operations/conformance_probe_missing`);
+    if (r2.status !== 404) throw new Error(`expected 404 for unknown operationId, got ${r2.status}`);
   });
 
   return {

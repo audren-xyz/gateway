@@ -18,17 +18,20 @@
   },
   "cloudflare": {
     "bindings": {
+      "RELAYER_SECRET_KEY": {
+        "description": "Hot operator Ed25519 keypair (base58 or 64-byte JSON array). Fee payer, per-mint fee ATAs, and deterministic proof buffers derive automatically."
+      },
       "SOLANA_RPC_URL": {
-        "description": "Solana HTTPS RPC endpoint (pre-filled with Pocket Network public Mainnet RPC; swap anytime for QuickNode, Helius, or Triton)."
+        "description": "Optional Solana HTTPS RPC endpoint (defaults to cluster RPC; swap anytime for QuickNode, Helius, or Triton)."
       },
       "CLUSTER": {
         "description": "Solana cluster: mainnet-beta (default) or devnet."
       },
-      "FEE_PAYER": {
-        "description": "Public Solana address of your hot fee-payer wallet (fund ~0.05–0.25 SOL)."
+      "PRICING_MODE": {
+        "description": "Pricing mode: cost-recovery (default) or subsidized ($0 user fee)."
       },
-      "FEE_ATA": {
-        "description": "Token account that collects optional gateway fees."
+      "MINT_POLICY": {
+        "description": "Supported assets: any (default — every compatible SPL & Token-2022 mint) or allowlist."
       },
       "CORS_ORIGINS": {
         "description": "Allowed browser origins (* for public wallets, or comma-separated https:// domains)."

@@ -1,10 +1,25 @@
 /**
  * Runtime-Agnostic Fetch-API `audren-gateway/v1` HTTP Router (Cloudflare Workers + Node 22+).
+ *
+ * Features:
+ * - Real `CORS_ORIGINS` enforcement (`*` or allowlisted origin echo with `Vary: Origin`)
+ * - Rich `GET /v1/health` readiness checklist (`ready`, `blockers[]`, `operatorBalanceLamports`)
+ * - Async `POST /v1/quote` with live on-chain SPL/Token-2022 inspection, ATA rent & oracle pricing
+ * - Pre-upload fee & fee-account policy enforcement on `POST /v1/relay/vault` (blocks fee-bypass DoS before chunk 0!)
+ * - Typed `ensureAtas` + deterministic `bufferSeedSpec` forwarding for zero-manual-setup operator relays
+ * - Optional idempotent `operationId` tracking (`GET /v1/operations/:operationId`)
  */
 
 import type { GmaSyncEngine } from "./gma-sync.js";
 import { hexToBytes } from "./imt.js";
-import type { GatewayOperation, GatewayPolicyEngine, ProofBufferPool } from "./pool-and-policy.js";
+import type { DeterministicProofBuffer } from "./pda.js";
+import {
+  GatewayHttpError,
+  type GatewayOperation,
+  type GatewayPolicyEngine,
+  type ProofBufferPool,
+} from "./pool-and-policy.js";
+import { parseSettlementPlan } from "./rpc-executor.js";
 
 export interface RelayAccountMeta {
   pubkey: string;
@@ -12,10 +27,17 @@ export interface RelayAccountMeta {
   isWritable: boolean;
 }
 
+export interface EnsureAtaSpec {
+  owner: string;
+  mint: string;
+  tokenProgram?: string;
+}
+
 export interface RelayVaultParams {
   kind: "transact" | "escrow" | "exit";
   mode: number;
   bufferAddress: string;
+  bufferSeedSpec?: DeterministicProofBuffer;
   sessionId: number;
   proofBytes: Uint8Array;
   pubInputsBytes: Uint8Array;
@@ -25,6 +47,8 @@ export interface RelayVaultParams {
   ticketAccountIndex?: number;
   bufferAccountIndex?: number;
   computeUnitLimit?: number;
+  ensureAtas?: EnsureAtaSpec[];
+  quoteId?: string;
 }
 
 export interface RelayResult {
@@ -37,11 +61,13 @@ export interface RelayResult {
 
 export interface RelayExecutor {
   readonly isOperatorSigned?: boolean;
+  getOperatorBalanceLamports?(): Promise<bigint | undefined>;
   relayVault(params: RelayVaultParams): Promise<RelayResult>;
   relayCard(params: {
     serializedTxBytes: Uint8Array;
     accounts?: RelayAccountMeta[];
     computeUnitLimit?: number;
+    ensureAtas?: EnsureAtaSpec[];
   }): Promise<RelayResult>;
 }
 
@@ -110,15 +136,25 @@ export interface GatewayRouterDeps {
   operations?: GatewayOperationStore;
 }
 
-const CORS_HEADERS: Record<string, string> = {
-  "access-control-allow-origin": "*",
-  "access-control-allow-methods": "GET,POST,OPTIONS",
-  "access-control-allow-headers": "content-type,x-api-key",
-  "content-type": "application/json",
-};
-
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), { status, headers: CORS_HEADERS });
+function buildCorsHeaders(req: Request, allowedOrigins: string[]): Record<string, string> {
+  const base: Record<string, string> = {
+    "access-control-allow-methods": "GET,POST,OPTIONS",
+    "access-control-allow-headers": "content-type,x-api-key",
+    "content-type": "application/json",
+  };
+  if (allowedOrigins.includes("*")) {
+    base["access-control-allow-origin"] = "*";
+    return base;
+  }
+  const origin = req.headers.get("origin");
+  if (origin && allowedOrigins.includes(origin)) {
+    base["access-control-allow-origin"] = origin;
+    base["vary"] = "Origin";
+  } else if (allowedOrigins.length > 0) {
+    base["access-control-allow-origin"] = allowedOrigins[0];
+    base["vary"] = "Origin";
+  }
+  return base;
 }
 
 function fromB64(s: string): Uint8Array {
@@ -137,16 +173,40 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
     if (typeof id !== "string" || id.length === 0) return undefined;
     const trimmed = id.trim();
     if (!/^[A-Za-z0-9_.:-]{4,96}$/.test(trimmed)) {
-      throw new Error("operationId must be 4..96 URL-safe ASCII characters ([A-Za-z0-9_.:-])");
+      throw new GatewayHttpError(
+        400,
+        "INVALID_OPERATION_ID",
+        "operationId must be 4..96 URL-safe ASCII characters ([A-Za-z0-9_.:-])",
+      );
     }
     return trimmed;
   };
+
   return async (req: Request): Promise<Response> => {
-    if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS_HEADERS });
+    const cors = buildCorsHeaders(req, deps.policy.config.corsOrigins);
+    const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: cors });
+
+    if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
+
+    // Enforce origin allowlist when configured (non-wildcard)
+    const reqOrigin = req.headers.get("origin");
+    if (
+      reqOrigin &&
+      !deps.policy.config.corsOrigins.includes("*") &&
+      !deps.policy.config.corsOrigins.includes(reqOrigin)
+    ) {
+      return json(
+        {
+          error: "ORIGIN_NOT_ALLOWED",
+          message: `Origin ${reqOrigin} is not in this gateway's CORS_ORIGINS allowlist.`,
+        },
+        403,
+      );
+    }
 
     const clientKey = req.headers.get("cf-connecting-ip") ?? req.headers.get("x-forwarded-for") ?? "local";
     if (!deps.policy.checkRateLimit(clientKey)) {
-      return json({ error: "RATE_LIMITED", message: "Too many requests" }, 429);
+      return json({ error: "RATE_LIMITED", message: "Too many requests; retry shortly." }, 429);
     }
 
     const url = new URL(req.url);
@@ -162,8 +222,14 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
           programId: deps.policy.config.programId,
           poolPda: deps.policy.config.poolPda,
           feePayer: deps.policy.config.feePayer,
+          feeOwner: deps.policy.config.feeOwner,
           feeAtas: deps.policy.config.feeAtas,
           supportedMints: deps.policy.config.supportedMints,
+          mintPolicy: deps.policy.config.mintPolicy,
+          pricingMode: deps.policy.config.pricingMode,
+          autoCreateAtas: deps.policy.config.autoCreateAtas,
+          autoProvisionBuffers: deps.policy.config.autoProvisionBuffers,
+          pooledBuffersTotal: deps.pool.totalCount(),
           pooledBuffersAvailable: deps.pool.availableCount(),
           ledgerPageSeq: snap.ledgerPageSeq,
           kemPageSeq: snap.kemPageSeq,
@@ -174,8 +240,31 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
 
       if (req.method === "GET" && path === "/v1/health") {
         const snap = await deps.sync.sync();
+        const opBalance = deps.executor.getOperatorBalanceLamports
+          ? await deps.executor.getOperatorBalanceLamports()
+          : undefined;
+        const blockers: string[] = [];
+        if (!deps.executor.isOperatorSigned) {
+          blockers.push("RELAYER_SECRET_KEY is not configured (gateway is running in passthrough/read-only mode).");
+        }
+        if (deps.pool.totalCount() === 0) {
+          blockers.push("No pooled 36 KB ProofBuffers configured or derived (set RELAYER_SECRET_KEY or POOLED_BUFFERS).");
+        }
+        if (opBalance !== undefined && opBalance < 15_000_000n) {
+          blockers.push(
+            `Operator fee-payer ${deps.policy.config.feePayer} has low SOL balance (${(Number(opBalance) / 1e9).toFixed(4)} SOL). Fund at least 0.15 SOL to cover auto-provisioned buffers and page rent.`,
+          );
+        }
         return json({
           ok: true,
+          ready: blockers.length === 0,
+          blockers,
+          relayMode: deps.executor.isOperatorSigned ? "operator-signed" : "passthrough",
+          pricingMode: deps.policy.config.pricingMode,
+          mintPolicy: deps.policy.config.mintPolicy,
+          pooledBuffersTotal: deps.pool.totalCount(),
+          pooledBuffersAvailable: deps.pool.availableCount(),
+          ...(opBalance !== undefined ? { operatorBalanceLamports: opBalance.toString() } : {}),
           cmRootHex: snap.cmRootHex,
           nfRootHex: snap.nfRootHex,
           nextBundleIdx: snap.nextBundleIdx.toString(),
@@ -193,18 +282,23 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
           mint?: string;
           kemCount?: number;
           nOut?: 1 | 2 | 3;
+          createRecipientAta?: boolean;
+          createEscrowAta?: boolean;
+          extraAtaCount?: number;
         };
         if (!body.operation || !body.mint) {
           return json({ error: "INVALID_REQUEST", message: "operation and mint are required" }, 400);
         }
-        return json(
-          deps.policy.quote({
-            operation: body.operation,
-            mint: body.mint,
-            kemCount: body.kemCount,
-            nOut: body.nOut,
-          }),
-        );
+        const quote = await deps.policy.quoteAsync({
+          operation: body.operation,
+          mint: body.mint,
+          kemCount: body.kemCount,
+          nOut: body.nOut,
+          createRecipientAta: body.createRecipientAta,
+          createEscrowAta: body.createEscrowAta,
+          extraAtaCount: body.extraAtaCount,
+        });
+        return json(quote);
       }
 
       if (req.method === "POST" && path === "/v1/witness") {
@@ -235,6 +329,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
       if (req.method === "POST" && path === "/v1/relay/vault") {
         const body = (await req.json()) as {
           operationId?: string;
+          quoteId?: string;
           kind?: "transact" | "escrow" | "exit";
           mode?: number;
           proofBase64?: string;
@@ -245,6 +340,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
           ticketAccountIndex?: number;
           bufferAccountIndex?: number;
           computeUnitLimit?: number;
+          ensureAtas?: EnsureAtaSpec[];
         };
         if (!body.kind || body.mode === undefined || !body.proofBase64 || !body.pubInputsBase64 || !body.settlementIxBase64) {
           return json({ error: "INVALID_REQUEST", message: "Missing required vault relay fields" }, 400);
@@ -270,9 +366,52 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
             }
           }
         }
+
+        const proofBytes = fromB64(body.proofBase64);
+        const pubInputsBytes = fromB64(body.pubInputsBase64);
+        const auxBytes = body.auxBase64 ? fromB64(body.auxBase64) : undefined;
+        const settlementIxBytes = fromB64(body.settlementIxBase64);
+
+        if (proofBytes.length + (auxBytes?.length ?? 0) > 36_000) {
+          throw new GatewayHttpError(
+            400,
+            "PAYLOAD_TOO_LARGE",
+            `Proof + aux payload (${proofBytes.length + (auxBytes?.length ?? 0)} B) exceeds 36,000 B pooled buffer limit.`,
+          );
+        }
+
+        // Enforce fee policy BEFORE acquiring a buffer or spending a single lamport on chunk 0!
+        if (deps.executor.isOperatorSigned && body.settlementAccounts && body.settlementAccounts.length > 0) {
+          const plan = parseSettlementPlan({
+            kind: body.kind,
+            settlementIxBytes,
+            settlementAccounts: body.settlementAccounts,
+            pubInputsBytes,
+            feeOwner: deps.policy.config.feeOwner,
+          });
+          await deps.policy.enforceVaultRelayPolicy({
+            operation: plan.operation,
+            quoteId: body.quoteId,
+            feeMint: plan.feeMint,
+            feeAta: plan.feeAta,
+            feeTokenProgram: plan.feeTokenProgram,
+            feeAmount: plan.feeAmount,
+            nOut: plan.nOut,
+            kemCount: plan.kemCount,
+            missingAtaCount: body.ensureAtas?.length ?? 0,
+          });
+        }
+
         const lease = deps.pool.acquire();
         if (!lease) {
-          return json({ error: "BUFFERS_BUSY", message: "No pooled 36 KB ProofBuffers available; retry shortly or configure POOLED_BUFFERS" }, 503);
+          return json(
+            {
+              error: "BUFFERS_BUSY",
+              message:
+                "All pooled 36 KB ProofBuffers are currently busy; retry in a few seconds or increase POOL_BUFFER_COUNT.",
+            },
+            503,
+          );
         }
         const startedAt = Date.now();
         if (opId) {
@@ -290,15 +429,18 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
             kind: body.kind,
             mode: body.mode,
             bufferAddress: lease.bufferAddress,
+            bufferSeedSpec: lease.seedSpec,
             sessionId: lease.sessionId,
-            proofBytes: fromB64(body.proofBase64),
-            pubInputsBytes: fromB64(body.pubInputsBase64),
-            auxBytes: body.auxBase64 ? fromB64(body.auxBase64) : undefined,
-            settlementIxBytes: fromB64(body.settlementIxBase64),
+            proofBytes,
+            pubInputsBytes,
+            auxBytes,
+            settlementIxBytes,
             settlementAccounts: body.settlementAccounts,
             ticketAccountIndex: body.ticketAccountIndex,
             bufferAccountIndex: body.bufferAccountIndex,
             computeUnitLimit: body.computeUnitLimit,
+            ensureAtas: body.ensureAtas,
+            quoteId: body.quoteId,
           });
           if (opId) {
             await opStore.set({
@@ -339,6 +481,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
           serializedTxBase64?: string;
           accounts?: RelayAccountMeta[];
           computeUnitLimit?: number;
+          ensureAtas?: EnsureAtaSpec[];
         };
         const rawB64 = body.instructionBase64 ?? body.serializedTxBase64;
         if (!rawB64) {
@@ -364,6 +507,9 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
             }
           }
         }
+        if (deps.policy.config.pricingMode === "subsidized" && deps.executor.isOperatorSigned) {
+          deps.policy.reserveSponsoredLamports(10_000n);
+        }
         const startedAt = Date.now();
         if (opId) {
           await opStore.set({
@@ -380,6 +526,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
             serializedTxBytes: fromB64(rawB64),
             accounts: body.accounts,
             computeUnitLimit: body.computeUnitLimit,
+            ensureAtas: body.ensureAtas,
           });
           if (opId) {
             await opStore.set({
@@ -412,6 +559,16 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
 
       return json({ error: "NOT_FOUND", message: `Unknown route ${req.method} ${path}` }, 404);
     } catch (err) {
+      if (err instanceof GatewayHttpError) {
+        return json(
+          {
+            error: err.code,
+            message: err.message,
+            ...(err.details ? { details: err.details } : {}),
+          },
+          err.status,
+        );
+      }
       const msg = err instanceof Error ? err.message : String(err);
       return json({ error: "GATEWAY_ERROR", message: msg }, 400);
     }
