@@ -2,7 +2,7 @@
 
 **Zero-database, zero-indexer, non-custodial relay & witness gateway for Audren (`v1.0.0`) on Solana.**
 
-Deploy to **Cloudflare Workers** (`~26.6 KiB` gzipped) or self-host on **Node 22+**. Gateways are **100% optional**—users and developers can always submit directly to Solana without any gateway. Any operator can run an independent gateway using only an ordinary Solana HTTPS RPC endpoint—no Postgres, no Geyser plugin, no proprietary indexer.
+Deploy to **Cloudflare Workers** (`72.00 KiB` raw / `~27 KiB` gzipped) or self-host on **Node 22+**. Gateways are **100% optional**—users and developers can always submit directly to Solana without any gateway. Any operator can run an independent gateway using only an ordinary Solana HTTPS RPC endpoint—no Postgres, no Geyser plugin, no proprietary indexer.
 
 ---
 
