@@ -197,7 +197,10 @@ export class GmaSyncEngine {
       }
     }
 
-    // 2. Sync ALL KemPages `#start..kemPageSeq` (fail closed whenever pool has activity or KEMs!)
+    // 2. Sync ALL KemPages `#start..kemPageSeq`.
+    // When `kemPageSeq === 0 && minExpectedKems === 0` and RPC explicitly returns `null` for `KemPage #0`
+    // (a fresh self-deposit pool that has never emitted an X-Wing capsule yet), allow absent page #0 while
+    // failing closed whenever `kemPageSeq > 0`, `minExpectedKems > 0`, `seq > 0`, or the RPC batch is truncated.
     const startKem = Math.max(0, this.syncedKemSeq);
     const kemTargets: { seq: number; addr: string }[] = [];
     for (let s = startKem; s <= this.kemPageSeq; s++) {
@@ -206,10 +209,13 @@ export class GmaSyncEngine {
     for (let i = 0; i < kemTargets.length; i += 100) {
       const batch = kemTargets.slice(i, i + 100);
       const accs = await this.provider.getMultipleAccounts(batch.map((b) => b.addr));
+      if (accs.length !== batch.length) {
+        throw new Error(`Truncated RPC response for KemPage batch (expected ${batch.length}, got ${accs.length})`);
+      }
       for (let j = 0; j < batch.length; j++) {
         const raw = accs[j];
         if (!raw) {
-          if (this.kemPageSeq > 0 || this.minExpectedKems > 0 || this.nextBundleIdx > 0n) {
+          if (this.kemPageSeq > 0 || this.minExpectedKems > 0 || batch[j].seq > 0) {
             throw new Error(`Missing KemPage #${batch[j].seq} from RPC response`);
           }
           continue;

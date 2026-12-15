@@ -45,11 +45,69 @@ export interface RelayExecutor {
   }): Promise<RelayResult>;
 }
 
+export interface GatewayOperationRecord {
+  operationId: string;
+  kind: "transact" | "escrow" | "exit" | "card";
+  status: "in_progress" | "submitted" | "confirmed" | "failed";
+  signatures: string[];
+  finalSignature?: string;
+  slot?: number;
+  uploadTxCount?: number;
+  error?: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface GatewayOperationStore {
+  get(operationId: string): Promise<GatewayOperationRecord | null> | GatewayOperationRecord | null;
+  set(record: GatewayOperationRecord): Promise<void> | void;
+}
+
+/** Bounded zero-database in-memory operation store (512 entries, 1h TTL) for idempotent relay retries. */
+export class InMemoryOperationStore implements GatewayOperationStore {
+  private readonly records = new Map<string, GatewayOperationRecord>();
+  private readonly maxEntries: number;
+  private readonly ttlMs: number;
+
+  constructor(opts?: { maxEntries?: number; ttlMs?: number }) {
+    this.maxEntries = opts?.maxEntries ?? 512;
+    this.ttlMs = opts?.ttlMs ?? 3_600_000;
+  }
+
+  private prune(nowMs: number): void {
+    for (const [k, v] of this.records) {
+      if (nowMs - v.updatedAtMs > this.ttlMs) this.records.delete(k);
+    }
+    while (this.records.size > this.maxEntries) {
+      const oldest = this.records.keys().next().value;
+      if (oldest === undefined) break;
+      this.records.delete(oldest);
+    }
+  }
+
+  get(operationId: string): GatewayOperationRecord | null {
+    const rec = this.records.get(operationId);
+    if (!rec) return null;
+    if (Date.now() - rec.updatedAtMs > this.ttlMs) {
+      this.records.delete(operationId);
+      return null;
+    }
+    return rec;
+  }
+
+  set(record: GatewayOperationRecord): void {
+    const now = Date.now();
+    this.records.set(record.operationId, record);
+    this.prune(now);
+  }
+}
+
 export interface GatewayRouterDeps {
   sync: GmaSyncEngine;
   pool: ProofBufferPool;
   policy: GatewayPolicyEngine;
   executor: RelayExecutor;
+  operations?: GatewayOperationStore;
 }
 
 const CORS_HEADERS: Record<string, string> = {
@@ -74,6 +132,15 @@ function toB64(b: Uint8Array): string {
 }
 
 export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) => Promise<Response> {
+  const opStore: GatewayOperationStore = deps.operations ?? new InMemoryOperationStore();
+  const validOpId = (id: unknown): string | undefined => {
+    if (typeof id !== "string" || id.length === 0) return undefined;
+    const trimmed = id.trim();
+    if (!/^[A-Za-z0-9_.:-]{4,96}$/.test(trimmed)) {
+      throw new Error("operationId must be 4..96 URL-safe ASCII characters ([A-Za-z0-9_.:-])");
+    }
+    return trimmed;
+  };
   return async (req: Request): Promise<Response> => {
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS_HEADERS });
 
@@ -157,8 +224,17 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
         });
       }
 
+      if (req.method === "GET" && path.startsWith("/v1/operations/")) {
+        const opId = validOpId(decodeURIComponent(path.slice("/v1/operations/".length)));
+        if (!opId) return json({ error: "INVALID_REQUEST", message: "operationId required" }, 400);
+        const rec = await opStore.get(opId);
+        if (!rec) return json({ error: "NOT_FOUND", message: `Unknown operationId ${opId}` }, 404);
+        return json({ ok: true, ...rec });
+      }
+
       if (req.method === "POST" && path === "/v1/relay/vault") {
         const body = (await req.json()) as {
+          operationId?: string;
           kind?: "transact" | "escrow" | "exit";
           mode?: number;
           proofBase64?: string;
@@ -173,9 +249,41 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
         if (!body.kind || body.mode === undefined || !body.proofBase64 || !body.pubInputsBase64 || !body.settlementIxBase64) {
           return json({ error: "INVALID_REQUEST", message: "Missing required vault relay fields" }, 400);
         }
+        const opId = validOpId(body.operationId);
+        if (opId) {
+          const existing = await opStore.get(opId);
+          if (existing) {
+            if (existing.status === "confirmed" || existing.status === "submitted") {
+              return json({
+                ok: true,
+                operationId: opId,
+                idempotentReplay: true,
+                status: existing.status,
+                signatures: existing.signatures,
+                finalSignature: existing.finalSignature ?? "",
+                slot: existing.slot,
+                uploadTxCount: existing.uploadTxCount,
+              });
+            }
+            if (existing.status === "in_progress") {
+              return json({ ok: true, operationId: opId, status: "in_progress", signatures: existing.signatures }, 202);
+            }
+          }
+        }
         const lease = deps.pool.acquire();
         if (!lease) {
           return json({ error: "BUFFERS_BUSY", message: "No pooled 36 KB ProofBuffers available; retry shortly or configure POOLED_BUFFERS" }, 503);
+        }
+        const startedAt = Date.now();
+        if (opId) {
+          await opStore.set({
+            operationId: opId,
+            kind: body.kind,
+            status: "in_progress",
+            signatures: [],
+            createdAtMs: startedAt,
+            updatedAtMs: startedAt,
+          });
         }
         try {
           const res = await deps.executor.relayVault({
@@ -192,7 +300,33 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
             bufferAccountIndex: body.bufferAccountIndex,
             computeUnitLimit: body.computeUnitLimit,
           });
-          return json({ ok: true, ...res });
+          if (opId) {
+            await opStore.set({
+              operationId: opId,
+              kind: body.kind,
+              status: res.status,
+              signatures: res.signatures,
+              finalSignature: res.finalSignature,
+              slot: res.slot,
+              uploadTxCount: res.uploadTxCount,
+              createdAtMs: startedAt,
+              updatedAtMs: Date.now(),
+            });
+          }
+          return json({ ok: true, ...(opId ? { operationId: opId } : {}), ...res });
+        } catch (err) {
+          if (opId) {
+            await opStore.set({
+              operationId: opId,
+              kind: body.kind,
+              status: "failed",
+              signatures: [],
+              error: err instanceof Error ? err.message : String(err),
+              createdAtMs: startedAt,
+              updatedAtMs: Date.now(),
+            });
+          }
+          throw err;
         } finally {
           deps.pool.release(lease.bufferAddress, lease.sessionId);
         }
@@ -200,6 +334,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
 
       if (req.method === "POST" && path === "/v1/relay/card") {
         const body = (await req.json()) as {
+          operationId?: string;
           instructionBase64?: string;
           serializedTxBase64?: string;
           accounts?: RelayAccountMeta[];
@@ -209,12 +344,70 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
         if (!rawB64) {
           return json({ error: "INVALID_REQUEST", message: "instructionBase64 or serializedTxBase64 required" }, 400);
         }
-        const res = await deps.executor.relayCard({
-          serializedTxBytes: fromB64(rawB64),
-          accounts: body.accounts,
-          computeUnitLimit: body.computeUnitLimit,
-        });
-        return json({ ok: true, ...res });
+        const opId = validOpId(body.operationId);
+        if (opId) {
+          const existing = await opStore.get(opId);
+          if (existing) {
+            if (existing.status === "confirmed" || existing.status === "submitted") {
+              return json({
+                ok: true,
+                operationId: opId,
+                idempotentReplay: true,
+                status: existing.status,
+                signatures: existing.signatures,
+                finalSignature: existing.finalSignature ?? "",
+                slot: existing.slot,
+              });
+            }
+            if (existing.status === "in_progress") {
+              return json({ ok: true, operationId: opId, status: "in_progress", signatures: existing.signatures }, 202);
+            }
+          }
+        }
+        const startedAt = Date.now();
+        if (opId) {
+          await opStore.set({
+            operationId: opId,
+            kind: "card",
+            status: "in_progress",
+            signatures: [],
+            createdAtMs: startedAt,
+            updatedAtMs: startedAt,
+          });
+        }
+        try {
+          const res = await deps.executor.relayCard({
+            serializedTxBytes: fromB64(rawB64),
+            accounts: body.accounts,
+            computeUnitLimit: body.computeUnitLimit,
+          });
+          if (opId) {
+            await opStore.set({
+              operationId: opId,
+              kind: "card",
+              status: res.status,
+              signatures: res.signatures,
+              finalSignature: res.finalSignature,
+              slot: res.slot,
+              createdAtMs: startedAt,
+              updatedAtMs: Date.now(),
+            });
+          }
+          return json({ ok: true, ...(opId ? { operationId: opId } : {}), ...res });
+        } catch (err) {
+          if (opId) {
+            await opStore.set({
+              operationId: opId,
+              kind: "card",
+              status: "failed",
+              signatures: [],
+              error: err instanceof Error ? err.message : String(err),
+              createdAtMs: startedAt,
+              updatedAtMs: Date.now(),
+            });
+          }
+          throw err;
+        }
       }
 
       return json({ error: "NOT_FOUND", message: `Unknown route ${req.method} ${path}` }, 404);

@@ -267,9 +267,9 @@ test("Pass 2 hardening: missing KEM page fails closed, HTTP 503 fails closed, ov
     addrs,
   );
   await assert.rejects(() => missingKemSync.sync(), /Missing KemPage #1/);
-  // C2 (page 0): Missing KemPage #0 even when kemSeq == 0 MUST reject when pool has bundles!
+  // Fresh deposit-only pool with KemPage #0 uninitialized (null) MUST succeed cleanly (0 KEMs)!
   const { pool: pool1, page: page1 } = makeFullPoolAndPages(200, 1);
-  const missingKem0Sync = new GmaSyncEngine(
+  const freshDepositSync = new GmaSyncEngine(
     {
       async getMultipleAccounts(list) {
         return list.map((a) => {
@@ -281,7 +281,53 @@ test("Pass 2 hardening: missing KEM page fails closed, HTTP 503 fails closed, ov
     },
     addrs,
   );
-  await assert.rejects(() => missingKem0Sync.sync(), /Missing KemPage #0/);
+  const freshSnap = await freshDepositSync.sync();
+  assert.equal(freshSnap.totalKems, 0);
+  assert.ok(freshSnap.nextBundleIdx > 0n);
+
+  // C2 (page 0): When ledger contains a Transact referencing >=1 X-Wing KEM, missing KemPage #0 MUST fail closed!
+  {
+    const txCmTree = new GatewayCommitmentTree();
+    const txImt = new GatewayImtSequencer();
+    const nf0 = new Uint8Array(32); nf0[0] = 0x11;
+    const nf1 = new Uint8Array(32); nf1[0] = 0x22;
+    txImt.insert(nf0);
+    txImt.insert(nf1);
+    const cm0 = new Uint8Array(32); cm0[0] = 0x05;
+    txCmTree.appendBundleBytes(cm0, new Uint8Array(32), new Uint8Array(32));
+    const txPage = new Uint8Array(PAGE_LEN);
+    txPage.set(new TextEncoder().encode("AUDRLEDG"), 0);
+    const dv = new DataView(txPage.buffer);
+    let q = PAGE_HDR_LEN;
+    const rlen = 2 + 64 + 1 * (32 + 13);
+    dv.setUint16(q, rlen, true); q += 2;
+    txPage[q++] = 2; // Kind = Transact
+    txPage[q++] = 1 | (1 << 2); // nOut = 1, nKem = 1!
+    txPage.set(nf0, q); q += 32;
+    txPage.set(nf1, q); q += 32;
+    txPage.set(cm0, q); q += 32;
+    q += 13;
+    dv.setUint32(12, q, true);
+    const txPool = new Uint8Array(POOL_LEN);
+    txPool.set(new TextEncoder().encode("AUDRPOOL"), 0);
+    txPool[8] = 1;
+    new DataView(txPool.buffer).setBigUint64(16, 1n, true);
+    txPool.set(txCmTree.rootBytes(), 24);
+    txPool.set(txImt.root(), 72);
+    const missingKem0Sync = new GmaSyncEngine(
+      {
+        async getMultipleAccounts(list) {
+          return list.map((a) => {
+            if (a === addrs.poolPda) return txPool;
+            if (a === addrs.ledgerPagePda(0)) return txPage;
+            return null;
+          });
+        },
+      },
+      addrs,
+    );
+    await assert.rejects(() => missingKem0Sync.sync(), /Missing KemPage #0/);
+  }
 
   // C3: Confirmation HTTP 503 MUST reject (NEVER falsely succeed)!
   const failConfirmExec = new SolanaRpcRelayExecutor({
@@ -328,4 +374,79 @@ test("Pass 2 hardening: missing KEM page fails closed, HTTP 503 fails closed, ov
     /exceeds.*4,096|4096/i,
   );
   assert.equal(sends, 0, "Oversized settlement MUST fail BEFORE any upload sendTransaction!");
+});
+
+test("Idempotent operationId prevents duplicate relay submissions and exposes GET /v1/operations/:id", async () => {
+  const pid = DEFAULT_PROGRAM_ID;
+  const addrs = createGmaAddressDeriver(pid);
+  const { pool, page, kemPages } = makeFullPoolAndPages(200, 1);
+  const sync = new GmaSyncEngine(
+    {
+      async getMultipleAccounts(list) {
+        return list.map((a) => {
+          if (a === addrs.poolPda) return pool;
+          if (a === addrs.ledgerPagePda(0)) return page;
+          if (a === addrs.kemPagePda(0)) return kemPages[0];
+          return null;
+        });
+      },
+    },
+    addrs,
+  );
+  await sync.sync();
+  let vaultCalls = 0;
+  let cardCalls = 0;
+  const handler = createGatewayHandler({
+    sync,
+    pool: new ProofBufferPool(["Buf1"]),
+    policy: new GatewayPolicyEngine({
+      cluster: "devnet",
+      programId: pid,
+      poolPda: addrs.poolPda,
+      feePayer: pid,
+      feeAtas: { [WSOL_MINT]: pid },
+      supportedMints: [WSOL_MINT],
+    }),
+    executor: {
+      isOperatorSigned: true,
+      async relayVault() {
+        vaultCalls++;
+        return { status: "confirmed", signatures: ["u1", "v1", "s1"], finalSignature: "s1", slot: 42, uploadTxCount: 1 };
+      },
+      async relayCard() {
+        cardCalls++;
+        return { status: "confirmed", signatures: ["c1"], finalSignature: "c1", slot: 43 };
+      },
+    },
+  });
+
+  // 1. Vault relay with operationId executes once and replays idempotently!
+  const vaultBody = JSON.stringify({
+    operationId: "op_vault_1234",
+    kind: "transact",
+    mode: 2,
+    proofBase64: "AA==",
+    pubInputsBase64: "AA==",
+    settlementIxBase64: "AA==",
+  });
+  const r1 = await (await handler(new Request("https://gw.test/v1/relay/vault", { method: "POST", body: vaultBody }))).json();
+  const r2 = await (await handler(new Request("https://gw.test/v1/relay/vault", { method: "POST", body: vaultBody }))).json();
+  assert.equal(vaultCalls, 1, "Idempotent retry MUST NOT re-execute vault relay!");
+  assert.equal(r1.finalSignature, "s1");
+  assert.equal(r2.finalSignature, "s1");
+  assert.equal(r2.idempotentReplay, true);
+
+  // 2. GET /v1/operations/:id recovers exact operation state; unknown returns 404!
+  const opGet = await (await handler(new Request("https://gw.test/v1/operations/op_vault_1234"))).json();
+  assert.equal(opGet.status, "confirmed");
+  assert.equal(opGet.finalSignature, "s1");
+  assert.equal((await handler(new Request("https://gw.test/v1/operations/op_unknown_999"))).status, 404);
+
+  // 3. Card relay with operationId is also idempotent!
+  const cardBody = JSON.stringify({ operationId: "op_card_5678", serializedTxBase64: "AQID" });
+  const c1 = await (await handler(new Request("https://gw.test/v1/relay/card", { method: "POST", body: cardBody }))).json();
+  const c2 = await (await handler(new Request("https://gw.test/v1/relay/card", { method: "POST", body: cardBody }))).json();
+  assert.equal(cardCalls, 1);
+  assert.equal(c1.finalSignature, "c1");
+  assert.equal(c2.idempotentReplay, true);
 });
