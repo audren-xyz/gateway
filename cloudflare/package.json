@@ -1,0 +1,47 @@
+{
+  "name": "@audren-xyz/gateway-cloudflare",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone, zero-database Cloudflare Workers reference implementation of Audren Gateway (audren-gateway/v1).",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "deploy:prod": "wrangler deploy --config wrangler.prod.jsonc",
+    "deploy:dry-run": "wrangler deploy --dry-run --outdir dist-worker",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit",
+    "test": "pnpm typecheck && node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@audren-xyz/gateway-core": "workspace:*"
+  },
+  "cloudflare": {
+    "bindings": {
+      "SOLANA_RPC_URL": {
+        "description": "Solana HTTPS RPC endpoint (pre-filled with Pocket Network public Mainnet RPC; swap anytime for QuickNode, Helius, or Triton)."
+      },
+      "CLUSTER": {
+        "description": "Solana cluster: mainnet-beta (default) or devnet."
+      },
+      "FEE_PAYER": {
+        "description": "Public Solana address of your hot fee-payer wallet (fund ~0.05–0.25 SOL)."
+      },
+      "FEE_ATA": {
+        "description": "Token account that collects optional gateway fees."
+      },
+      "CORS_ORIGINS": {
+        "description": "Allowed browser origins (* for public wallets, or comma-separated https:// domains)."
+      }
+    }
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250401.0",
+    "typescript": "7.0.2",
+    "wrangler": "^4.166.0"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "license": "Apache-2.0"
+}
