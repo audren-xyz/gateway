@@ -1,6 +1,6 @@
 # Audren Cloudflare Workers Gateway (`audren-gateway/v1`)
 
-Zero-database Cloudflare Worker (`72.00 KiB` raw / `~27 KiB` gzipped) implementing the full `audren-gateway/v1` specification with per-isolate warm `gMA` caching and pooled `36 KB` proof buffer leases.
+Zero-database Cloudflare Worker (`74.87 KiB` raw / `~27.5 KiB` gzipped) implementing the full `audren-gateway/v1` specification with per-isolate warm `gMA` caching, pooled `36 KB` proof buffer leases, and idempotent `operationId` reconciliation (`/v1/operations/:id`).
 
 ## Local Development & Verification
 

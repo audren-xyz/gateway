@@ -2,7 +2,7 @@
 
 **Zero-database, zero-indexer, non-custodial relay & witness gateway for Audren (`v1.0.0`) on Solana.**
 
-Deploy to **Cloudflare Workers** (`72.00 KiB` raw / `~27 KiB` gzipped) or self-host on **Node 22+**. Gateways are **100% optional**—users and developers can always submit directly to Solana without any gateway. Any operator can run an independent gateway using only an ordinary Solana HTTPS RPC endpoint—no Postgres, no Geyser plugin, no proprietary indexer.
+Deploy to **Cloudflare Workers** (`74.87 KiB` raw / `~27.5 KiB` gzipped) or self-host on **Node 22+**. Gateways are **100% optional**—users and developers can always submit directly to Solana without any gateway. Any operator can run an independent gateway using only an ordinary Solana HTTPS RPC endpoint—no Postgres, no Geyser plugin, no proprietary indexer.
 
 ---
 
@@ -10,7 +10,7 @@ Deploy to **Cloudflare Workers** (`72.00 KiB` raw / `~27 KiB` gzipped) or self-h
 
 | Directory | Package | Role |
 |---|---|---|
-| [`packages/gateway-core/`](packages/gateway-core/) | `@audren-xyz/gateway-core@1.2.1` | Direct `gMA` sync engine (Depth-31 CM + Depth-30 IMT), `ProofBufferPool`, `PagePreopener`, fee policy engine, Fetch-API `/v1/*` router |
+| [`packages/gateway-core/`](packages/gateway-core/) | `@audren-xyz/gateway-core@1.3.0` | Direct `gMA` sync engine (Depth-31 CM + Depth-30 IMT), `ProofBufferPool`, `PagePreopener`, fee policy engine, idempotent `operationId` store, Fetch-API `/v1/*` router |
 | [`cloudflare/`](cloudflare/) | `@audren-xyz/gateway-cloudflare@1.0.0` | Cloudflare Workers entrypoint (`wrangler.jsonc`, isolate warm cache, cron pre-open, live Miniflare test suite) |
 | [`node/`](node/) | `audren-gateway-node@1.0.0` | Self-hosted Node 22+ HTTP server |
 | [`tools/conformance/`](tools/conformance/) | `@audren-xyz/gateway-conformance@1.1.2` | Black-box HTTP conformance suite for any `audren-gateway/v1` deployment |
