@@ -241,8 +241,18 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
       }
 
       if (req.method === "GET" && path === "/v1/health") {
-        const snap = await deps.sync.sync();
         const blockers: string[] = [...deps.policy.config.configBlockers];
+        let snap: ReturnType<GmaSyncEngine["snapshot"]>;
+        let syncFailed = false;
+        try {
+          snap = await deps.sync.sync();
+        } catch (err) {
+          syncFailed = true;
+          snap = deps.sync.snapshot();
+          blockers.push(
+            `Unable to sync pool state from Solana RPC: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
         let opBalance: bigint | undefined;
         if (deps.executor.getOperatorBalanceLamports) {
           try {
@@ -316,26 +326,29 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
               : `Operator fee-payer ${deps.policy.config.feePayer} has low SOL balance (${haveSol} SOL). Fund at least ${neededSol} SOL for working gas and page rent.`,
           );
         }
-        return json({
-          ok: true,
-          ready: blockers.length === 0,
-          blockers,
-          relayMode: deps.executor.isOperatorSigned ? "operator-signed" : "passthrough",
-          pricingMode: deps.policy.config.pricingMode,
-          mintPolicy: deps.policy.config.mintPolicy,
-          pooledBuffersTotal: deps.pool.totalCount(),
-          pooledBuffersAvailable: deps.pool.availableCount(),
-          ...(missingBuffers !== undefined ? { unprovisionedBuffers: missingBuffers } : {}),
-          ...(opBalance !== undefined ? { operatorBalanceLamports: opBalance.toString() } : {}),
-          cmRootHex: snap.cmRootHex,
-          nfRootHex: snap.nfRootHex,
-          nextBundleIdx: snap.nextBundleIdx.toString(),
-          ledgerPageSeq: snap.ledgerPageSeq,
-          kemPageSeq: snap.kemPageSeq,
-          ledgerPageFillPct: snap.ledgerPageFillPct,
-          kemPageFillPct: snap.kemPageFillPct,
-          preopenActionsPending: snap.preopenActions.length,
-        });
+        return json(
+          {
+            ok: !syncFailed,
+            ready: blockers.length === 0,
+            blockers,
+            relayMode: deps.executor.isOperatorSigned ? "operator-signed" : "passthrough",
+            pricingMode: deps.policy.config.pricingMode,
+            mintPolicy: deps.policy.config.mintPolicy,
+            pooledBuffersTotal: deps.pool.totalCount(),
+            pooledBuffersAvailable: deps.pool.availableCount(),
+            ...(missingBuffers !== undefined ? { unprovisionedBuffers: missingBuffers } : {}),
+            ...(opBalance !== undefined ? { operatorBalanceLamports: opBalance.toString() } : {}),
+            cmRootHex: snap.cmRootHex,
+            nfRootHex: snap.nfRootHex,
+            nextBundleIdx: snap.nextBundleIdx.toString(),
+            ledgerPageSeq: snap.ledgerPageSeq,
+            kemPageSeq: snap.kemPageSeq,
+            ledgerPageFillPct: snap.ledgerPageFillPct,
+            kemPageFillPct: snap.kemPageFillPct,
+            preopenActionsPending: snap.preopenActions.length,
+          },
+          syncFailed ? 503 : 200,
+        );
       }
 
       if (req.method === "POST" && path === "/v1/quote") {

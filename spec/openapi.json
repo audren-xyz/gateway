@@ -24,6 +24,10 @@
           "200": {
             "description": "Synced gMA health",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/HealthResponse" } } }
+          },
+          "503": {
+            "description": "Solana RPC unreachable during gMA sync (ok=false, ready=false, blockers populated)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/HealthResponse" } } }
           }
         }
       }
@@ -74,7 +78,10 @@
             "description": "Confirmed or submitted relay receipts",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RelayResponse" } } }
           },
-          "202": { "description": "Duplicate operationId still in progress" },
+          "202": {
+            "description": "Duplicate operationId still in progress",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RelayResponse" } } }
+          },
           "400": { "description": "Invalid payload, mismatched settlement opcode, or on-chain rejection" },
           "402": { "description": "Missing or insufficient relay fee for cost-recovery gateway" },
           "422": { "description": "Quote scope/mint mismatch or invalid operator fee account" },
@@ -278,6 +285,10 @@
       },
       "RelayCardRequest": {
         "type": "object",
+        "anyOf": [
+          { "required": ["instructionBase64"] },
+          { "required": ["serializedTxBase64"] }
+        ],
         "properties": {
           "operationId": { "type": "string" },
           "instructionBase64": { "type": "string", "description": "Raw 0x13 CardPay, 0x14 CardSwap, 0x15 CardSweepClose, or 0x16 EmergencySweepCard instruction bytes (preferred for operator-signed mode)." },

@@ -1098,4 +1098,38 @@ test("Multi-asset & zero-config hardening: Token-2022 TLV, unpriced 422, subsidi
   assert.equal(hErr.ready, false);
   assert.ok(hErr.blockers.some((b) => /balance/i.test(b)));
   assert.ok(hErr.blockers.some((b) => /buffer/i.test(b)));
+
+  // 15. /v1/health returns structured 503 { ok:false, ready:false, blockers:[...] } when Solana RPC sync is completely down!
+  const downSync = {
+    snapshot: () => sync.snapshot(),
+    sync: async () => {
+      throw new Error("RPC connection refused");
+    },
+    getImt: () => sync.getImt(),
+  };
+  const downHealthResp = await createGatewayHandler({
+    sync: downSync,
+    pool: new ProofBufferPool([], 120_000, detBufs),
+    policy: costPolicy,
+    executor: {
+      isOperatorSigned: true,
+      async getOperatorBalanceLamports() {
+        throw new Error("RPC connection refused");
+      },
+      async findMissingAccounts() {
+        throw new Error("RPC connection refused");
+      },
+      async relayVault() {
+        return { status: "confirmed", signatures: ["s"], finalSignature: "s" };
+      },
+      async relayCard() {
+        return { status: "confirmed", signatures: ["c"], finalSignature: "c" };
+      },
+    },
+  })(new Request("https://gw.test/v1/health"));
+  assert.equal(downHealthResp.status, 503);
+  const downHealth = await downHealthResp.json();
+  assert.equal(downHealth.ok, false);
+  assert.equal(downHealth.ready, false);
+  assert.ok(downHealth.blockers.some((b) => /sync pool state/i.test(b)));
 });
