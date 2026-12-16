@@ -47,6 +47,7 @@ CI=1 npx --yes pnpm@10 --dir cloudflare deploy:dry-run
    npx wrangler secret put RELAYER_SECRET_KEY
    npx wrangler secret put SOLANA_RPC_URL
    ```
+   > **Mainnet Cloudflare RPC tip:** Solana's public `api.mainnet-beta.solana.com` may rate-limit or return HTTP `403` to Cloudflare Workers IP ranges. Use a dedicated Mainnet RPC (e.g., QuickNode, Helius, Triton, or Alchemy) with sufficient `sendTransaction` throughput for proof chunk uploads.
 3. Deploy and run the live conformance check:
    ```bash
    npx wrangler deploy
