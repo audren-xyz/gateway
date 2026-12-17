@@ -2,7 +2,7 @@
 
 **Zero-database, zero-indexer, zero-manual-ATA, non-custodial relay & witness gateway for Audren (`v1.0.0`) on Solana.**
 
-Deploy to **Cloudflare Workers** (`112.74 KiB` raw / `~39 KiB` gzipped) or self-host on **Node 22+**. Gateways are **100% optional**—users and developers can always submit directly to Solana without any gateway. Any operator can run an independent, multi-asset gateway in three steps using only a funded Solana keypair and an ordinary Solana HTTPS RPC endpoint—no Postgres, no Geyser plugin, no manual fee ATAs, and no manual ProofBuffer scripts.
+Deploy to **Cloudflare Workers** (`116.50 KiB` raw / `~40 KiB` gzipped) or self-host on **Node 22+**. Gateways are **100% optional**—users and developers can always submit directly to Solana without any gateway. Any operator can run an independent, multi-asset gateway in three steps using only a funded Solana keypair and an ordinary Solana HTTPS RPC endpoint—no Postgres, no Geyser plugin, no manual fee ATAs, and no manual ProofBuffer scripts.
 
 ---
 
@@ -10,10 +10,10 @@ Deploy to **Cloudflare Workers** (`112.74 KiB` raw / `~39 KiB` gzipped) or self-
 
 | Directory | Package | Role |
 |---|---|---|
-| [`packages/gateway-core/`](packages/gateway-core/) | `@audren-xyz/gateway-core@1.4.5` | Direct `gMA` sync engine (Depth-31 CM + Depth-30 IMT), deterministic `CreateAccountWithSeed` `ProofBufferPool`, on-chain Classic SPL & Token-2022 mint inspector, Jupiter v3 price oracle, atomic `CreateAssociatedTokenAccountIdempotent` auto-creator, pre-upload quote-bound fee enforcement, `CORS_ORIGINS`, idempotent `operationId` store, Fetch-API `/v1/*` router |
+| [`packages/gateway-core/`](packages/gateway-core/) | `@audren-xyz/gateway-core@1.4.6` | Direct `gMA` sync engine (Depth-31 CM + Depth-30 IMT), deterministic `CreateAccountWithSeed` `ProofBufferPool`, on-chain Classic SPL & Token-2022 mint inspector, Jupiter v3 price oracle, atomic `CreateAssociatedTokenAccountIdempotent` auto-creator, pre-upload quote-bound fee enforcement, `CORS_ORIGINS`, idempotent `operationId` store, Fetch-API `/v1/*` router |
 | [`cloudflare/`](cloudflare/) | `@audren-xyz/gateway-cloudflare@1.0.0` | Cloudflare Workers entrypoint (`wrangler.jsonc`, isolate warm cache, cron pre-open, live Miniflare Rung-0 test suite) |
 | [`node/`](node/) | `audren-gateway-node@1.0.0` | Self-hosted Node 22+ HTTP server |
-| [`tools/conformance/`](tools/conformance/) | `@audren-xyz/gateway-conformance@1.2.4` | Black-box HTTP conformance suite for any `audren-gateway/v1` deployment (cost-recovery or subsidized, arbitrary SPL & Token-2022 mints, optional `--require-ready`) |
+| [`tools/conformance/`](tools/conformance/) | `@audren-xyz/gateway-conformance@1.2.5` | Black-box HTTP conformance suite for any `audren-gateway/v1` deployment (cost-recovery or subsidized, arbitrary SPL & Token-2022 mints, optional `--require-ready`) |
 | [`spec/openapi.json`](spec/openapi.json) | OpenAPI 3.1 | Canonical `audren-gateway/v1` API contract |
 
 ## HTTP API (`audren-gateway/v1`)
@@ -21,7 +21,7 @@ Deploy to **Cloudflare Workers** (`112.74 KiB` raw / `~39 KiB` gzipped) or self-
 - `GET /v1/info` — Advertises cluster, program ID, pool PDA, `mintPolicy` (`"any"` / `"allowlist"`), `pricingMode` (`"cost-recovery"` / `"subsidized"`), auto-ATA / auto-buffer flags, and pooled `36 KB` proof buffers.
 - `GET /v1/health` — Syncs directly from Solana RPC and returns verified commitment & nullifier roots, page fill percentages, operator SOL balance, and readiness checklist (`ready`, `blockers[]`).
 - `POST /v1/quote` — Inspects any Classic SPL or Token-2022 mint on-chain, rejects `PermanentDelegate`/`NonTransferable` mints upfront, derives per-mint fee ATAs automatically, and returns transparent base fee + amortized rent + one-time missing-ATA rent.
-- `POST /v1/witness` — Returns a fresh `1,040 B` Depth-30 IMT witness pair (cross-verified locally by clients).
+- `POST /v1/witness` — Returns a fresh Depth-30 IMT witness pair (`2 × 1,040 B = 2,080 B`, cross-verified locally by clients).
 - `POST /v1/relay/vault` — Enforces fee policy before uploading chunk 0, auto-provisions deterministic `CreateAccountWithSeed` buffers & missing ATAs atomically, verifies the proof, and confirms settlement (supports optional idempotent `operationId`).
 - `POST /v1/relay/card` — Relays a 1-TX Everyday Spending Card payment or swap (Classic SPL tokens).
 - `GET /v1/operations/:operationId` — Recovers status & signatures for an idempotent relay request.

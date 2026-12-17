@@ -8,6 +8,7 @@
 
 import http from "node:http";
 import {
+  buildCorsHeaders,
   createGatewayHandler,
   createGmaAddressDeriver,
   DEFAULT_PROGRAM_ID,
@@ -52,6 +53,7 @@ export function createNodeGatewayDeps(opts: {
   corsOrigins?: string[];
   autoCreateAtas?: boolean;
   autoProvisionBuffers?: boolean;
+  trustProxy?: boolean;
   configBlockers?: string[];
   fetch?: typeof fetch;
 }): GatewayRouterDeps & { preopenSubmitter?: PreopenSubmitter } {
@@ -117,6 +119,7 @@ export function createNodeGatewayDeps(opts: {
     pool,
     policy,
     executor,
+    trustProxy: opts.trustProxy ?? false,
     preopenSubmitter: executor.createPreopenSubmitter(addrs.poolPda),
   };
 }
@@ -143,13 +146,40 @@ export function startNodeGatewayServer(
     try {
       const host = req.headers.host ?? `127.0.0.1:${port}`;
       const url = `http://${host}${req.url ?? "/"}`;
+      const sanitizedHeaders: Record<string, string> = {};
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (k.toLowerCase() === "x-audren-remote-addr") continue;
+        if (typeof v === "string") sanitizedHeaders[k] = v;
+        else if (Array.isArray(v)) sanitizedHeaders[k] = v.join(", ");
+      }
+      sanitizedHeaders["x-audren-remote-addr"] = req.socket.remoteAddress ?? "local";
+
+      const MAX_BODY_BYTES = 512 * 1024;
       const chunks: Buffer[] = [];
-      for await (const c of req) chunks.push(Buffer.from(c));
+      let totalBytes = 0;
+      let tooLarge = false;
+      for await (const c of req) {
+        const bufChunk = Buffer.from(c);
+        totalBytes += bufChunk.length;
+        if (totalBytes > MAX_BODY_BYTES) {
+          tooLarge = true;
+          chunks.length = 0;
+          continue; // Drain remaining request stream cleanly so HTTP clients receive 413 instead of EPIPE
+        }
+        chunks.push(bufChunk);
+      }
+      if (tooLarge) {
+        const probeReq = new Request(url, { method: req.method, headers: sanitizedHeaders });
+        const corsHeaders = buildCorsHeaders(probeReq, deps.policy.config.corsOrigins);
+        res.writeHead(413, corsHeaders);
+        res.end(JSON.stringify({ error: "PAYLOAD_TOO_LARGE", message: "Request body exceeds 512 KiB limit." }));
+        return;
+      }
       const body =
         chunks.length > 0 && req.method !== "GET" && req.method !== "HEAD" ? Buffer.concat(chunks) : undefined;
       const webReq = new Request(url, {
         method: req.method,
-        headers: req.headers as Record<string, string>,
+        headers: sanitizedHeaders,
         body,
       });
       const webRes = await handler(webReq);
@@ -220,10 +250,20 @@ export function createNodeGatewayDepsFromEnv(
   env: NodeJS.ProcessEnv,
   fetchImpl?: typeof fetch,
 ): GatewayRouterDeps & { preopenSubmitter?: PreopenSubmitter } {
-  const cluster = (env.CLUSTER as "mainnet-beta" | "devnet" | "localnet") ?? "mainnet-beta";
+  const configBlockers: string[] = [];
+  const rawCluster = env.CLUSTER?.trim();
+  let cluster: "mainnet-beta" | "devnet" | "localnet" = "mainnet-beta";
+  if (rawCluster) {
+    if (rawCluster === "mainnet-beta" || rawCluster === "devnet" || rawCluster === "localnet") {
+      cluster = rawCluster;
+    } else {
+      configBlockers.push(
+        `Invalid CLUSTER "${rawCluster}". Expected "mainnet-beta", "devnet", or "localnet".`,
+      );
+    }
+  }
   const programId = env.PROGRAM_ID?.trim() || DEFAULT_PROGRAM_ID;
   const usdcMint = defaultUsdcMintForCluster(cluster);
-  const configBlockers: string[] = [];
   const feeAtas = parseNodeJsonRecord<string>(env.FEE_ATAS_JSON, "FEE_ATAS_JSON", configBlockers);
   if (env.FEE_ATA_WSOL?.trim()) feeAtas[WSOL_MINT] = env.FEE_ATA_WSOL.trim();
   if (env.FEE_ATA_USDC?.trim()) feeAtas[usdcMint] = env.FEE_ATA_USDC.trim();
@@ -269,7 +309,11 @@ export function createNodeGatewayDepsFromEnv(
   return createNodeGatewayDeps({
     rpcUrl:
       env.SOLANA_RPC_URL?.trim() ||
-      (cluster === "devnet" ? "https://api.devnet.solana.com" : "https://api.mainnet-beta.solana.com"),
+      (cluster === "devnet"
+        ? "https://api.devnet.solana.com"
+        : cluster === "localnet"
+          ? "http://127.0.0.1:8899"
+          : "https://api.mainnet-beta.solana.com"),
     cluster,
     programId,
     poolPda: env.POOL_PDA?.trim() || undefined,
@@ -290,6 +334,7 @@ export function createNodeGatewayDepsFromEnv(
     maxDailySponsoredLamports,
     autoCreateAtas: parseNodeBoolEnv(env.AUTO_CREATE_ATAS, true),
     autoProvisionBuffers: parseNodeBoolEnv(env.AUTO_PROVISION_BUFFERS, true),
+    trustProxy: parseNodeBoolEnv(env.TRUST_PROXY, false),
     corsOrigins: env.CORS_ORIGINS ? env.CORS_ORIGINS.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
     configBlockers,
     fetch: fetchImpl,

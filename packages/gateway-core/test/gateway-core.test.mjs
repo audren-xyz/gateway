@@ -359,7 +359,7 @@ test("Pass 2 hardening: missing KEM page fails closed, HTTP 503 fails closed, ov
     await assert.rejects(() => missingKem0Sync.sync(), /Missing KemPage #0/);
   }
 
-  // C3: Confirmation HTTP 503 MUST reject (NEVER falsely succeed)!
+  // C3 + H2: Confirmation HTTP 503 MUST NOT falsely report "confirmed" AND MUST preserve the broadcast signature as "submitted"!
   const failConfirmExec = new SolanaRpcRelayExecutor({
     rpcUrl: "https://mock-rpc.local",
     confirmTimeoutMs: 800,
@@ -371,7 +371,10 @@ test("Pass 2 hardening: missing KEM page fails closed, HTTP 503 fails closed, ov
       return new Response("Service Unavailable", { status: 503 });
     },
   });
-  await assert.rejects(() => failConfirmExec.relayCard({ serializedTxBytes: new Uint8Array([1, 2, 3]) }), /not confirmed|HTTP 503/i);
+  const unconfirmedRes = await failConfirmExec.relayCard({ serializedTxBytes: new Uint8Array([1, 2, 3]) });
+  assert.equal(unconfirmedRes.status, "submitted");
+  assert.equal(unconfirmedRes.finalSignature, "sig_unconfirmed");
+  assert.deepEqual(unconfirmedRes.signatures, ["sig_unconfirmed"]);
 
   // H9: Oversized settlement (>4096 B) MUST fail BEFORE uploading any proof chunks (0 sendTransaction calls)!
   let sends = 0;
@@ -1213,4 +1216,267 @@ test("Multi-asset & zero-config hardening: Token-2022 TLV, unpriced 422, subsidi
   const qEp900 = await sharedPolicy.quoteAsync({ operation: "exit", mint: customT22Mint });
   assert.equal(qEp900.transferFeeBps, 1000);
   assert.equal(qEp900.totalFeeAtomic, "11112"); // ceil(10000 / 0.90)
+});
+
+test("Final sweep hardening: timeout reconciliation, concurrent operationId, mode 2..4, 1-out rent, Card SPL/cap, rate-limit eviction, single-flight sync, unrounded preopen", async () => {
+  const pid = DEFAULT_PROGRAM_ID;
+  const addrs = createGmaAddressDeriver(pid);
+  const cm = new GatewayCommitmentTree();
+  const imt = new GatewayImtSequencer();
+
+  const poolBuf = new Uint8Array(POOL_LEN);
+  poolBuf.set(new TextEncoder().encode("AUDRPOOL"), 0);
+  poolBuf.set(cm.rootBytes(), 24);
+  poolBuf.set(imt.root(), 72);
+
+  // Build real verified CompactLedgerPage records filling 8,690 / 10,224 payload bytes = 84.9961%
+  // (148 deposits × 56 B = 8,288 B + 6 exits × 67 B = 402 B -> total 8,690 B; must NOT preopen at 85%!)
+  const pageBuf = new Uint8Array(PAGE_LEN);
+  pageBuf.set(new TextEncoder().encode("AUDRLEDG"), 0);
+  const pdv = new DataView(pageBuf.buffer);
+  let cur = PAGE_HDR_LEN;
+  const zero32 = new Uint8Array(32);
+  const appendDeposit = (idx) => {
+    const rec = new Uint8Array(54);
+    rec[0] = 1; // deposit
+    rec[1] = idx & 0xff;
+    rec[2] = (idx >> 8) & 0xff;
+    rec[3] = 0x11;
+    cm.appendBundleBytes(rec.subarray(1, 33), zero32, zero32);
+    pdv.setUint16(cur, rec.length, true);
+    pageBuf.set(rec, cur + 2);
+    cur += 2 + rec.length;
+  };
+  const appendExit = (idx) => {
+    const rec = new Uint8Array(65);
+    rec[0] = 3; // exit
+    const nf0 = new Uint8Array(32);
+    const nf1 = new Uint8Array(32);
+    nf0[0] = 0x40 + idx * 2;
+    nf1[0] = 0x41 + idx * 2;
+    rec.set(nf0, 1);
+    rec.set(nf1, 33);
+    imt.insert(nf0);
+    imt.insert(nf1);
+    pdv.setUint16(cur, rec.length, true);
+    pageBuf.set(rec, cur + 2);
+    cur += 2 + rec.length;
+  };
+  for (let i = 0; i < 148; i++) appendDeposit(i);
+  for (let i = 0; i < 6; i++) appendExit(i);
+  assert.equal(cur - PAGE_HDR_LEN, 8690);
+  pdv.setUint32(12, cur, true);
+  poolBuf.set(cm.rootBytes(), 24);
+  poolBuf.set(imt.root(), 72);
+
+  let gmaCalls = 0;
+  const sync = new GmaSyncEngine(
+    {
+      async getMultipleAccounts(list) {
+        gmaCalls += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        return list.map((a) => (a === addrs.poolPda ? poolBuf.slice() : a === addrs.ledgerPagePda(0) ? pageBuf.slice() : null));
+      },
+    },
+    addrs,
+  );
+
+  // 1. Concurrent sync() calls MUST coalesce onto a single in-flight sync (3 gMA calls: pool + ledger + kem, NOT 4×3=12)
+  const [s1, s2, s3, s4] = await Promise.all([sync.sync(), sync.sync(), sync.sync(), sync.sync()]);
+  assert.equal(gmaCalls, 3, "4 concurrent sync() calls must coalesce onto 1 in-flight sync (3 gMA calls, not 12)");
+  assert.equal(s1.cmRootHex, s4.cmRootHex);
+  assert.equal(s2.preopenActions.length, 0, "8,690/10,224 B (84.9961%) must NOT trigger 85% preopen");
+  assert.equal(s3.ledgerPageFillPct, 85); // display rounded to 1 decimal, threshold uses unrounded ratio
+
+  // Append 1 more deposit (+56 B -> 8,746 / 10,224 B = 85.5438%) -> MUST trigger preopen!
+  appendDeposit(148);
+  pdv.setUint32(12, cur, true);
+  poolBuf.set(cm.rootBytes(), 24);
+  const s5 = await sync.sync();
+  assert.equal(s5.preopenActions.length, 1, "8,746/10,224 B (85.5438%) MUST trigger 85% preopen");
+
+  // 2. Policy checks: 1-out rent (90/page), nOut > kemCount, Token-2022 emergency_sweep, 0-fee sponsored card quote
+  const opSigner = parseOperatorSecretKey("99".repeat(32));
+  const t22Mint = "Token22Mint11111111111111111111111111111111";
+  const t22Bytes = new Uint8Array(82);
+  t22Bytes[44] = 6;
+  t22Bytes[45] = 1;
+  const inspector = new SolanaRpcMintInspector("https://rpc.test", async (_u, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    if (body.method === "getAccountInfo") {
+      const k = body.params?.[0];
+      if (k === t22Mint) {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { value: { owner: TOKEN_2022_PROGRAM_ID, lamports: 1_500_000, data: [Buffer.from(t22Bytes).toString("base64"), "base64"] } },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          result: { value: { owner: SPL_TOKEN_PROGRAM_ID, lamports: 1_500_000, data: [Buffer.from(t22Bytes).toString("base64"), "base64"] } },
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 1_000_000 }), { status: 200 });
+  });
+
+  const policy = new GatewayPolicyEngine({
+    cluster: "devnet",
+    programId: pid,
+    poolPda: addrs.poolPda,
+    feePayer: opSigner.publicKey,
+    feeOwner: opSigner.publicKey,
+    pricingMode: "cost-recovery",
+    mintPolicy: "any",
+    solPriceUsd: 150,
+    maxDailySponsoredLamports: 15_000n, // Allows 1 operator-signed card relay (10k), blocks 2nd (20k > 15k)!
+    maxRequestsPerMinute: 2,
+    inspector,
+  });
+
+  // 1-output ledger rent must be ceil(26_697_600 / 90) = 296,640 (< 2-output 417,150)
+  const q1Out = policy.quote({ operation: "transact", mint: WSOL_MINT, nOut: 1, kemCount: 0 });
+  const q2Out = policy.quote({ operation: "transact", mint: WSOL_MINT, nOut: 2, kemCount: 0 });
+  assert.equal(q1Out.amortizedLedgerRentLamports, "296640");
+  assert.equal(q2Out.amortizedLedgerRentLamports, "417150");
+  assert.ok(BigInt(q1Out.amortizedLedgerRentLamports) < BigInt(q2Out.amortizedLedgerRentLamports));
+
+  // nOut <= kemCount when kemCount > 0 MUST fail with 400
+  assert.throws(() => policy.quote({ operation: "transact", mint: WSOL_MINT, nOut: 1, kemCount: 1 }), /must exceed kemCount/);
+  assert.throws(() => policy.quote({ operation: "transact", mint: WSOL_MINT, nOut: 2, kemCount: 2 }), /must exceed kemCount/);
+  assert.doesNotThrow(() => policy.quote({ operation: "transact", mint: WSOL_MINT, nOut: 3, kemCount: 2 }));
+
+  // Token-2022 emergency_sweep MUST fail with 422 CARD_SPL_ONLY
+  await assert.rejects(
+    () => policy.quoteAsync({ operation: "emergency_sweep", mint: t22Mint }),
+    (err) => err?.status === 422 && err?.code === "CARD_SPL_ONLY",
+  );
+
+  // Card quote is accurately labeled 0-fee sponsored with transparent 6,000 lamport network cost
+  const qCard = policy.quote({ operation: "card_pay", mint: WSOL_MINT });
+  assert.equal(qCard.totalFeeAtomic, "0");
+  assert.equal(qCard.pricingMode, "subsidized");
+  assert.equal(qCard.pricingSource, "subsidized");
+  assert.equal(qCard.baseFeeLamports, "6000");
+
+  // 3. Rate-limit eviction bounds memory (expired buckets evicted past threshold, returns false past limit)
+  for (let i = 0; i < 1_100; i++) assert.equal(policy.checkRateLimit(`old_ip_${i}`, 1_000), true);
+  assert.equal(policy.checkRateLimit("fresh_ip", 120_000), true);
+  assert.equal(policy.checkRateLimit("fresh_ip", 120_001), true);
+  assert.equal(policy.checkRateLimit("fresh_ip", 120_002), false);
+
+  // 4. Confirmation timeout -> status "submitted" + preserved signature -> GET /v1/operations/:id reconciles -> "confirmed"
+  let statusCheckCalls = 0;
+  let cardRelayExecCount = 0;
+  const timeoutPolicy = new GatewayPolicyEngine({
+    cluster: "devnet",
+    programId: pid,
+    poolPda: addrs.poolPda,
+    feePayer: opSigner.publicKey,
+    feeOwner: opSigner.publicKey,
+    pricingMode: "cost-recovery",
+    mintPolicy: "any",
+    solPriceUsd: 150,
+    maxDailySponsoredLamports: 15_000n,
+    maxRequestsPerMinute: 2,
+  });
+  const reconcileHandler = createGatewayHandler({
+    sync,
+    pool: new ProofBufferPool(["BUF0"]),
+    policy: timeoutPolicy,
+    trustProxy: false,
+    executor: {
+      isOperatorSigned: true,
+      async checkSignatureStatus(sig) {
+        statusCheckCalls += 1;
+        return sig === "sig_pending_1" ? { status: "confirmed", slot: 190 } : { status: "submitted" };
+      },
+      async relayVault() {
+        return { status: "confirmed", signatures: ["v1"], finalSignature: "v1", slot: 100 };
+      },
+      async relayCard() {
+        cardRelayExecCount += 1;
+        await new Promise((r) => setTimeout(r, 30));
+        return { status: "submitted", signatures: ["sig_pending_1"], finalSignature: "sig_pending_1" };
+      },
+    },
+  });
+
+  // Concurrent duplicate operationId MUST execute strictly once (2nd gets HTTP 202 in_progress)
+  const cardPayload = JSON.stringify({
+    operationId: "op_concurrent_timeout_1",
+    instructionBase64: Buffer.from([0x13, 1, 2, 3]).toString("base64"),
+  });
+  const [rA, rB] = await Promise.all([
+    reconcileHandler(new Request("https://gw.test/v1/relay/card", { method: "POST", headers: { "x-audren-remote-addr": "10.0.0.1" }, body: cardPayload })),
+    reconcileHandler(new Request("https://gw.test/v1/relay/card", { method: "POST", headers: { "x-audren-remote-addr": "10.0.0.1" }, body: cardPayload })),
+  ]);
+  const statuses = [rA.status, rB.status].sort((a, b) => a - b);
+  assert.deepEqual(statuses, [200, 202], `Expected [200, 202] for concurrent duplicate operationId, got ${JSON.stringify(statuses)}`);
+  assert.equal(cardRelayExecCount, 1, "Concurrent duplicate operationId must invoke executor strictly ONCE");
+  const firstBody = await (rA.status === 200 ? rA : rB).json();
+  assert.equal(firstBody.status, "submitted");
+  assert.equal(firstBody.finalSignature, "sig_pending_1");
+  assert.deepEqual(firstBody.signatures, ["sig_pending_1"]);
+
+  // GET /v1/operations/:id MUST reconcile "submitted" -> "confirmed" with slot 190 via checkSignatureStatus!
+  const opRes = await reconcileHandler(new Request("https://gw.test/v1/operations/op_concurrent_timeout_1"));
+  assert.equal(opRes.status, 200);
+  const opBody = await opRes.json();
+  assert.equal(opBody.status, "confirmed");
+  assert.equal(opBody.slot, 190);
+  assert.equal(opBody.finalSignature, "sig_pending_1");
+  assert.equal(statusCheckCalls, 1);
+
+  // 5. cost-recovery gateway MUST enforce MAX_DAILY_SPONSORED_SOL on 2nd operator-signed card relay (HTTP 429)
+  const secondCard = await reconcileHandler(
+    new Request("https://gw.test/v1/relay/card", {
+      method: "POST",
+      headers: { "x-audren-remote-addr": "10.0.0.2" },
+      body: JSON.stringify({
+        operationId: "op_card_cap_2",
+        instructionBase64: Buffer.from([0x13, 1, 2, 3]).toString("base64"),
+      }),
+    }),
+  );
+  assert.equal(secondCard.status, 429);
+
+  // 6. Spoofed X-Forwarded-For MUST NOT bypass rate limit when trustProxy is false!
+  // 10.0.0.1 already used 2/2 requests above; 3rd request with spoofed X-Forwarded-For MUST still get 429!
+  const spoofedRes = await reconcileHandler(
+    new Request("https://gw.test/v1/relay/vault", {
+      method: "POST",
+      headers: { "x-audren-remote-addr": "10.0.0.1", "x-forwarded-for": "203.0.113.99" },
+      body: JSON.stringify({}),
+    }),
+  );
+  assert.equal(spoofedRes.status, 429, "Spoofed X-Forwarded-For must NOT bypass rate limit when trustProxy=false");
+
+  // 7. POST /v1/relay/vault MUST reject offline proof modes 0 and 1 with HTTP 400
+  for (const badMode of [0, 1]) {
+    const modeRes = await reconcileHandler(
+      new Request("https://gw.test/v1/relay/vault", {
+        method: "POST",
+        headers: { "x-audren-remote-addr": `10.0.1.${badMode}` },
+        body: JSON.stringify({
+          kind: "transact",
+          mode: badMode,
+          proofBase64: Buffer.from([1, 2, 3]).toString("base64"),
+          pubInputsBase64: Buffer.alloc(64).toString("base64"),
+          settlementIxBase64: Buffer.from([0x09]).toString("base64"),
+        }),
+      }),
+    );
+    assert.equal(modeRes.status, 400, `Mode ${badMode} must be rejected with HTTP 400`);
+    const modeErr = await modeRes.json();
+    assert.equal(modeErr.error, "INVALID_REQUEST");
+    assert.match(modeErr.message, /2.*3.*4|mode/i);
+  }
 });

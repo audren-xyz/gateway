@@ -372,6 +372,19 @@ export class GatewayPolicyEngine {
 
   checkRateLimit(clientKey: string, nowMs = Date.now()): boolean {
     const winStart = nowMs - 60_000;
+    // Periodically evict stale buckets so rate-limit state remains strictly bounded in long-lived servers
+    if (this.reqLog.size >= 1_024) {
+      for (const [k, ts] of this.reqLog) {
+        if (ts.length === 0 || ts[ts.length - 1] <= winStart) {
+          this.reqLog.delete(k);
+        }
+      }
+      while (this.reqLog.size >= 10_000) {
+        const oldest = this.reqLog.keys().next().value;
+        if (oldest === undefined) break;
+        this.reqLog.delete(oldest);
+      }
+    }
     const prev = (this.reqLog.get(clientKey) ?? []).filter((t) => t > winStart);
     if (prev.length >= this.config.maxRequestsPerMinute) {
       this.reqLog.set(clientKey, prev);
@@ -424,8 +437,9 @@ export class GatewayPolicyEngine {
       case "transact":
       case "swap": {
         // 8–9 uploads + 0x08 VerifyAndMintTicket + 0x09/0x0A settlement (~65,000 lamports)
+        // CompactLedgerPage payload (10,224 B): 1-out=113 B (90/page), 2-out=158 B (64/page), 3-out=203 B (50/page)
         baseFee = 65_000n;
-        const perPage = params.nOut === 3 ? 50n : 64n;
+        const perPage = params.nOut === 1 ? 90n : params.nOut === 3 ? 50n : 64n;
         ledgerAmort = (pageRent + perPage - 1n) / perPage;
         kemAmort = BigInt(params.kemCount ?? 0) * ((pageRent + 8n) / 9n);
         break;
@@ -533,6 +547,13 @@ export class GatewayPolicyEngine {
     if (typeof rawNOut !== "number" || !Number.isInteger(rawNOut) || rawNOut < 1 || rawNOut > 3) {
       throw new GatewayHttpError(400, "INVALID_REQUEST", "nOut must be an integer between 1 and 3.");
     }
+    if (params.operation === "transact" && rawKem > 0 && rawNOut <= rawKem) {
+      throw new GatewayHttpError(
+        400,
+        "INVALID_REQUEST",
+        `Invalid Transact shape: nOut (${rawNOut}) must exceed kemCount (${rawKem}) because output slot 0 is reserved for private change.`,
+      );
+    }
     const rawExtra = params.extraAtaCount ?? 0;
     if (typeof rawExtra !== "number" || !Number.isInteger(rawExtra) || rawExtra < 0 || rawExtra > 4) {
       throw new GatewayHttpError(400, "INVALID_REQUEST", "extraAtaCount must be an integer between 0 and 4.");
@@ -575,7 +596,12 @@ export class GatewayPolicyEngine {
       });
     }
 
-    if ((params.operation === "card_pay" || params.operation === "card_swap") && mintInfo.isToken2022) {
+    if (
+      (params.operation === "card_pay" ||
+        params.operation === "card_swap" ||
+        params.operation === "emergency_sweep") &&
+      mintInfo.isToken2022
+    ) {
       throw new GatewayHttpError(
         422,
         "CARD_SPL_ONLY",
@@ -620,8 +646,13 @@ export class GatewayPolicyEngine {
       this.config.solPriceUsd === undefined;
     const stableNeedsSolUsd = !customRate && stableSet.has(params.mint) && this.config.solPriceUsd === undefined;
     const marketMintNeedsBoth = !customRate && !stableSet.has(params.mint);
+    const isCardOp =
+      params.operation === "card_pay" ||
+      params.operation === "card_swap" ||
+      params.operation === "emergency_sweep";
     const needsLivePrice =
       this.config.pricingMode === "cost-recovery" &&
+      !isCardOp &&
       params.mint !== WSOL_MINT &&
       this.priceOracle !== undefined &&
       (customNeedsSolUsd || stableNeedsSolUsd || marketMintNeedsBoth);
@@ -655,8 +686,13 @@ export class GatewayPolicyEngine {
     const rand = crypto.getRandomValues(new Uint8Array(8));
     const qid = "q1_" + Array.from(rand, (b) => b.toString(16).padStart(2, "0")).join("");
 
-    // Subsidized mode: $0 user fee on ANY valid SPL or Token-2022 mint while preserving transparent cost accounting!
-    if (this.config.pricingMode === "subsidized") {
+    // Subsidized mode OR 0-fee card relays (0x13..=0x16 have no on-chain relayer token fee leg; operator sponsors
+    // Solana network fee under MAX_DAILY_SPONSORED_SOL in all modes) while preserving transparent lamport accounting!
+    const isCardOp =
+      params.operation === "card_pay" ||
+      params.operation === "card_swap" ||
+      params.operation === "emergency_sweep";
+    if (this.config.pricingMode === "subsidized" || isCardOp) {
       const quote: FeeQuoteResult = {
         quoteId: qid,
         expiresAtMs: nowMs + this.config.quoteTtlMs,

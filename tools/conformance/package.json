@@ -1,6 +1,6 @@
 {
   "name": "@audren-xyz/gateway-conformance",
-  "version": "1.2.4",
+  "version": "1.2.5",
   "type": "module",
   "description": "Live HTTP conformance suite for any audren-gateway/v1 endpoint.",
   "publishConfig": {
@@ -29,5 +29,14 @@
     "@types/node": "^22.0.0",
     "typescript": "7.0.2"
   },
-  "license": "Apache-2.0"
+  "license": "Apache-2.0",
+  "homepage": "https://audren.xyz/gateways/",
+  "bugs": {
+    "url": "https://github.com/audren-xyz/gateway/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/audren-xyz/gateway.git",
+    "directory": "tools/conformance"
+  }
 }

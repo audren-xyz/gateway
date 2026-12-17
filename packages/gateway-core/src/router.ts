@@ -64,6 +64,9 @@ export interface RelayExecutor {
   getOperatorBalanceLamports?(): Promise<bigint | undefined>;
   findMissingAccounts?(addresses: string[]): Promise<string[]>;
   countMissingBuffers?(addresses: string[]): Promise<number | undefined>;
+  checkSignatureStatus?(
+    signature: string,
+  ): Promise<{ status: "confirmed" | "failed" | "submitted"; slot?: number; error?: string }>;
   relayVault(params: RelayVaultParams): Promise<RelayResult>;
   relayCard(params: {
     serializedTxBytes: Uint8Array;
@@ -136,9 +139,11 @@ export interface GatewayRouterDeps {
   policy: GatewayPolicyEngine;
   executor: RelayExecutor;
   operations?: GatewayOperationStore;
+  /** Trust `X-Forwarded-For` header for rate limiting (only enable behind a trusted reverse proxy). */
+  trustProxy?: boolean;
 }
 
-function buildCorsHeaders(req: Request, allowedOrigins: string[]): Record<string, string> {
+export function buildCorsHeaders(req: Request, allowedOrigins: string[]): Record<string, string> {
   const base: Record<string, string> = {
     "access-control-allow-methods": "GET,POST,OPTIONS",
     "access-control-allow-headers": "content-type,x-api-key",
@@ -171,6 +176,8 @@ function toB64(b: Uint8Array): string {
 
 export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) => Promise<Response> {
   const opStore: GatewayOperationStore = deps.operations ?? new InMemoryOperationStore();
+  // Synchronous in-flight reservation set eliminates TOCTOU races between concurrent requests sharing an operationId
+  const inFlightOps = new Set<string>();
   const validOpId = (id: unknown): string | undefined => {
     if (typeof id !== "string" || id.length === 0) return undefined;
     const trimmed = id.trim();
@@ -206,7 +213,14 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
       );
     }
 
-    const clientKey = req.headers.get("cf-connecting-ip") ?? req.headers.get("x-forwarded-for") ?? "local";
+    const forwarded = deps.trustProxy
+      ? req.headers.get("x-forwarded-for")?.split(",")[0]?.trim()
+      : undefined;
+    const clientKey =
+      req.headers.get("cf-connecting-ip") ??
+      forwarded ??
+      req.headers.get("x-audren-remote-addr") ??
+      "local";
     if (!deps.policy.checkRateLimit(clientKey)) {
       return json({ error: "RATE_LIMITED", message: "Too many requests; retry shortly." }, 429);
     }
@@ -398,6 +412,34 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
         if (!opId) return json({ error: "INVALID_REQUEST", message: "operationId required" }, 400);
         const rec = await opStore.get(opId);
         if (!rec) return json({ error: "NOT_FOUND", message: `Unknown operationId ${opId}` }, 404);
+        if (rec.status === "submitted" && rec.finalSignature && deps.executor.checkSignatureStatus) {
+          try {
+            const live = await deps.executor.checkSignatureStatus(rec.finalSignature);
+            if (live.status === "confirmed") {
+              const updated: GatewayOperationRecord = {
+                ...rec,
+                status: "confirmed",
+                slot: live.slot ?? rec.slot,
+                updatedAtMs: Date.now(),
+              };
+              await opStore.set(updated);
+              return json({ ok: true, ...updated });
+            }
+            if (live.status === "failed") {
+              const updated: GatewayOperationRecord = {
+                ...rec,
+                status: "failed",
+                slot: live.slot ?? rec.slot,
+                error: live.error ?? rec.error,
+                updatedAtMs: Date.now(),
+              };
+              await opStore.set(updated);
+              return json({ ok: true, ...updated });
+            }
+          } catch {
+            // Keep stored "submitted" record if RPC is momentarily unavailable
+          }
+        }
         return json({ ok: true, ...rec });
       }
 
@@ -420,161 +462,194 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
         if (!body.kind || body.mode === undefined || !body.proofBase64 || !body.pubInputsBase64 || !body.settlementIxBase64) {
           return json({ error: "INVALID_REQUEST", message: "Missing required vault relay fields" }, 400);
         }
-        const opId = validOpId(body.operationId);
-        if (opId) {
-          const existing = await opStore.get(opId);
-          if (existing) {
-            if (existing.status === "confirmed" || existing.status === "submitted") {
-              return json({
-                ok: true,
-                operationId: opId,
-                idempotentReplay: true,
-                status: existing.status,
-                signatures: existing.signatures,
-                finalSignature: existing.finalSignature ?? "",
-                slot: existing.slot,
-                uploadTxCount: existing.uploadTxCount,
-              });
-            }
-            if (existing.status === "in_progress") {
-              return json({ ok: true, operationId: opId, status: "in_progress", signatures: existing.signatures }, 202);
-            }
-          }
-        }
-
-        const proofBytes = fromB64(body.proofBase64);
-        const pubInputsBytes = fromB64(body.pubInputsBase64);
-        const auxBytes = body.auxBase64 ? fromB64(body.auxBase64) : undefined;
-        const settlementIxBytes = fromB64(body.settlementIxBase64);
-
-        if (proofBytes.length + (auxBytes?.length ?? 0) > 36_000) {
-          throw new GatewayHttpError(
-            400,
-            "PAYLOAD_TOO_LARGE",
-            `Proof + aux payload (${proofBytes.length + (auxBytes?.length ?? 0)} B) exceeds 36,000 B pooled buffer limit.`,
-          );
-        }
-
-        // Enforce fee policy BEFORE acquiring a buffer or spending a single lamport on chunk 0!
-        if (deps.executor.isOperatorSigned && body.settlementAccounts && body.settlementAccounts.length > 0) {
-          const plan = parseSettlementPlan({
-            kind: body.kind,
-            settlementIxBytes,
-            settlementAccounts: body.settlementAccounts,
-            pubInputsBytes,
-            feeOwner: deps.policy.config.feeOwner,
-          });
-          // Count ONLY non-fee ATAs that do NOT already exist on-chain (fee ATA is already inspected inside quoteAsync!)
-          const nonFeeAtas = new Set<string>();
-          for (const a of plan.autoAtas) {
-            if (a.role !== "fee_ata") nonFeeAtas.add(a.ata);
-          }
-          for (const spec of (body.ensureAtas ?? []).slice(0, 4)) {
-            if (!spec?.owner || !spec?.mint) continue;
-            try {
-              const ata = deriveAssociatedTokenAddress(spec.owner, spec.mint, spec.tokenProgram ?? SPL_TOKEN_PROGRAM_ID);
-              if (ata !== plan.feeAta && plan.allowedRecipientOrTokenAccounts.has(ata)) {
-                nonFeeAtas.add(ata);
-              }
-            } catch {
-              // Ignored during execution too
-            }
-          }
-          let missingAtaCount = nonFeeAtas.size;
-          if (nonFeeAtas.size > 0 && deps.executor.findMissingAccounts) {
-            try {
-              const missingAtas = await deps.executor.findMissingAccounts([...nonFeeAtas]);
-              missingAtaCount = missingAtas.length;
-            } catch (err) {
-              throw new GatewayHttpError(
-                503,
-                "RPC_UNAVAILABLE",
-                `Unable to inspect token account existence on Solana RPC: ${err instanceof Error ? err.message : String(err)}`,
-              );
-            }
-          }
-          await deps.policy.enforceVaultRelayPolicy({
-            operation: plan.operation,
-            quoteId: body.quoteId,
-            feeMint: plan.feeMint,
-            feeAta: plan.feeAta,
-            feeTokenProgram: plan.feeTokenProgram,
-            feeAmount: plan.feeAmount,
-            nOut: plan.nOut,
-            kemCount: plan.kemCount,
-            missingAtaCount,
-          });
-        }
-
-        const lease = deps.pool.acquire();
-        if (!lease) {
+        if (body.mode !== 2 && body.mode !== 3 && body.mode !== 4) {
           return json(
             {
-              error: "BUFFERS_BUSY",
-              message:
-                "All pooled 36 KB ProofBuffers are currently busy; retry in a few seconds or increase POOL_BUFFER_COUNT.",
+              error: "INVALID_REQUEST",
+              message: `Unsupported on-chain SmallWood mode ${String(body.mode)}. Expected 2 (SW128_DB), 3 (SW160_DB), or 4 (SW128_N16_DB).`,
             },
-            503,
+            400,
           );
         }
-        const startedAt = Date.now();
+        const opId = validOpId(body.operationId);
+        let reservedOpId = false;
         if (opId) {
-          await opStore.set({
-            operationId: opId,
-            kind: body.kind,
-            status: "in_progress",
-            signatures: [],
-            createdAtMs: startedAt,
-            updatedAtMs: startedAt,
-          });
+          if (inFlightOps.has(opId)) {
+            return json({ ok: true, operationId: opId, status: "in_progress", signatures: [] }, 202);
+          }
+          inFlightOps.add(opId);
+          reservedOpId = true;
+          try {
+            const existing = await opStore.get(opId);
+            if (existing) {
+              if (existing.status === "confirmed" || existing.status === "submitted") {
+                inFlightOps.delete(opId);
+                reservedOpId = false;
+                return json({
+                  ok: true,
+                  operationId: opId,
+                  idempotentReplay: true,
+                  status: existing.status,
+                  signatures: existing.signatures,
+                  finalSignature: existing.finalSignature ?? "",
+                  slot: existing.slot,
+                  uploadTxCount: existing.uploadTxCount,
+                });
+              }
+              if (existing.status === "in_progress") {
+                inFlightOps.delete(opId);
+                reservedOpId = false;
+                return json({ ok: true, operationId: opId, status: "in_progress", signatures: existing.signatures }, 202);
+              }
+            }
+          } catch (err) {
+            inFlightOps.delete(opId);
+            reservedOpId = false;
+            throw err;
+          }
         }
+
         try {
-          const res = await deps.executor.relayVault({
-            kind: body.kind,
-            mode: body.mode,
-            bufferAddress: lease.bufferAddress,
-            bufferSeedSpec: lease.seedSpec,
-            sessionId: lease.sessionId,
-            proofBytes,
-            pubInputsBytes,
-            auxBytes,
-            settlementIxBytes,
-            settlementAccounts: body.settlementAccounts,
-            ticketAccountIndex: body.ticketAccountIndex,
-            bufferAccountIndex: body.bufferAccountIndex,
-            computeUnitLimit: body.computeUnitLimit,
-            ensureAtas: body.ensureAtas,
-            quoteId: body.quoteId,
-          });
-          if (opId) {
-            await opStore.set({
-              operationId: opId,
+          const proofBytes = fromB64(body.proofBase64);
+          const pubInputsBytes = fromB64(body.pubInputsBase64);
+          const auxBytes = body.auxBase64 ? fromB64(body.auxBase64) : undefined;
+          const settlementIxBytes = fromB64(body.settlementIxBase64);
+
+          if (proofBytes.length + (auxBytes?.length ?? 0) > 36_000) {
+            throw new GatewayHttpError(
+              400,
+              "PAYLOAD_TOO_LARGE",
+              `Proof + aux payload (${proofBytes.length + (auxBytes?.length ?? 0)} B) exceeds 36,000 B pooled buffer limit.`,
+            );
+          }
+
+          // Enforce fee policy BEFORE acquiring a buffer or spending a single lamport on chunk 0!
+          if (deps.executor.isOperatorSigned && body.settlementAccounts && body.settlementAccounts.length > 0) {
+            const plan = parseSettlementPlan({
               kind: body.kind,
-              status: res.status,
-              signatures: res.signatures,
-              finalSignature: res.finalSignature,
-              slot: res.slot,
-              uploadTxCount: res.uploadTxCount,
-              createdAtMs: startedAt,
-              updatedAtMs: Date.now(),
+              settlementIxBytes,
+              settlementAccounts: body.settlementAccounts,
+              pubInputsBytes,
+              feeOwner: deps.policy.config.feeOwner,
+            });
+            // Count ONLY non-fee ATAs that do NOT already exist on-chain (fee ATA is already inspected inside quoteAsync!)
+            const nonFeeAtas = new Set<string>();
+            for (const a of plan.autoAtas) {
+              if (a.role !== "fee_ata") nonFeeAtas.add(a.ata);
+            }
+            for (const spec of (body.ensureAtas ?? []).slice(0, 4)) {
+              if (!spec?.owner || !spec?.mint) continue;
+              try {
+                const ata = deriveAssociatedTokenAddress(spec.owner, spec.mint, spec.tokenProgram ?? SPL_TOKEN_PROGRAM_ID);
+                if (ata !== plan.feeAta && plan.allowedRecipientOrTokenAccounts.has(ata)) {
+                  nonFeeAtas.add(ata);
+                }
+              } catch {
+                // Ignored during execution too
+              }
+            }
+            let missingAtaCount = nonFeeAtas.size;
+            if (nonFeeAtas.size > 0 && deps.executor.findMissingAccounts) {
+              try {
+                const missingAtas = await deps.executor.findMissingAccounts([...nonFeeAtas]);
+                missingAtaCount = missingAtas.length;
+              } catch (err) {
+                throw new GatewayHttpError(
+                  503,
+                  "RPC_UNAVAILABLE",
+                  `Unable to inspect token account existence on Solana RPC: ${err instanceof Error ? err.message : String(err)}`,
+                );
+              }
+            }
+            await deps.policy.enforceVaultRelayPolicy({
+              operation: plan.operation,
+              quoteId: body.quoteId,
+              feeMint: plan.feeMint,
+              feeAta: plan.feeAta,
+              feeTokenProgram: plan.feeTokenProgram,
+              feeAmount: plan.feeAmount,
+              nOut: plan.nOut,
+              kemCount: plan.kemCount,
+              missingAtaCount,
             });
           }
-          return json({ ok: true, ...(opId ? { operationId: opId } : {}), ...res });
-        } catch (err) {
+
+          const lease = deps.pool.acquire();
+          if (!lease) {
+            return json(
+              {
+                error: "BUFFERS_BUSY",
+                message:
+                  "All pooled 36 KB ProofBuffers are currently busy; retry in a few seconds or increase POOL_BUFFER_COUNT.",
+              },
+              503,
+            );
+          }
+          const startedAt = Date.now();
           if (opId) {
             await opStore.set({
               operationId: opId,
               kind: body.kind,
-              status: "failed",
+              status: "in_progress",
               signatures: [],
-              error: err instanceof Error ? err.message : String(err),
               createdAtMs: startedAt,
-              updatedAtMs: Date.now(),
+              updatedAtMs: startedAt,
             });
           }
-          throw err;
+          try {
+            const res = await deps.executor.relayVault({
+              kind: body.kind,
+              mode: body.mode,
+              bufferAddress: lease.bufferAddress,
+              bufferSeedSpec: lease.seedSpec,
+              sessionId: lease.sessionId,
+              proofBytes,
+              pubInputsBytes,
+              auxBytes,
+              settlementIxBytes,
+              settlementAccounts: body.settlementAccounts,
+              ticketAccountIndex: body.ticketAccountIndex,
+              bufferAccountIndex: body.bufferAccountIndex,
+              computeUnitLimit: body.computeUnitLimit,
+              ensureAtas: body.ensureAtas,
+              quoteId: body.quoteId,
+            });
+            if (opId) {
+              await opStore.set({
+                operationId: opId,
+                kind: body.kind,
+                status: res.status,
+                signatures: res.signatures,
+                finalSignature: res.finalSignature,
+                slot: res.slot,
+                uploadTxCount: res.uploadTxCount,
+                createdAtMs: startedAt,
+                updatedAtMs: Date.now(),
+              });
+            }
+            return json({ ok: true, ...(opId ? { operationId: opId } : {}), ...res });
+          } catch (err) {
+            if (opId) {
+              const cur = await opStore.get(opId);
+              if (cur?.status !== "confirmed") {
+                await opStore.set({
+                  operationId: opId,
+                  kind: body.kind,
+                  status: "failed",
+                  signatures: cur?.signatures ?? [],
+                  finalSignature: cur?.finalSignature,
+                  error: err instanceof Error ? err.message : String(err),
+                  createdAtMs: startedAt,
+                  updatedAtMs: Date.now(),
+                });
+              }
+            }
+            throw err;
+          } finally {
+            deps.pool.release(lease.bufferAddress, lease.sessionId);
+          }
         } finally {
-          deps.pool.release(lease.bufferAddress, lease.sessionId);
+          if (reservedOpId && opId) inFlightOps.delete(opId);
         }
       }
 
@@ -592,116 +667,141 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
           return json({ error: "INVALID_REQUEST", message: "instructionBase64 or serializedTxBase64 required" }, 400);
         }
         const opId = validOpId(body.operationId);
+        let reservedOpId = false;
         if (opId) {
-          const existing = await opStore.get(opId);
-          if (existing) {
-            if (existing.status === "confirmed" || existing.status === "submitted") {
-              return json({
-                ok: true,
-                operationId: opId,
-                idempotentReplay: true,
-                status: existing.status,
-                signatures: existing.signatures,
-                finalSignature: existing.finalSignature ?? "",
-                slot: existing.slot,
-              });
+          if (inFlightOps.has(opId)) {
+            return json({ ok: true, operationId: opId, status: "in_progress", signatures: [] }, 202);
+          }
+          inFlightOps.add(opId);
+          reservedOpId = true;
+          try {
+            const existing = await opStore.get(opId);
+            if (existing) {
+              if (existing.status === "confirmed" || existing.status === "submitted") {
+                inFlightOps.delete(opId);
+                reservedOpId = false;
+                return json({
+                  ok: true,
+                  operationId: opId,
+                  idempotentReplay: true,
+                  status: existing.status,
+                  signatures: existing.signatures,
+                  finalSignature: existing.finalSignature ?? "",
+                  slot: existing.slot,
+                });
+              }
+              if (existing.status === "in_progress") {
+                inFlightOps.delete(opId);
+                reservedOpId = false;
+                return json({ ok: true, operationId: opId, status: "in_progress", signatures: existing.signatures }, 202);
+              }
             }
-            if (existing.status === "in_progress") {
-              return json({ ok: true, operationId: opId, status: "in_progress", signatures: existing.signatures }, 202);
-            }
+          } catch (err) {
+            inFlightOps.delete(opId);
+            reservedOpId = false;
+            throw err;
           }
-        }
-        const cardBytes = fromB64(rawB64);
-        const cardAtaSpecs = (body.ensureAtas ?? []).slice(0, 2).filter((s) => Boolean(s?.owner && s?.mint));
-        let cardAtaCount = cardAtaSpecs.length;
-        if (cardAtaCount > 0 && deps.executor.findMissingAccounts) {
-          const derived = new Set<string>();
-          for (const spec of cardAtaSpecs) {
-            try {
-              derived.add(deriveAssociatedTokenAddress(spec.owner, spec.mint, spec.tokenProgram ?? SPL_TOKEN_PROGRAM_ID));
-            } catch {
-              // Ignored during execution too
-            }
-          }
-          if (derived.size > 0) {
-            try {
-              cardAtaCount = (await deps.executor.findMissingAccounts([...derived])).length;
-            } catch (err) {
-              throw new GatewayHttpError(
-                503,
-                "RPC_UNAVAILABLE",
-                `Unable to inspect card recipient token account on Solana RPC: ${err instanceof Error ? err.message : String(err)}`,
-              );
-            }
-          } else {
-            cardAtaCount = 0;
-          }
-        }
-        if (deps.executor.isOperatorSigned && body.accounts && body.accounts.length > 0) {
-          const opByte = cardBytes[0];
-          if (cardBytes.length === 0 || (opByte !== 0x13 && opByte !== 0x14 && opByte !== 0x15 && opByte !== 0x16)) {
-            throw new GatewayHttpError(
-              400,
-              "INVALID_CARD_INSTRUCTION",
-              "Card relay only signs Audren Spending Card instructions (0x13 CardPay, 0x14 CardSwap, 0x15 CardSweepClose, 0x16 EmergencySweepCard).",
-            );
-          }
-          if (cardAtaCount > 0 && deps.policy.config.pricingMode !== "subsidized") {
-            throw new GatewayHttpError(
-              402,
-              "CARD_ATA_SPONSORSHIP_DISABLED",
-              "This cost-recovery gateway does not sponsor free ATA creation on 0-fee card relays. Create the recipient ATA directly or use a subsidized gateway.",
-            );
-          }
-        }
-        if (deps.policy.config.pricingMode === "subsidized" && deps.executor.isOperatorSigned) {
-          const perAtaRent = BigInt(165 + 128) * BigInt(deps.policy.config.lamportsPerByte);
-          deps.policy.reserveSponsoredLamports(10_000n + BigInt(cardAtaCount) * perAtaRent);
-        }
-        const startedAt = Date.now();
-        if (opId) {
-          await opStore.set({
-            operationId: opId,
-            kind: "card",
-            status: "in_progress",
-            signatures: [],
-            createdAtMs: startedAt,
-            updatedAtMs: startedAt,
-          });
         }
         try {
-          const res = await deps.executor.relayCard({
-            serializedTxBytes: cardBytes,
-            accounts: body.accounts,
-            computeUnitLimit: body.computeUnitLimit,
-            ensureAtas: body.ensureAtas,
-          });
-          if (opId) {
-            await opStore.set({
-              operationId: opId,
-              kind: "card",
-              status: res.status,
-              signatures: res.signatures,
-              finalSignature: res.finalSignature,
-              slot: res.slot,
-              createdAtMs: startedAt,
-              updatedAtMs: Date.now(),
-            });
+          const cardBytes = fromB64(rawB64);
+          const cardAtaSpecs = (body.ensureAtas ?? []).slice(0, 2).filter((s) => Boolean(s?.owner && s?.mint));
+          let cardAtaCount = cardAtaSpecs.length;
+          if (cardAtaCount > 0 && deps.executor.findMissingAccounts) {
+            const derived = new Set<string>();
+            for (const spec of cardAtaSpecs) {
+              try {
+                derived.add(deriveAssociatedTokenAddress(spec.owner, spec.mint, spec.tokenProgram ?? SPL_TOKEN_PROGRAM_ID));
+              } catch {
+                // Ignored during execution too
+              }
+            }
+            if (derived.size > 0) {
+              try {
+                cardAtaCount = (await deps.executor.findMissingAccounts([...derived])).length;
+              } catch (err) {
+                throw new GatewayHttpError(
+                  503,
+                  "RPC_UNAVAILABLE",
+                  `Unable to inspect card recipient token account on Solana RPC: ${err instanceof Error ? err.message : String(err)}`,
+                );
+              }
+            } else {
+              cardAtaCount = 0;
+            }
           }
-          return json({ ok: true, ...(opId ? { operationId: opId } : {}), ...res });
-        } catch (err) {
+          if (deps.executor.isOperatorSigned && body.accounts && body.accounts.length > 0) {
+            const opByte = cardBytes[0];
+            if (cardBytes.length === 0 || (opByte !== 0x13 && opByte !== 0x14 && opByte !== 0x15 && opByte !== 0x16)) {
+              throw new GatewayHttpError(
+                400,
+                "INVALID_CARD_INSTRUCTION",
+                "Card relay only signs Audren Spending Card instructions (0x13 CardPay, 0x14 CardSwap, 0x15 CardSweepClose, 0x16 EmergencySweepCard).",
+              );
+            }
+            if (cardAtaCount > 0 && deps.policy.config.pricingMode !== "subsidized") {
+              throw new GatewayHttpError(
+                402,
+                "CARD_ATA_SPONSORSHIP_DISABLED",
+                "This cost-recovery gateway does not sponsor free ATA creation on 0-fee card relays. Create the recipient ATA directly or use a subsidized gateway.",
+              );
+            }
+          }
+          // Enforce daily operator sponsorship cap on ALL operator-signed 0-fee card relays (both subsidized & cost-recovery modes)
+          if (deps.executor.isOperatorSigned) {
+            const perAtaRent = BigInt(165 + 128) * BigInt(deps.policy.config.lamportsPerByte);
+            deps.policy.reserveSponsoredLamports(10_000n + BigInt(cardAtaCount) * perAtaRent);
+          }
+          const startedAt = Date.now();
           if (opId) {
             await opStore.set({
               operationId: opId,
               kind: "card",
-              status: "failed",
+              status: "in_progress",
               signatures: [],
-              error: err instanceof Error ? err.message : String(err),
               createdAtMs: startedAt,
-              updatedAtMs: Date.now(),
+              updatedAtMs: startedAt,
             });
           }
-          throw err;
+          try {
+            const res = await deps.executor.relayCard({
+              serializedTxBytes: cardBytes,
+              accounts: body.accounts,
+              computeUnitLimit: body.computeUnitLimit,
+              ensureAtas: body.ensureAtas,
+            });
+            if (opId) {
+              await opStore.set({
+                operationId: opId,
+                kind: "card",
+                status: res.status,
+                signatures: res.signatures,
+                finalSignature: res.finalSignature,
+                slot: res.slot,
+                createdAtMs: startedAt,
+                updatedAtMs: Date.now(),
+              });
+            }
+            return json({ ok: true, ...(opId ? { operationId: opId } : {}), ...res });
+          } catch (err) {
+            if (opId) {
+              const cur = await opStore.get(opId);
+              if (cur?.status !== "confirmed") {
+                await opStore.set({
+                  operationId: opId,
+                  kind: "card",
+                  status: "failed",
+                  signatures: cur?.signatures ?? [],
+                  finalSignature: cur?.finalSignature,
+                  error: err instanceof Error ? err.message : String(err),
+                  createdAtMs: startedAt,
+                  updatedAtMs: Date.now(),
+                });
+              }
+            }
+            throw err;
+          }
+        } finally {
+          if (reservedOpId && opId) inFlightOps.delete(opId);
         }
       }
 

@@ -242,3 +242,27 @@ test("LIVE Cloudflare Worker (wrangler dev) boots Rung-0 zero-config (no manual 
     rpcServer.close();
   }
 });
+
+test("Cloudflare Worker buildRuntime blocks CLUSTER=localnet without SOLANA_RPC_URL instead of falling back to Mainnet", async () => {
+  const { createCloudflareGatewayHandler } = await import("../dist/index.js");
+  const seenUrls = [];
+  const handler = createCloudflareGatewayHandler(
+    { CLUSTER: "localnet" },
+    async (url) => {
+      seenUrls.push(String(url));
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: "no local rpc" } }), {
+        status: 200,
+      });
+    },
+  );
+  const res = await handler(new Request("https://gw.test/v1/health"));
+  const body = await res.json();
+  assert.equal(body.ready, false);
+  assert.ok(
+    body.blockers.some((b) => /SOLANA_RPC_URL must be explicitly set when CLUSTER=localnet/i.test(b)),
+    `Expected explicit localnet RPC blocker, got: ${JSON.stringify(body.blockers)}`,
+  );
+  for (const u of seenUrls) {
+    assert.equal(u, "http://127.0.0.1:8899", `CLUSTER=localnet must NEVER target Mainnet, got ${u}`);
+  }
+});

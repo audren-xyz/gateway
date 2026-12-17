@@ -509,6 +509,15 @@ export function parseSettlementPlan(params: {
 export type VaultTxCompiler = (params: RelayVaultParams) => Promise<Uint8Array[]>;
 export type ImtWitnessRefresher = (nf0: Uint8Array, nf1: Uint8Array) => Promise<[Uint8Array, Uint8Array]>;
 
+export class ConfirmationTimeoutError extends Error {
+  readonly signature: string;
+  constructor(signature: string, message: string) {
+    super(message);
+    this.name = "ConfirmationTimeoutError";
+    this.signature = signature;
+  }
+}
+
 export class SolanaRpcRelayExecutor implements RelayExecutor {
   private readonly rpcUrl: string;
   private readonly programId?: string;
@@ -656,9 +665,25 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       }
       await new Promise((res) => setTimeout(res, 700));
     }
-    throw new Error(
+    throw new ConfirmationTimeoutError(
+      signature,
       `Transaction ${signature} confirmation timed out${lastErr ? ` (last RPC error: ${lastErr.message})` : ""}`,
     );
+  }
+
+  async checkSignatureStatus(
+    signature: string,
+  ): Promise<{ status: "confirmed" | "failed" | "submitted"; slot?: number; error?: string }> {
+    const r = await this.rpcCall<{
+      value: Array<{ slot: number; err: unknown; confirmationStatus?: string } | null>;
+    }>("getSignatureStatuses", [[signature], { searchTransactionHistory: true }]);
+    const st = r?.value?.[0];
+    if (!st) return { status: "submitted" };
+    if (st.err) return { status: "failed", slot: st.slot, error: `Transaction ${signature} failed on-chain: ${JSON.stringify(st.err)}` };
+    if (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized") {
+      return { status: "confirmed", slot: st.slot };
+    }
+    return { status: "submitted", slot: st.slot };
   }
 
   private async sendAndConfirmV1(
@@ -1015,19 +1040,32 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         const patched = exitData.slice();
         patched[1] |= FLAG_KEEP_BUFFER_OPEN;
 
-        const { signature, slot } = await this.sendAndConfirmV1(
-          [...missingAtaIxs, { programId: pid, keys: accounts, data: patched }],
-          params.computeUnitLimit ?? 1_400_000,
-        );
-        for (const ix of missingAtaIxs) this.existingAtasCache.add(ix.keys[1].pubkey);
-        signatures.push(signature);
-        return {
-          status: slot !== undefined ? "confirmed" : "submitted",
-          signatures,
-          finalSignature: signature,
-          slot,
-          uploadTxCount: uploadSigs.length,
-        };
+        try {
+          const { signature, slot } = await this.sendAndConfirmV1(
+            [...missingAtaIxs, { programId: pid, keys: accounts, data: patched }],
+            params.computeUnitLimit ?? 1_400_000,
+          );
+          for (const ix of missingAtaIxs) this.existingAtasCache.add(ix.keys[1].pubkey);
+          signatures.push(signature);
+          return {
+            status: slot !== undefined ? "confirmed" : "submitted",
+            signatures,
+            finalSignature: signature,
+            slot,
+            uploadTxCount: uploadSigs.length,
+          };
+        } catch (err) {
+          if (err instanceof ConfirmationTimeoutError) {
+            signatures.push(err.signature);
+            return {
+              status: "submitted",
+              signatures,
+              finalSignature: err.signature,
+              uploadTxCount: uploadSigs.length,
+            };
+          }
+          throw err;
+        }
       }
 
       // 2c-transact/escrow. Fused `0x08 VerifyAndMintTicket` FIRST -> confirm -> atomic ATA + `0x09`/`0x0A`!
@@ -1110,6 +1148,16 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
           uploadTxCount: uploadSigs.length,
         };
       } catch (err) {
+        if (err instanceof ConfirmationTimeoutError) {
+          // Settlement transaction was broadcast and may still land on-chain — NEVER close its ticket or report failed!
+          signatures.push(err.signature);
+          return {
+            status: "submitted",
+            signatures,
+            finalSignature: err.signature,
+            uploadTxCount: uploadSigs.length,
+          };
+        }
         // Best-effort ticket rent reclamation (`0x0D CloseTicket`) so failed settlements never leak operator rent!
         try {
           await this.sendAndConfirmV1(
@@ -1135,13 +1183,24 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
 
     // 3. Pre-signed passthrough transaction mode
     const sig = await this.sendRawTransaction(params.settlementIxBytes);
-    const slot = await this.confirmSignature(sig);
-    return {
-      status: slot !== undefined ? "confirmed" : "submitted",
-      signatures: [sig],
-      finalSignature: sig,
-      slot,
-    };
+    try {
+      const slot = await this.confirmSignature(sig);
+      return {
+        status: slot !== undefined ? "confirmed" : "submitted",
+        signatures: [sig],
+        finalSignature: sig,
+        slot,
+      };
+    } catch (err) {
+      if (err instanceof ConfirmationTimeoutError) {
+        return {
+          status: "submitted",
+          signatures: [sig],
+          finalSignature: sig,
+        };
+      }
+      throw err;
+    }
   }
 
   async findMissingAccounts(addresses: string[]): Promise<string[]> {
@@ -1208,26 +1267,48 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
           }
         }
       }
-      const res = await this.sendAndConfirmV1(
-        [...ataIxs, { programId: this.programId, keys: accs, data: params.serializedTxBytes }],
-        Math.min(1_400_000, (params.computeUnitLimit ?? 300_000) + ataIxs.length * 40_000),
-      );
-      for (const ix of ataIxs) this.existingAtasCache.add(ix.keys[1].pubkey);
-      return {
-        status: res.slot !== undefined ? "confirmed" : "submitted",
-        signatures: [res.signature],
-        finalSignature: res.signature,
-        slot: res.slot,
-      };
+      try {
+        const res = await this.sendAndConfirmV1(
+          [...ataIxs, { programId: this.programId, keys: accs, data: params.serializedTxBytes }],
+          Math.min(1_400_000, (params.computeUnitLimit ?? 300_000) + ataIxs.length * 40_000),
+        );
+        for (const ix of ataIxs) this.existingAtasCache.add(ix.keys[1].pubkey);
+        return {
+          status: res.slot !== undefined ? "confirmed" : "submitted",
+          signatures: [res.signature],
+          finalSignature: res.signature,
+          slot: res.slot,
+        };
+      } catch (err) {
+        if (err instanceof ConfirmationTimeoutError) {
+          return {
+            status: "submitted",
+            signatures: [err.signature],
+            finalSignature: err.signature,
+          };
+        }
+        throw err;
+      }
     }
     const sig = await this.sendRawTransaction(params.serializedTxBytes);
-    const slot = await this.confirmSignature(sig);
-    return {
-      status: slot !== undefined ? "confirmed" : "submitted",
-      signatures: [sig],
-      finalSignature: sig,
-      slot,
-    };
+    try {
+      const slot = await this.confirmSignature(sig);
+      return {
+        status: slot !== undefined ? "confirmed" : "submitted",
+        signatures: [sig],
+        finalSignature: sig,
+        slot,
+      };
+    } catch (err) {
+      if (err instanceof ConfirmationTimeoutError) {
+        return {
+          status: "submitted",
+          signatures: [sig],
+          finalSignature: sig,
+        };
+      }
+      throw err;
+    }
   }
 
   /** Build a real `PreopenSubmitter` that signs & confirms `0x03 OpenPage` transactions when a page hits 85%. */

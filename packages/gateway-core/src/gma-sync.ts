@@ -73,9 +73,12 @@ export class GmaSyncEngine {
   private kemPageSeq = 0;
   private ledgerFillPct = 0;
   private kemFillPct = 0;
+  private ledgerUsedBytes = 0;
+  private kemUsedBytes = 0;
   private totalRecords = 0;
   private totalKems = 0;
   private minExpectedKems = 0;
+  private inflightSync: Promise<GmaSyncSnapshot> | null = null;
 
   constructor(provider: GmaAccountProvider, addrs: GmaAddressDeriver) {
     this.provider = provider;
@@ -91,11 +94,12 @@ export class GmaSyncEngine {
   }
 
   snapshot(): GmaSyncSnapshot {
+    const payloadCap = PAGE_LEN - PAGE_HDR_LEN;
     const preopenActions: PagePreopenAction[] = [];
-    if (this.ledgerFillPct >= PREOPEN_PROACTIVE_THRESHOLD_PCT) {
+    if (this.ledgerUsedBytes * 100 >= payloadCap * PREOPEN_PROACTIVE_THRESHOLD_PCT) {
       preopenActions.push(this.buildOpenPageAction(0, this.ledgerPageSeq, this.ledgerFillPct));
     }
-    if (this.kemFillPct >= PREOPEN_PROACTIVE_THRESHOLD_PCT) {
+    if (this.kemUsedBytes * 100 >= payloadCap * PREOPEN_PROACTIVE_THRESHOLD_PCT) {
       preopenActions.push(this.buildOpenPageAction(1, this.kemPageSeq, this.kemFillPct));
     }
     return {
@@ -155,10 +159,23 @@ export class GmaSyncEngine {
     this.minExpectedKems = 0;
     this.ledgerFillPct = 0;
     this.kemFillPct = 0;
+    this.ledgerUsedBytes = 0;
+    this.kemUsedBytes = 0;
   }
 
-  /** Incremental `gMA` catch-up sync (100-account batches) verifying BOTH `cm_root` and `nf_root`, with automatic cold re-sync on reorg! */
+  /** Incremental `gMA` catch-up sync (100-account batches) verifying BOTH `cm_root` and `nf_root`, with single-flight coalescing and automatic cold re-sync on reorg! */
   async sync(allowReset = true): Promise<GmaSyncSnapshot> {
+    if (this.inflightSync) {
+      return this.inflightSync;
+    }
+    const p = this.runSync(allowReset).finally(() => {
+      if (this.inflightSync === p) this.inflightSync = null;
+    });
+    this.inflightSync = p;
+    return p;
+  }
+
+  private async runSync(allowReset: boolean): Promise<GmaSyncSnapshot> {
     const [poolRaw] = await this.provider.getMultipleAccounts([this.addrs.poolPda]);
     if (!poolRaw || poolRaw.length < POOL_LEN || !bytesEqual(poolRaw.subarray(0, 8), MAGIC_POOL)) {
       throw new Error("PoolState account missing or invalid");
@@ -232,7 +249,7 @@ export class GmaSyncEngine {
     if (!bytesEqual(this.cmTree.rootBytes(), onchainCmRoot) || !bytesEqual(this.imt.root(), onchainNfRoot)) {
       if (allowReset && this.syncedLedgerSeq >= 0) {
         this.resetState();
-        return this.sync(false);
+        return this.runSync(false);
       }
       if (!bytesEqual(this.cmTree.rootBytes(), onchainCmRoot)) {
         throw new Error(
@@ -283,7 +300,8 @@ export class GmaSyncEngine {
     this.syncedLedgerCursors.set(seq, p);
     this.syncedLedgerSeq = Math.max(this.syncedLedgerSeq, seq);
     if (seq === this.ledgerPageSeq) {
-      this.ledgerFillPct = Math.round(((cur - PAGE_HDR_LEN) / (PAGE_LEN - PAGE_HDR_LEN)) * 1000) / 10;
+      this.ledgerUsedBytes = Math.max(0, cur - PAGE_HDR_LEN);
+      this.ledgerFillPct = Math.round((this.ledgerUsedBytes / (PAGE_LEN - PAGE_HDR_LEN)) * 1000) / 10;
     }
   }
 
@@ -302,7 +320,8 @@ export class GmaSyncEngine {
     this.syncedKemCursors.set(seq, p);
     this.syncedKemSeq = Math.max(this.syncedKemSeq, seq);
     if (seq === this.kemPageSeq) {
-      this.kemFillPct = Math.round(((cur - PAGE_HDR_LEN) / (PAGE_LEN - PAGE_HDR_LEN)) * 1000) / 10;
+      this.kemUsedBytes = Math.max(0, cur - PAGE_HDR_LEN);
+      this.kemFillPct = Math.round((this.kemUsedBytes / (PAGE_LEN - PAGE_HDR_LEN)) * 1000) / 10;
     }
   }
 }

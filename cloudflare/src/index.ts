@@ -126,8 +126,31 @@ function parseFiniteNumberEnv(
 }
 
 function buildRuntime(env: Env, fetchImpl?: typeof fetch): CachedRuntime {
-  const cluster = env.CLUSTER ?? "mainnet-beta";
-  const rpcUrl = env.SOLANA_RPC_URL?.trim() || (cluster === "devnet" ? DEFAULT_DEVNET_RPC : DEFAULT_MAINNET_RPC);
+  const configBlockers: string[] = [];
+  const rawCluster = env.CLUSTER?.trim();
+  let cluster: "mainnet-beta" | "devnet" | "localnet" = "mainnet-beta";
+  if (rawCluster) {
+    if (rawCluster === "mainnet-beta" || rawCluster === "devnet" || rawCluster === "localnet") {
+      cluster = rawCluster;
+    } else {
+      configBlockers.push(
+        `Invalid CLUSTER "${rawCluster}". Expected "mainnet-beta", "devnet", or "localnet".`,
+      );
+    }
+  }
+  const explicitRpc = env.SOLANA_RPC_URL?.trim();
+  if (cluster === "localnet" && !explicitRpc) {
+    configBlockers.push(
+      "SOLANA_RPC_URL must be explicitly set when CLUSTER=localnet (refusing to fall back to Mainnet RPC).",
+    );
+  }
+  const rpcUrl =
+    explicitRpc ||
+    (cluster === "devnet"
+      ? DEFAULT_DEVNET_RPC
+      : cluster === "localnet"
+        ? "http://127.0.0.1:8899"
+        : DEFAULT_MAINNET_RPC);
   const programId = env.PROGRAM_ID?.trim() || DEFAULT_PROGRAM_ID;
   const operatorSigner = env.RELAYER_SECRET_KEY?.trim()
     ? parseOperatorSecretKey(env.RELAYER_SECRET_KEY)
@@ -146,7 +169,6 @@ function buildRuntime(env: Env, fetchImpl?: typeof fetch): CachedRuntime {
       ? "allowlist"
       : "any";
 
-  const configBlockers: string[] = [];
   let solPriceUsd: number | undefined;
   if (env.SOL_PRICE_USD?.trim()) {
     const parsed = Number(env.SOL_PRICE_USD.trim());

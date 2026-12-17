@@ -1,6 +1,6 @@
 {
   "name": "@audren-xyz/gateway-core",
-  "version": "1.4.5",
+  "version": "1.4.6",
   "type": "module",
   "publishConfig": {
     "access": "public"
@@ -29,5 +29,14 @@
   "devDependencies": {
     "typescript": "7.0.2"
   },
-  "license": "Apache-2.0"
+  "license": "Apache-2.0",
+  "homepage": "https://audren.xyz/gateways/",
+  "bugs": {
+    "url": "https://github.com/audren-xyz/gateway/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/audren-xyz/gateway.git",
+    "directory": "packages/gateway-core"
+  }
 }

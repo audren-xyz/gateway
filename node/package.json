@@ -7,7 +7,7 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit",
     "start": "node dist/server.js",
-    "test": "pnpm build"
+    "test": "pnpm build && node --test test/*.test.mjs"
   },
   "dependencies": {
     "@audren-xyz/gateway-core": "workspace:*"

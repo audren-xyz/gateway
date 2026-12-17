@@ -88,11 +88,19 @@ export async function runGatewayConformance(
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ operation: "card_pay", mint: primaryMint }),
     });
-    if (r1.status !== 200) throw new Error(`card quote status ${r1.status}`);
-    const j1 = (await r1.json()) as Record<string, unknown>;
-    if (j1.amortizedLedgerRentLamports !== "0") throw new Error("card_pay must have 0 ledger rent");
-    if (typeof j1.feeDenomination !== "string" || !VALID_DENOMS.has(j1.feeDenomination)) {
-      throw new Error(`invalid feeDenomination: ${String(j1.feeDenomination)}`);
+    if (r1.status === 422) {
+      const err1 = (await r1.json()) as Record<string, unknown>;
+      if (err1.error !== "CARD_SPL_ONLY") {
+        throw new Error(`card quote status 422 (${String(err1.error ?? "unknown")})`);
+      }
+    } else if (r1.status === 200) {
+      const j1 = (await r1.json()) as Record<string, unknown>;
+      if (j1.amortizedLedgerRentLamports !== "0") throw new Error("card_pay must have 0 ledger rent");
+      if (typeof j1.feeDenomination !== "string" || !VALID_DENOMS.has(j1.feeDenomination)) {
+        throw new Error(`invalid feeDenomination: ${String(j1.feeDenomination)}`);
+      }
+    } else {
+      throw new Error(`card quote status ${r1.status}`);
     }
 
     const r2 = await fetch(`${url}/v1/quote`, {
@@ -127,7 +135,7 @@ export async function runGatewayConformance(
     }
   });
 
-  await run("POST /v1/witness returns valid 1040-byte Depth-30 IMT witness pair", async () => {
+  await run("POST /v1/witness returns valid Depth-30 IMT witness pair (2 × 1,040 B = 2,080 B)", async () => {
     const r = await fetch(`${url}/v1/witness`, {
       method: "POST",
       headers: { "content-type": "application/json" },
