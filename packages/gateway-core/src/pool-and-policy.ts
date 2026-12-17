@@ -177,6 +177,12 @@ export interface GatewayPolicyConfig {
   corsOrigins?: string[];
   autoCreateAtas?: boolean;
   autoProvisionBuffers?: boolean;
+  /** Maximum Solana transaction wire size in bytes (`4096` default today; `8192` SIMD-0742; `12288` Feb 2027). */
+  maxTxSize?: number;
+  /** Transaction wire version (`1` = `0x81` default; `2` = `0x82` SIMD-0759 typed signers). */
+  txVersion?: 1 | 2;
+  /** Operator signing scheme (`"ed25519"` default or `"ml-dsa-44"` FIPS 204 via SIMD-0759). */
+  signerScheme?: "ed25519" | "ml-dsa-44";
   /** Optional configuration warnings/errors surfaced directly in `/v1/health` (`ready: false`). */
   configBlockers?: string[];
   inspector?: MintAndAccountInspector;
@@ -293,6 +299,9 @@ export interface ResolvedGatewayPolicyConfig {
   corsOrigins: string[];
   autoCreateAtas: boolean;
   autoProvisionBuffers: boolean;
+  maxTxSize: number;
+  txVersion: 1 | 2;
+  signerScheme: "ed25519" | "ml-dsa-44";
   configBlockers: string[];
 }
 
@@ -366,6 +375,9 @@ export class GatewayPolicyEngine {
       corsOrigins: cfg.corsOrigins && cfg.corsOrigins.length > 0 ? [...cfg.corsOrigins] : ["*"],
       autoCreateAtas: cfg.autoCreateAtas ?? true,
       autoProvisionBuffers: cfg.autoProvisionBuffers ?? true,
+      maxTxSize: cfg.maxTxSize ?? 4_096,
+      signerScheme: cfg.signerScheme ?? "ed25519",
+      txVersion: cfg.txVersion ?? (cfg.signerScheme === "ml-dsa-44" ? 2 : 1),
       configBlockers: [...(cfg.configBlockers ?? [])],
     };
   }
@@ -422,6 +434,21 @@ export class GatewayPolicyEngine {
     let kemAmort = 0n;
     let baseFee = this.config.baseTxFeeLamports;
 
+    const sigBytes = this.config.signerScheme === "ml-dsa-44" ? 3_734 : this.config.txVersion === 2 ? 65 : 64;
+    const estVaultTxCount = (kind: "exit" | "transact"): bigint => {
+      if (this.config.maxTxSize === 4_096 && this.config.signerScheme === "ed25519") {
+        return kind === "exit" ? 10n : 11n;
+      }
+      const chunkPayload = Math.max(512, this.config.maxTxSize - sigBytes - 220);
+      const tailBudget =
+        kind === "exit"
+          ? Math.max(0, this.config.maxTxSize - sigBytes - 3_050)
+          : Math.max(0, this.config.maxTxSize - sigBytes - 650);
+      const typicalProofBytes = 29_000 + (params.kemCount ?? 0) * 1_120;
+      const uploadTxs = Math.max(1, Math.ceil(Math.max(0, typicalProofBytes - tailBudget) / chunkPayload));
+      return BigInt(uploadTxs + (kind === "exit" ? 1 : 2));
+    };
+
     switch (params.operation) {
       case "card_pay":
       case "card_swap":
@@ -430,15 +457,21 @@ export class GatewayPolicyEngine {
         kemAmort = 0n;
         break;
       case "exit":
-        // 9 chunk uploads + 1 fused 0x0B Exit = 10 txs (~60,000 lamports at default priority)
-        baseFee = 60_000n;
+        // Dynamic TX count: 10 TX at 4 kB (60,000 lam) -> 4 TX at 8 kB (24,000 lam) -> 3 TX at 12 kB (18,000 lam)
+        baseFee =
+          this.config.maxTxSize === 4_096 && this.config.signerScheme === "ed25519"
+            ? 60_000n
+            : estVaultTxCount("exit") * 6_000n;
         ledgerAmort = (pageRent + 151n) / 152n;
         break;
       case "transact":
       case "swap": {
-        // 8–9 uploads + 0x08 VerifyAndMintTicket + 0x09/0x0A settlement (~65,000 lamports)
+        // Dynamic TX count: 10-11 TX at 4 kB (65,000 lam) -> 5 TX at 8 kB (30,000 lam) -> 4 TX at 12 kB (24,000 lam)
         // CompactLedgerPage payload (10,224 B): 1-out=113 B (90/page), 2-out=158 B (64/page), 3-out=203 B (50/page)
-        baseFee = 65_000n;
+        baseFee =
+          this.config.maxTxSize === 4_096 && this.config.signerScheme === "ed25519"
+            ? 65_000n
+            : estVaultTxCount("transact") * 6_000n;
         const perPage = params.nOut === 1 ? 90n : params.nOut === 3 ? 50n : 64n;
         ledgerAmort = (pageRent + perPage - 1n) / perPage;
         kemAmort = BigInt(params.kemCount ?? 0) * ((pageRent + 8n) / 9n);

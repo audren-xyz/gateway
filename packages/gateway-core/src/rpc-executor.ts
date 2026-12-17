@@ -12,6 +12,8 @@
  */
 
 import { ed25519 } from "@noble/curves/ed25519.js";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { ml_dsa44 } from "@noble/post-quantum/ml-dsa.js";
 import type { PagePreopenAction, PreopenSubmitter } from "./gma-sync.js";
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
@@ -19,6 +21,7 @@ import {
   base58Encode,
   deriveAssociatedTokenAddress,
   deriveTicketPda,
+  findProgramAddress,
   PROOF_BUFFER_SPACE,
   SPL_TOKEN_PROGRAM_ID,
   SYSTEM_PROGRAM_ID,
@@ -28,9 +31,19 @@ import {
 import { GatewayHttpError } from "./pool-and-policy.js";
 import type { EnsureAtaSpec, RelayAccountMeta, RelayExecutor, RelayResult, RelayVaultParams } from "./router.js";
 
-const SOLANA_TX_V1_PREFIX = 0x81;
-const SOLANA_TX_V1_MAX_SIZE = 4_096;
-const SOLANA_TX_V1_MAX_ACCOUNTS = 64;
+export const SOLANA_TX_V1_PREFIX = 0x81;
+export const SOLANA_TX_V2_PREFIX = 0x82; // SIMD-0759 Typed Transaction Signers (VersionByte = 130)
+export const SOLANA_TX_V1_MAX_SIZE = 4_096;
+export const SOLANA_TX_SIZE_SIMD_0742 = 8_192; // Jan 2027 (SIMD-0742)
+export const SOLANA_TX_SIZE_12KB = 12_288; // Feb 2027 (Anza PQ expressivity target)
+export const SOLANA_TX_V1_MAX_ACCOUNTS = 64;
+export const SOLANA_TX_MAX_ACCOUNTS_SIMD_0743 = 128;
+export const ED25519_TYPED_SIG_LEN = 65; // 1 B scheme + 64 B sig
+export const ML_DSA_44_PK_LEN = 1_312;
+export const ML_DSA_44_SIG_LEN = 2_420;
+export const ML_DSA_44_TYPED_SIG_LEN = 1 + 1 + ML_DSA_44_PK_LEN + ML_DSA_44_SIG_LEN; // 3,734 B
+const SIMD_0759_TYPED_SIGNER_SEED = new TextEncoder().encode("typed-signer");
+const SIMD_0759_ML_DSA_44_DERIVE_PREFIX = new TextEncoder().encode("solana-ml-dsa-44-key-derive-v1");
 const SOLANA_TX_V1_DEFAULT_LOADED_DATA = 64 * 1024 * 1024;
 const CONFIG_MASK_PRIORITY_FEE = 0b11;
 const CONFIG_MASK_COMPUTE_UNIT_LIMIT = 0b100;
@@ -106,14 +119,29 @@ function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   return true;
 }
 
+export type OperatorSignerScheme = "ed25519" | "ml-dsa-44";
+
 export interface OperatorSigner {
   readonly publicKey: string;
   readonly publicKeyBytes: Uint8Array;
+  readonly scheme?: OperatorSignerScheme;
+  readonly bump?: number;
+  readonly schemePublicKeyBytes?: Uint8Array;
+  readonly typedSignatureLength?: number;
   sign(message: Uint8Array): Uint8Array;
+  signTyped?(message: Uint8Array): Uint8Array;
 }
 
-/** Parse operator secret key from JSON byte array (`[u8; 64]`), base58, or hex string (`32` or `64` bytes). */
-export function parseOperatorSecretKey(raw: string): OperatorSigner {
+/**
+ * Parse operator secret key from JSON byte array (`[u8; 64]` or `[u8; 32]`), base58, or hex string.
+ * - `scheme = "ed25519"` (default): standard 32/64-byte Solana Ed25519 keypair.
+ * - `scheme = "ml-dsa-44"`: SIMD-0759 FIPS 204 ML-DSA-44 typed signer derived from the 32-byte seed via
+ *   `xi = sha256("solana-ml-dsa-44-key-derive-v1" || seed32)` with off-curve System Program PDA address.
+ */
+export function parseOperatorSecretKey(
+  raw: string,
+  scheme: OperatorSignerScheme = "ed25519",
+): OperatorSigner {
   const trimmed = raw.trim();
   let bytes: Uint8Array;
   if (trimmed.startsWith("[")) {
@@ -128,12 +156,41 @@ export function parseOperatorSecretKey(raw: string): OperatorSigner {
     throw new Error(`Invalid RELAYER_SECRET_KEY length ${bytes.length} (expected 32 or 64 bytes)`);
   }
   const seed = bytes.slice(0, 32);
+  if (scheme === "ml-dsa-44") {
+    const xi = sha256(concat(SIMD_0759_ML_DSA_44_DERIVE_PREFIX, seed));
+    const { publicKey: pk, secretKey: sk } = ml_dsa44.keygen(xi);
+    const pkHash = sha256(pk);
+    const pda = findProgramAddress([SIMD_0759_TYPED_SIGNER_SEED, new Uint8Array([0x01]), pkHash], SYSTEM_PROGRAM_ID);
+    const addrBytes = base58Decode(pda.address);
+    return {
+      scheme: "ml-dsa-44",
+      publicKey: pda.address,
+      publicKeyBytes: addrBytes,
+      bump: pda.bump,
+      schemePublicKeyBytes: pk,
+      typedSignatureLength: ML_DSA_44_TYPED_SIG_LEN,
+      sign(message: Uint8Array): Uint8Array {
+        return ml_dsa44.sign(message, sk, { context: addrBytes });
+      },
+      signTyped(message: Uint8Array): Uint8Array {
+        const sig = ml_dsa44.sign(message, sk, { context: addrBytes });
+        return concat(new Uint8Array([0x01, pda.bump]), pk, sig);
+      },
+    };
+  }
   const pub = ed25519.getPublicKey(seed);
   return {
+    scheme: "ed25519",
     publicKey: base58Encode(pub),
     publicKeyBytes: pub,
+    bump: 0,
+    schemePublicKeyBytes: pub,
+    typedSignatureLength: ED25519_TYPED_SIG_LEN,
     sign(message: Uint8Array): Uint8Array {
       return ed25519.sign(message, seed);
+    },
+    signTyped(message: Uint8Array): Uint8Array {
+      return concat(new Uint8Array([0x00]), ed25519.sign(message, seed));
     },
   };
 }
@@ -223,12 +280,27 @@ export function buildCreateAtaIdempotentIx(params: {
   };
 }
 
-/** Non-throwing Solana Transaction v1 (`0x81`) envelope sizer for dynamic tail splitting and atomic ATA packing. */
+/** Non-throwing Solana Transaction v1 (`0x81`) / v2 (`0x82`, SIMD-0759) envelope sizer for dynamic chunking & ATA packing. */
 export function measureV1TxSize(params: {
   feePayer: string;
   instructions: CompiledIx[];
   priorityFeeLamports?: bigint;
-}): { wireLength: number; accountCount: number; fits: boolean } {
+  maxTxSize?: number;
+  maxAccountLocks?: number;
+  txVersion?: 1 | 2;
+  signerScheme?: OperatorSignerScheme;
+}): { wireLength: number; accountCount: number; fits: boolean; maxTxSize: number; maxAccountLocks: number } {
+  const maxTxSize = params.maxTxSize ?? SOLANA_TX_V1_MAX_SIZE;
+  const maxAccountLocks =
+    params.maxAccountLocks ?? (maxTxSize > SOLANA_TX_V1_MAX_SIZE ? SOLANA_TX_MAX_ACCOUNTS_SIMD_0743 : SOLANA_TX_V1_MAX_ACCOUNTS);
+  const signerScheme = params.signerScheme ?? "ed25519";
+  const txVersion: 1 | 2 = params.txVersion ?? (signerScheme === "ml-dsa-44" ? 2 : 1);
+  const sigBytes =
+    txVersion === 2
+      ? signerScheme === "ml-dsa-44"
+        ? ML_DSA_44_TYPED_SIG_LEN
+        : ED25519_TYPED_SIG_LEN
+      : 64;
   const unique = new Set<string>([params.feePayer]);
   let ixBytes = 0;
   for (const ix of params.instructions) {
@@ -238,12 +310,14 @@ export function measureV1TxSize(params: {
   }
   const hasPrio = params.priorityFeeLamports !== undefined && params.priorityFeeLamports > 0n;
   const cfgBytes = (hasPrio ? 8 : 0) + 4 + 4;
-  // 4B hdr + 4B mask + 32B blockhash + 2B counts + N*32B keys + cfgBytes + ixBytes + 64B Ed25519 sig
-  const wireLength = 4 + 4 + 32 + 2 + unique.size * 32 + cfgBytes + ixBytes + 64;
+  // 4B hdr + 4B mask + 32B blockhash + 2B counts + N*32B keys + cfgBytes + ixBytes + sigBytes
+  const wireLength = 4 + 4 + 32 + 2 + unique.size * 32 + cfgBytes + ixBytes + sigBytes;
   return {
     wireLength,
     accountCount: unique.size,
-    fits: wireLength <= SOLANA_TX_V1_MAX_SIZE && unique.size <= SOLANA_TX_V1_MAX_ACCOUNTS,
+    fits: wireLength <= maxTxSize && unique.size <= maxAccountLocks,
+    maxTxSize,
+    maxAccountLocks,
   };
 }
 
@@ -253,7 +327,19 @@ export function compileAndSignV1Tx(params: {
   instructions: CompiledIx[];
   computeUnitLimit: number;
   priorityFeeLamports?: bigint;
+  maxTxSize?: number;
+  maxAccountLocks?: number;
+  txVersion?: 1 | 2;
 }): Uint8Array {
+  const maxTxSize = params.maxTxSize ?? SOLANA_TX_V1_MAX_SIZE;
+  const maxAccountLocks =
+    params.maxAccountLocks ?? (maxTxSize > SOLANA_TX_V1_MAX_SIZE ? SOLANA_TX_MAX_ACCOUNTS_SIMD_0743 : SOLANA_TX_V1_MAX_ACCOUNTS);
+  const signerScheme = params.signer.scheme ?? "ed25519";
+  const txVersion: 1 | 2 = params.txVersion ?? (signerScheme === "ml-dsa-44" ? 2 : 1);
+  const prefixByte = txVersion === 2 ? SOLANA_TX_V2_PREFIX : SOLANA_TX_V1_PREFIX;
+  if (txVersion === 1 && signerScheme === "ml-dsa-44") {
+    throw new Error("ML-DSA-44 operator signer requires Transaction v2 (0x82, SIMD-0759)");
+  }
   const feePayer = params.signer.publicKey;
   const bh = base58Decode(params.recentBlockhash);
   if (bh.length !== 32) throw new Error("Invalid recentBlockhash");
@@ -283,11 +369,11 @@ export function compileAndSignV1Tx(params: {
     const r = (m: { isSigner: boolean; isWritable: boolean }) => (m.isSigner ? 0 : 2) + (m.isWritable ? 0 : 1);
     return r(a) - r(b) || cmp32(a.pk, b.pk);
   });
-  if (metas.length > SOLANA_TX_V1_MAX_ACCOUNTS) {
-    throw new Error(`V1 tx account count ${metas.length} > ${SOLANA_TX_V1_MAX_ACCOUNTS}`);
+  if (metas.length > maxAccountLocks) {
+    throw new Error(`V${txVersion} tx account count ${metas.length} > ${maxAccountLocks}`);
   }
   const numReqSigs = metas.filter((m) => m.isSigner).length;
-  if (numReqSigs !== 1) throw new Error(`Operator-signed V1 tx must have exactly 1 signer, got ${numReqSigs}`);
+  if (numReqSigs !== 1) throw new Error(`Operator-signed V${txVersion} tx must have exactly 1 signer, got ${numReqSigs}`);
   const numRoSigned = metas.filter((m) => m.isSigner && !m.isWritable).length;
   const numRoUnsigned = metas.filter((m) => !m.isSigner && !m.isWritable).length;
   const idxMap = new Map<string, number>();
@@ -311,7 +397,7 @@ export function compileAndSignV1Tx(params: {
     payloads.push(accIdx, ix.data);
   }
   const msg = concat(
-    new Uint8Array([SOLANA_TX_V1_PREFIX, numReqSigs, numRoSigned, numRoUnsigned]),
+    new Uint8Array([prefixByte, numReqSigs, numRoSigned, numRoUnsigned]),
     u32le(mask),
     bh,
     new Uint8Array([params.instructions.length, metas.length]),
@@ -320,13 +406,20 @@ export function compileAndSignV1Tx(params: {
     ...headers,
     ...payloads,
   );
-  const sig = params.signer.sign(msg);
+  const sig =
+    txVersion === 2
+      ? params.signer.signTyped
+        ? params.signer.signTyped(msg)
+        : concat(new Uint8Array([0x00]), params.signer.sign(msg))
+      : params.signer.sign(msg);
   const wire = concat(msg, sig);
-  if (wire.length > SOLANA_TX_V1_MAX_SIZE) {
-    throw new Error(`Compiled V1 tx size ${wire.length} B exceeds ${SOLANA_TX_V1_MAX_SIZE} B`);
+  if (wire.length > maxTxSize) {
+    throw new Error(`Compiled V${txVersion} tx size ${wire.length} B exceeds ${maxTxSize} B`);
   }
   return wire;
 }
+
+export const compileAndSignGatewayTx = compileAndSignV1Tx;
 
 export interface ParsedSettlementPlan {
   operation: "transact" | "swap" | "exit";
@@ -531,6 +624,10 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
   private readonly refreshImtWitnesses?: ImtWitnessRefresher;
   private readonly autoCreateAtas: boolean;
   private readonly autoProvisionBuffers: boolean;
+  private readonly maxTxSize: number;
+  private readonly maxAccountLocks: number;
+  private readonly txVersion: 1 | 2;
+  private readonly signerScheme: OperatorSignerScheme;
   private readonly existingAtasCache = new Set<string>();
   private readonly readyBuffersCache = new Set<string>();
   private bufferRentCache?: bigint;
@@ -548,6 +645,9 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     refreshImtWitnesses?: ImtWitnessRefresher;
     autoCreateAtas?: boolean;
     autoProvisionBuffers?: boolean;
+    maxTxSize?: number;
+    maxAccountLocks?: number;
+    txVersion?: 1 | 2;
   }) {
     this.rpcUrl = opts.rpcUrl;
     this.programId = opts.programId;
@@ -561,6 +661,17 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     this.refreshImtWitnesses = opts.refreshImtWitnesses;
     this.autoCreateAtas = opts.autoCreateAtas ?? true;
     this.autoProvisionBuffers = opts.autoProvisionBuffers ?? true;
+    this.signerScheme = opts.operatorSigner?.scheme ?? "ed25519";
+    this.maxTxSize = opts.maxTxSize ?? SOLANA_TX_V1_MAX_SIZE;
+    this.maxAccountLocks =
+      opts.maxAccountLocks ??
+      (this.maxTxSize > SOLANA_TX_V1_MAX_SIZE ? SOLANA_TX_MAX_ACCOUNTS_SIMD_0743 : SOLANA_TX_V1_MAX_ACCOUNTS);
+    this.txVersion = opts.txVersion ?? (this.signerScheme === "ml-dsa-44" ? 2 : 1);
+    if (this.signerScheme === "ml-dsa-44" && this.maxTxSize < SOLANA_TX_SIZE_SIMD_0742) {
+      throw new Error(
+        `ML-DSA-44 operator signer (${ML_DSA_44_TYPED_SIG_LEN} B) requires maxTxSize >= ${SOLANA_TX_SIZE_SIMD_0742} B (got ${this.maxTxSize} B)`,
+      );
+    }
   }
 
   get isOperatorSigned(): boolean {
@@ -699,6 +810,9 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       instructions,
       computeUnitLimit,
       priorityFeeLamports: this.priorityFeeLamports,
+      maxTxSize: this.maxTxSize,
+      maxAccountLocks: this.maxAccountLocks,
+      txVersion: this.txVersion,
     });
     const signature = await this.sendRawTransaction(wire);
     const slot = await this.confirmSignature(signature);
@@ -908,17 +1022,50 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         feePayer: op,
         instructions: exitSettleIxsPreview,
         priorityFeeLamports: this.priorityFeeLamports,
+        maxTxSize: this.maxTxSize,
+        maxAccountLocks: this.maxAccountLocks,
+        txVersion: this.txVersion,
+        signerScheme: this.signerScheme,
       });
       if (!previewSize.fits) {
         throw new Error(
-          `Settlement transaction requires ${previewSize.wireLength} B / ${previewSize.accountCount} accounts (max ${SOLANA_TX_V1_MAX_SIZE} B / ${SOLANA_TX_V1_MAX_ACCOUNTS}).`,
+          `Settlement transaction requires ${previewSize.wireLength} B / ${previewSize.accountCount} accounts (max ${this.maxTxSize} B / ${this.maxAccountLocks}).`,
         );
       }
 
-      const exitTailBudget = Math.max(0, Math.min(850, SOLANA_TX_V1_MAX_SIZE - previewSize.wireLength - 4));
-      const maxTail = params.kind === "exit" ? exitTailBudget : 3_100;
+      // Dynamically size tail & chunks for 4,096 B (today), 8,192 B (SIMD-0742 Jan 2027), or 12,288 B (+ SIMD-0759 ML-DSA-44 Feb 2027)!
+      const verifyBaseSize = measureV1TxSize({
+        feePayer: op,
+        instructions: [
+          {
+            programId: pid,
+            keys: [
+              { pubkey: op, isSigner: true, isWritable: true },
+              { pubkey: params.bufferAddress, isSigner: false, isWritable: true },
+              { pubkey: deriveTicketPda(pid, op, 1n).address, isSigner: false, isWritable: true },
+              { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+            ],
+            data: new Uint8Array(2 + 8 + 1 + 32 + 272 + (params.auxBytes?.length ? 2 : 0)),
+          },
+        ],
+        priorityFeeLamports: this.priorityFeeLamports,
+        maxTxSize: this.maxTxSize,
+        maxAccountLocks: this.maxAccountLocks,
+        txVersion: this.txVersion,
+        signerScheme: this.signerScheme,
+      });
+      const exitTailBudget = Math.max(0, this.maxTxSize - previewSize.wireLength - 16);
+      const verifyTailBudget = Math.max(0, this.maxTxSize - verifyBaseSize.wireLength - 16);
+      const maxTail =
+        this.maxTxSize === SOLANA_TX_V1_MAX_SIZE && this.signerScheme === "ed25519"
+          ? params.kind === "exit"
+            ? Math.min(850, exitTailBudget)
+            : Math.min(3_100, verifyTailBudget)
+          : params.kind === "exit"
+            ? exitTailBudget
+            : verifyTailBudget;
 
-      // Dynamically size chunk0 so atomic `CreateAccountWithSeed` + `0x04 InitOrResetBuf` ALWAYS fits <= 4,096 B!
+      // Dynamically size chunk0 so atomic `[CreateAccountWithSeed] + 0x04 InitOrResetBuf` ALWAYS fits <= maxTxSize!
       const tx0BaseSize = measureV1TxSize({
         feePayer: op,
         instructions: [
@@ -933,8 +1080,39 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
           },
         ],
         priorityFeeLamports: this.priorityFeeLamports,
+        maxTxSize: this.maxTxSize,
+        maxAccountLocks: this.maxAccountLocks,
+        txVersion: this.txVersion,
+        signerScheme: this.signerScheme,
       });
-      const maxChunk0 = Math.max(0, Math.min(3_300, SOLANA_TX_V1_MAX_SIZE - tx0BaseSize.wireLength - 16));
+      const txChunkBaseSize = measureV1TxSize({
+        feePayer: op,
+        instructions: [
+          {
+            programId: pid,
+            keys: [
+              { pubkey: op, isSigner: true, isWritable: true },
+              { pubkey: params.bufferAddress, isSigner: false, isWritable: true },
+            ],
+            data: new Uint8Array(10),
+          },
+        ],
+        priorityFeeLamports: this.priorityFeeLamports,
+        maxTxSize: this.maxTxSize,
+        maxAccountLocks: this.maxAccountLocks,
+        txVersion: this.txVersion,
+        signerScheme: this.signerScheme,
+      });
+      const rawMaxChunk0 = Math.max(0, this.maxTxSize - tx0BaseSize.wireLength - 16);
+      const rawMaxChunk = Math.max(512, this.maxTxSize - txChunkBaseSize.wireLength - 16);
+      const maxChunk0 =
+        this.maxTxSize === SOLANA_TX_V1_MAX_SIZE && this.signerScheme === "ed25519"
+          ? Math.min(3_300, rawMaxChunk0)
+          : rawMaxChunk0;
+      const maxChunk =
+        this.maxTxSize === SOLANA_TX_V1_MAX_SIZE && this.signerScheme === "ed25519"
+          ? Math.min(3_400, rawMaxChunk)
+          : rawMaxChunk;
       const chunk0Len = Math.min(maxChunk0, Math.max(0, totalLen - maxTail));
       const uploadSigs: string[] = [];
 
@@ -962,6 +1140,9 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         ],
         computeUnitLimit: bufferSetupIxs.length > 0 ? 60_000 : 30_000,
         priorityFeeLamports: this.priorityFeeLamports,
+        maxTxSize: this.maxTxSize,
+        maxAccountLocks: this.maxAccountLocks,
+        txVersion: this.txVersion,
       });
       const sig04 = await this.sendRawTransaction(tx04);
       await this.confirmSignature(sig04);
@@ -973,7 +1154,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       let ci = 1;
       const chunkSigs: string[] = [];
       while (totalLen - off > maxTail) {
-        const end = Math.min(off + 3_400, totalLen - maxTail);
+        const end = Math.min(off + maxChunk, totalLen - maxTail);
         const d05 = concat(
           new Uint8Array([0x05]),
           u32le(params.sessionId),
@@ -996,6 +1177,9 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
           ],
           computeUnitLimit: 25_000,
           priorityFeeLamports: this.priorityFeeLamports,
+          maxTxSize: this.maxTxSize,
+          maxAccountLocks: this.maxAccountLocks,
+          txVersion: this.txVersion,
         });
         const sig = await this.sendRawTransaction(tx05);
         chunkSigs.push(sig);
@@ -1116,6 +1300,10 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         feePayer: op,
         instructions: combinedIxs,
         priorityFeeLamports: this.priorityFeeLamports,
+        maxTxSize: this.maxTxSize,
+        maxAccountLocks: this.maxAccountLocks,
+        txVersion: this.txVersion,
+        signerScheme: this.signerScheme,
       });
 
       const baseCu = params.computeUnitLimit ?? (params.kind === "escrow" ? 800_000 : 350_000);

@@ -27,6 +27,7 @@ import {
   type GatewayMintPolicy,
   type GatewayPricingMode,
   type GatewayRouterDeps,
+  type OperatorSignerScheme,
   type PreopenSubmitter,
 } from "@audren-xyz/gateway-core";
 
@@ -53,13 +54,20 @@ export function createNodeGatewayDeps(opts: {
   corsOrigins?: string[];
   autoCreateAtas?: boolean;
   autoProvisionBuffers?: boolean;
+  maxTxSize?: number;
+  signerScheme?: OperatorSignerScheme;
   trustProxy?: boolean;
   configBlockers?: string[];
   fetch?: typeof fetch;
 }): GatewayRouterDeps & { preopenSubmitter?: PreopenSubmitter } {
   const cluster = opts.cluster ?? "mainnet-beta";
   const programId = opts.programId ?? DEFAULT_PROGRAM_ID;
-  const operatorSigner = opts.relayerSecretKey ? parseOperatorSecretKey(opts.relayerSecretKey) : undefined;
+  const signerScheme: OperatorSignerScheme = opts.signerScheme ?? "ed25519";
+  const maxTxSize = opts.maxTxSize ?? 4_096;
+  const txVersion: 1 | 2 = signerScheme === "ml-dsa-44" ? 2 : 1;
+  const operatorSigner = opts.relayerSecretKey
+    ? parseOperatorSecretKey(opts.relayerSecretKey, signerScheme)
+    : undefined;
   const feePayer = operatorSigner?.publicKey ?? opts.feePayer ?? "11111111111111111111111111111111";
   const feeOwner = opts.feeOwner?.trim() || feePayer;
   const addrs = createGmaAddressDeriver(programId, opts.poolPda);
@@ -95,6 +103,9 @@ export function createNodeGatewayDeps(opts: {
     corsOrigins: opts.corsOrigins,
     autoCreateAtas: opts.autoCreateAtas ?? true,
     autoProvisionBuffers,
+    maxTxSize,
+    txVersion,
+    signerScheme,
     configBlockers: opts.configBlockers,
     inspector,
     priceOracle,
@@ -108,6 +119,8 @@ export function createNodeGatewayDeps(opts: {
     fetch: opts.fetch,
     autoCreateAtas: opts.autoCreateAtas ?? true,
     autoProvisionBuffers,
+    maxTxSize: signerScheme === "ml-dsa-44" && maxTxSize < 8_192 ? 8_192 : maxTxSize,
+    txVersion,
     refreshImtWitnesses: async (nf0, nf1) => {
       await sync.sync();
       return sync.getImt().preparePair(nf0, nf1);
@@ -305,6 +318,24 @@ export function createNodeGatewayDepsFromEnv(
     { fallback: 2, min: 1, max: 16, integer: true },
     configBlockers,
   );
+  const rawScheme = env.RELAYER_SIGNER_SCHEME?.trim().toLowerCase();
+  let signerScheme: OperatorSignerScheme = "ed25519";
+  if (rawScheme) {
+    if (rawScheme === "ed25519" || rawScheme === "ml-dsa-44") {
+      signerScheme = rawScheme;
+    } else {
+      configBlockers.push(`Invalid RELAYER_SIGNER_SCHEME "${rawScheme}". Expected "ed25519" or "ml-dsa-44".`);
+    }
+  }
+  const maxTxSize = parseNodeFiniteNumberEnv(
+    env.MAX_TX_SIZE,
+    "MAX_TX_SIZE",
+    { fallback: 4_096, min: 4_096, max: 32_768, integer: true },
+    configBlockers,
+  );
+  if (signerScheme === "ml-dsa-44" && maxTxSize < 8_192) {
+    configBlockers.push(`RELAYER_SIGNER_SCHEME=ml-dsa-44 requires MAX_TX_SIZE >= 8192 (got ${maxTxSize}).`);
+  }
 
   return createNodeGatewayDeps({
     rpcUrl:
@@ -334,6 +365,8 @@ export function createNodeGatewayDepsFromEnv(
     maxDailySponsoredLamports,
     autoCreateAtas: parseNodeBoolEnv(env.AUTO_CREATE_ATAS, true),
     autoProvisionBuffers: parseNodeBoolEnv(env.AUTO_PROVISION_BUFFERS, true),
+    maxTxSize,
+    signerScheme,
     trustProxy: parseNodeBoolEnv(env.TRUST_PROXY, false),
     corsOrigins: env.CORS_ORIGINS ? env.CORS_ORIGINS.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
     configBlockers,

@@ -28,6 +28,7 @@ import {
   type CustomMintRate,
   type GatewayMintPolicy,
   type GatewayPricingMode,
+  type OperatorSignerScheme,
 } from "@audren-xyz/gateway-core";
 
 export interface Env {
@@ -70,6 +71,10 @@ export interface Env {
   AUTO_CREATE_ATAS?: string;
   /** `"true"` (default) or `"false"` to disable automatic `CreateAccountWithSeed` proof buffers. */
   AUTO_PROVISION_BUFFERS?: string;
+  /** Maximum Solana transaction wire size in bytes (`"4096"` default; `"8192"` SIMD-0742 Jan 2027; `"12288"` Feb 2027). */
+  MAX_TX_SIZE?: string;
+  /** Operator fee-payer signing scheme (`"ed25519"` default or `"ml-dsa-44"` FIPS 204 via SIMD-0759 TxV2). */
+  RELAYER_SIGNER_SCHEME?: string;
   /** Comma-separated allowed CORS origins (`"*"` default). */
   CORS_ORIGINS?: string;
 }
@@ -152,8 +157,27 @@ function buildRuntime(env: Env, fetchImpl?: typeof fetch): CachedRuntime {
         ? "http://127.0.0.1:8899"
         : DEFAULT_MAINNET_RPC);
   const programId = env.PROGRAM_ID?.trim() || DEFAULT_PROGRAM_ID;
+  const rawScheme = env.RELAYER_SIGNER_SCHEME?.trim().toLowerCase();
+  let signerScheme: OperatorSignerScheme = "ed25519";
+  if (rawScheme) {
+    if (rawScheme === "ed25519" || rawScheme === "ml-dsa-44") {
+      signerScheme = rawScheme;
+    } else {
+      configBlockers.push(`Invalid RELAYER_SIGNER_SCHEME "${rawScheme}". Expected "ed25519" or "ml-dsa-44".`);
+    }
+  }
+  const maxTxSize = parseFiniteNumberEnv(
+    env.MAX_TX_SIZE,
+    "MAX_TX_SIZE",
+    { fallback: 4_096, min: 4_096, max: 32_768, integer: true },
+    configBlockers,
+  );
+  if (signerScheme === "ml-dsa-44" && maxTxSize < 8_192) {
+    configBlockers.push(`RELAYER_SIGNER_SCHEME=ml-dsa-44 requires MAX_TX_SIZE >= 8192 (got ${maxTxSize}).`);
+  }
+  const txVersion: 1 | 2 = signerScheme === "ml-dsa-44" ? 2 : 1;
   const operatorSigner = env.RELAYER_SECRET_KEY?.trim()
-    ? parseOperatorSecretKey(env.RELAYER_SECRET_KEY)
+    ? parseOperatorSecretKey(env.RELAYER_SECRET_KEY, signerScheme)
     : undefined;
   const feePayer = operatorSigner?.publicKey ?? (env.FEE_PAYER?.trim() || DEFAULT_FEE_PAYER);
   const feeOwner = env.FEE_OWNER?.trim() || feePayer;
@@ -228,6 +252,8 @@ function buildRuntime(env: Env, fetchImpl?: typeof fetch): CachedRuntime {
     env.MAX_DAILY_SPONSORED_SOL ?? "",
     autoCreateAtas,
     autoProvisionBuffers,
+    maxTxSize,
+    signerScheme,
     corsOrigins.join(","),
     operatorSigner ? "1" : "0",
   ]);
@@ -277,6 +303,9 @@ function buildRuntime(env: Env, fetchImpl?: typeof fetch): CachedRuntime {
     corsOrigins,
     autoCreateAtas,
     autoProvisionBuffers,
+    maxTxSize,
+    txVersion,
+    signerScheme,
     configBlockers,
     inspector,
     priceOracle,
@@ -290,6 +319,8 @@ function buildRuntime(env: Env, fetchImpl?: typeof fetch): CachedRuntime {
     fetch: fetchImpl,
     autoCreateAtas,
     autoProvisionBuffers,
+    maxTxSize: signerScheme === "ml-dsa-44" && maxTxSize < 8_192 ? 8_192 : maxTxSize,
+    txVersion,
     refreshImtWitnesses: async (nf0, nf1) => {
       await sync.sync();
       return sync.getImt().preparePair(nf0, nf1);

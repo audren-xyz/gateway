@@ -7,6 +7,11 @@ import {
   ProofBufferPool,
   GatewayPolicyEngine,
   SolanaRpcRelayExecutor,
+  SOLANA_TX_V1_MAX_SIZE,
+  SOLANA_TX_SIZE_SIMD_0742,
+  SOLANA_TX_SIZE_12KB,
+  SOLANA_TX_V2_PREFIX,
+  ML_DSA_44_TYPED_SIG_LEN,
   parseOperatorSecretKey,
   createGatewayHandler,
   createGmaAddressDeriver,
@@ -1478,5 +1483,140 @@ test("Final sweep hardening: timeout reconciliation, concurrent operationId, mod
     const modeErr = await modeRes.json();
     assert.equal(modeErr.error, "INVALID_REQUEST");
     assert.match(modeErr.message, /2.*3.*4|mode/i);
+  }
+});
+
+test("SIMD-0742 (8 kB), Feb 2027 (12 kB), and SIMD-0759 TxV2 (0x82) ML-DSA-44 operator relay + dynamic quote scaling", async () => {
+  const seedHex = "59".repeat(32);
+  const edSigner = parseOperatorSecretKey(seedHex, "ed25519");
+  const pqSigner = parseOperatorSecretKey(seedHex, "ml-dsa-44");
+  assert.equal(edSigner.scheme, "ed25519");
+  assert.equal(pqSigner.scheme, "ml-dsa-44");
+  assert.equal(pqSigner.typedSignatureLength, ML_DSA_44_TYPED_SIG_LEN);
+  assert.notEqual(pqSigner.publicKey, edSigner.publicKey);
+
+  // Fail-closed: ML-DSA-44 operator signer rejected when maxTxSize < 8,192 B
+  assert.throws(
+    () =>
+      new SolanaRpcRelayExecutor({
+        rpcUrl: "https://mock.rpc",
+        programId: DEFAULT_PROGRAM_ID,
+        operatorSigner: pqSigner,
+        maxTxSize: SOLANA_TX_V1_MAX_SIZE,
+      }),
+    /requires maxTxSize >= 8192/i,
+  );
+
+  // Dynamic quote scaling: baseFeeLamports drops cleanly from 65k (4 kB) -> 30k (8 kB) -> 24k (12 kB Ed25519) -> 30k (12 kB ML-DSA-44)!
+  const makePolicy = (maxTxSize, signerScheme = "ed25519") =>
+    new GatewayPolicyEngine({
+      cluster: "devnet",
+      programId: DEFAULT_PROGRAM_ID,
+      poolPda: DEFAULT_PROGRAM_ID,
+      feePayer: signerScheme === "ml-dsa-44" ? pqSigner.publicKey : edSigner.publicKey,
+      solPriceUsd: 100,
+      maxTxSize,
+      signerScheme,
+    });
+  const q4k = await makePolicy(SOLANA_TX_V1_MAX_SIZE).quote({ operation: "transact", mint: WSOL_MINT, nOut: 2, kemCount: 0 });
+  const q8k = await makePolicy(SOLANA_TX_SIZE_SIMD_0742).quote({ operation: "transact", mint: WSOL_MINT, nOut: 2, kemCount: 0 });
+  const q12kEd = await makePolicy(SOLANA_TX_SIZE_12KB).quote({ operation: "transact", mint: WSOL_MINT, nOut: 2, kemCount: 0 });
+  const q12kPq = await makePolicy(SOLANA_TX_SIZE_12KB, "ml-dsa-44").quote({ operation: "transact", mint: WSOL_MINT, nOut: 2, kemCount: 0 });
+  assert.equal(q4k.baseFeeLamports, "65000");
+  assert.equal(q8k.baseFeeLamports, "30000");
+  assert.equal(q12kEd.baseFeeLamports, "24000");
+  assert.equal(q12kPq.baseFeeLamports, "30000");
+
+  // Full relayVault simulation across 8 kB Ed25519 (5 TX), 12 kB Ed25519 (4 TX), and 12 kB ML-DSA-44 TxV2 (5 TX, 0x82)!
+  const runRelayCase = async ({ signer, maxTxSize, kind }) => {
+    const sent = [];
+    const bufAddr = deriveDeterministicProofBuffers(signer.publicKey, DEFAULT_PROGRAM_ID, 1)[0].address;
+    const mockFetch = async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      const m = body.method;
+      if (m === "getLatestBlockhash") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { value: { blockhash: DEFAULT_PROGRAM_ID } } }));
+      }
+      if (m === "getAccountInfo") {
+        // Pretend buffer already initialized (exact 36,048 B ProofBuffer)
+        const bufData = Buffer.alloc(36_048);
+        bufData.set(Buffer.from("AUDRPBUF"), 0);
+        bufData.set(signer.publicKeyBytes, 8);
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { value: { owner: DEFAULT_PROGRAM_ID, lamports: 93_153_200, data: [bufData.toString("base64"), "base64"] } },
+          }),
+        );
+      }
+      if (m === "sendTransaction") {
+        const wire = Uint8Array.from(Buffer.from(body.params[0], "base64"));
+        sent.push(wire);
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: `sig_${sent.length}` }));
+      }
+      if (m === "getSignatureStatuses") {
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { value: [{ slot: 500_000_001, err: null, confirmationStatus: "confirmed" }] } }),
+        );
+      }
+      throw new Error(`Unexpected RPC ${m}`);
+    };
+
+    const exec = new SolanaRpcRelayExecutor({
+      rpcUrl: "https://mock.rpc",
+      programId: DEFAULT_PROGRAM_ID,
+      operatorSigner: signer,
+      maxTxSize,
+      autoCreateAtas: false,
+      autoProvisionBuffers: false,
+      fetch: mockFetch,
+    });
+    const settleData =
+      kind === "exit"
+        ? new Uint8Array(2 + 272 + 2080).fill(0)
+        : new Uint8Array(4 + 26 + 2080).fill(0);
+    settleData[0] = kind === "exit" ? 0x0b : 0x09;
+    if (kind === "transact") settleData[1] = 2;
+    const accCount = kind === "exit" ? 13 : 6;
+    const settleAccs = Array.from({ length: accCount }, (_, idx) => ({
+      pubkey: idx === 0 ? signer.publicKey : DEFAULT_PROGRAM_ID,
+      isSigner: idx === 0,
+      isWritable: idx !== 5,
+    }));
+    const res = await exec.relayVault({
+      kind,
+      mode: 2,
+      sessionId: 7,
+      bufferAddress: bufAddr,
+      proofBytes: new Uint8Array(28_874).fill(0x13),
+      pubInputsBytes: new Uint8Array(272).fill(0x02),
+      settlementIxBytes: settleData,
+      settlementAccounts: settleAccs,
+    });
+    return { res, sent };
+  };
+
+  const r8kTx = await runRelayCase({ signer: edSigner, maxTxSize: SOLANA_TX_SIZE_SIMD_0742, kind: "transact" });
+  assert.equal(r8kTx.sent.length, 5, "8 kB SIMD-0742 Transact MUST take 5 TXs (down from 10)");
+  assert.ok(r8kTx.sent.every((w) => w[0] === 0x81 && w.length <= SOLANA_TX_SIZE_SIMD_0742));
+
+  const r12kEdTx = await runRelayCase({ signer: edSigner, maxTxSize: SOLANA_TX_SIZE_12KB, kind: "transact" });
+  assert.equal(r12kEdTx.sent.length, 4, "12 kB Ed25519 Transact MUST take 4 TXs (down from 10)");
+  assert.ok(r12kEdTx.sent.every((w) => w[0] === 0x81 && w.length <= SOLANA_TX_SIZE_12KB));
+
+  const r12kEdExit = await runRelayCase({ signer: edSigner, maxTxSize: SOLANA_TX_SIZE_12KB, kind: "exit" });
+  assert.equal(r12kEdExit.sent.length, 3, "12 kB Ed25519 Exit MUST take 3 TXs (down from 9)");
+  assert.ok(r12kEdExit.sent.every((w) => w[0] === 0x81 && w.length <= SOLANA_TX_SIZE_12KB));
+
+  const r12kPqTx = await runRelayCase({ signer: pqSigner, maxTxSize: SOLANA_TX_SIZE_12KB, kind: "transact" });
+  assert.equal(r12kPqTx.sent.length, 5, "12 kB SIMD-0759 ML-DSA-44 Transact MUST take 5 TXs (100% end-to-end PQ!)");
+  for (const wire of r12kPqTx.sent) {
+    assert.equal(wire[0], SOLANA_TX_V2_PREFIX, "ML-DSA-44 relay MUST emit 0x82 TxV2");
+    assert.ok(wire.length <= SOLANA_TX_SIZE_12KB);
+    // Verify the trailing 3,734 B carries scheme=0x01 + canonical bump + 1,312 B pk!
+    const sigOff = wire.length - ML_DSA_44_TYPED_SIG_LEN;
+    assert.equal(wire[sigOff], 0x01);
+    assert.equal(wire[sigOff + 1], pqSigner.bump);
   }
 });

@@ -1,6 +1,6 @@
 # Audren Cloudflare Workers Gateway (`audren-gateway/v1`)
 
-Zero-database Cloudflare Worker (`116.50 KiB` raw / `~40 KiB` gzipped) implementing the full `audren-gateway/v1` specification with per-isolate warm `gMA` caching, on-chain SPL & Token-2022 TLV inspection, zero-config `CreateAccountWithSeed` proof buffers, atomic `CreateIdempotent` ATA creation, and idempotent `operationId` reconciliation (`/v1/operations/:id`).
+Zero-database Cloudflare Worker (`147.83 KiB` raw / `50.99 KiB` gzipped) implementing the full `audren-gateway/v1` specification with per-isolate warm `gMA` caching, dynamic `4/8/12 kB` proof chunking, `SIMD-0759` TxV2 (`0x82`) FIPS 204 `ML-DSA-44` operator signing, on-chain SPL & Token-2022 TLV inspection, zero-config `CreateAccountWithSeed` proof buffers, atomic `CreateIdempotent` ATA creation, and idempotent `operationId` reconciliation (`/v1/operations/:id`).
 
 ## Local Development & Verification
 
