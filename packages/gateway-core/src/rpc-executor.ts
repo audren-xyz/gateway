@@ -369,6 +369,8 @@ export interface ParsedSettlementPlan {
   feeTokenProgram?: string;
   nOut: number;
   kemCount: number;
+  /** Optional user-set on-chain proof expiry slot (`validUntilSlot`) parsed from `0x04`, `0x05`, or `0x13`. */
+  validUntilSlot?: bigint;
   /** Byte offsets inside `settlementIxBytes` for surgical live IMT witness + `proofInline` splicing. */
   offsets: {
     flagsOff: number;
@@ -446,10 +448,13 @@ export function parseSettlementPlan(params: {
     const hasPubAmount = (extFlags & SPEND_EXT_FLAGS.HAS_PUB_AMOUNT) !== 0;
     const hasRelayerFee = (extFlags & SPEND_EXT_FLAGS.HAS_RELAYER_FEE) !== 0;
     const hasTargetSeq = (extFlags & SPEND_EXT_FLAGS.HAS_TARGET_SEQ) !== 0;
+    const hasValidUntil = (extFlags & SPEND_EXT_FLAGS.HAS_VALID_UNTIL) !== 0;
 
     const nf1 = s.slice(21, 53);
     let pos = 53;
     if (hasTargetSeq) pos += 4;
+    const validUntilSlot = hasValidUntil && s.length >= pos + 8 ? readU64Le(s, pos) : undefined;
+    if (hasValidUntil) pos += 8;
     const pubAmount = hasPubAmount ? readU64Le(s, pos) : 0n;
     if (hasPubAmount) pos += 8;
     const relayerFee = hasRelayerFee ? readU64Le(s, pos) : 0n;
@@ -525,6 +530,7 @@ export function parseSettlementPlan(params: {
       feeTokenProgram: relayerFee > 0n ? feeTokenProgram : undefined,
       nOut: (hasChg ? 1 : 0) + (hasBob ? 1 : 0),
       kemCount: hasBobXwing ? 1 : 0,
+      ...(validUntilSlot !== undefined ? { validUntilSlot } : {}),
       offsets: {
         flagsOff: 1,
         proofInlineLenOff: 0,
@@ -565,12 +571,15 @@ export function parseSettlementPlan(params: {
     const hasRelayerFee = (extFlags & SPEND_EXT_FLAGS.HAS_RELAYER_FEE) !== 0;
     const hasTargetSeq = (extFlags & SPEND_EXT_FLAGS.HAS_TARGET_SEQ) !== 0;
     const useCheckpoint = (extFlags & SPEND_EXT_FLAGS.USE_CHECKPOINT) !== 0;
+    const hasValidUntil = (extFlags & SPEND_EXT_FLAGS.HAS_VALID_UNTIL) !== 0;
 
     const proofInlineLen = readU16Le(d, 4);
     const nf1 = d.slice(6, 38);
     const imtWit1Len = readU16Le(d, 38);
     let pos = 40;
     if (hasTargetSeq) pos += 4;
+    const validUntilSlot = hasValidUntil && d.length >= pos + 8 ? readU64Le(d, pos) : undefined;
+    if (hasValidUntil) pos += 8;
     const pubAmount = hasPubAmount ? readU64Le(d, pos) : 0n;
     if (hasPubAmount) pos += 8;
     const relayerFee = hasRelayerFee ? readU64Le(d, pos) : 0n;
@@ -634,6 +643,7 @@ export function parseSettlementPlan(params: {
       feeTokenProgram: relayerFee > 0n ? feeTokenProgram : undefined,
       nOut: (hasChg ? 1 : 0) + (hasBob ? 1 : 0),
       kemCount: hasBobXwing ? 1 : 0,
+      ...(validUntilSlot !== undefined ? { validUntilSlot } : {}),
       offsets: {
         flagsOff: 2,
         proofInlineLenOff: 4,
@@ -664,6 +674,8 @@ export function parseSettlementPlan(params: {
     const hasChg = (flags & EXEC_FLAGS.HAS_CHG) !== 0;
     const refundLeftover = (flags & EXEC_FLAGS.REFUND_LEFTOVER) !== 0;
     const useCheckpoint = (extFlags & EXEC_EXT_FLAGS.USE_CHECKPOINT) !== 0;
+    const hasValidUntil = (extFlags & EXEC_EXT_FLAGS.HAS_VALID_UNTIL) !== 0;
+    const validUntilSlot = hasValidUntil && d.length >= 80 ? readU64Le(d, d.length - 8) : undefined;
     const nRouter = d[5];
     const relayerFee = readU64Le(d, 14);
     const routerIxLen = readU16Le(d, 30);
@@ -728,6 +740,7 @@ export function parseSettlementPlan(params: {
       feeTokenProgram: relayerFee > 0n ? srcTokProg : undefined,
       nOut: 1 + (hasChg ? 1 : 0) + (refundLeftover ? 1 : 0),
       kemCount: 0,
+      ...(validUntilSlot !== undefined ? { validUntilSlot } : {}),
       offsets: {
         flagsOff: 2,
         proofInlineLenOff: 32,

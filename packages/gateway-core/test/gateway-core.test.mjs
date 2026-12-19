@@ -1371,3 +1371,129 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
   });
   assert.equal(lastCardTxIxLen, lenWithCreate, "Pass-3 Astra M: warm executor MUST recreate closed ATA after findMissingAccounts eviction");
 });
+
+test("Option B: parseSettlementPlan validUntilSlot (0x04/0x05/0x13), fail-fast 422 PROOF_EXPIRED, and Token-2022 Group extensions (20..23)", async () => {
+  const {
+    ASSET_KIND,
+    SUITE_1IN_UNION,
+    SUITE_2IN_UNION,
+    deriveAssetId,
+    ixSpendMasp,
+    ixExecViaEscrowMasp,
+    ixStartResumableSpend,
+    ixFinishResumableSpend,
+    SYSTEM_PROGRAM_ID,
+  } = await import("@audren-xyz/sdk");
+  const { signer: op } = generateEd25519Signer();
+  const pid = "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt";
+  const usdcMint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+  const solAsset = deriveAssetId(SYSTEM_PROGRAM_ID);
+  const nf1 = new Uint8Array(32).fill(0x31);
+  const nf2 = new Uint8Array(32).fill(0x32);
+
+  // 1. 0x04 SpendMasp with validUntilSlot + relayerFee parses exact offsets & validUntilSlot!
+  const ix04 = ixSpendMasp({
+    programId: pid, payer: op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION,
+    targetSeq: 7, liveNextSeq: 7, nf1, imtWit1: new Uint8Array(72),
+    pubAmount: 500_000n, relayerFee: 10_000n, assetKind: ASSET_KIND.NATIVE_SOL, assetId: solAsset,
+    recipient: op.publicKey, feeDest: op.publicKey, proofInline: new Uint8Array(32),
+    validUntilSlot: 482_500n,
+  });
+  const p04 = parseSettlementPlan({
+    kind: "spend", settlementIxBytes: ix04.data, settlementAccounts: ix04.keys, feeOwner: op.publicKey,
+  });
+  assert.equal(p04.validUntilSlot, 482_500n);
+  assert.equal(p04.feeAmount, 10_000n);
+  assert.equal(p04.offsets.imtWit1Start, 40 + 4 + 8 + 8 + 8); // hdr(40) + targetSeq(4) + vus(8) + pub(8) + fee(8)
+
+  // 2. 0x13/0x14 ResumableSpend with validUntilSlot parses exact nf2, feeAmount & validUntilSlot!
+  const { instruction: ix13, proofStateAddress } = ixStartResumableSpend({
+    programId: pid, payer: op.publicKey, epoch: 0, suiteId: SUITE_2IN_UNION,
+    pstateNonce: 9n, ttlSlots: 600n, targetSeq: 7, nf1, nf2,
+    pubAmount: 500_000n, relayerFee: 12_000n, assetId: solAsset,
+    recipient: op.publicKey, feeDest: op.publicKey, proofBuf: op.publicKey,
+    validUntilSlot: 482_600n,
+  });
+  const ix14 = ixFinishResumableSpend({
+    programId: pid, payer: op.publicKey, epoch: 0, suiteId: SUITE_2IN_UNION,
+    proofState: proofStateAddress, proofBuf: op.publicKey, autoCloseProof: true,
+    liveNextSeq: 7, liveNfCount: 0, nf1, imtWit1: new Uint8Array(72),
+    nf2: { nf: nf2, imtWit: new Uint8Array(72) }, hasChg: false, hasBob: false,
+    pubAmount: 500_000n, relayerFee: 12_000n, assetKind: ASSET_KIND.NATIVE_SOL, assetId: solAsset,
+    recipient: op.publicKey, feeDest: op.publicKey,
+  });
+  const p13 = parseSettlementPlan({
+    kind: "resumable_spend",
+    startIxBytes: ix13.data, startAccounts: ix13.keys,
+    settlementIxBytes: ix14.data, settlementAccounts: ix14.keys,
+    feeOwner: op.publicKey,
+  });
+  assert.equal(p13.validUntilSlot, 482_600n);
+  assert.equal(p13.feeAmount, 12_000n);
+  assert.equal(p13.nf2?.[0], 0x32);
+
+  // 3. 0x05 ExecViaEscrowMasp with validUntilSlot parses trailing validUntilSlot!
+  const ix05 = ixExecViaEscrowMasp({
+    programId: pid, payer: op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, targetSeq: 7, liveNextSeq: 7,
+    nf1, imtWit1: new Uint8Array(72), swapInAmount: 100n, relayerFee: 5n, minOut: 50n, refundLeftover: true,
+    srcAssetId: solAsset, srcMint: usdcMint, srcTokProg: SPL_TOKEN_PROGRAM_ID,
+    escrowSrcAta: op.publicKey, escrowDstAta: op.publicKey, dstAssetId: solAsset,
+    dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID, routerProg: op.publicKey,
+    routerAccs: [], routerIxData: new Uint8Array([1, 2]), recBundle: new Uint8Array(146), memoPage1: 0,
+    proofInline: new Uint8Array(16), validUntilSlot: 482_700n,
+  });
+  const p05 = parseSettlementPlan({
+    kind: "escrow", settlementIxBytes: ix05.data, settlementAccounts: ix05.keys, feeOwner: op.publicKey,
+  });
+  assert.equal(p05.validUntilSlot, 482_700n);
+  assert.equal(p05.feeAmount, 5n);
+
+  // 4. Router rejects already-expired validUntilSlot with 422 PROOF_EXPIRED BEFORE uploading chunks!
+  const pol = new GatewayPolicyEngine({
+    programId: pid, cluster: "mainnet-beta", feePayer: op.publicKey,
+    mintPolicy: "any", pricingMode: "subsidized", solPriceUsd: 150,
+  });
+  let uploaded = false;
+  const gwHandler = createGatewayHandler({
+    sync: {
+      getLedger: () => ({}),
+      snapshot: () => ({ epoch: 0, nextSeq: 7, nfCount: 0, checkpointSeqs: [] }),
+      isNullifierSpent: () => false,
+    },
+    policy: pol,
+    pool: new ProofBufSlotAllocator({ programId: pid, feePayer: op.publicKey, maxConcurrent: 2 }),
+    executor: {
+      isOperatorSigned: true,
+      async getSlot() { return 482_501n; },
+      async relayVault() { uploaded = true; return { status: "confirmed", signatures: ["s"], finalSignature: "s" }; },
+      async relayCard() { throw new Error("unused"); },
+    },
+  });
+  const expResp = await gwHandler(new Request("https://gw.test/v1/relay/vault", {
+    method: "POST",
+    body: JSON.stringify({
+      kind: "spend",
+      suiteId: SUITE_1IN_UNION,
+      proofBase64: Buffer.from(new Uint8Array(64)).toString("base64"),
+      settlementIxBase64: Buffer.from(ix04.data).toString("base64"),
+      settlementAccounts: ix04.keys,
+    }),
+  }));
+  assert.equal(expResp.status, 422);
+  const expJson = await expResp.json();
+  assert.equal(expJson.error, "PROOF_EXPIRED");
+  assert.equal(uploaded, false, "Expired proof MUST be rejected before chunk upload");
+
+  // 5. Mint inspector allows Token-2022 Group/Member extensions (20..23) and blocks Pausable (26)!
+  const mkT22 = (exts) => {
+    const extLen = exts.reduce((s, [, len]) => s + 4 + len, 0);
+    const buf = new Uint8Array(166 + extLen);
+    buf[44] = 6; buf[45] = 1; buf[165] = 1;
+    const dv = new DataView(buf.buffer);
+    let off = 166;
+    for (const [t, l] of exts) { dv.setUint16(off, t, true); dv.setUint16(off + 2, l, true); off += 4 + l; }
+    return buf;
+  };
+  assert.equal(parseOnChainMintData("Grp1111111111111111111111111111111111111111", TOKEN_2022_PROGRAM_ID, mkT22([[20, 64], [21, 80], [22, 64], [23, 72]])).unsupportedReason, undefined);
+  assert.match(parseOnChainMintData("Pau1111111111111111111111111111111111111111", TOKEN_2022_PROGRAM_ID, mkT22([[26, 33]])).unsupportedReason ?? "", /26/);
+});

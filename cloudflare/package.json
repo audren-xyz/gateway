@@ -39,7 +39,7 @@
     }
   },
   "devDependencies": {
-    "@audren-xyz/sdk": "^1.15.4",
+    "@audren-xyz/sdk": "^1.16.0",
     "@cloudflare/workers-types": "^4.20250401.0",
     "typescript": "7.0.2",
     "wrangler": "^4.166.0"

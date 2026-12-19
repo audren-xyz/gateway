@@ -65,6 +65,7 @@ export interface RelayResult {
 export interface RelayExecutor {
   readonly isOperatorSigned?: boolean;
   getOperatorBalanceLamports?(): Promise<bigint | undefined>;
+  getSlot?(): Promise<bigint>;
   getAccountInfo?(address: string): Promise<{ owner: string; lamports: bigint; data: Uint8Array } | null>;
   findMissingAccounts?(addresses: string[]): Promise<string[]>;
   checkSignatureStatus?(
@@ -587,6 +588,25 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
                 "NULLIFIER_ALREADY_SPENT",
                 "One or more input nullifiers are already spent on-chain; refusing to upload or stage proof.",
               );
+            }
+            if (plan.validUntilSlot !== undefined && deps.executor.getSlot) {
+              let curSlot: bigint;
+              try {
+                curSlot = await deps.executor.getSlot();
+              } catch (err) {
+                throw new GatewayHttpError(
+                  503,
+                  "RPC_UNAVAILABLE",
+                  `Unable to verify current Solana slot for proof expiry check: ${err instanceof Error ? err.message : String(err)}`,
+                );
+              }
+              if (curSlot > plan.validUntilSlot) {
+                throw new GatewayHttpError(
+                  422,
+                  "PROOF_EXPIRED",
+                  `Proof validUntilSlot (${plan.validUntilSlot}) is already behind current Solana slot (${curSlot}); regenerate with a fresh deadline.`,
+                );
+              }
             }
             const nonFeeAtas = new Set<string>();
             for (const a of plan.autoAtas) {

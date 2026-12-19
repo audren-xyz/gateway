@@ -128,7 +128,9 @@ export function parseOnChainMintData(
   let transferFeeEpochUnknown = false;
   let hasTransferHook = false;
   let unsupportedExtType: number | null = null;
-  const ALLOWED_T22_EXTS = new Set([1, 18, 19]); // TransferFeeConfig, MetadataPointer, TokenMetadata (`program/src/helpers.rs`)
+  // Allowlisted safe Mint-only Token-2022 extensions (`program/src/helpers.rs`):
+  // 1=TransferFeeConfig, 18=MetadataPointer, 19=TokenMetadata, 20=GroupPointer, 21=TokenGroup, 22=GroupMemberPointer, 23=TokenGroupMember.
+  const ALLOWED_T22_EXTS = new Set([1, 18, 19, 20, 21, 22, 23]);
 
   if (isToken2022 && data.length > 166 && data[165] === 1) {
     const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
@@ -214,7 +216,7 @@ export function parseOnChainMintData(
   } else if (hasTransferHook) {
     unsupportedReason = "This Token-2022 mint enforces an external TransferHook extension outside the on-chain allowlist.";
   } else if (unsupportedExtType !== null) {
-    unsupportedReason = `Token-2022 extension type ${unsupportedExtType} is outside the on-chain allowlist (TransferFeeConfig, MetadataPointer, TokenMetadata).`;
+    unsupportedReason = `Token-2022 extension type ${unsupportedExtType} is outside the on-chain allowlist (TransferFeeConfig, MetadataPointer, TokenMetadata, GroupPointer, TokenGroup, GroupMemberPointer, TokenGroupMember).`;
   }
 
   return {
