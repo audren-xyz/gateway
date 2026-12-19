@@ -2,7 +2,7 @@
 
 **Zero-database, zero-indexer, zero-manual-ATA, zero-buffer-capital, non-custodial relay & witness gateway for Audren (`v1.0.0`) on Solana.**
 
-Deploy to **Cloudflare Workers** (`168.06 KiB` raw / `60.28 KiB` gzipped — including full `@audren-xyz/sdk`, Plonky3 `Poseidon2-KoalaBear-t32`, 256-shard Depth-30 IMT, and FIPS 204 `ML-DSA-44` SIMD-0759 TxV2 signer support) or self-host on **Node 22+**. Gateways are **100% optional** — users and developers can always submit directly to Solana without any gateway. Any operator can run an independent, multi-asset gateway in three steps using only a funded Solana keypair (`~0.10 SOL` working gas) and an ordinary Solana HTTPS RPC endpoint — no Postgres, no Geyser plugin, no manual fee ATAs, and zero pre-funded static proof buffers.
+Deploy to **Cloudflare Workers** (`205.76 KiB` raw / `74.94 KiB` gzipped — including full `@audren-xyz/sdk`, Plonky3 `Poseidon2-KoalaBear-t32`, 256-shard Depth-30 IMT, and FIPS 204 `ML-DSA-44` SIMD-0759 TxV2 signer support) or self-host on **Node 22+**. Gateways are **100% optional** — users and developers can always submit directly to Solana without any gateway. Any operator can run an independent, multi-asset gateway in three steps using only a funded Solana keypair (`~0.10 SOL` working gas) and an ordinary Solana HTTPS RPC endpoint — no Postgres, no Geyser plugin, no manual fee ATAs, and zero pre-funded static proof buffers.
 
 ---
 
@@ -10,7 +10,7 @@ Deploy to **Cloudflare Workers** (`168.06 KiB` raw / `60.28 KiB` gzipped — inc
 
 | Directory | Package | Role |
 |---|---|---|
-| [`packages/gateway-core/`](packages/gateway-core/) | `@audren-xyz/gateway-core@1.6.0` | Direct `gMA` sync engine (`O(1)` Redundant 4-ary Forest + 256-shard Depth-30 IMT via `NullifierPage`), zero-capital-lockup `ProofBufSlotAllocator` (`0x09` auto-create + auto-close), dynamic `4 kB` / `8 kB` (`SIMD-0742`) / `12 kB` proof chunking & quote scaling, `SIMD-0759` TxV2 (`0x82`) FIPS 204 `ML-DSA-44` operator signer support, on-chain Classic SPL & Token-2022 mint inspector (for BOTH Vault & Spending Cards), Jupiter v3 price oracle, atomic `CreateAssociatedTokenAccountIdempotent` auto-creator, pre-upload quote-bound fee enforcement, `CORS_ORIGINS`, idempotent `operationId` store, Fetch-API `/v1/*` router |
+| [`packages/gateway-core/`](packages/gateway-core/) | `@audren-xyz/gateway-core@1.6.2` | Direct `gMA` sync engine (`O(1)` Redundant 4-ary Forest + 256-shard Depth-30 IMT via `NullifierPage`), zero-capital-lockup `ProofBufSlotAllocator` (`0x09` auto-create + auto-close), dynamic `4 kB` / `8 kB` (`SIMD-0742`) / `12 kB` proof chunking & quote scaling, `SIMD-0759` TxV2 (`0x82`) FIPS 204 `ML-DSA-44` operator signer support, on-chain Classic SPL & Token-2022 mint inspector (for BOTH Vault & Spending Cards), Jupiter v3 price oracle, atomic `CreateAssociatedTokenAccountIdempotent` auto-creator, pre-upload quote-bound fee enforcement, `CORS_ORIGINS`, idempotent `operationId` store, Fetch-API `/v1/*` router |
 | [`cloudflare/`](cloudflare/) | `@audren-xyz/gateway-cloudflare@1.0.0` | Cloudflare Workers entrypoint (`wrangler.jsonc`, isolate warm cache, cron >= 85% page pre-open, live Miniflare Rung-0 test suite) |
 | [`node/`](node/) | `audren-gateway-node@1.0.0` | Self-hosted Node 22+ HTTP server |
 | [`tools/conformance/`](tools/conformance/) | `@audren-xyz/gateway-conformance@1.3.0` | Black-box HTTP conformance suite for any `audren-gateway/v1` deployment (cost-recovery or subsidized, arbitrary SPL & Token-2022 mints, optional `--require-ready`) |

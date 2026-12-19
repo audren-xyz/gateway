@@ -224,6 +224,9 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
 
     try {
       if (req.method === "GET" && path === "/v1/info") {
+        if (!deps.sync.getLedger()) {
+          await deps.sync.sync().catch(() => {});
+        }
         const snap = deps.sync.snapshot();
         return json({
           protocol: "audren-gateway/v1",
@@ -246,10 +249,15 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
           signerScheme: deps.policy.config.signerScheme,
           maxConcurrentProofs: deps.pool.totalCount(),
           availableProofSlots: deps.pool.availableCount(),
+          nextSeq: snap.nextSeq,
+          nfCount: snap.nfCount,
           leafPageSeq: snap.leafPageSeq,
           nfPageSeq: snap.nfPageSeq,
           memoPageSeq: snap.memoPageSeq,
           ctPageSeq: snap.ctPageSeq,
+          activeLeafPage: snap.leafPageSeq,
+          activeMemoPage: snap.memoPageSeq,
+          activeCtPage: snap.ctPageSeq,
           allowCompactSuite: snap.allowCompactSuite,
           paused: snap.paused,
           zeroIndexerGma: true,
@@ -283,12 +291,12 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
         if (!deps.executor.isOperatorSigned) {
           blockers.push("RELAYER_SECRET_KEY is not configured (gateway is running in passthrough/read-only mode).");
         }
-        // Only transient ProofBuf rent (~0.043 SOL, auto-refunded!) + working gas (~0.007 SOL) = 0.05 SOL needed!
-        const minWorkingLamports = 50_000_000n;
+        // Transient ProofBuf rent (~0.043 SOL, auto-refunded) + lazy ImtShard (~0.009) + lazy NullifierPage (~0.022) + gas = 0.10 SOL minimum working balance!
+        const minWorkingLamports = 100_000_000n;
         if (opBalance !== undefined && opBalance < minWorkingLamports) {
           const haveSol = (Number(opBalance) / 1e9).toFixed(4);
           blockers.push(
-            `Operator fee-payer ${deps.policy.config.feePayer} has ${haveSol} SOL, below the 0.050 SOL working balance needed for transient ProofBuf rent (auto-refunded on settle) and gas.`,
+            `Operator fee-payer ${deps.policy.config.feePayer} has ${haveSol} SOL, below the 0.100 SOL working balance needed for transient ProofBuf rent (auto-refunded on settle), lazy IMT/nullifier page init, and gas.`,
           );
         }
         return json(
@@ -312,6 +320,9 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
             nfPageSeq: snap.nfPageSeq,
             memoPageSeq: snap.memoPageSeq,
             ctPageSeq: snap.ctPageSeq,
+            activeLeafPage: snap.leafPageSeq,
+            activeMemoPage: snap.memoPageSeq,
+            activeCtPage: snap.ctPageSeq,
             leafPageFillPct: snap.leafPageFillPct,
             memoPageFillPct: snap.memoPageFillPct,
             ctPageFillPct: snap.ctPageFillPct,
@@ -353,19 +364,21 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
       }
 
       if (req.method === "POST" && path === "/v1/witness") {
-        const body = (await req.json()) as { nf0Hex?: string; nf1Hex?: string };
-        if (!body.nf0Hex || !/^[0-9a-fA-F]{64}$/.test(body.nf0Hex)) {
+        const body = (await req.json()) as { nf0Hex?: string; nf1Hex?: string; nf2Hex?: string };
+        const firstHex = body.nf0Hex ?? body.nf1Hex;
+        const secondHex = body.nf0Hex !== undefined ? body.nf1Hex : body.nf2Hex;
+        if (!firstHex || !/^[0-9a-fA-F]{64}$/.test(firstHex)) {
           return json({ error: "INVALID_REQUEST", message: "nf0Hex (64 hex chars) required" }, 400);
         }
-        if (body.nf1Hex !== undefined && !/^[0-9a-fA-F]{64}$/.test(body.nf1Hex)) {
+        if (secondHex !== undefined && !/^[0-9a-fA-F]{64}$/.test(secondHex)) {
           return json({ error: "INVALID_REQUEST", message: "nf1Hex must be 64 hex chars when provided" }, 400);
         }
         const snap = await deps.sync.sync();
         const imt = deps.sync.getImt();
-        const nf0 = hexToBytes(body.nf0Hex);
+        const nf0 = hexToBytes(firstHex);
         const s0 = nf0[0];
-        if (body.nf1Hex) {
-          const nf1 = hexToBytes(body.nf1Hex);
+        if (secondHex) {
+          const nf1 = hexToBytes(secondHex);
           const s1 = nf1[0];
           const [w0, w1] = deps.sync.prepareWitnessPair(nf0, nf1);
           return json({
@@ -379,6 +392,11 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
             nfPageSeq: snap.nfPageSeq,
             memoPageSeq: snap.memoPageSeq,
             ctPageSeq: snap.ctPageSeq,
+            activeLeafPage: snap.leafPageSeq,
+            activeMemoPage: snap.memoPageSeq,
+            activeCtPage: snap.ctPageSeq,
+            allowCompactSuite: snap.allowCompactSuite,
+            paused: snap.paused,
             shard0: s0,
             shard0RootHex: bytesToHex(imt.shards[s0].root()),
             shard1: s1,
@@ -644,6 +662,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
           accounts?: RelayAccountMeta[];
           computeUnitLimit?: number;
           ensureAtas?: EnsureAtaSpec[];
+          quoteId?: string;
         };
         const rawB64 = body.instructionBase64 ?? body.serializedTxBase64;
         if (!rawB64) {
@@ -722,11 +741,34 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
               );
             }
             if (cardAtaCount > 0 && deps.policy.config.pricingMode !== "subsidized") {
-              throw new GatewayHttpError(
-                402,
-                "CARD_ATA_SPONSORSHIP_DISABLED",
-                "This cost-recovery gateway does not sponsor free ATA creation on 0-fee card relays. Create the recipient ATA directly or use a subsidized gateway.",
-              );
+              let paidForAta = false;
+              if (cardBytes[0] === IX_TAG.CardPay && cardBytes.length >= 20 && body.quoteId) {
+                const dv = new DataView(cardBytes.buffer, cardBytes.byteOffset, cardBytes.byteLength);
+                const cardFee = dv.getBigUint64(12, true);
+                const feeDestAcc = body.accounts[body.accounts.length - 1]?.pubkey;
+                const mintAcc = body.accounts.length >= 7 ? body.accounts[3]?.pubkey : undefined;
+                if (cardFee > 0n && feeDestAcc && mintAcc) {
+                  await deps.policy.enforceVaultRelayPolicy({
+                    operation: "card_pay",
+                    suiteId: 1,
+                    quoteId: body.quoteId,
+                    feeMint: mintAcc,
+                    feeDest: feeDestAcc,
+                    feeAmount: cardFee,
+                    kemCount: 0,
+                    nOut: 0,
+                    missingAtaCount: cardAtaCount,
+                  });
+                  paidForAta = true;
+                }
+              }
+              if (!paidForAta) {
+                throw new GatewayHttpError(
+                  402,
+                  "CARD_ATA_SPONSORSHIP_DISABLED",
+                  "This cost-recovery gateway requires a quoted card_pay fee to cover missing recipient ATA creation. Call POST /v1/quote with createRecipientAta=true and include its fee in 0x0F CardPay, or create the recipient ATA directly.",
+                );
+              }
             }
           }
           if (deps.executor.isOperatorSigned) {

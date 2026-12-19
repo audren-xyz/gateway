@@ -126,6 +126,8 @@ export function parseOnChainMintData(
   let transferFeeMax = 0n;
   let transferFeeEpochUnknown = false;
   let hasTransferHook = false;
+  let unsupportedExtType: number | null = null;
+  const ALLOWED_T22_EXTS = new Set([1, 18, 19]); // TransferFeeConfig, MetadataPointer, TokenMetadata (`program/src/helpers.rs`)
 
   if (isToken2022 && data.length > 166 && data[165] === 1) {
     const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
@@ -137,6 +139,9 @@ export function parseOnChainMintData(
       const valEnd = valStart + extLen;
       if (extType === 0 && extLen === 0) break;
       if (valEnd > data.length) break;
+      if (!ALLOWED_T22_EXTS.has(extType) && unsupportedExtType === null) {
+        unsupportedExtType = extType;
+      }
 
       if (extType === T22_EXT_PERMANENT_DELEGATE && extLen >= 32) {
         if (isNonZero32(data.subarray(valStart, valStart + 32))) {
@@ -205,6 +210,10 @@ export function parseOnChainMintData(
     unsupportedReason = "This Token-2022 mint is NonTransferable (soulbound) and cannot be moved into or out of the Vault.";
   } else if (defaultFrozen) {
     unsupportedReason = "New token accounts for this mint initialize as Frozen by default and cannot settle automatically.";
+  } else if (hasTransferHook) {
+    unsupportedReason = "This Token-2022 mint enforces an external TransferHook extension outside the on-chain allowlist.";
+  } else if (unsupportedExtType !== null) {
+    unsupportedReason = `Token-2022 extension type ${unsupportedExtType} is outside the on-chain allowlist (TransferFeeConfig, MetadataPointer, TokenMetadata).`;
   }
 
   return {

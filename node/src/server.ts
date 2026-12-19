@@ -155,7 +155,8 @@ export function startNodeGatewayServer(
       const url = `http://${host}${req.url ?? "/"}`;
       const sanitizedHeaders: Record<string, string> = {};
       for (const [k, v] of Object.entries(req.headers)) {
-        if (k.toLowerCase() === "x-audren-remote-addr") continue;
+        const lower = k.toLowerCase();
+        if (lower === "x-audren-remote-addr" || lower === "cf-connecting-ip" || lower === "x-forwarded-for") continue;
         if (typeof v === "string") sanitizedHeaders[k] = v;
         else if (Array.isArray(v)) sanitizedHeaders[k] = v.join(", ");
       }

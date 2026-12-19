@@ -43,6 +43,8 @@ import {
   CT_PAGE_SIZE,
   digestToBytes,
   IMT_SHARD_SIZE,
+  ixExecViaEscrowMasp,
+  ixOpenDefiEscrow,
   ixSpendMasp,
   LEAF_PAGE_HDR,
   LEAF_PAGE_SIZE,
@@ -52,6 +54,7 @@ import {
   MASP_ROOTS_OFF,
   NF_PAGE_HDR,
   NF_PAGE_SIZE,
+  nfPagePda,
   POOL_CONFIG_SIZE,
   ASSET_KIND,
   deriveNativeSolAssetId,
@@ -524,4 +527,138 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
   });
   const cfgMask = new DataView(v1WithHeap.buffer, v1WithHeap.byteOffset + 4, 4).getUint32(0, true);
   assert.notEqual(cfgMask & 0b10000, 0, "V1 tx with heapSize MUST set CONFIG_MASK_HEAP_SIZE (0b10000)");
+
+  // Regression H8: Page-boundary account preservation across 0x04 (2-in/2-out seq=255), 0x05 (nfCount=255), and 0x0D (nfCount=255)
+  const spendSeq255 = ixSpendMasp({
+    programId: pid,
+    payer: op.publicKey,
+    epoch: 0,
+    suiteId: SUITE_2IN_COMPACT,
+    liveNextSeq: 255,
+    liveNfCount: 90,
+    nf1: new Uint8Array(32).fill(1),
+    imtWit1: new Uint8Array(72),
+    nf2: { nf: new Uint8Array(32).fill(2), imtWit: new Uint8Array(72) },
+    cmChg: [1, 2, 3, 4, 5, 6, 7, 8],
+    cmBob: [9, 10, 11, 12, 13, 14, 15, 16],
+    assetKind: ASSET_KIND.NATIVE_SOL,
+    assetId: deriveNativeSolAssetId(),
+    proofInline: new Uint8Array(0),
+  });
+  const planSeq255 = parseSettlementPlan({ kind: "spend", settlementIxBytes: spendSeq255.data, settlementAccounts: spendSeq255.keys });
+  const splicedSeq255 = spliceFreshSettlementIx({
+    plan: planSeq255,
+    programId: pid,
+    epoch: 0,
+    baseIxBytes: spendSeq255.data,
+    baseAccounts: spendSeq255.keys,
+    operator: op.publicKey,
+    freshWit1: new Uint8Array(72),
+    freshWit2: new Uint8Array(72),
+    freshNfCount: 90,
+    proofInlineTail: new Uint8Array(0),
+  });
+  assert.equal(splicedSeq255.accounts.length, spendSeq255.keys.length, "H8: 2-in/2-out seq=255 MUST preserve leaf_page2");
+
+  const escNf255 = ixExecViaEscrowMasp({
+    programId: pid,
+    payer: op.publicKey,
+    epoch: 0,
+    suiteId: SUITE_2IN_COMPACT,
+    targetSeq: 10,
+    liveNextSeq: 10,
+    liveNfCount: 255,
+    nf1: new Uint8Array(32).fill(1),
+    imtWit1: new Uint8Array(72),
+    nf2: { nf: new Uint8Array(32).fill(2), imtWit: new Uint8Array(72) },
+    swapInAmount: 100n,
+    relayerFee: 0n,
+    minOut: 90n,
+    srcAssetId: deriveAssetId(USDC_MINT_MAINNET),
+    srcMint: USDC_MINT_MAINNET,
+    srcTokProg: SPL_TOKEN_PROGRAM_ID,
+    escrowSrcAta: op.publicKey,
+    escrowDstAta: op.publicKey,
+    dstAssetId: deriveAssetId(WSOL_MINT),
+    dstMint: WSOL_MINT,
+    dstTokProg: SPL_TOKEN_PROGRAM_ID,
+    routerProg: pid,
+    routerAccs: [{ pubkey: op.publicKey, isSigner: false, isWritable: false }],
+    routerIxData: new Uint8Array([1]),
+    recBundle: new Uint8Array(146).fill(1),
+    memoPage1: 0,
+    proofInline: new Uint8Array(0),
+  });
+  const planEsc255 = parseSettlementPlan({ kind: "escrow", settlementIxBytes: escNf255.data, settlementAccounts: escNf255.keys });
+  const splicedEsc255 = spliceFreshSettlementIx({
+    plan: planEsc255,
+    programId: pid,
+    epoch: 0,
+    baseIxBytes: escNf255.data,
+    baseAccounts: escNf255.keys,
+    operator: op.publicKey,
+    freshWit1: new Uint8Array(72),
+    freshWit2: new Uint8Array(72),
+    freshNfCount: 255,
+    proofInlineTail: new Uint8Array(0),
+  });
+  assert.equal(splicedEsc255.accounts.length, escNf255.keys.length, "H8: 0x05 nfCount=255 MUST NOT duplicate nf_page0");
+  assert.equal(splicedEsc255.accounts.at(-2).pubkey, nfPagePda(pid, 0, 0).address);
+  assert.equal(splicedEsc255.accounts.at(-1).pubkey, nfPagePda(pid, 0, 1).address);
+
+  const openNf255 = ixOpenDefiEscrow({
+    programId: pid,
+    payer: op.publicKey,
+    epoch: 0,
+    suiteId: SUITE_2IN_COMPACT,
+    targetSeq: 10,
+    liveNextSeq: 10,
+    liveNfCount: 255,
+    nf1: new Uint8Array(32).fill(1),
+    imtWit1: new Uint8Array(72),
+    nf2: { nf: new Uint8Array(32).fill(2), imtWit: new Uint8Array(72) },
+    swapInAmount: 100n,
+    relayerFee: 0n,
+    minOut: 90n,
+    expirySlot: 1000n,
+    nRouter: 1,
+    srcAssetId: deriveAssetId(USDC_MINT_MAINNET),
+    srcMint: USDC_MINT_MAINNET,
+    srcTokProg: SPL_TOKEN_PROGRAM_ID,
+    escrowSrcAta: op.publicKey,
+    escrowDstAta: op.publicKey,
+    dstAssetId: deriveAssetId(WSOL_MINT),
+    routerProg: pid,
+    routerIxHash: new Uint8Array(32),
+    routerAccsHash: new Uint8Array(32),
+    recBundle: new Uint8Array(146).fill(1),
+    proofInline: new Uint8Array(0),
+  });
+  const planOpen255 = parseSettlementPlan({ kind: "heavy_open", settlementIxBytes: openNf255.data, settlementAccounts: openNf255.keys });
+  const splicedOpen255 = spliceFreshSettlementIx({
+    plan: planOpen255,
+    programId: pid,
+    epoch: 0,
+    baseIxBytes: openNf255.data,
+    baseAccounts: openNf255.keys,
+    operator: op.publicKey,
+    freshWit1: new Uint8Array(72),
+    freshWit2: new Uint8Array(72),
+    freshNfCount: 255,
+    proofInlineTail: new Uint8Array(0),
+  });
+  assert.equal(splicedOpen255.accounts.length, openNf255.keys.length, "H8: 0x0D nfCount=255 MUST NOT duplicate nf_page0");
+  assert.equal(splicedOpen255.accounts.at(-2).pubkey, nfPagePda(pid, 0, 0).address);
+  assert.equal(splicedOpen255.accounts.at(-1).pubkey, nfPagePda(pid, 0, 1).address);
+
+  // Regression M4: cost-recovery card_pay with createRecipientAta=true MUST quote non-zero fee
+  const qCardAta = await (
+    await handler(
+      new Request("https://gw.test/v1/quote", {
+        method: "POST",
+        body: JSON.stringify({ operation: "card_pay", mint: t22Mint, createRecipientAta: true }),
+      }),
+    )
+  ).json();
+  assert.ok(BigInt(qCardAta.totalFeeAtomic) > 0n, "M4: cost-recovery card_pay with createRecipientAta must quote >0 fee");
 });

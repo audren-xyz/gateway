@@ -693,11 +693,15 @@ export class GatewayPolicyEngine {
     });
 
     const isUsdc = params.mint === USDC_MINT_MAINNET || params.mint === USDC_MINT_DEVNET;
-    const feeAta = params.mint === WSOL_MINT ? this.config.feeOwner : this.resolveFeeAta(params.mint, mintInfo.tokenProgram);
+    const isNativeSolFee =
+      params.mint === WSOL_MINT &&
+      params.operation !== "swap" &&
+      params.operation !== "heavy_swap";
+    const feeAta = isNativeSolFee ? this.config.feeOwner : this.resolveFeeAta(params.mint, mintInfo.tokenProgram);
     const rand = crypto.getRandomValues(new Uint8Array(8));
     const qid = "q1_" + Array.from(rand, (b) => b.toString(16).padStart(2, "0")).join("");
 
-    if (this.config.pricingMode === "subsidized" || isCardOperation(params.operation)) {
+    if (this.config.pricingMode === "subsidized" || (isCardOperation(params.operation) && norm.extraAtaCount === 0)) {
       const quote: FeeQuoteResult = {
         quoteId: qid,
         expiresAtMs: nowMs + this.config.quoteTtlMs,
@@ -835,7 +839,7 @@ export class GatewayPolicyEngine {
 
   /** Pre-upload fee & fee-account policy enforcement for `/v1/relay/vault` BEFORE uploading chunk 0! */
   async enforceVaultRelayPolicy(params: {
-    operation: "spend" | "swap" | "heavy_swap" | "exit";
+    operation: "spend" | "swap" | "heavy_swap" | "exit" | "card_pay";
     suiteId: number;
     quoteId?: string;
     feeMint?: string;
@@ -877,7 +881,10 @@ export class GatewayPolicyEngine {
     if (params.quoteId) {
       const bound = this.getStoredQuote(params.quoteId);
       if (bound) {
-        if (bound.operation !== canonicalOp(params.operation)) {
+        const opMatch =
+          bound.operation === canonicalOp(params.operation) ||
+          (bound.operation === "spend" && canonicalOp(params.operation) === "exit");
+        if (!opMatch) {
           throw new GatewayHttpError(
             422,
             "QUOTE_OPERATION_MISMATCH",

@@ -379,6 +379,8 @@ export interface ParsedSettlementPlan {
   /** Account indices for `nf_page1`, optional `nf_page2`, and optional `proof_buf`. */
   nfPage1AccIdx: number;
   hasNfPage2Acc: boolean;
+  /** True only when `is2In` + `leaf_page2` possible + `rem === 2` (resolved cryptographically via `nfPagePda` in `spliceFreshSettlementIx`). */
+  ambiguousLeaf2OrNf2?: boolean;
   hasProofBufAcc: boolean;
   autoAtas: Array<{ ata: string; owner: string; mint: string; tokenProgram: string; role: string }>;
   allowedRecipientOrTokenAccounts: Set<string>;
@@ -489,17 +491,16 @@ export function parseSettlementPlan(params: {
     }
     // Skip leaf_page(s), memo_page(s), ct_page to locate `nf_page1` (+ optional `nf_page2`) right before `[proof_buf?]`!
     const tailEnd = accs.length - (proofInAcc ? 1 : 0);
-    // In `0x04`, `nf_page1` is immediately before `[proof_buf?]` (unless `nf_page2` is present for 2-in boundary)
     let pageSlots = 0;
     if (hasChg || hasBob) pageSlots += 1;
     if (hasSb44 || hasBobCh44) pageSlots += 1 + (hasMemoPage2 ? 1 : 0);
     if (hasBobXwing) pageSlots += 1;
     const minNfIdx = cur + pageSlots;
-    const remForNf = tailEnd - minNfIdx;
-    // Account for optional `leaf_page2` if 2-out crossed a leaf page boundary
-    const hasLeaf2 = hasChg && hasBob && remForNf >= 2 && !is2In;
-    const nfPage1AccIdx = Math.max(cur, tailEnd - (is2In && remForNf >= 2 ? 2 : 1) + (hasLeaf2 ? 0 : 0));
-    const hasNfPage2Acc = is2In && tailEnd - nfPage1AccIdx === 2;
+    const remForNf = Math.max(1, tailEnd - minNfIdx);
+    const leaf2Possible = hasChg && hasBob;
+    const ambiguousLeaf2OrNf2 = is2In && leaf2Possible && remForNf === 2;
+    const hasNfPage2Acc = is2In && (remForNf >= 3 || (remForNf === 2 && !leaf2Possible));
+    const nfPage1AccIdx = Math.max(cur, tailEnd - (hasNfPage2Acc ? 2 : 1));
 
     const isExit = !hasChg && !hasBob && pubAmount > 0n;
     return {
@@ -528,6 +529,7 @@ export function parseSettlementPlan(params: {
       },
       nfPage1AccIdx,
       hasNfPage2Acc,
+      ambiguousLeaf2OrNf2,
       hasProofBufAcc: proofInAcc,
       autoAtas,
       allowedRecipientOrTokenAccounts: allowedTargets,
@@ -602,7 +604,14 @@ export function parseSettlementPlan(params: {
     }
 
     const tailEnd = accs.length - (proofInAcc ? 1 : 0);
-    const nfPage1AccIdx = tailEnd - 1;
+    const hasMemoPage2 = (flags & EXEC_FLAGS.MEMO_PAGE2) !== 0;
+    // After `[imt_shard2?]` + `[fee_ata?]`: `dst_vault`, `dst_vault_ata`, `leaf_page1`, `memo_page1`, `[memo_page2?]`
+    const minNfIdx = cur + 4 + (hasMemoPage2 ? 1 : 0);
+    const remForNf = Math.max(1, tailEnd - minNfIdx);
+    const leaf2Possible = hasChg || refundLeftover;
+    const ambiguousLeaf2OrNf2 = is2In && leaf2Possible && remForNf === 2;
+    const hasNfPage2Acc = is2In && (remForNf >= 3 || (remForNf === 2 && !leaf2Possible));
+    const nfPage1AccIdx = Math.max(cur, tailEnd - (hasNfPage2Acc ? 2 : 1));
     return {
       operation: "swap",
       discriminant: IX_TAG.ExecViaEscrowMasp,
@@ -628,7 +637,8 @@ export function parseSettlementPlan(params: {
         proofInlineLen,
       },
       nfPage1AccIdx,
-      hasNfPage2Acc: false,
+      hasNfPage2Acc,
+      ambiguousLeaf2OrNf2,
       hasProofBufAcc: proofInAcc,
       autoAtas,
       allowedRecipientOrTokenAccounts: allowedTargets,
@@ -665,11 +675,15 @@ export function parseSettlementPlan(params: {
     const srcTokProg = accs[11].pubkey;
     const escAuth = accs[12].pubkey;
     const escSrcAta = accs[13].pubkey;
+    const escDstAta = accs[14]?.pubkey;
     if (isSupportedTokenProgram(srcTokProg)) {
       allowedTargets.add(escSrcAta);
       if (deriveAssociatedTokenAddress(escAuth, srcMint, srcTokProg) === escSrcAta) {
         autoAtas.push({ ata: escSrcAta, owner: escAuth, mint: srcMint, tokenProgram: srcTokProg, role: "esc_src" });
       }
+    }
+    if (escDstAta) {
+      allowedTargets.add(escDstAta);
     }
 
     let cur = 16;
@@ -684,8 +698,15 @@ export function parseSettlementPlan(params: {
           autoAtas.push({ ata: feeDest, owner: params.feeOwner, mint: srcMint, tokenProgram: srcTokProg, role: "fee_ata" });
         }
       }
+      cur += 1;
     }
     const tailEnd = accs.length - (proofInAcc ? 1 : 0);
+    const hasSb44 = (flags & TKT_FLAGS.HAS_SB44) !== 0;
+    // `0x0D` has at most 1 output (`hasChg`), so `leaf_page2` is impossible -> tail after `[leaf_page?, memo_page?]` is strictly `[nf_page1, nf_page2?]`.
+    const minNfIdx = cur + (hasChg ? 1 : 0) + (hasSb44 ? 1 : 0);
+    const remForNf = Math.max(1, tailEnd - minNfIdx);
+    const hasNfPage2Acc = is2In && remForNf >= 2;
+    const nfPage1AccIdx = Math.max(cur, tailEnd - (hasNfPage2Acc ? 2 : 1));
     return {
       operation: "heavy_swap",
       discriminant: IX_TAG.OpenDefiEscrow,
@@ -710,8 +731,8 @@ export function parseSettlementPlan(params: {
         proofInlineStart,
         proofInlineLen,
       },
-      nfPage1AccIdx: tailEnd - 1,
-      hasNfPage2Acc: false,
+      nfPage1AccIdx,
+      hasNfPage2Acc,
       hasProofBufAcc: proofInAcc,
       autoAtas,
       allowedRecipientOrTokenAccounts: allowedTargets,
@@ -782,9 +803,29 @@ export function spliceFreshSettlementIx(params: {
   const data = concat(prefix, w1, w2, middleGap, params.proofInlineTail, trailing);
 
   // Update accounts: payer=[0], fresh `nf_page1` (+ optional `nf_page2`), and optional `proof_buf` at the tail!
-  const beforeNf = params.baseAccounts.slice(0, plan.nfPage1AccIdx).map((a) => ({ ...a }));
-  beforeNf[0] = { pubkey: params.operator, isSigner: true, isWritable: true };
+  // Resolve the rare 2-in + `leaf_page2`-possible + `rem === 2` case cryptographically via `nfPagePda`!
   const nfp1 = params.freshNfCount >>> 8;
+  let nfStartIdx = plan.nfPage1AccIdx;
+  if (plan.ambiguousLeaf2OrNf2 && nfStartIdx >= 1) {
+    const tailEnd = params.baseAccounts.length - (plan.hasProofBufAcc ? 1 : 0);
+    if (tailEnd >= 2) {
+      const cand1 = params.baseAccounts[tailEnd - 2]?.pubkey;
+      const cand2 = params.baseAccounts[tailEnd - 1]?.pubkey;
+      const minPage = Math.max(0, nfp1 - 8);
+      const maxPage = nfp1 + 8;
+      for (let p = minPage; p <= maxPage; p++) {
+        if (
+          cand1 === nfPagePda(params.programId, params.epoch, p).address &&
+          cand2 === nfPagePda(params.programId, params.epoch, p + 1).address
+        ) {
+          nfStartIdx = tailEnd - 2;
+          break;
+        }
+      }
+    }
+  }
+  const beforeNf = params.baseAccounts.slice(0, nfStartIdx).map((a) => ({ ...a }));
+  beforeNf[0] = { pubkey: params.operator, isSigner: true, isWritable: true };
   const accounts: RelayAccountMeta[] = [
     ...beforeNf,
     { pubkey: nfPagePda(params.programId, params.epoch, nfp1).address, isSigner: false, isWritable: true },
@@ -1214,54 +1255,54 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       const signatures: string[] = [];
       let uploadedToBuf = false;
 
-      if (chunks.length > 0) {
-        const bhUpload = await this.getLatestBlockhash();
-        for (let idx = 0; idx < chunks.length; idx++) {
-          const ch = chunks[idx];
-          const data09 = concat(
-            new Uint8Array([IX_TAG.WriteProofChunk]),
-            u64le(params.bufNonce),
-            new Uint8Array([params.bufferBump]),
-            u16le(ch.offset),
-            u16le(bufTotalLen),
-            ch.data,
-          );
-          const ix09: CompiledIx = {
-            programId: pid,
-            keys: [
-              { pubkey: op, isSigner: true, isWritable: true },
-              { pubkey: params.bufferAddress, isSigner: false, isWritable: true },
-              { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
-            ],
-            data: data09,
-          };
-          const res = await this.sendAndConfirm([ix09], idx === 0 ? 60_000 : 30_000, bhUpload);
-          uploadedToBuf = true;
-          signatures.push(res.signature);
-        }
-      }
-
-      // Refresh IMT witness & `nfCount` right before settlement if chunks were uploaded (zero concurrency race!)
-      const finalWitness =
-        uploadedToBuf && this.refreshWitness ? await this.refreshWitness(plan.nf1, plan.nf2) : freshState;
-
-      const finalSpliced = spliceFreshSettlementIx({
-        plan,
-        programId: pid,
-        epoch: this.epoch,
-        baseIxBytes: params.settlementIxBytes,
-        baseAccounts: params.settlementAccounts,
-        operator: op,
-        freshWit1: finalWitness.wit1,
-        freshWit2: finalWitness.wit2,
-        freshNfCount: finalWitness.nfCount,
-        proofInlineTail: tail,
-        proofBuf: uploadedToBuf ? { address: params.bufferAddress, autoClose: true } : undefined,
-      });
-
-      const settleIx: CompiledIx = { programId: pid, keys: finalSpliced.accounts, data: finalSpliced.data };
-
       try {
+        if (chunks.length > 0) {
+          const bhUpload = await this.getLatestBlockhash();
+          for (let idx = 0; idx < chunks.length; idx++) {
+            const ch = chunks[idx];
+            const data09 = concat(
+              new Uint8Array([IX_TAG.WriteProofChunk]),
+              u64le(params.bufNonce),
+              new Uint8Array([params.bufferBump]),
+              u16le(ch.offset),
+              u16le(bufTotalLen),
+              ch.data,
+            );
+            const ix09: CompiledIx = {
+              programId: pid,
+              keys: [
+                { pubkey: op, isSigner: true, isWritable: true },
+                { pubkey: params.bufferAddress, isSigner: false, isWritable: true },
+                { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+              ],
+              data: data09,
+            };
+            const res = await this.sendAndConfirm([ix09], idx === 0 ? 60_000 : 30_000, bhUpload);
+            uploadedToBuf = true;
+            signatures.push(res.signature);
+          }
+        }
+
+        // Refresh IMT witness & `nfCount` right before settlement if chunks were uploaded (zero concurrency race!)
+        const finalWitness =
+          uploadedToBuf && this.refreshWitness ? await this.refreshWitness(plan.nf1, plan.nf2) : freshState;
+
+        const finalSpliced = spliceFreshSettlementIx({
+          plan,
+          programId: pid,
+          epoch: this.epoch,
+          baseIxBytes: params.settlementIxBytes,
+          baseAccounts: params.settlementAccounts,
+          operator: op,
+          freshWit1: finalWitness.wit1,
+          freshWit2: finalWitness.wit2,
+          freshNfCount: finalWitness.nfCount,
+          proofInlineTail: tail,
+          proofBuf: uploadedToBuf ? { address: params.bufferAddress, autoClose: true } : undefined,
+        });
+
+        const settleIx: CompiledIx = { programId: pid, keys: finalSpliced.accounts, data: finalSpliced.data };
+
         let finalIxs: CompiledIx[] = [settleIx];
         if (missingAtaIxs.length > 0) {
           const combCheck = measureV1TxSize({
