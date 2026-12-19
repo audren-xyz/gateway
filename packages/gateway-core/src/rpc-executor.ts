@@ -37,7 +37,6 @@ import {
   SPL_TOKEN_PROGRAM_ID,
   SYSTEM_PROGRAM_ID,
   TOKEN_2022_PROGRAM_ID,
-  WSOL_MINT,
 } from "./pda.js";
 import { GatewayHttpError } from "./pool-and-policy.js";
 import type { EnsureAtaSpec, RelayAccountMeta, RelayExecutor, RelayResult, RelayVaultParams } from "./router.js";
@@ -1137,6 +1136,11 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     return BigInt(r.value);
   }
 
+  async getAccountInfo(address: string): Promise<{ owner: string; lamports: bigint; data: Uint8Array } | null> {
+    const res = await this.getMultipleAccountsRaw([address]);
+    return res[0] ?? null;
+  }
+
   async findMissingAccounts(addresses: string[]): Promise<string[]> {
     if (addresses.length === 0) return [];
     const missing: string[] = [];
@@ -1144,7 +1148,10 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       const batch = addresses.slice(off, off + 100);
       const infos = await this.getMultipleAccountsRaw(batch);
       for (let i = 0; i < batch.length; i++) {
-        if (infos[i] === null) missing.push(batch[i]);
+        if (infos[i] === null) {
+          this.existingAtasCache.delete(batch[i]);
+          missing.push(batch[i]);
+        }
       }
     }
     return missing;
@@ -1505,7 +1512,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
               !(txBErr instanceof ConfirmationTimeoutError) &&
               attempt === 0 &&
               Boolean(this.refreshWitness) &&
-              /7105|0x1bc1|7117|0x1bcd|ImtRootMismatch/i.test(msg);
+              /(?:custom program error:\s*0x1be5\b|"Custom"\s*:\s*7141\b|BadImtWitness|ImtRootMismatch|\bError Number:\s*7141\b)/i.test(msg);
             if (!isImtRace) throw txBErr;
             settlementSubmitted = false;
           }

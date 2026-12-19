@@ -1,4 +1,4 @@
-# `@audren-xyz/gateway-core` (`v1.6.2`)
+# `@audren-xyz/gateway-core` (`v1.7.4`)
 
 Runtime-agnostic core engine for `audren-gateway/v1`, powering both Cloudflare Workers (`cloudflare/`) and Node 22+ (`node/`).
 

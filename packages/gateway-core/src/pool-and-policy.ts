@@ -465,7 +465,7 @@ export class GatewayPolicyEngine {
     const perCtRent = (ctPageRent + 7n) / 8n; // 8 × 1,166 B X-Wing mails per 9,600 B CiphertextPage
 
     if (isCardOperation(params.operation)) {
-      const baseFee = 6_000n; // 1 TX today even with ML-DSA-44!
+      const baseFee = this.config.baseTxFeeLamports; // 1 TX today even with ML-DSA-44!
       const ataRent = params.ataCreationRentLamports;
       const sub = baseFee + ataRent;
       const totalLamports = (sub * BigInt(10_000 + this.config.marginBps)) / 10_000n;
@@ -602,6 +602,13 @@ export class GatewayPolicyEngine {
         400,
         "INVALID_REQUEST",
         `Unsupported suiteId ${String(suiteId)}. Expected 1 (SUITE_1IN_UNION) or 3 (SUITE_2IN_UNION).`,
+      );
+    }
+    if ((params.operation === "swap" || params.operation === "heavy_swap") && suiteId !== SUITE_1IN_UNION) {
+      throw new GatewayHttpError(
+        422,
+        "INVALID_SUITE",
+        `DeFi operation "${params.operation}" only supports SUITE_1IN_UNION (${SUITE_1IN_UNION}); received suiteId=${suiteId}.`,
       );
     }
     const rawKem = params.kemCount ?? (params.hasXwing ? 1 : 0);

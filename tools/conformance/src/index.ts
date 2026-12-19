@@ -19,6 +19,9 @@ export interface ConformanceReport {
 
 const WSOL_MINT = "So11111111111111111111111111111111111111112";
 const VALID_DENOMS = new Set(["lamports", "micro-usdc", "atomic"]);
+const VALID_MINT_POLICIES = new Set(["any", "allowlist"]);
+const VALID_PRICING_MODES = new Set(["cost-recovery", "subsidized"]);
+const HEX_64_RE = /^[0-9a-f]{64}$/i;
 
 export interface ConformanceOptions {
   /** When true, fail if `/v1/health` reports `ready !== true` or non-empty `blockers[]`. */
@@ -56,10 +59,18 @@ export async function runGatewayConformance(
     }
     supportedMints = Array.isArray(j.supportedMints) ? (j.supportedMints as string[]) : [];
     const mintPolicy = typeof j.mintPolicy === "string" ? j.mintPolicy : "allowlist";
+    if (!VALID_MINT_POLICIES.has(mintPolicy)) {
+      throw new Error(`invalid mintPolicy: ${mintPolicy}`);
+    }
     if (mintPolicy !== "any" && supportedMints.length === 0) {
       throw new Error("supportedMints must be non-empty when mintPolicy is allowlist");
     }
-    if (typeof j.pricingMode === "string") pricingMode = j.pricingMode;
+    if (typeof j.pricingMode === "string") {
+      if (!VALID_PRICING_MODES.has(j.pricingMode)) {
+        throw new Error(`invalid pricingMode: ${j.pricingMode}`);
+      }
+      pricingMode = j.pricingMode;
+    }
   });
 
   await run("GET /v1/health returns verified gMA forestRoot & nfRoot plus readiness envelope", async () => {
@@ -69,9 +80,9 @@ export async function runGatewayConformance(
     if (
       j.ok !== true ||
       typeof j.nfRootHex !== "string" ||
-      j.nfRootHex.length !== 64 ||
+      !HEX_64_RE.test(j.nfRootHex) ||
       typeof j.cmRootHex !== "string" ||
-      j.cmRootHex.length !== 64
+      !HEX_64_RE.test(j.cmRootHex)
     ) {
       throw new Error(`invalid health payload: ${JSON.stringify(j)}`);
     }
@@ -174,8 +185,16 @@ export async function runGatewayConformance(
   await run("Unknown route & unknown operationId return 404 JSON envelope", async () => {
     const r = await fetch(`${url}/v1/nonexistent`);
     if (r.status !== 404) throw new Error(`expected 404, got ${r.status}`);
+    const j1 = (await r.json()) as Record<string, unknown>;
+    if (typeof j1.error !== "string" || typeof j1.message !== "string") {
+      throw new Error(`expected JSON { error, message } envelope on 404 route, got ${JSON.stringify(j1)}`);
+    }
     const r2 = await fetch(`${url}/v1/operations/conformance_probe_missing`);
     if (r2.status !== 404) throw new Error(`expected 404 for unknown operationId, got ${r2.status}`);
+    const j2 = (await r2.json()) as Record<string, unknown>;
+    if (typeof j2.error !== "string" || typeof j2.message !== "string") {
+      throw new Error(`expected JSON { error, message } envelope on 404 operationId, got ${JSON.stringify(j2)}`);
+    }
   });
 
   return {

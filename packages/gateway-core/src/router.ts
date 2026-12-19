@@ -12,7 +12,7 @@
 
 import { bytesToHex, hexToBytes, IX_TAG, SUITE_1IN_UNION, SUITE_2IN_UNION } from "@audren-xyz/sdk";
 import type { GmaSyncEngine } from "./gma-sync.js";
-import { deriveAssociatedTokenAddress, SPL_TOKEN_PROGRAM_ID } from "./pda.js";
+import { deriveAssociatedTokenAddress, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID } from "./pda.js";
 import {
   GatewayHttpError,
   type GatewayOperation,
@@ -65,6 +65,7 @@ export interface RelayResult {
 export interface RelayExecutor {
   readonly isOperatorSigned?: boolean;
   getOperatorBalanceLamports?(): Promise<bigint | undefined>;
+  getAccountInfo?(address: string): Promise<{ owner: string; lamports: bigint; data: Uint8Array } | null>;
   findMissingAccounts?(addresses: string[]): Promise<string[]>;
   checkSignatureStatus?(
     signature: string,
@@ -603,9 +604,16 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
               }
             }
             let missingAtaCount = nonFeeAtas.size;
-            if (nonFeeAtas.size > 0 && deps.executor.findMissingAccounts) {
+            const vaultProbeAtas = [
+              ...nonFeeAtas,
+              ...(plan.feeDest && plan.feeMint && plan.feeMint !== SYSTEM_PROGRAM_ID && !nonFeeAtas.has(plan.feeDest)
+                ? [plan.feeDest]
+                : []),
+            ];
+            if (vaultProbeAtas.length > 0 && deps.executor.findMissingAccounts) {
               try {
-                missingAtaCount = (await deps.executor.findMissingAccounts([...nonFeeAtas])).length;
+                const missingVaultSet = new Set(await deps.executor.findMissingAccounts(vaultProbeAtas));
+                missingAtaCount = [...nonFeeAtas].filter((a) => missingVaultSet.has(a)).length;
               } catch (err) {
                 throw new GatewayHttpError(
                   503,
@@ -762,31 +770,6 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
 
         try {
           const cardBytes = fromB64(rawB64);
-          const cardAtaSpecs = (body.ensureAtas ?? []).slice(0, 2).filter((s) => Boolean(s?.owner && s?.mint));
-          let cardAtaCount = cardAtaSpecs.length;
-          if (cardAtaCount > 0 && deps.executor.findMissingAccounts) {
-            const derived = new Set<string>();
-            for (const spec of cardAtaSpecs) {
-              try {
-                derived.add(deriveAssociatedTokenAddress(spec.owner, spec.mint, spec.tokenProgram ?? SPL_TOKEN_PROGRAM_ID));
-              } catch {
-                // Ignored
-              }
-            }
-            if (derived.size > 0) {
-              try {
-                cardAtaCount = (await deps.executor.findMissingAccounts([...derived])).length;
-              } catch (err) {
-                throw new GatewayHttpError(
-                  503,
-                  "RPC_UNAVAILABLE",
-                  `Unable to inspect card recipient token account on Solana RPC: ${err instanceof Error ? err.message : String(err)}`,
-                );
-              }
-            } else {
-              cardAtaCount = 0;
-            }
-          }
           if (deps.executor.isOperatorSigned && body.accounts && body.accounts.length > 0) {
             if (cardBytes.length === 0 || !VALID_CARD_OPCODES.has(cardBytes[0])) {
               throw new GatewayHttpError(
@@ -795,40 +778,165 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
                 "Card relay only signs Audren Spending Card instructions (0x0F CardPay, 0x11 CardReclaim, 0x12 CardSwap).",
               );
             }
-            if (cardAtaCount > 0 && deps.policy.config.pricingMode !== "subsidized") {
-              let paidForAta = false;
-              if (cardBytes[0] === IX_TAG.CardPay && cardBytes.length >= 20 && body.quoteId) {
-                const dv = new DataView(cardBytes.buffer, cardBytes.byteOffset, cardBytes.byteLength);
-                const cardFee = dv.getBigUint64(12, true);
-                const feeDestAcc = body.accounts[body.accounts.length - 1]?.pubkey;
-                const mintAcc = body.accounts.length >= 7 ? body.accounts[3]?.pubkey : undefined;
-                if (cardFee > 0n && feeDestAcc && mintAcc) {
-                  await deps.policy.enforceVaultRelayPolicy({
-                    operation: "card_pay",
-                    suiteId: 1,
-                    quoteId: body.quoteId,
-                    feeMint: mintAcc,
-                    feeDest: feeDestAcc,
-                    feeAmount: cardFee,
-                    kemCount: 0,
-                    nOut: 0,
-                    missingAtaCount: cardAtaCount,
-                  });
-                  paidForAta = true;
-                }
-              }
-              if (!paidForAta) {
+          }
+          // For 0x0F CardPay, read the on-chain CardAccount (accounts[1]) to verify its real asset_kind
+          // (byte 72: 0 = Native SOL, 1/2 = SPL/Token-2022) and enforce exact account count & fee index
+          // matching program/src/card.rs:274-316 (prevents both trailing-account & native-vs-token layout spoofing).
+          let cardFeeFromIx = 0n;
+          let cardFeeMint: string | undefined;
+          let cardFeeDest: string | undefined;
+          let opFeeAtaSpec: EnsureAtaSpec | null = null;
+          const allowedCardAccountSet = new Set((body.accounts ?? []).map((a) => a.pubkey));
+          if (
+            deps.executor.isOperatorSigned &&
+            body.accounts &&
+            body.accounts.length > 0 &&
+            cardBytes[0] === IX_TAG.CardPay &&
+            cardBytes.length >= 20
+          ) {
+            const dv = new DataView(cardBytes.buffer, cardBytes.byteOffset, cardBytes.byteLength);
+            cardFeeFromIx = dv.getBigUint64(12, true);
+            const accLen = body.accounts.length;
+            const cardPdaKey = body.accounts[1]?.pubkey;
+            if (!cardPdaKey) {
+              throw new GatewayHttpError(400, "INVALID_CARD_ACCOUNTS", "0x0F CardPay requires CardAccount at index 1.");
+            }
+            let rawCardInfo: { owner: string; data: Uint8Array } | null | undefined;
+            if (deps.executor.getAccountInfo) {
+              try {
+                rawCardInfo = await deps.executor.getAccountInfo(cardPdaKey);
+              } catch (err) {
                 throw new GatewayHttpError(
-                  402,
-                  "CARD_ATA_SPONSORSHIP_DISABLED",
-                  "This cost-recovery gateway requires a quoted card_pay fee to cover missing recipient ATA creation. Call POST /v1/quote with createRecipientAta=true and include its fee in 0x0F CardPay, or create the recipient ATA directly.",
+                  503,
+                  "RPC_UNAVAILABLE",
+                  `Unable to inspect CardAccount on Solana RPC: ${err instanceof Error ? err.message : String(err)}`,
                 );
               }
             }
+            let cardAssetKind: number;
+            if (rawCardInfo !== undefined) {
+              if (!rawCardInfo) {
+                throw new GatewayHttpError(
+                  400,
+                  "INVALID_CARD_ACCOUNT",
+                  "CardAccount at index 1 does not exist on-chain.",
+                );
+              }
+              const magic = new TextDecoder().decode(rawCardInfo.data.subarray(0, 8));
+              if (
+                rawCardInfo.owner !== deps.policy.config.programId ||
+                rawCardInfo.data.length !== 288 ||
+                magic !== "AUDRCRD1"
+              ) {
+                throw new GatewayHttpError(
+                  400,
+                  "INVALID_CARD_ACCOUNT",
+                  "CardAccount at index 1 is missing, closed, or not a valid active 288-byte Audren CardAccount.",
+                );
+              }
+              cardAssetKind = rawCardInfo.data[72];
+              if (cardAssetKind !== 0 && cardAssetKind !== 1 && cardAssetKind !== 2) {
+                throw new GatewayHttpError(400, "INVALID_CARD_ACCOUNT", `Unsupported CardAccount asset_kind ${cardAssetKind}.`);
+              }
+            } else {
+              // Offline unit mock without account reader: infer strictly from exact count
+              cardAssetKind = accLen === 3 || accLen === 4 ? 0 : 1;
+            }
+            const isNativeCard = cardAssetKind === 0;
+            const expectedLen = isNativeCard ? (cardFeeFromIx > 0n ? 4 : 3) : (cardFeeFromIx > 0n ? 7 : 6);
+            if (accLen !== expectedLen) {
+              throw new GatewayHttpError(
+                400,
+                "INVALID_CARD_ACCOUNTS",
+                `0x0F CardPay (${isNativeCard ? "Native SOL" : "SPL/Token-2022"}) requires exactly ${expectedLen} accounts; received ${accLen}.`,
+              );
+            }
+            if (cardFeeFromIx > 0n) {
+              if (!isNativeCard) {
+                cardFeeMint = body.accounts[3]?.pubkey;
+                const tokProgAcc = body.accounts[4]?.pubkey;
+                cardFeeDest = body.accounts[6]?.pubkey;
+                if (cardFeeMint && cardFeeDest && deps.policy.config.autoCreateAtas !== false) {
+                  const opOwner = deps.policy.config.feeOwner;
+                  const expectedFeeAta = deriveAssociatedTokenAddress(opOwner, cardFeeMint, tokProgAcc ?? SPL_TOKEN_PROGRAM_ID);
+                  if (expectedFeeAta === cardFeeDest) {
+                    opFeeAtaSpec = { owner: opOwner, mint: cardFeeMint, tokenProgram: tokProgAcc ?? SPL_TOKEN_PROGRAM_ID };
+                  }
+                }
+              } else {
+                cardFeeMint = SYSTEM_PROGRAM_ID;
+                cardFeeDest = body.accounts[3]?.pubkey;
+              }
+            }
           }
-          if (deps.executor.isOperatorSigned) {
+          // Validate caller-supplied ensureAtas strictly against body.accounts (excluding operator feeAta, max 1 non-fee ATA)
+          const nonFeeCardAtaMap = new Map<string, EnsureAtaSpec>();
+          for (const spec of (body.ensureAtas ?? []).slice(0, 2)) {
+            if (!spec?.owner || !spec?.mint) continue;
+            try {
+              const ata = deriveAssociatedTokenAddress(spec.owner, spec.mint, spec.tokenProgram ?? SPL_TOKEN_PROGRAM_ID);
+              if (ata === cardFeeDest) continue;
+              if (allowedCardAccountSet.size > 0 && !allowedCardAccountSet.has(ata)) continue;
+              if (!nonFeeCardAtaMap.has(ata) && nonFeeCardAtaMap.size < 1) {
+                nonFeeCardAtaMap.set(ata, spec);
+              }
+            } catch {
+              // Ignored
+            }
+          }
+          let missingNonFeeAtaCount = nonFeeCardAtaMap.size;
+          let missingOpFeeAta = Boolean(opFeeAtaSpec);
+          const toProbe = [
+            ...nonFeeCardAtaMap.keys(),
+            ...(opFeeAtaSpec && cardFeeDest ? [cardFeeDest] : []),
+          ];
+          if (toProbe.length > 0 && deps.executor.findMissingAccounts) {
+            try {
+              const missingSet = new Set(await deps.executor.findMissingAccounts(toProbe));
+              missingNonFeeAtaCount = [...nonFeeCardAtaMap.keys()].filter((a) => missingSet.has(a)).length;
+              missingOpFeeAta = Boolean(opFeeAtaSpec && cardFeeDest && missingSet.has(cardFeeDest));
+            } catch (err) {
+              throw new GatewayHttpError(
+                503,
+                "RPC_UNAVAILABLE",
+                `Unable to inspect card token accounts on Solana RPC: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          }
+          // Only enforce cost-recovery CardPay token fee & auto-create operator fee ATA when at least 1 missing non-fee ATA is being sponsored.
+          // For 0-ATA CardPay taps, NEVER auto-create an unsolicited operator fee ATA and ALWAYS deduct gas from MAX_DAILY_SPONSORED_SOL!
+          const isCostRecovery = deps.policy.config.pricingMode !== "subsidized";
+          let paidForAta = false;
+          if (deps.executor.isOperatorSigned && body.accounts && body.accounts.length > 0 && isCostRecovery && missingNonFeeAtaCount > 0) {
+            if (cardBytes[0] === IX_TAG.CardPay && cardBytes.length >= 20 && cardFeeFromIx > 0n && cardFeeDest && cardFeeMint) {
+              await deps.policy.enforceVaultRelayPolicy({
+                operation: "card_pay",
+                suiteId: 1,
+                quoteId: body.quoteId,
+                feeMint: cardFeeMint,
+                feeDest: cardFeeDest,
+                feeAmount: cardFeeFromIx,
+                kemCount: 0,
+                nOut: 0,
+                missingAtaCount: missingNonFeeAtaCount,
+              });
+              paidForAta = true;
+            } else {
+              throw new GatewayHttpError(
+                402,
+                "CARD_ATA_SPONSORSHIP_DISABLED",
+                "This cost-recovery gateway requires a quoted card_pay fee to cover missing ATA creation. Call POST /v1/quote with createRecipientAta=true and include its fee in 0x0F CardPay, or create the missing ATA directly.",
+              );
+            }
+          }
+          // Pass validated non-fee ATA + (ONLY when paid in cost-recovery mode AND missing) operator fee ATA separately so fee ATA is never sliced off
+          const finalCardAtaSpecs: EnsureAtaSpec[] = [
+            ...nonFeeCardAtaMap.values(),
+            ...(paidForAta && opFeeAtaSpec && missingOpFeeAta ? [opFeeAtaSpec] : []),
+          ];
+          if (deps.executor.isOperatorSigned && !paidForAta) {
             const perAtaRent = BigInt(165 + 128) * BigInt(deps.policy.config.lamportsPerByte);
-            deps.policy.reserveSponsoredLamports(10_000n + BigInt(cardAtaCount) * perAtaRent);
+            deps.policy.reserveSponsoredLamports(10_000n + BigInt(missingNonFeeAtaCount) * perAtaRent);
           }
           const startedAt = Date.now();
           if (opId) {
@@ -846,7 +954,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
               serializedTxBytes: cardBytes,
               accounts: body.accounts,
               computeUnitLimit: body.computeUnitLimit,
-              ensureAtas: body.ensureAtas,
+              ensureAtas: finalCardAtaSpecs,
             });
             if (opId) {
               await opStore.set({

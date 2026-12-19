@@ -222,7 +222,7 @@
           "mint": { "type": "string", "description": "Use 11111111111111111111111111111111 for Native SOL (feeDest = feeOwner) or an SPL/Token-2022 mint (including So11111...2 for SPL WSOL, feeDest = operator ATA)." },
           "isNativeSol": { "type": "boolean" },
           "isResumable": { "type": "boolean" },
-          "suiteId": { "type": "integer", "enum": [1, 3] },
+          "suiteId": { "type": "integer", "enum": [1, 3], "description": "1 = SUITE_1IN_UNION (required for swap and heavy_swap); 3 = SUITE_2IN_UNION (spend/transact/exit, relayed via kind=\"resumable_spend\")." },
           "kemCount": { "type": "integer", "minimum": 0, "maximum": 1 },
           "hasXwing": { "type": "boolean" },
           "nOut": { "type": "integer", "minimum": 0, "maximum": 3 },
@@ -298,11 +298,17 @@
       "RelayVaultRequest": {
         "type": "object",
         "required": ["kind", "settlementIxBase64"],
+        "allOf": [
+          {
+            "if": { "properties": { "suiteId": { "const": 3 } }, "required": ["suiteId"] },
+            "then": { "properties": { "kind": { "const": "resumable_spend" } } }
+          }
+        ],
         "properties": {
           "operationId": { "type": "string" },
           "quoteId": { "type": "string" },
           "kind": { "type": "string", "enum": ["spend", "resumable_spend", "transact", "escrow", "heavy_open", "heavy_settle", "exit"] },
-          "suiteId": { "type": "integer", "enum": [1, 3] },
+          "suiteId": { "type": "integer", "enum": [1, 3], "description": "1 = SUITE_1IN_UNION (spend, transact, escrow, heavy_open, heavy_settle, exit, resumable_spend); 3 = SUITE_2IN_UNION (ONLY valid with kind=\"resumable_spend\")." },
           "proofBase64": { "type": "string" },
           "settlementIxBase64": { "type": "string" },
           "settlementAccounts": { "type": "array", "items": { "$ref": "#/components/schemas/AccountMeta" } },

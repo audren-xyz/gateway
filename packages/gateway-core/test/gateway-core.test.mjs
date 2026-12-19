@@ -43,6 +43,7 @@ import {
   CT_PAGE_HDR,
   CT_PAGE_SIZE,
   digestToBytes,
+  generateEd25519Signer,
   IMT_SHARD_SIZE,
   ixExecViaEscrowMasp,
   ixFinishResumableSpend,
@@ -1031,4 +1032,342 @@ test("Security regressions: G-1 setupInstructions blocked, G-2 intermediate time
     "G-2: TX A timeout MUST throw instead of returning fake submitted status",
   );
   assert.deepEqual(cleanupOpcodes, [0x15, 0x0a], "G-2: TX A timeout MUST run BOTH 0x15 CloseProofState and 0x0A CloseProofBuf cleanup");
+});
+
+test("CardPay security & ATA accounting: native-vs-token spoof rejected, stateless cross-isolate CardPay succeeds, Vault non-fee ATA smuggling rejected, DeFi suite=3 rejected, Card respects baseTxFeeLamports", async () => {
+  const { signer: op } = generateEd25519Signer();
+  const { signer: merchant } = generateEd25519Signer();
+  const { signer: attacker } = generateEd25519Signer();
+  const { signer: splCardPda } = generateEd25519Signer();
+  const { signer: solCardPda } = generateEd25519Signer();
+  const { signer: cardAta } = generateEd25519Signer();
+  const pid = "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt";
+  const usdcMint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+  const opFeeAta = deriveAssociatedTokenAddress(op.publicKey, usdcMint, SPL_TOKEN_PROGRAM_ID);
+  const merchantAta = deriveAssociatedTokenAddress(merchant.publicKey, usdcMint, SPL_TOKEN_PROGRAM_ID);
+
+  const mkCardAccount = (assetKind) => {
+    const buf = new Uint8Array(288);
+    buf.set(TE.encode("AUDRCRD1"), 0);
+    buf[72] = assetKind;
+    return { owner: pid, lamports: 3_000_000n, data: buf };
+  };
+
+  const inspector = {
+    async inspectMint(m) {
+      return parseOnChainMintData(m, SPL_TOKEN_PROGRAM_ID, Object.assign(new Uint8Array(82), { 44: 6, 45: 1 }));
+    },
+    async getAccountInfo(addr) {
+      if (addr === splCardPda.publicKey) return mkCardAccount(1);
+      if (addr === solCardPda.publicKey) return mkCardAccount(0);
+      return null;
+    },
+    async getMultipleAccountInfos(xs) { return xs.map(() => null); },
+    async getBalanceLamports() { return 500_000_000n; },
+    async getMinimumBalanceForRentExemption(space) { return BigInt(space + 128) * 2575n; },
+  };
+  const policy = new GatewayPolicyEngine({
+    programId: pid,
+    cluster: "mainnet-beta",
+    feePayer: op.publicKey,
+    mintPolicy: "any",
+    pricingMode: "cost-recovery",
+    autoCreateAtas: true,
+    solPriceUsd: 150,
+    maxDailySponsoredLamports: 0n, // Verify cost-recovery paid CardPay NEVER trips sponsorship cap!
+    inspector,
+  });
+
+  // Separate stateless policy instance (simulates a different Cloudflare Worker isolate with empty storedQuotes!)
+  const statelessPolicy = new GatewayPolicyEngine({
+    programId: pid,
+    cluster: "mainnet-beta",
+    feePayer: op.publicKey,
+    mintPolicy: "any",
+    pricingMode: "cost-recovery",
+    autoCreateAtas: true,
+    solPriceUsd: 150,
+    maxDailySponsoredLamports: 0n,
+    inspector,
+  });
+
+  let capturedEnsureAtas = null;
+  const makeHandler = (pol) =>
+    createGatewayHandler({
+      sync: {
+        snapshot: () => ({
+          epoch: 0,
+          nextSeq: 8,
+          nfCount: 0,
+          cmRootHex: "11".repeat(32),
+          nfRootHex: "22".repeat(32),
+          forestRootsHex: [],
+          checkpointSeqs: [],
+        }),
+        isNullifierSpent: () => false,
+      },
+      policy: pol,
+      pool: new ProofBufSlotAllocator({ programId: pid, feePayer: op.publicKey, maxConcurrent: 2 }),
+      executor: {
+        isOperatorSigned: true,
+        relayMode: "operator-signed",
+        async getOperatorBalanceLamports() { return 500_000_000n; },
+        async getAccountInfo(addr) {
+          if (addr === splCardPda.publicKey) return mkCardAccount(1);
+          if (addr === solCardPda.publicKey) return mkCardAccount(0);
+          return null;
+        },
+        async findMissingAccounts(addrs) { return addrs; },
+        async relayCard(p) {
+          capturedEnsureAtas = p.ensureAtas;
+          return { status: "confirmed", signatures: ["sig_card_ok"], finalSignature: "sig_card_ok", slot: 900 };
+        },
+        async relayVault() { throw new Error("not used"); },
+      },
+    });
+  const handler = makeHandler(policy);
+  const statelessHandler = makeHandler(statelessPolicy);
+
+  // Astra H15: swap & heavy_swap MUST reject SUITE_2IN_UNION (3) with 422
+  const badSwapQ = await handler(new Request("https://gw.test/v1/quote", {
+    method: "POST",
+    body: JSON.stringify({ operation: "swap", mint: usdcMint, suiteId: SUITE_2IN_UNION }),
+  }));
+  assert.equal(badSwapQ.status, 422, "swap with suiteId=3 MUST be rejected 422");
+
+  // Astra M4: card_pay quote respects custom baseTxFeeLamports
+  const highFeePol = new GatewayPolicyEngine({
+    programId: pid, cluster: "mainnet-beta", feePayer: op.publicKey,
+    mintPolicy: "any", pricingMode: "cost-recovery", solPriceUsd: 150,
+    baseTxFeeLamports: 11_000n, inspector,
+  });
+  const qHigh = await highFeePol.quoteAsync({ operation: "card_pay", mint: usdcMint });
+  assert.equal(qHigh.baseFeeLamports, "11000");
+
+  // Neon H-1a: Vault quote without createRecipientAta MUST NOT allow smuggling a missing recipient ATA when fee_ata is missing!
+  const qNoRecip = await policy.quoteAsync({ operation: "exit", mint: usdcMint, createRecipientAta: false });
+  assert.equal(qNoRecip.feeDestExists, false);
+  await assert.rejects(
+    () =>
+      policy.enforceVaultRelayPolicy({
+        operation: "exit",
+        suiteId: SUITE_1IN_UNION,
+        quoteId: qNoRecip.quoteId,
+        feeMint: usdcMint,
+        feeDest: opFeeAta,
+        feeAmount: BigInt(qNoRecip.totalFeeAtomic),
+        nOut: 0,
+        kemCount: 0,
+        missingAtaCount: 1, // Smuggled recipient ATA!
+      }),
+    /QUOTE_SCOPE_MISMATCH|does not cover/i,
+  );
+
+  const q = await (await handler(new Request("https://gw.test/v1/quote", {
+    method: "POST",
+    body: JSON.stringify({ operation: "card_pay", mint: usdcMint, createRecipientAta: true }),
+  }))).json();
+  assert.equal(q.feeDestExists, false);
+  const cardData = new Uint8Array(24);
+  cardData[0] = 0x0f; // IX_TAG.CardPay
+  new DataView(cardData.buffer).setBigUint64(12, BigInt(q.totalFeeAtomic), true);
+
+  // 1. Trailing dummy account attack: rejected 400
+  const spoofAccounts = [
+    { pubkey: op.publicKey, isSigner: true, isWritable: true },
+    { pubkey: splCardPda.publicKey, isSigner: false, isWritable: true },
+    { pubkey: cardAta.publicKey, isSigner: false, isWritable: true },
+    { pubkey: usdcMint, isSigner: false, isWritable: false },
+    { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+    { pubkey: merchantAta, isSigner: false, isWritable: true },
+    { pubkey: attacker.publicKey, isSigner: false, isWritable: true },
+    { pubkey: opFeeAta, isSigner: false, isWritable: true },
+  ];
+  const rSpoof = await handler(new Request("https://gw.test/v1/relay/card", {
+    method: "POST",
+    body: JSON.stringify({
+      quoteId: q.quoteId,
+      serializedTxBase64: Buffer.from(cardData).toString("base64"),
+      accounts: spoofAccounts,
+      ensureAtas: [{ owner: merchant.publicKey, mint: usdcMint, tokenProgram: SPL_TOKEN_PROGRAM_ID }],
+    }),
+  }));
+  assert.equal(rSpoof.status, 400);
+  assert.equal(capturedEnsureAtas, null);
+
+  // 2. Claude H1: Native SOL card dressed in 7-account token layout (puts mint at [3] and opFeeAta at [6]) -> rejected 400!
+  const nativeAsTokenAccounts = [
+    { pubkey: op.publicKey, isSigner: true, isWritable: true },
+    { pubkey: solCardPda.publicKey, isSigner: false, isWritable: true }, // Native SOL CardAccount (asset_kind=0)!
+    { pubkey: cardAta.publicKey, isSigner: false, isWritable: true },
+    { pubkey: usdcMint, isSigner: false, isWritable: false },
+    { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+    { pubkey: merchantAta, isSigner: false, isWritable: true },
+    { pubkey: opFeeAta, isSigner: false, isWritable: true },
+  ];
+  const rNativeSpoof = await handler(new Request("https://gw.test/v1/relay/card", {
+    method: "POST",
+    body: JSON.stringify({
+      quoteId: q.quoteId,
+      serializedTxBase64: Buffer.from(cardData).toString("base64"),
+      accounts: nativeAsTokenAccounts,
+      ensureAtas: [{ owner: merchant.publicKey, mint: usdcMint, tokenProgram: SPL_TOKEN_PROGRAM_ID }],
+    }),
+  }));
+  assert.equal(rNativeSpoof.status, 400, "Native SOL CardPay using 7-account token layout MUST be rejected 400");
+
+  // 3. Valid 7-account SPL CardPay on BOTH warm isolate AND stateless cross-isolate (empty storedQuotes, no quoteId match)!
+  const validAccounts = [
+    { pubkey: op.publicKey, isSigner: true, isWritable: true },
+    { pubkey: splCardPda.publicKey, isSigner: false, isWritable: true },
+    { pubkey: cardAta.publicKey, isSigner: false, isWritable: true },
+    { pubkey: usdcMint, isSigner: false, isWritable: false },
+    { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+    { pubkey: merchantAta, isSigner: false, isWritable: true },
+    { pubkey: opFeeAta, isSigner: false, isWritable: true },
+  ];
+  const rStateless = await statelessHandler(new Request("https://gw.test/v1/relay/card", {
+    method: "POST",
+    body: JSON.stringify({
+      serializedTxBase64: Buffer.from(cardData).toString("base64"),
+      accounts: validAccounts,
+      ensureAtas: [
+        { owner: merchant.publicKey, mint: usdcMint, tokenProgram: SPL_TOKEN_PROGRAM_ID },
+        { owner: attacker.publicKey, mint: usdcMint, tokenProgram: SPL_TOKEN_PROGRAM_ID }, // Unrelated ATA MUST be dropped!
+      ],
+    }),
+  }));
+  assert.equal(rStateless.status, 200, "Stateless cross-isolate 7-account 0x0F CardPay with 2 missing ATAs MUST succeed even with 0 daily sponsorship cap");
+  assert.equal(capturedEnsureAtas?.length, 2, "Gateway MUST auto-include merchant ATA + operator fee ATA and drop unrelated attacker ATA");
+  assert.ok(capturedEnsureAtas.some((s) => s.owner === merchant.publicKey));
+  assert.ok(capturedEnsureAtas.some((s) => s.owner === op.publicKey));
+  assert.ok(!capturedEnsureAtas.some((s) => s.owner === attacker.publicKey));
+
+  // 4. Pass-3 Neon H-1: Cost-recovery 0-ATA CardPay with fee=1 of unpriced mint MUST NOT create opFeeAta and MUST respect maxDailySponsoredLamports!
+  const { signer: junkMint } = generateEd25519Signer();
+  const junkOpFeeAta = deriveAssociatedTokenAddress(op.publicKey, junkMint.publicKey, SPL_TOKEN_PROGRAM_ID);
+  const junkMerchantAta = deriveAssociatedTokenAddress(merchant.publicKey, junkMint.publicKey, SPL_TOKEN_PROGRAM_ID);
+  const oneUnitCardData = new Uint8Array(24);
+  oneUnitCardData[0] = 0x0f;
+  new DataView(oneUnitCardData.buffer).setBigUint64(12, 1n, true);
+  capturedEnsureAtas = null;
+  const rZeroAtaDrain = await handler(new Request("https://gw.test/v1/relay/card", {
+    method: "POST",
+    body: JSON.stringify({
+      serializedTxBase64: Buffer.from(oneUnitCardData).toString("base64"),
+      accounts: [
+        { pubkey: op.publicKey, isSigner: true, isWritable: true },
+        { pubkey: splCardPda.publicKey, isSigner: false, isWritable: true },
+        { pubkey: cardAta.publicKey, isSigner: false, isWritable: true },
+        { pubkey: junkMint.publicKey, isSigner: false, isWritable: false },
+        { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+        { pubkey: junkMerchantAta, isSigner: false, isWritable: true },
+        { pubkey: junkOpFeeAta, isSigner: false, isWritable: true },
+      ],
+      ensureAtas: [], // 0 missing non-fee ATAs -> MUST charge daily sponsorship cap (which is 0n -> 429!) and NEVER create opFeeAta
+    }),
+  }));
+  assert.equal(rZeroAtaDrain.status, 429, "Pass-3 Neon H-1: 0-ATA CardPay with fee=1 MUST hit daily sponsorship cap instead of bypassing with paidForAta=true");
+  assert.equal(capturedEnsureAtas, null);
+
+  // Even when daily sponsorship cap > 0, 0-ATA CardPay MUST NEVER create an unsolicited operator fee ATA for junkMint!
+  const cappedPolicy = new GatewayPolicyEngine({
+    programId: pid, cluster: "mainnet-beta", feePayer: op.publicKey,
+    mintPolicy: "any", pricingMode: "cost-recovery", autoCreateAtas: true, solPriceUsd: 150,
+    maxDailySponsoredLamports: 1_000_000n, inspector,
+  });
+  const cappedHandler = makeHandler(cappedPolicy);
+  capturedEnsureAtas = null;
+  const rZeroAtaCapped = await cappedHandler(new Request("https://gw.test/v1/relay/card", {
+    method: "POST",
+    body: JSON.stringify({
+      serializedTxBase64: Buffer.from(oneUnitCardData).toString("base64"),
+      accounts: [
+        { pubkey: op.publicKey, isSigner: true, isWritable: true },
+        { pubkey: splCardPda.publicKey, isSigner: false, isWritable: true },
+        { pubkey: cardAta.publicKey, isSigner: false, isWritable: true },
+        { pubkey: junkMint.publicKey, isSigner: false, isWritable: false },
+        { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+        { pubkey: junkMerchantAta, isSigner: false, isWritable: true },
+        { pubkey: junkOpFeeAta, isSigner: false, isWritable: true },
+      ],
+      ensureAtas: [],
+    }),
+  }));
+  assert.equal(rZeroAtaCapped.status, 200);
+  assert.equal(capturedEnsureAtas?.length, 0, "Pass-3 Neon H-1: 0-ATA CardPay MUST NOT auto-create operator fee ATA");
+  assert.ok(cappedPolicy.getDailySponsoredLamports() >= 10_000n, "Pass-3 Neon H-1: 0-ATA CardPay MUST deduct gas from dailySponsoredLamports");
+
+  // 5. Pass-3 Claude L4: CardAccount RPC failure returns 503 RPC_UNAVAILABLE (not 500)
+  const rpcErrHandler = createGatewayHandler({
+    sync: {
+      snapshot: () => ({ epoch: 0, nextSeq: 8, nfCount: 0, cmRootHex: "11".repeat(32), nfRootHex: "22".repeat(32), forestRootsHex: [], checkpointSeqs: [] }),
+      isNullifierSpent: () => false,
+    },
+    policy: cappedPolicy,
+    pool: new ProofBufSlotAllocator({ programId: pid, feePayer: op.publicKey, maxConcurrent: 2 }),
+    executor: {
+      isOperatorSigned: true,
+      relayMode: "operator-signed",
+      async getOperatorBalanceLamports() { return 500_000_000n; },
+      async getAccountInfo() { throw new Error("upstream 504"); },
+      async findMissingAccounts(addrs) { return addrs; },
+      async relayCard() { throw new Error("should not reach relayCard"); },
+      async relayVault() { throw new Error("not used"); },
+    },
+  });
+  const rRpcErr = await rpcErrHandler(new Request("https://gw.test/v1/relay/card", {
+    method: "POST",
+    body: JSON.stringify({ serializedTxBase64: Buffer.from(cardData).toString("base64"), accounts: validAccounts }),
+  }));
+  assert.equal(rRpcErr.status, 503, "Pass-3 Claude L4: RPC error fetching CardAccount MUST return 503 RPC_UNAVAILABLE");
+
+  // 6. Pass-3 Astra M: Warm SolanaRpcRelayExecutor evicts closed ATAs from existingAtasCache when findMissingAccounts sees null
+  let ataExists = false;
+  let cardTxCount = 0;
+  let lastCardTxIxLen = 0;
+  const warmExec = new SolanaRpcRelayExecutor({
+    rpcUrl: "https://mock.local",
+    programId: pid,
+    operatorSigner: op,
+    autoCreateAtas: true,
+    async fetch(_u, init) {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      if (body.method === "getMultipleAccounts") {
+        const addrs = body.params[0];
+        return new Response(JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          result: { value: addrs.map(() => (ataExists ? { data: ["", "base64"], owner: SPL_TOKEN_PROGRAM_ID, lamports: 2_039_280 } : null)) },
+        }));
+      }
+      if (body.method === "getLatestBlockhash") return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: { blockhash: WSOL_MINT } } }));
+      if (body.method === "sendTransaction") {
+        cardTxCount++;
+        lastCardTxIxLen = Uint8Array.from(atob(body.params[0]), (c) => c.charCodeAt(0)).length;
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: `sig_warm_${cardTxCount}` }));
+      }
+      if (body.method === "getSignatureStatuses") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: [{ slot: 901, err: null, confirmationStatus: "confirmed" }] } }));
+      }
+      throw new Error(`unexpected ${body.method}`);
+    },
+  });
+  // First relay creates merchantAta and caches it
+  await warmExec.relayCard({
+    serializedTxBytes: cardData,
+    accounts: validAccounts,
+    ensureAtas: [{ owner: merchant.publicKey, mint: usdcMint, tokenProgram: SPL_TOKEN_PROGRAM_ID }],
+  });
+  const lenWithCreate = lastCardTxIxLen;
+  // Simulate merchantAta closed on-chain -> router calls findMissingAccounts -> MUST evict cache so 2nd relay recreates it!
+  ataExists = false;
+  const missingAfterClose = await warmExec.findMissingAccounts([merchantAta]);
+  assert.deepEqual(missingAfterClose, [merchantAta]);
+  await warmExec.relayCard({
+    serializedTxBytes: cardData,
+    accounts: validAccounts,
+    ensureAtas: [{ owner: merchant.publicKey, mint: usdcMint, tokenProgram: SPL_TOKEN_PROGRAM_ID }],
+  });
+  assert.equal(lastCardTxIxLen, lenWithCreate, "Pass-3 Astra M: warm executor MUST recreate closed ATA after findMissingAccounts eviction");
 });
