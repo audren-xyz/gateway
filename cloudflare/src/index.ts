@@ -292,7 +292,14 @@ export default {
     if (pinCkpt && snap.nextSeq > 0) {
       const latestPinned = snap.checkpointSeqs.length > 0 ? snap.checkpointSeqs[snap.checkpointSeqs.length - 1] : -1;
       if (snap.nextSeq > latestPinned) {
-        await pinCkpt().catch(() => {});
+        const minInterval = BigInt(snap.minCkptIntervalSlots || "0");
+        const lastSlot = BigInt(snap.lastCheckpointSlot || "0");
+        const curSlot = await rt.executor.getSlot().catch(() => null);
+        if (curSlot === null || curSlot >= lastSlot + minInterval) {
+          await pinCkpt().catch((err) => {
+            console.warn("[audren-gateway] 0x16 PinCheckpoint failed:", err instanceof Error ? err.message : String(err));
+          });
+        }
       }
     }
   },

@@ -28,6 +28,7 @@ import {
   deriveAssociatedTokenAddress,
   deriveProofBufPda,
   SPL_TOKEN_PROGRAM_ID,
+  SYSTEM_PROGRAM_ID,
   USDC_MINT_DEVNET,
   USDC_MINT_MAINNET,
   USDS_MINT_MAINNET,
@@ -201,6 +202,10 @@ export interface GatewayPolicyConfig {
 export interface QuoteRequestParams {
   operation: GatewayOperation;
   mint: string;
+  /** Explicitly mark a SOL quote as Native SOL (`ASSET_KIND.NATIVE_SOL`, `feeDest = feeOwner`) vs SPL WSOL (`feeDest = operator WSOL ATA`). `mint === "11111111111111111111111111111111"` is always Native SOL. */
+  isNativeSol?: boolean;
+  /** Explicitly price a 2-stage resumable relay (`0x13` + `0x14`) even when `suiteId === 1`. */
+  isResumable?: boolean;
   /** Zero-conjecture proof suite (`1` = SUITE_1IN_UNION default, `3` = SUITE_2IN_UNION 2-stage resumable). */
   suiteId?: number;
   /** Number of 1,166 B X-Wing first-contact capsules (`0` for repeat Contact Channels / SelfBackup / exits; `1` for first-contact `@bob`). */
@@ -436,6 +441,7 @@ export class GatewayPolicyEngine {
   private computeLamportComponents(params: {
     operation: GatewayOperation;
     suiteId: number;
+    isResumable?: boolean;
     kemCount: number;
     nOut: number;
     ataCreationRentLamports: bigint;
@@ -469,11 +475,12 @@ export class GatewayPolicyEngine {
     const sigBytes = this.config.signerScheme === "ml-dsa-44" ? 3_734 : this.config.txVersion === 2 ? 65 : 64;
     const proofBytes = typicalProofBytesForSuite(params.suiteId);
     const is2InResumable = params.suiteId === SUITE_2IN_UNION;
+    const usesResumablePath = is2InResumable || Boolean(params.isResumable);
     const nIn = is2InResumable ? 2 : 1;
     const chunkPayload = Math.max(512, this.config.maxTxSize - sigBytes - 200);
     let uploadTxs: number;
     let extraSettleTx = 0;
-    if (is2InResumable) {
+    if (usesResumablePath) {
       // 2-stage zero-conjecture resumable verification: full proof uploaded to ProofBuf -> TX A (0x13) -> TX B (0x14)!
       uploadTxs = Math.ceil(proofBytes / chunkPayload);
       extraSettleTx = 1;
@@ -501,13 +508,18 @@ export class GatewayPolicyEngine {
   }
 
   private assertMintAllowedByPolicy(mint: string): void {
-    if (this.config.mintPolicy === "allowlist" && !this.config.supportedMints.includes(mint)) {
-      throw new GatewayHttpError(
-        422,
-        "MINT_NOT_ALLOWED",
-        `Mint ${mint} is not enabled by this gateway's allowlist (${this.config.supportedMints.join(", ")}). Submit directly on Solana (Direct Self-Pay) or choose an open-mint gateway.`,
-        { mint, supportedMints: this.config.supportedMints },
-      );
+    if (this.config.mintPolicy === "allowlist") {
+      const allowed =
+        this.config.supportedMints.includes(mint) ||
+        (mint === SYSTEM_PROGRAM_ID && this.config.supportedMints.includes(WSOL_MINT));
+      if (!allowed) {
+        throw new GatewayHttpError(
+          422,
+          "MINT_NOT_ALLOWED",
+          `Mint ${mint} is not enabled by this gateway's allowlist (${this.config.supportedMints.join(", ")}). Submit directly on Solana (Direct Self-Pay) or choose an open-mint gateway.`,
+          { mint, supportedMints: this.config.supportedMints },
+        );
+      }
     }
   }
 
@@ -637,13 +649,14 @@ export class GatewayPolicyEngine {
       });
     }
 
-    const feeAta = this.resolveFeeAta(params.mint, mintInfo.tokenProgram);
+    const isNativeSol = params.mint === SYSTEM_PROGRAM_ID || Boolean(params.isNativeSol);
+    const feeAta = isNativeSol ? this.config.feeOwner : this.resolveFeeAta(params.mint, mintInfo.tokenProgram);
     const isCardOp = isCardOperation(params.operation);
     const collectsTokenFee = this.config.pricingMode === "cost-recovery" && (!isCardOp || norm.extraAtaCount > 0);
 
     let feeAtaExists = true;
     let missingAtaCount = norm.extraAtaCount;
-    if (collectsTokenFee && this.inspector && this.config.autoCreateAtas && params.mint !== WSOL_MINT) {
+    if (collectsTokenFee && this.inspector && this.config.autoCreateAtas && !isNativeSol) {
       const feeAcc = await this.inspector.getAccountInfo(feeAta);
       feeAtaExists = feeAcc !== null;
       if (!feeAtaExists) missingAtaCount += 1;
@@ -670,6 +683,7 @@ export class GatewayPolicyEngine {
     const marketMintNeedsBoth = !customRate && !stableSet.has(params.mint);
     const needsLivePrice =
       collectsTokenFee &&
+      !isNativeSol &&
       params.mint !== WSOL_MINT &&
       this.priceOracle !== undefined &&
       (customNeedsSolUsd || stableNeedsSolUsd || marketMintNeedsBoth);
@@ -694,16 +708,15 @@ export class GatewayPolicyEngine {
     const { estimatedTxCount, baseFee, ledgerAmort, kemAmort, ataRent, totalLamports } = this.computeLamportComponents({
       operation: params.operation,
       suiteId: norm.suiteId,
+      isResumable: params.isResumable,
       kemCount: norm.kemCount,
       nOut: norm.nOut,
       ataCreationRentLamports: ataRentLamports,
     });
 
     const isUsdc = params.mint === USDC_MINT_MAINNET || params.mint === USDC_MINT_DEVNET;
-    const isNativeSolFee =
-      params.mint === WSOL_MINT &&
-      params.operation !== "swap" &&
-      params.operation !== "heavy_swap";
+    const isNativeSolFee = params.mint === SYSTEM_PROGRAM_ID || Boolean(params.isNativeSol);
+    const isLamportDenom = isNativeSolFee || params.mint === WSOL_MINT;
     const feeAta = isNativeSolFee ? this.config.feeOwner : this.resolveFeeAta(params.mint, mintInfo.tokenProgram);
     const rand = crypto.getRandomValues(new Uint8Array(8));
     const qid = "q1_" + Array.from(rand, (b) => b.toString(16).padStart(2, "0")).join("");
@@ -720,15 +733,15 @@ export class GatewayPolicyEngine {
         amortizedKemRentLamports: kemAmort.toString(),
         ataCreationRentLamports: ataRent.toString(),
         quotedLamportsTotal: totalLamports.toString(),
-        feeDenomination: params.mint === WSOL_MINT ? "lamports" : isUsdc ? "micro-usdc" : "atomic",
+        feeDenomination: isLamportDenom ? "lamports" : isUsdc ? "micro-usdc" : "atomic",
         totalFeeAtomic: "0",
-        feeMint: params.mint,
+        feeMint: isNativeSolFee ? SYSTEM_PROGRAM_ID : params.mint,
         feeAta,
         feeAtaExists,
         feeDest: feeAta,
         feeDestExists: feeAtaExists,
         mintDecimals: mintInfo.decimals,
-        tokenProgram: mintInfo.tokenProgram,
+        tokenProgram: isNativeSolFee ? SYSTEM_PROGRAM_ID : mintInfo.tokenProgram,
         pricingMode: "subsidized",
         pricingSource: "subsidized",
         ...(mintInfo.transferFeeBps > 0 ? { transferFeeBps: mintInfo.transferFeeBps } : {}),
@@ -745,7 +758,7 @@ export class GatewayPolicyEngine {
     const stableSet = verifiedUsdStablecoinsForCluster(this.config.cluster);
     const customRate = this.config.mintRates[params.mint];
 
-    if (params.mint === WSOL_MINT) {
+    if (isLamportDenom) {
       netFeeAtomic = totalLamports;
       feeDenomination = "lamports";
       pricingSource = "native-sol";
@@ -828,13 +841,13 @@ export class GatewayPolicyEngine {
       quotedLamportsTotal: totalLamports.toString(),
       feeDenomination,
       totalFeeAtomic: totalFeeAtomic.toString(),
-      feeMint: params.mint,
+      feeMint: isNativeSolFee ? SYSTEM_PROGRAM_ID : params.mint,
       feeAta,
       feeAtaExists,
       feeDest: feeAta,
       feeDestExists: feeAtaExists,
       mintDecimals: mintInfo.decimals,
-      tokenProgram: mintInfo.tokenProgram,
+      tokenProgram: isNativeSolFee ? SYSTEM_PROGRAM_ID : mintInfo.tokenProgram,
       pricingMode: "cost-recovery",
       pricingSource,
       priceTimestampMs,
@@ -848,6 +861,7 @@ export class GatewayPolicyEngine {
   async enforceVaultRelayPolicy(params: {
     operation: "spend" | "swap" | "heavy_swap" | "exit" | "card_pay";
     suiteId: number;
+    isResumable?: boolean;
     quoteId?: string;
     feeMint?: string;
     feeDest?: string;
@@ -869,6 +883,7 @@ export class GatewayPolicyEngine {
       const { totalLamports } = this.computeLamportComponents({
         operation: params.operation,
         suiteId: params.suiteId,
+        isResumable: params.isResumable,
         kemCount: actualKem,
         nOut: actualNOut,
         ataCreationRentLamports: ataRent,
@@ -885,6 +900,8 @@ export class GatewayPolicyEngine {
       );
     }
 
+    const isNativeSolFee = params.feeMint === SYSTEM_PROGRAM_ID;
+
     if (params.quoteId) {
       const bound = this.getStoredQuote(params.quoteId);
       if (bound) {
@@ -896,6 +913,13 @@ export class GatewayPolicyEngine {
             422,
             "QUOTE_OPERATION_MISMATCH",
             `Quote ${params.quoteId} was issued for "${bound.operation}", not "${params.operation}". Request a fresh quote.`,
+          );
+        }
+        if (bound.suiteId !== params.suiteId) {
+          throw new GatewayHttpError(
+            422,
+            "QUOTE_SCOPE_MISMATCH",
+            `Quote ${params.quoteId} was issued for suiteId=${bound.suiteId}, not suiteId=${params.suiteId}. Request a fresh quote.`,
           );
         }
         if (bound.quote.feeMint !== params.feeMint) {
@@ -926,6 +950,24 @@ export class GatewayPolicyEngine {
             `Settlement fee ${params.feeAmount} is below quoted minimum ${bound.minRequiredAtomic} for ${params.feeMint}.`,
           );
         }
+        if (params.isResumable && params.suiteId === SUITE_1IN_UNION) {
+          // Ensure resumable suite-1 spend covers the extra TX A (0x13) cost when quoted without isResumable
+          const resumableFloor = this.computeLamportComponents({
+            operation: params.operation,
+            suiteId: params.suiteId,
+            isResumable: true,
+            kemCount: actualKem,
+            nOut: actualNOut,
+            ataCreationRentLamports: BigInt(bound.quote.ataCreationRentLamports ?? "0"),
+          });
+          if (BigInt(bound.quote.quotedLamportsTotal) < resumableFloor.totalLamports) {
+            throw new GatewayHttpError(
+              422,
+              "QUOTE_SCOPE_MISMATCH",
+              `Quote ${params.quoteId} did not include 2-stage resumable verification overhead. Re-quote with isResumable=true.`,
+            );
+          }
+        }
         return;
       }
     }
@@ -933,15 +975,16 @@ export class GatewayPolicyEngine {
     const liveQuote = await this.quoteAsync({
       operation: params.operation,
       mint: params.feeMint,
+      isNativeSol: isNativeSolFee,
+      isResumable: params.isResumable,
       suiteId: params.suiteId,
       kemCount: actualKem,
       nOut: actualNOut as 0 | 1 | 2 | 3,
       extraAtaCount: actualExtraAtas,
     });
-    const expectedFeeDest =
-      params.feeMint === WSOL_MINT
-        ? this.config.feeOwner
-        : this.resolveFeeAta(params.feeMint, params.feeTokenProgram ?? liveQuote.tokenProgram);
+    const expectedFeeDest = isNativeSolFee
+      ? this.config.feeOwner
+      : this.resolveFeeAta(params.feeMint, params.feeTokenProgram ?? liveQuote.tokenProgram);
     if (params.feeDest !== expectedFeeDest && params.feeDest !== liveQuote.feeAta) {
       throw new GatewayHttpError(
         422,

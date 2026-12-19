@@ -5,6 +5,7 @@
 
 import {
   SPL_TOKEN_PROGRAM_ID,
+  SYSTEM_PROGRAM_ID,
   TOKEN_2022_PROGRAM_ID,
   USDC_MINT_DEVNET,
   USDC_MINT_MAINNET,
@@ -271,6 +272,23 @@ export function verifiedUsdStablecoinsForCluster(cluster: "mainnet-beta" | "devn
 
 /** Well-known fallback mint info for offline unit tests (never overrides live RPC when an inspector is attached). */
 export function offlineFallbackMintInfo(mint: string): OnChainMintInfo {
+  if (mint === SYSTEM_PROGRAM_ID) {
+    return {
+      mint,
+      tokenProgram: SYSTEM_PROGRAM_ID,
+      isToken2022: false,
+      decimals: 9,
+      initialized: true,
+      hasPermanentDelegate: false,
+      isNonTransferable: false,
+      defaultFrozen: false,
+      hasTransferFee: false,
+      transferFeeBps: 0,
+      transferFeeMax: 0n,
+      hasTransferHook: false,
+      ataSpace: 0,
+    };
+  }
   if (mint === WSOL_MINT) {
     return {
       mint,
@@ -400,6 +418,9 @@ export class SolanaRpcMintInspector implements MintAndAccountInspector {
   }
 
   async inspectMint(mint: string): Promise<OnChainMintInfo> {
+    if (mint === SYSTEM_PROGRAM_ID) {
+      return offlineFallbackMintInfo(SYSTEM_PROGRAM_ID);
+    }
     const now = Date.now();
     const hit = this.mintCache.get(mint);
     // Cache mints without Token-2022 TransferFeeConfig (immutable decimals/extensions) for 5 minutes.

@@ -89,6 +89,7 @@ export interface GmaSyncSnapshot {
   paused: number;
   checkpointSeqs: number[];
   lastCheckpointSlot: string;
+  minCkptIntervalSlots: string;
   preopenActions: PagePreopenAction[];
 }
 
@@ -127,6 +128,7 @@ export class GmaSyncEngine {
   private paused = 0;
   private checkpointSeqs: number[] = [];
   private lastCheckpointSlot = 0n;
+  private minCkptIntervalSlots = 0n;
   private inflightSync: Promise<GmaSyncSnapshot> | null = null;
 
   constructor(provider: GmaAccountProvider, addrs: GmaAddressDeriver) {
@@ -144,6 +146,16 @@ export class GmaSyncEngine {
 
   getLedger(): AudrenLedgerState | null {
     return this.ledger;
+  }
+
+  /** Fast O(N_spent) check whether a 32-byte nullifier is already recorded on-chain (prevents wasting operator SOL on spent nullifiers). */
+  isNullifierSpent(nf: Uint8Array): boolean {
+    const spent = this.ledger?.spentNullifiers;
+    if (!spent || spent.length === 0) return false;
+    for (let i = 0; i < spent.length; i++) {
+      if (bytesEqual(spent[i], nf)) return true;
+    }
+    return false;
   }
 
   /** Non-mutating Depth-30 IMT witness pair builder (handles both distinct-shard AND same-shard 2-in spends cleanly!). */
@@ -199,6 +211,7 @@ export class GmaSyncEngine {
       paused: this.paused,
       checkpointSeqs: [...this.checkpointSeqs],
       lastCheckpointSlot: this.lastCheckpointSlot.toString(),
+      minCkptIntervalSlots: this.minCkptIntervalSlots.toString(),
       preopenActions,
     };
   }
@@ -356,6 +369,7 @@ export class GmaSyncEngine {
     this.totalMemos = ledger.memos.length;
     this.totalKems = ledger.mails.length;
     this.paused = config.paused;
+    this.minCkptIntervalSlots = config.minCkptIntervalSlots;
     if (ckptRaw) {
       try {
         const ring = parseCheckpointRing(ckptRaw);

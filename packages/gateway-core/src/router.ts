@@ -19,7 +19,7 @@ import {
   type GatewayPolicyEngine,
   type ProofBufSlotAllocator,
 } from "./pool-and-policy.js";
-import { parseSettlementPlan } from "./rpc-executor.js";
+import { ConfirmationTimeoutError, parseSettlementPlan } from "./rpc-executor.js";
 
 export interface RelayAccountMeta {
   pubkey: string;
@@ -345,6 +345,8 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
         const body = (await req.json()) as {
           operation?: GatewayOperation;
           mint?: string;
+          isNativeSol?: boolean;
+          isResumable?: boolean;
           suiteId?: number;
           kemCount?: number;
           hasXwing?: boolean;
@@ -359,6 +361,8 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
         const quote = await deps.policy.quoteAsync({
           operation: body.operation,
           mint: body.mint,
+          isNativeSol: body.isNativeSol,
+          isResumable: body.isResumable,
           suiteId: body.suiteId,
           kemCount: body.kemCount,
           hasXwing: body.hasXwing,
@@ -424,6 +428,11 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
           nfPageSeq: snap.nfPageSeq,
           memoPageSeq: snap.memoPageSeq,
           ctPageSeq: snap.ctPageSeq,
+          activeLeafPage: snap.leafPageSeq,
+          activeMemoPage: snap.memoPageSeq,
+          activeCtPage: snap.ctPageSeq,
+          checkpointSeqs: snap.checkpointSeqs,
+          paused: snap.paused,
           shard0: s0,
           shard0RootHex: bytesToHex(imt.shards[s0].root()),
           witness0Base64: toB64(w0),
@@ -542,11 +551,13 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
           const proofBytes = body.proofBase64 ? fromB64(body.proofBase64) : new Uint8Array(0);
           const settlementIxBytes = fromB64(body.settlementIxBase64);
           const startIxBytes = body.startIxBase64 ? fromB64(body.startIxBase64) : undefined;
-          const setupInstructions = body.setupInstructions?.map((si) => ({
-            programId: si.programId,
-            keys: si.keys,
-            data: fromB64(si.dataBase64),
-          }));
+          if (body.setupInstructions && body.setupInstructions.length > 0) {
+            throw new GatewayHttpError(
+              400,
+              "SETUP_INSTRUCTIONS_NOT_ALLOWED",
+              "Arbitrary caller setupInstructions are rejected for operator key safety. Gateways pre-open ledger pages automatically and create allowlisted token accounts via ensureAtas.",
+            );
+          }
 
           if (proofBytes.length > 32_768) {
             throw new GatewayHttpError(400, "PAYLOAD_TOO_LARGE", `Proof (${proofBytes.length} B) exceeds 32,768 B limit.`);
@@ -566,6 +577,16 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
               startAccounts: body.startAccounts,
               feeOwner: deps.policy.config.feeOwner,
             });
+            if (!deps.sync.getLedger()) {
+              await deps.sync.sync().catch(() => {});
+            }
+            if (deps.sync.isNullifierSpent(plan.nf1) || (plan.nf2 && deps.sync.isNullifierSpent(plan.nf2))) {
+              throw new GatewayHttpError(
+                409,
+                "NULLIFIER_ALREADY_SPENT",
+                "One or more input nullifiers are already spent on-chain; refusing to upload or stage proof.",
+              );
+            }
             const nonFeeAtas = new Set<string>();
             for (const a of plan.autoAtas) {
               if (a.role !== "fee_ata") nonFeeAtas.add(a.ata);
@@ -596,6 +617,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
             await deps.policy.enforceVaultRelayPolicy({
               operation: plan.operation,
               suiteId: plan.suiteId,
+              isResumable: body.kind === "resumable_spend",
               quoteId: body.quoteId,
               feeMint: plan.feeMint,
               feeDest: plan.feeDest,
@@ -644,7 +666,6 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
               startProofBufAccountIndex: body.startProofBufAccountIndex,
               startProofStateAccountIndex: body.startProofStateAccountIndex,
               proofStateAccountIndex: body.proofStateAccountIndex,
-              setupInstructions,
               computeUnitLimit: body.computeUnitLimit,
               ensureAtas: body.ensureAtas,
               quoteId: body.quoteId,
@@ -867,6 +888,9 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
     } catch (err) {
       if (err instanceof GatewayHttpError) {
         return json({ error: err.code, message: err.message, ...(err.details ? { details: err.details } : {}) }, err.status);
+      }
+      if (err instanceof ConfirmationTimeoutError) {
+        return json({ error: "CONFIRMATION_TIMEOUT", message: err.message, signature: err.signature }, 504);
       }
       return json({ error: "INTERNAL_ERROR", message: err instanceof Error ? err.message : String(err) }, 500);
     }

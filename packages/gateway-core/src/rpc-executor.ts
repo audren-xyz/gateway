@@ -480,8 +480,8 @@ export function parseSettlementPlan(params: {
         feeTokenProgram = accs[cur + 2].pubkey;
         cur += 3;
       } else {
-        feeMint = WSOL_MINT;
-        feeTokenProgram = SPL_TOKEN_PROGRAM_ID;
+        feeMint = SYSTEM_PROGRAM_ID;
+        feeTokenProgram = SYSTEM_PROGRAM_ID;
       }
       if (pubAmount > 0n) {
         if (isSpl && accs[cur]) allowedTargets.add(accs[cur].pubkey);
@@ -598,8 +598,8 @@ export function parseSettlementPlan(params: {
         feeTokenProgram = accs[cur + 2].pubkey;
         cur += 3;
       } else {
-        feeMint = WSOL_MINT;
-        feeTokenProgram = SPL_TOKEN_PROGRAM_ID;
+        feeMint = SYSTEM_PROGRAM_ID;
+        feeTokenProgram = SYSTEM_PROGRAM_ID;
       }
       if (pubAmount > 0n) {
         if (isSpl && accs[cur]) allowedTargets.add(accs[cur].pubkey);
@@ -1103,6 +1103,14 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     return r.value.blockhash;
   }
 
+  async getSlot(): Promise<bigint> {
+    const slot = await this.rpcCall<number>("getSlot", [{ commitment: "confirmed" }]);
+    if (typeof slot !== "number" || !Number.isFinite(slot) || slot < 0) {
+      throw new Error("RPC getSlot returned invalid slot");
+    }
+    return BigInt(Math.floor(slot));
+  }
+
   async getMultipleAccountsRaw(
     addresses: string[],
   ): Promise<Array<{ owner: string; lamports: bigint; data: Uint8Array } | null>> {
@@ -1362,22 +1370,19 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       const pstateNonce = (BigInt(pstateNonceArr[0]) << 32n) | BigInt(pstateNonceArr[1] | 1);
       const pstate = proofStatePda(pid, op, pstateNonce);
 
+      if (params.setupInstructions && params.setupInstructions.length > 0) {
+        throw new GatewayHttpError(
+          400,
+          "SETUP_INSTRUCTIONS_NOT_ALLOWED",
+          "Arbitrary caller setupInstructions are rejected for operator key safety. Gateways pre-open ledger pages automatically and create allowlisted token accounts via ensureAtas.",
+        );
+      }
       const signatures: string[] = [];
       let uploadedToBuf = false;
       let createdProofState = false;
+      let settlementSubmitted = false;
 
       try {
-        // Optional caller setup instructions (e.g. page init) before staging
-        if (params.setupInstructions && params.setupInstructions.length > 0) {
-          for (const si of params.setupInstructions.slice(0, 4)) {
-            const keys = si.keys.map((k, idx) =>
-              idx === 0 ? { pubkey: op, isSigner: true, isWritable: true } : { ...k },
-            );
-            const rSetup = await this.sendAndConfirm([{ programId: si.programId, keys, data: si.data }], 120_000);
-            signatures.push(rSetup.signature);
-          }
-        }
-
         // Upload 100% of proof bytes to transient operator `ProofBuf` PDA
         const bhUpload = await this.getLatestBlockhash();
         for (let idx = 0; idx < chunks.length; idx++) {
@@ -1390,6 +1395,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
             u16le(bufTotalLen),
             ch.data,
           );
+          if (idx === 0) uploadedToBuf = true;
           const res = await this.sendAndConfirm(
             [
               {
@@ -1405,11 +1411,10 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
             idx === 0 ? 60_000 : 30_000,
             bhUpload,
           );
-          uploadedToBuf = true;
           signatures.push(res.signature);
         }
 
-        // TX A: `0x13 StartResumableSpend` (verifies proof up to checkpoint & writes `ProofState` PDA)
+        // TX A: `0x13 StartResumableSpend` (verifies proof stage 1/2 up to checkpoint & writes `ProofState` PDA)
         const startData = params.startIxBytes.slice();
         new DataView(startData.buffer, startData.byteOffset, startData.byteLength).setBigUint64(4, pstateNonce, true);
         startData[12] = pstate.bump;
@@ -1420,83 +1425,102 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         if (sBufIdx < startKeys.length) startKeys[sBufIdx] = { pubkey: params.bufferAddress, isSigner: false, isWritable: false };
         if (sPsIdx < startKeys.length) startKeys[sPsIdx] = { pubkey: pstate.address, isSigner: false, isWritable: true };
 
+        createdProofState = true;
         const startRes = await this.sendAndConfirm(
           [{ programId: pid, keys: startKeys, data: startData }],
           CU_LIMIT_START_RESUMABLE,
           undefined,
           SOLANA_TX_V1_ZK_HEAP_SIZE,
         );
-        createdProofState = true;
         signatures.push(startRes.signature);
 
-        // Immediately refresh live IMT witnesses & `nfCount` AFTER TX A confirms (zero concurrency race!)
-        const finalWitness = this.refreshWitness
-          ? await this.refreshWitness(plan.nf1, plan.nf2)
-          : {
-              wit1: params.settlementIxBytes.subarray(plan.offsets.imtWit1Start, plan.offsets.imtWit1Start + plan.offsets.imtWit1Len),
-              wit2: plan.is2In
-                ? params.settlementIxBytes.subarray(
-                    plan.offsets.imtWit1Start + plan.offsets.imtWit1Len,
-                    plan.offsets.imtWit1Start + plan.offsets.imtWit1Len + plan.offsets.imtWit2Len,
-                  )
-                : undefined,
-              nfCount: 0,
-            };
+        // Refresh live IMT witnesses & `nfCount` AFTER TX A confirms, with bounded retry on concurrent IMT shard race.
+        // (If an output Leaf/Memo/Ciphertext page rolls over mid-upload, caller retries with refreshed page accounts.)
+        let ataPreCreated = false;
+        let finRes: { signature: string; slot?: number } | undefined;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const finalWitness = this.refreshWitness
+            ? await this.refreshWitness(plan.nf1, plan.nf2)
+            : {
+                wit1: params.settlementIxBytes.subarray(plan.offsets.imtWit1Start, plan.offsets.imtWit1Start + plan.offsets.imtWit1Len),
+                wit2: plan.is2In
+                  ? params.settlementIxBytes.subarray(
+                      plan.offsets.imtWit1Start + plan.offsets.imtWit1Len,
+                      plan.offsets.imtWit1Start + plan.offsets.imtWit1Len + plan.offsets.imtWit2Len,
+                    )
+                  : undefined,
+                nfCount: 0,
+              };
 
-        const finSpliced = spliceFreshFinishResumableIx({
-          plan,
-          programId: pid,
-          epoch: this.epoch,
-          baseIxBytes: params.settlementIxBytes,
-          baseAccounts: params.settlementAccounts,
-          operator: op,
-          proofStateAddress: pstate.address,
-          proofBufAddress: params.bufferAddress,
-          proofStateAccountIndex: params.proofStateAccountIndex,
-          freshWit1: finalWitness.wit1,
-          freshWit2: finalWitness.wit2,
-          freshNfCount: finalWitness.nfCount,
-        });
-        const finishIx: CompiledIx = { programId: pid, keys: finSpliced.accounts, data: finSpliced.data };
-        let finalIxs: CompiledIx[] = [finishIx];
-        if (missingAtaIxs.length > 0) {
-          const combCheck = measureV1TxSize({
-            feePayer: op,
-            instructions: [...missingAtaIxs, finishIx],
-            priorityFeeLamports: this.priorityFeeLamports,
-            heapSize: SOLANA_TX_V1_ZK_HEAP_SIZE,
-            maxTxSize: this.maxTxSize,
-            maxAccountLocks: this.maxAccountLocks,
-            txVersion: this.txVersion,
-            signerScheme: this.signerScheme,
+          const finSpliced = spliceFreshFinishResumableIx({
+            plan,
+            programId: pid,
+            epoch: this.epoch,
+            baseIxBytes: params.settlementIxBytes,
+            baseAccounts: params.settlementAccounts,
+            operator: op,
+            proofStateAddress: pstate.address,
+            proofBufAddress: params.bufferAddress,
+            proofStateAccountIndex: params.proofStateAccountIndex,
+            freshWit1: finalWitness.wit1,
+            freshWit2: finalWitness.wit2,
+            freshNfCount: finalWitness.nfCount,
           });
-          if (combCheck.fits) {
-            finalIxs = [...missingAtaIxs, finishIx];
-          } else {
-            const setupRes = await this.sendAndConfirm(missingAtaIxs, Math.min(400_000, 60_000 + missingAtaIxs.length * 40_000));
-            signatures.push(setupRes.signature);
-            for (const ix of missingAtaIxs) this.existingAtasCache.add(ix.keys[1].pubkey);
+          const finishIx: CompiledIx = { programId: pid, keys: finSpliced.accounts, data: finSpliced.data };
+          let finalIxs: CompiledIx[] = [finishIx];
+          if (missingAtaIxs.length > 0 && !ataPreCreated) {
+            const combCheck = measureV1TxSize({
+              feePayer: op,
+              instructions: [...missingAtaIxs, finishIx],
+              priorityFeeLamports: this.priorityFeeLamports,
+              heapSize: SOLANA_TX_V1_ZK_HEAP_SIZE,
+              maxTxSize: this.maxTxSize,
+              maxAccountLocks: this.maxAccountLocks,
+              txVersion: this.txVersion,
+              signerScheme: this.signerScheme,
+            });
+            if (combCheck.fits) {
+              finalIxs = [...missingAtaIxs, finishIx];
+            } else {
+              const setupRes = await this.sendAndConfirm(missingAtaIxs, Math.min(400_000, 60_000 + missingAtaIxs.length * 40_000));
+              signatures.push(setupRes.signature);
+              for (const ix of missingAtaIxs) this.existingAtasCache.add(ix.keys[1].pubkey);
+              ataPreCreated = true;
+            }
+          }
+
+          // TX B: `0x14 FinishResumableSpend` (completes verification, inserts IMTs + NullifierPages, settles outputs, closes PDAs!)
+          settlementSubmitted = true;
+          try {
+            finRes = await this.sendAndConfirm(
+              finalIxs,
+              params.computeUnitLimit ?? CU_LIMIT_FINISH_RESUMABLE,
+              undefined,
+              SOLANA_TX_V1_ZK_HEAP_SIZE,
+            );
+            break;
+          } catch (txBErr) {
+            const msg = txBErr instanceof Error ? txBErr.message : String(txBErr);
+            const isImtRace =
+              !(txBErr instanceof ConfirmationTimeoutError) &&
+              attempt === 0 &&
+              Boolean(this.refreshWitness) &&
+              /7105|0x1bc1|7117|0x1bcd|ImtRootMismatch/i.test(msg);
+            if (!isImtRace) throw txBErr;
+            settlementSubmitted = false;
           }
         }
-
-        // TX B: `0x14 FinishResumableSpend` (inserts IMTs + NullifierPages, settles outputs, & auto-closes BOTH PDAs!)
-        const finRes = await this.sendAndConfirm(
-          finalIxs,
-          params.computeUnitLimit ?? CU_LIMIT_FINISH_RESUMABLE,
-          undefined,
-          SOLANA_TX_V1_ZK_HEAP_SIZE,
-        );
         for (const ix of missingAtaIxs) this.existingAtasCache.add(ix.keys[1].pubkey);
-        signatures.push(finRes.signature);
+        signatures.push(finRes!.signature);
         return {
-          status: finRes.slot !== undefined ? "confirmed" : "submitted",
+          status: finRes!.slot !== undefined ? "confirmed" : "submitted",
           signatures,
-          finalSignature: finRes.signature,
-          slot: finRes.slot,
+          finalSignature: finRes!.signature,
+          slot: finRes!.slot,
           uploadTxCount: chunks.length,
         };
       } catch (err) {
-        if (err instanceof ConfirmationTimeoutError) {
+        if (err instanceof ConfirmationTimeoutError && settlementSubmitted) {
           signatures.push(err.signature);
           return {
             status: "submitted",
@@ -1505,7 +1529,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
             uploadTxCount: chunks.length,
           };
         }
-        // Best-effort 100% rent reclamation (`0x15 CloseProofState` + `0x0A CloseProofBuf`) on failure!
+        // Best-effort 100% rent reclamation (`0x15 CloseProofState` + `0x0A CloseProofBuf`) on failure or intermediate timeout!
         if (createdProofState) {
           try {
             await this.sendAndConfirm(
@@ -1654,10 +1678,18 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       });
       const maxChunk = Math.max(512, this.maxTxSize - chunkBase.wireLength - 24);
 
+      if (params.setupInstructions && params.setupInstructions.length > 0) {
+        throw new GatewayHttpError(
+          400,
+          "SETUP_INSTRUCTIONS_NOT_ALLOWED",
+          "Arbitrary caller setupInstructions are rejected for operator key safety.",
+        );
+      }
       const { chunks, inlineTail: tail } = planProofChunks(params.proofBytes, maxChunk, maxInlineTail);
       const bufTotalLen = params.proofBytes.length - tail.length;
       const signatures: string[] = [];
       let uploadedToBuf = false;
+      let settlementSubmitted = false;
 
       try {
         if (chunks.length > 0) {
@@ -1681,13 +1713,13 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
               ],
               data: data09,
             };
+            if (idx === 0) uploadedToBuf = true;
             const res = await this.sendAndConfirm([ix09], idx === 0 ? 60_000 : 30_000, bhUpload);
-            uploadedToBuf = true;
             signatures.push(res.signature);
           }
         }
 
-        // Refresh IMT witness & `nfCount` right before settlement if chunks were uploaded (zero concurrency race!)
+        // Refresh IMT witness & `nfCount` right before settlement if chunks were uploaded
         const finalWitness =
           uploadedToBuf && this.refreshWitness ? await this.refreshWitness(plan.nf1, plan.nf2) : freshState;
 
@@ -1720,14 +1752,18 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
             signerScheme: this.signerScheme,
           });
           if (combCheck.fits) {
+            // Bundle ATA creation atomically inside the settlement TX so ATA rent is NEVER lost if proof verification fails!
             finalIxs = [...missingAtaIxs, settleIx];
           } else {
-            const setupRes = await this.sendAndConfirm(missingAtaIxs, Math.min(400_000, 60_000 + missingAtaIxs.length * 40_000));
-            signatures.push(setupRes.signature);
-            for (const ix of missingAtaIxs) this.existingAtasCache.add(ix.keys[1].pubkey);
+            throw new GatewayHttpError(
+              422,
+              "ATA_REQUIRES_PRECREATION",
+              "Missing token accounts do not fit atomically alongside settlement in this transaction size; create the recipient token account first or submit via Direct Self-Pay.",
+            );
           }
         }
 
+        settlementSubmitted = true;
         const setRes = await this.sendAndConfirm(
           finalIxs,
           params.computeUnitLimit ?? 1_400_000,
@@ -1744,7 +1780,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
           uploadTxCount: chunks.length,
         };
       } catch (err) {
-        if (err instanceof ConfirmationTimeoutError) {
+        if (err instanceof ConfirmationTimeoutError && settlementSubmitted) {
           signatures.push(err.signature);
           return {
             status: "submitted",
@@ -1753,7 +1789,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
             uploadTxCount: chunks.length,
           };
         }
-        // Best-effort `0x0A CloseProofBuf` rent reclamation if settlement reverted!
+        // Best-effort `0x0A CloseProofBuf` rent reclamation if settlement reverted or an upload chunk timed out!
         if (uploadedToBuf) {
           try {
             await this.sendAndConfirm(

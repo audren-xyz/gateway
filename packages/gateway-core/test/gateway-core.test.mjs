@@ -31,6 +31,7 @@ import {
   SPL_TOKEN_PROGRAM_ID,
   SUITE_1IN_UNION,
   SUITE_2IN_UNION,
+  SYSTEM_PROGRAM_ID,
   TOKEN_2022_PROGRAM_ID,
   USDC_MINT_MAINNET,
   WSOL_MINT,
@@ -525,11 +526,13 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
   assert.equal(rBypass.status, 402);
   assert.equal(execCalls, 0);
 
-  // Witness endpoint supports both 1-in and 2-in
+  // Witness endpoint supports both 1-in and 2-in, including checkpointSeqs on single-input!
   const w1 = await (await handler(new Request("https://gw.test/v1/witness", { method: "POST", body: JSON.stringify({ nf0Hex: "aa".repeat(32) }) }))).json();
   assert.equal(Buffer.from(w1.witness0Base64, "base64").length, 72);
+  assert.ok(Array.isArray(w1.checkpointSeqs), "Single-input /v1/witness MUST include checkpointSeqs");
   const w2 = await (await handler(new Request("https://gw.test/v1/witness", { method: "POST", body: JSON.stringify({ nf0Hex: "aa".repeat(32), nf1Hex: "bb".repeat(32) }) }))).json();
   assert.equal(Buffer.from(w2.witness1Base64, "base64").length, 72);
+  assert.ok(Array.isArray(w2.checkpointSeqs));
 
   // Unused imports check
   assert.ok(AudrenLedgerState && hexToBytes("0011").length === 2 && SUITE_2IN_UNION === 3 && SOLANA_TX_SIZE_SIMD_0742 === 8192);
@@ -776,4 +779,256 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
   assert.equal(oracleLookupCount, 1, "H6: card_pay with createRecipientAta=true must consult live oracle");
   assert.ok(BigInt(qCardLiveOracle.totalFeeAtomic) > 0n, "H6: live-oracle card_pay with ATA creation must quote >0 USDC fee");
   assert.equal(qCardLiveOracle.pricingSource, "stablecoin");
+});
+
+test("Security regressions: G-1 setupInstructions blocked, G-2 intermediate timeout cleans up & throws, A-3 Native SOL vs SPL WSOL feeDest, G-4 spent NF 409, suiteId mismatch 422", async () => {
+  const pid = DEFAULT_PROGRAM_ID;
+  const addrs = createGmaAddressDeriver(pid, { epoch: 0 });
+  const op = parseOperatorSecretKey("44".repeat(32));
+  const spentNf = new Uint8Array(32).fill(0xaa);
+  const mock = buildMockEpochAccounts({ leafCount: 8, spentNfs: [spentNf] });
+  const sync = new GmaSyncEngine(
+    {
+      async getMultipleAccounts(list) {
+        return list.map((k) => {
+          if (k === addrs.maspPoolPda) return mock.pool;
+          if (k === addrs.poolConfigPda) return mock.cfg;
+          if (k === addrs.checkpointRingPda) return mock.ckpt;
+          if (k === addrs.leafPagePda(0).address) return mock.leafPage;
+          if (k === addrs.nfPagePda(0).address) return mock.nfPage;
+          if (k === addrs.memoPagePda(0).address) return mock.memo0;
+          if (k === addrs.ctPagePda(0).address) return mock.ct0;
+          for (const [s, d] of mock.shardAccounts) {
+            if (k === addrs.imtShardPda(s).address) return d;
+          }
+          return null;
+        });
+      },
+    },
+    addrs,
+  );
+  await sync.sync();
+
+  const inspector = {
+    async inspectMint(m) {
+      if (m === SYSTEM_PROGRAM_ID) {
+        return {
+          mint: SYSTEM_PROGRAM_ID, tokenProgram: SYSTEM_PROGRAM_ID, isToken2022: false, decimals: 9,
+          initialized: true, hasPermanentDelegate: false, isNonTransferable: false, defaultFrozen: false,
+          hasTransferFee: false, transferFeeBps: 0, transferFeeMax: 0n, hasTransferHook: false, ataSpace: 0,
+        };
+      }
+      return parseOnChainMintData(m, SPL_TOKEN_PROGRAM_ID, Object.assign(new Uint8Array(82), { 44: m === WSOL_MINT ? 9 : 6, 45: 1 }));
+    },
+    async getAccountInfo() { return null; },
+    async getMultipleAccountInfos(xs) { return xs.map(() => null); },
+    async getBalanceLamports() { return 500_000_000n; },
+    async getMinimumBalanceForRentExemption(space) { return BigInt(space + 128) * 2575n; },
+  };
+
+  let execCalls = 0;
+  const policy = new GatewayPolicyEngine({
+    cluster: "mainnet-beta",
+    programId: pid,
+    poolPda: addrs.maspPoolPda,
+    poolConfigPda: addrs.poolConfigPda,
+    feePayer: op.publicKey,
+    mintPolicy: "any",
+    pricingMode: "cost-recovery",
+    solPriceUsd: 150,
+    inspector,
+  });
+  const pool = new ProofBufSlotAllocator({ programId: pid, feePayer: op.publicKey, maxConcurrent: 2 });
+  const handler = createGatewayHandler({
+    sync,
+    pool,
+    policy,
+    executor: {
+      isOperatorSigned: true,
+      async getOperatorBalanceLamports() { return 500_000_000n; },
+      async relayVault() { execCalls++; return { status: "confirmed", signatures: ["s1"], finalSignature: "s1", slot: 99 }; },
+      async relayCard() { return { status: "confirmed", signatures: ["c1"], finalSignature: "c1", slot: 99 }; },
+    },
+  });
+
+  // A-3: Native SOL (SYSTEM_PROGRAM_ID) returns feeOwner; SPL WSOL returns operator WSOL ATA!
+  const qNative = await (await handler(new Request("https://gw.test/v1/quote", {
+    method: "POST",
+    body: JSON.stringify({ operation: "spend", mint: SYSTEM_PROGRAM_ID, suiteId: SUITE_1IN_UNION }),
+  }))).json();
+  const qWsol = await (await handler(new Request("https://gw.test/v1/quote", {
+    method: "POST",
+    body: JSON.stringify({ operation: "spend", mint: WSOL_MINT, suiteId: SUITE_1IN_UNION }),
+  }))).json();
+  const expectedWsolAta = deriveAssociatedTokenAddress(op.publicKey, WSOL_MINT, SPL_TOKEN_PROGRAM_ID);
+  assert.equal(qNative.feeMint, SYSTEM_PROGRAM_ID);
+  assert.equal(qNative.feeDest, op.publicKey, "Native SOL feeDest MUST be operator feeOwner");
+  assert.equal(qNative.tokenProgram, SYSTEM_PROGRAM_ID);
+  assert.equal(qWsol.feeMint, WSOL_MINT);
+  assert.equal(qWsol.feeDest, expectedWsolAta, "SPL WSOL feeDest MUST be operator WSOL ATA, NOT raw feeOwner");
+  assert.notEqual(qWsol.feeDest, op.publicKey);
+  assert.equal(qWsol.tokenProgram, SPL_TOKEN_PROGRAM_ID);
+
+  // G-1: Arbitrary SystemProgram::Transfer setupInstruction MUST be rejected 400 with 0 executor calls!
+  const nfFresh = new Uint8Array(32).fill(0x55);
+  const nfFresh2 = new Uint8Array(32).fill(0x66);
+  const startGood = ixStartResumableSpend({
+    programId: pid,
+    payer: op.publicKey,
+    epoch: 0,
+    suiteId: SUITE_2IN_UNION,
+    pstateNonce: 1n,
+    targetSeq: 8,
+    nf1: nfFresh,
+    nf2: nfFresh2,
+    relayerFee: BigInt(qNative.totalFeeAtomic) * 2n,
+    assetId: deriveNativeSolAssetId(),
+    feeDest: op.publicKey,
+    proofBuf: WSOL_MINT,
+  });
+  const finGood = ixFinishResumableSpend({
+    programId: pid,
+    payer: op.publicKey,
+    epoch: 0,
+    suiteId: SUITE_2IN_UNION,
+    proofState: startGood.proofStateAddress,
+    proofBuf: WSOL_MINT,
+    liveNextSeq: 8,
+    liveNfCount: 1,
+    nf1: nfFresh,
+    imtWit1: new Uint8Array(72),
+    nf2: { nf: nfFresh2, imtWit: new Uint8Array(72) },
+    hasChg: false,
+    hasBob: false,
+    relayerFee: BigInt(qNative.totalFeeAtomic) * 2n,
+    assetKind: ASSET_KIND.NATIVE_SOL,
+    assetId: deriveNativeSolAssetId(),
+    feeDest: op.publicKey,
+  });
+  const maliciousTransfer = new Uint8Array(12);
+  new DataView(maliciousTransfer.buffer).setUint32(0, 2, true);
+  new DataView(maliciousTransfer.buffer).setBigUint64(4, 1_000_000_000n, true);
+  const rEvil = await handler(new Request("https://gw.test/v1/relay/vault", {
+    method: "POST",
+    body: JSON.stringify({
+      kind: "resumable_spend",
+      suiteId: SUITE_2IN_UNION,
+      proofBase64: Buffer.from(new Uint8Array(64)).toString("base64"),
+      startIxBase64: Buffer.from(startGood.instruction.data).toString("base64"),
+      startAccounts: startGood.instruction.keys,
+      settlementIxBase64: Buffer.from(finGood.data).toString("base64"),
+      settlementAccounts: finGood.keys,
+      setupInstructions: [
+        {
+          programId: SYSTEM_PROGRAM_ID,
+          keys: [
+            { pubkey: op.publicKey, isSigner: true, isWritable: true },
+            { pubkey: WSOL_MINT, isSigner: false, isWritable: true },
+          ],
+          dataBase64: Buffer.from(maliciousTransfer).toString("base64"),
+        },
+      ],
+    }),
+  }));
+  assert.equal(rEvil.status, 400, "G-1: setupInstructions MUST be rejected with 400");
+  assert.equal(execCalls, 0, "G-1: executor MUST never be invoked for setupInstructions");
+
+  // Suite-1 quote used on Suite-3 relay MUST be rejected 422!
+  const rWrongSuite = await handler(new Request("https://gw.test/v1/relay/vault", {
+    method: "POST",
+    body: JSON.stringify({
+      kind: "resumable_spend",
+      suiteId: SUITE_2IN_UNION,
+      quoteId: qNative.quoteId,
+      proofBase64: Buffer.from(new Uint8Array(64)).toString("base64"),
+      startIxBase64: Buffer.from(startGood.instruction.data).toString("base64"),
+      startAccounts: startGood.instruction.keys,
+      settlementIxBase64: Buffer.from(finGood.data).toString("base64"),
+      settlementAccounts: finGood.keys,
+    }),
+  }));
+  assert.equal(rWrongSuite.status, 422, "suiteId=1 quote MUST be rejected for suiteId=3 relay");
+  assert.equal(execCalls, 0);
+
+  // G-4: Already-spent nullifier MUST be rejected 409 BEFORE uploading chunk 0!
+  const spentIx = ixSpendMasp({
+    programId: pid,
+    payer: op.publicKey,
+    epoch: 0,
+    suiteId: SUITE_1IN_UNION,
+    liveNextSeq: 8,
+    liveNfCount: 1,
+    nf1: spentNf,
+    imtWit1: new Uint8Array(72),
+    pubAmount: 500_000n,
+    relayerFee: BigInt(qNative.totalFeeAtomic),
+    assetKind: ASSET_KIND.NATIVE_SOL,
+    assetId: deriveNativeSolAssetId(),
+    recipient: op.publicKey,
+    feeDest: op.publicKey,
+    proofInline: new Uint8Array(0),
+  });
+  const rSpent = await handler(new Request("https://gw.test/v1/relay/vault", {
+    method: "POST",
+    body: JSON.stringify({
+      kind: "exit",
+      suiteId: SUITE_1IN_UNION,
+      quoteId: qNative.quoteId,
+      proofBase64: Buffer.from(new Uint8Array(64)).toString("base64"),
+      settlementIxBase64: Buffer.from(spentIx.data).toString("base64"),
+      settlementAccounts: spentIx.keys,
+    }),
+  }));
+  assert.equal(rSpent.status, 409, "G-4: already-spent nullifier MUST fail closed with 409 before upload");
+  assert.equal(execCalls, 0);
+
+  // G-2: Intermediate TX A (0x13) confirmation timeout MUST run 0x15/0x0A cleanup and throw (NEVER return status="submitted")!
+  let sendCount = 0;
+  const cleanupOpcodes = [];
+  const execTimeout = new SolanaRpcRelayExecutor({
+    rpcUrl: "https://mock.local",
+    programId: pid,
+    operatorSigner: op,
+    confirmTimeoutMs: 50,
+    refreshWitness: async () => ({ wit1: new Uint8Array(72), wit2: new Uint8Array(72), nfCount: 1 }),
+    async fetch(_u, init) {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      if (body.method === "getLatestBlockhash") return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: { blockhash: WSOL_MINT } } }));
+      if (body.method === "sendTransaction") {
+        sendCount++;
+        const raw = Uint8Array.from(atob(body.params[0]), (c) => c.charCodeAt(0));
+        // Cleanup txs (0x15 CloseProofState / 0x0A CloseProofBuf) have 1-byte ix data right before the 64-byte Ed25519 sig
+        if (sendCount > 6) cleanupOpcodes.push(raw[raw.length - 65]);
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: `sig_to_${sendCount}` }));
+      }
+      if (body.method === "getSignatureStatuses") {
+        const sig = body.params[0][0];
+        // Time out specifically on TX A (sig_to_6); confirm chunks 1..5 and cleanup txs >6
+        if (sig === "sig_to_6") {
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: [null] } }));
+        }
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: [{ slot: 800, err: null, confirmationStatus: "confirmed" }] } }));
+      }
+      throw new Error(`unexpected ${body.method}`);
+    },
+  });
+  await assert.rejects(
+    () =>
+      execTimeout.relayVault({
+        kind: "resumable_spend",
+        suiteId: SUITE_2IN_UNION,
+        bufNonce: 55n,
+        bufferAddress: pid,
+        bufferBump: 255,
+        sessionId: 9,
+        proofBytes: new Uint8Array(18_293),
+        startIxBytes: startGood.instruction.data,
+        startAccounts: startGood.instruction.keys,
+        settlementIxBytes: finGood.data,
+        settlementAccounts: finGood.keys,
+      }),
+    /confirmation timed out/i,
+    "G-2: TX A timeout MUST throw instead of returning fake submitted status",
+  );
+  assert.deepEqual(cleanupOpcodes, [0x15, 0x0a], "G-2: TX A timeout MUST run BOTH 0x15 CloseProofState and 0x0A CloseProofBuf cleanup");
 });
