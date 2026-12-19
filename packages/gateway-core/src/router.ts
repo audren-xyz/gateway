@@ -329,6 +329,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
           mint?: string;
           suiteId?: number;
           kemCount?: number;
+          hasXwing?: boolean;
           nOut?: 0 | 1 | 2 | 3;
           createRecipientAta?: boolean;
           createEscrowAta?: boolean;
@@ -342,6 +343,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
           mint: body.mint,
           suiteId: body.suiteId,
           kemCount: body.kemCount,
+          hasXwing: body.hasXwing,
           nOut: body.nOut,
           createRecipientAta: body.createRecipientAta,
           createEscrowAta: body.createEscrowAta,

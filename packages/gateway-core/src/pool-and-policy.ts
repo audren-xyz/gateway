@@ -205,6 +205,8 @@ export interface QuoteRequestParams {
   suiteId?: number;
   /** Number of 1,155 B X-Wing first-contact capsules (`0` for repeat Contact Channels / SelfBackup / exits; `1` for first-contact `@bob`). */
   kemCount?: number;
+  /** Convenience boolean alias for `kemCount: 1`. */
+  hasXwing?: boolean;
   /** Number of private output notes (`0..3`, e.g. `0` for full exit, `1` for self/1-out, `2` for change + recipient). */
   nOut?: 0 | 1 | 2 | 3;
   createRecipientAta?: boolean;
@@ -228,6 +230,9 @@ export interface FeeQuoteResult {
   feeMint: string;
   feeAta: string;
   feeAtaExists: boolean;
+  /** Canonical alias of `feeAta` (native SOL fee-payer pubkey for SOL, or token ATA for SPL/Token-2022). */
+  feeDest: string;
+  feeDestExists: boolean;
   mintDecimals: number;
   tokenProgram: string;
   pricingMode: GatewayPricingMode;
@@ -579,7 +584,7 @@ export class GatewayPolicyEngine {
         `Unsupported suiteId ${String(suiteId)}. Expected 1 (SUITE_1IN_UNION), 2 (SUITE_1IN_COMPACT), or 4 (SUITE_2IN_COMPACT).`,
       );
     }
-    const rawKem = params.kemCount ?? 0;
+    const rawKem = params.kemCount ?? (params.hasXwing ? 1 : 0);
     if (typeof rawKem !== "number" || !Number.isInteger(rawKem) || rawKem < 0 || rawKem > 1) {
       throw new GatewayHttpError(400, "INVALID_REQUEST", "kemCount must be 0 or 1.");
     }
@@ -709,6 +714,8 @@ export class GatewayPolicyEngine {
         feeMint: params.mint,
         feeAta,
         feeAtaExists,
+        feeDest: feeAta,
+        feeDestExists: feeAtaExists,
         mintDecimals: mintInfo.decimals,
         tokenProgram: mintInfo.tokenProgram,
         pricingMode: "subsidized",
@@ -813,6 +820,8 @@ export class GatewayPolicyEngine {
       feeMint: params.mint,
       feeAta,
       feeAtaExists,
+      feeDest: feeAta,
+      feeDestExists: feeAtaExists,
       mintDecimals: mintInfo.decimals,
       tokenProgram: mintInfo.tokenProgram,
       pricingMode: "cost-recovery",

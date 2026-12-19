@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   AudrenLedgerState,
   bytesToHex,
+  compileAndSignV1Tx,
   computeToken2022TransferFee,
   createGatewayHandler,
   createGmaAddressDeriver,
@@ -17,13 +18,16 @@ import {
   ML_DSA_44_TYPED_SIG_LEN,
   parseOnChainMintData,
   parseOperatorSecretKey,
+  parseSettlementPlan,
   ProofBufSlotAllocator,
   RedundantForestClient,
   SOLANA_TX_SIZE_12KB,
   SOLANA_TX_SIZE_SIMD_0742,
   SOLANA_TX_V1_MAX_SIZE,
+  SOLANA_TX_V1_ZK_HEAP_SIZE,
   SOLANA_TX_V2_PREFIX,
   SolanaRpcRelayExecutor,
+  spliceFreshSettlementIx,
   SPL_TOKEN_PROGRAM_ID,
   SUITE_1IN_COMPACT,
   SUITE_1IN_UNION,
@@ -52,6 +56,7 @@ import {
   ASSET_KIND,
   deriveNativeSolAssetId,
   deriveAssetId,
+  SPEND_FLAGS,
 } from "@audren-xyz/sdk";
 
 const TE = new TextEncoder();
@@ -407,11 +412,63 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
   assert.deepEqual(h.blockers, []);
 
   // Token-2022 mint works for BOTH Vault spend AND Spending Card!
-  const qT22Spend = await (await handler(new Request("https://gw.test/v1/quote", { method: "POST", body: JSON.stringify({ operation: "spend", mint: t22Mint }) }))).json();
+  const qT22SpendNoKem = await (await handler(new Request("https://gw.test/v1/quote", { method: "POST", body: JSON.stringify({ operation: "spend", mint: t22Mint, hasXwing: false }) }))).json();
+  const qT22Spend = await (await handler(new Request("https://gw.test/v1/quote", { method: "POST", body: JSON.stringify({ operation: "spend", mint: t22Mint, hasXwing: true }) }))).json();
   assert.equal(qT22Spend.tokenProgram, TOKEN_2022_PROGRAM_ID);
   assert.equal(qT22Spend.transferFeeBps, 500);
+  assert.equal(qT22Spend.feeDest, qT22Spend.feeAta);
+  assert.equal(BigInt(qT22SpendNoKem.amortizedKemRentLamports), 0n);
+  assert.ok(BigInt(qT22Spend.amortizedKemRentLamports) > 0n, "hasXwing=true must include amortizedKemRentLamports");
+  assert.ok(BigInt(qT22Spend.totalFeeAtomic) > BigInt(qT22SpendNoKem.totalFeeAtomic), "hasXwing=true quote must cover X-Wing relay overhead");
   const qT22Card = await handler(new Request("https://gw.test/v1/quote", { method: "POST", body: JSON.stringify({ operation: "card_pay", mint: t22Mint }) }));
   assert.equal(qT22Card.status, 200, "Spending Card MUST support allowlisted Token-2022 mints!");
+
+  // Regression: `spliceFreshSettlementIx` on `0x04 SpendMasp` MUST set `SPEND_FLAGS.AUTO_CLOSE_PROOF` (0x40),
+  // NEVER `0x10` (`SPEND_FLAGS.HAS_BOB_CH44`), which collides with `HAS_BOB_XWING` (0x20) -> 7101 ERR_BAD_IX!
+  const xwingSpendIx = ixSpendMasp({
+    programId: pid,
+    payer: op.publicKey,
+    epoch: 0,
+    suiteId: SUITE_1IN_UNION,
+    liveNextSeq: 5,
+    liveNfCount: 0,
+    nf1: new Uint8Array(32).fill(9),
+    imtWit1: new Uint8Array(72),
+    relayerFee: 50_000n,
+    assetKind: ASSET_KIND.NATIVE_SOL,
+    assetId: deriveNativeSolAssetId(),
+    feeDest: op.publicKey,
+    cmChg: [1, 2, 3, 4, 5, 6, 7, 8],
+    cmBob: [9, 10, 11, 12, 13, 14, 15, 16],
+    sb44: { viewTag: new Uint8Array([1, 2, 3]), backup44: new Uint8Array(44).fill(3) },
+    bobXwing: new Uint8Array(1155).fill(4),
+    memoPage1: 0,
+    ctPage: 0,
+    proofInline: new Uint8Array(0),
+  });
+  const xwingPlan = parseSettlementPlan({
+    kind: "spend",
+    settlementIxBytes: xwingSpendIx.data,
+    settlementAccounts: xwingSpendIx.keys,
+    feeOwner: op.publicKey,
+  });
+  const splicedXwing = spliceFreshSettlementIx({
+    plan: xwingPlan,
+    programId: pid,
+    epoch: 0,
+    baseIxBytes: xwingSpendIx.data,
+    baseAccounts: xwingSpendIx.keys,
+    operator: op.publicKey,
+    freshWit1: new Uint8Array(72),
+    freshNfCount: 0,
+    proofInlineTail: new Uint8Array(16).fill(0xab),
+    proofBuf: { address: WSOL_MINT, autoClose: true },
+  });
+  const splicedFlags = splicedXwing.data[2];
+  assert.notEqual(splicedFlags & SPEND_FLAGS.PROOF_IN_ACC, 0, "PROOF_IN_ACC must be set");
+  assert.notEqual(splicedFlags & SPEND_FLAGS.AUTO_CLOSE_PROOF, 0, "0x04 AUTO_CLOSE_PROOF (0x40) must be set");
+  assert.equal(splicedFlags & SPEND_FLAGS.HAS_BOB_CH44, 0, "0x04 HAS_BOB_CH44 (0x10) must NOT be set on X-Wing spend");
+  assert.notEqual(splicedFlags & SPEND_FLAGS.HAS_BOB_XWING, 0, "HAS_BOB_XWING (0x20) must be preserved");
 
   // PermanentDelegate rejected 422
   assert.equal((await handler(new Request("https://gw.test/v1/quote", { method: "POST", body: JSON.stringify({ operation: "spend", mint: pdMint }) }))).status, 422);
@@ -457,5 +514,14 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
   // Unused imports check
   assert.ok(AudrenLedgerState && hexToBytes("0011").length === 2 && SUITE_2IN_COMPACT === 4 && SOLANA_TX_SIZE_SIMD_0742 === 8192);
   assert.ok(USDC_MINT_MAINNET && deriveAssociatedTokenAddress(op.publicKey, USDC_MINT_MAINNET) && deriveAssetId(USDC_MINT_MAINNET));
-  assert.ok(measureV1TxSize({ feePayer: op.publicKey, instructions: [] }).fits);
+  assert.ok(measureV1TxSize({ feePayer: op.publicKey, instructions: [], heapSize: SOLANA_TX_V1_ZK_HEAP_SIZE }).fits);
+  const v1WithHeap = compileAndSignV1Tx({
+    signer: op,
+    recentBlockhash: "11111111111111111111111111111111",
+    instructions: [{ programId: pid, keys: [{ pubkey: op.publicKey, isSigner: true, isWritable: true }], data: new Uint8Array([0x04]) }],
+    computeUnitLimit: 1_400_000,
+    heapSize: SOLANA_TX_V1_ZK_HEAP_SIZE,
+  });
+  const cfgMask = new DataView(v1WithHeap.buffer, v1WithHeap.byteOffset + 4, 4).getUint32(0, true);
+  assert.notEqual(cfgMask & 0b10000, 0, "V1 tx with heapSize MUST set CONFIG_MASK_HEAP_SIZE (0b10000)");
 });

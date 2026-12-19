@@ -50,9 +50,11 @@ export const ML_DSA_44_TYPED_SIG_LEN = 1 + 1 + ML_DSA_44_PK_LEN + ML_DSA_44_SIG_
 const SIMD_0759_TYPED_SIGNER_SEED = new TextEncoder().encode("typed-signer");
 const SIMD_0759_ML_DSA_44_DERIVE_PREFIX = new TextEncoder().encode("solana-ml-dsa-44-key-derive-v1");
 const SOLANA_TX_V1_DEFAULT_LOADED_DATA = 64 * 1024 * 1024;
+export const SOLANA_TX_V1_ZK_HEAP_SIZE = 262_144;
 const CONFIG_MASK_PRIORITY_FEE = 0b11;
 const CONFIG_MASK_COMPUTE_UNIT_LIMIT = 0b100;
 const CONFIG_MASK_LOADED_DATA = 0b1000;
+const CONFIG_MASK_HEAP_SIZE = 0b10000;
 const VALID_CARD_RELAY_OPCODES = new Set<number>([IX_TAG.CardPay, IX_TAG.CardReclaim, IX_TAG.CardSwap]);
 
 function toB64(b: Uint8Array): string {
@@ -202,6 +204,7 @@ export function measureV1TxSize(params: {
   feePayer: string;
   instructions: CompiledIx[];
   priorityFeeLamports?: bigint;
+  heapSize?: number;
   maxTxSize?: number;
   maxAccountLocks?: number;
   txVersion?: 1 | 2;
@@ -227,7 +230,8 @@ export function measureV1TxSize(params: {
     ixBytes += 4 + ix.keys.length + ix.data.byteLength;
   }
   const hasPrio = params.priorityFeeLamports !== undefined && params.priorityFeeLamports > 0n;
-  const cfgBytes = (hasPrio ? 8 : 0) + 4 + 4;
+  const hasHeap = params.heapSize !== undefined;
+  const cfgBytes = (hasPrio ? 8 : 0) + 4 + 4 + (hasHeap ? 4 : 0);
   const wireLength = 4 + 4 + 32 + 2 + unique.size * 32 + cfgBytes + ixBytes + sigBytes;
   return {
     wireLength,
@@ -244,6 +248,7 @@ export function compileAndSignV1Tx(params: {
   instructions: CompiledIx[];
   computeUnitLimit: number;
   priorityFeeLamports?: bigint;
+  heapSize?: number;
   maxTxSize?: number;
   maxAccountLocks?: number;
   txVersion?: 1 | 2;
@@ -305,6 +310,13 @@ export function compileAndSignV1Tx(params: {
   }
   cfgVals.push(u32le(params.computeUnitLimit));
   cfgVals.push(u32le(SOLANA_TX_V1_DEFAULT_LOADED_DATA));
+  if (params.heapSize !== undefined) {
+    if (!Number.isInteger(params.heapSize) || params.heapSize < 32_768 || params.heapSize > 262_144 || params.heapSize % 1_024 !== 0) {
+      throw new RangeError(`Invalid V1 heapSize: ${params.heapSize}`);
+    }
+    mask |= CONFIG_MASK_HEAP_SIZE;
+    cfgVals.push(u32le(params.heapSize));
+  }
 
   const headers: Uint8Array[] = [];
   const payloads: Uint8Array[] = [];
@@ -739,13 +751,26 @@ export function spliceFreshSettlementIx(params: {
   const trailing = baseIxBytes.subarray(o.proofInlineStart + o.proofInlineLen);
   const prefix = baseIxBytes.slice(0, o.imtWit1Start);
 
-  // Update flags (`PROOF_IN_ACC` bit 0, `AUTO_CLOSE_PROOF` bit 4) — identical bit positions across 0x04, 0x05, 0x0D!
+  // Update flags (`PROOF_IN_ACC` and `AUTO_CLOSE_PROOF`) using each opcode's exact flag bits:
+  // `0x04 SpendMasp` uses bit 6 (`0x40`), whereas `0x05 ExecViaEscrowMasp` and `0x0D OpenDefiEscrow` use bit 4 (`0x10`).
+  const proofInAccBit =
+    plan.discriminant === IX_TAG.SpendMasp
+      ? SPEND_FLAGS.PROOF_IN_ACC
+      : plan.discriminant === IX_TAG.ExecViaEscrowMasp
+        ? EXEC_FLAGS.PROOF_IN_ACC
+        : TKT_FLAGS.PROOF_IN_ACC;
+  const autoCloseBit =
+    plan.discriminant === IX_TAG.SpendMasp
+      ? SPEND_FLAGS.AUTO_CLOSE_PROOF
+      : plan.discriminant === IX_TAG.ExecViaEscrowMasp
+        ? EXEC_FLAGS.AUTO_CLOSE_PROOF
+        : TKT_FLAGS.AUTO_CLOSE_PROOF;
   if (params.proofBuf) {
-    prefix[o.flagsOff] |= 1;
-    if (params.proofBuf.autoClose) prefix[o.flagsOff] |= 16;
-    else prefix[o.flagsOff] &= ~16;
+    prefix[o.flagsOff] |= proofInAccBit;
+    if (params.proofBuf.autoClose) prefix[o.flagsOff] |= autoCloseBit;
+    else prefix[o.flagsOff] &= ~autoCloseBit;
   } else {
-    prefix[o.flagsOff] &= ~(1 | 16);
+    prefix[o.flagsOff] &= ~(proofInAccBit | autoCloseBit);
   }
   const pdv = new DataView(prefix.buffer, prefix.byteOffset, prefix.byteLength);
   pdv.setUint16(o.proofInlineLenOff, params.proofInlineTail.length, true);
@@ -975,6 +1000,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     instructions: CompiledIx[],
     computeUnitLimit: number,
     blockhash?: string,
+    heapSize?: number,
   ): Promise<{ signature: string; slot?: number }> {
     if (!this.signer) throw new Error("Operator signer not configured");
     const bh = blockhash ?? (await this.getLatestBlockhash());
@@ -984,6 +1010,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       instructions,
       computeUnitLimit,
       priorityFeeLamports: this.priorityFeeLamports,
+      heapSize,
       maxTxSize: this.maxTxSize,
       maxAccountLocks: this.maxAccountLocks,
       txVersion: this.txVersion,
@@ -1135,6 +1162,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         feePayer: op,
         instructions: [...missingAtaIxs, { programId: pid, keys: zeroTailPreview.accounts, data: zeroTailPreview.data }],
         priorityFeeLamports: this.priorityFeeLamports,
+        heapSize: SOLANA_TX_V1_ZK_HEAP_SIZE,
         maxTxSize: this.maxTxSize,
         maxAccountLocks: this.maxAccountLocks,
         txVersion: this.txVersion,
@@ -1144,6 +1172,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         feePayer: op,
         instructions: [{ programId: pid, keys: zeroTailPreview.accounts, data: zeroTailPreview.data }],
         priorityFeeLamports: this.priorityFeeLamports,
+        heapSize: SOLANA_TX_V1_ZK_HEAP_SIZE,
         maxTxSize: this.maxTxSize,
         maxAccountLocks: this.maxAccountLocks,
         txVersion: this.txVersion,
@@ -1239,6 +1268,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
             feePayer: op,
             instructions: [...missingAtaIxs, settleIx],
             priorityFeeLamports: this.priorityFeeLamports,
+            heapSize: SOLANA_TX_V1_ZK_HEAP_SIZE,
             maxTxSize: this.maxTxSize,
             maxAccountLocks: this.maxAccountLocks,
             txVersion: this.txVersion,
@@ -1253,7 +1283,12 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
           }
         }
 
-        const setRes = await this.sendAndConfirm(finalIxs, params.computeUnitLimit ?? 1_400_000);
+        const setRes = await this.sendAndConfirm(
+          finalIxs,
+          params.computeUnitLimit ?? 1_400_000,
+          undefined,
+          SOLANA_TX_V1_ZK_HEAP_SIZE,
+        );
         for (const ix of missingAtaIxs) this.existingAtasCache.add(ix.keys[1].pubkey);
         signatures.push(setRes.signature);
         return {
