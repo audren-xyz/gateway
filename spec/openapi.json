@@ -3,7 +3,7 @@
   "info": {
     "title": "Audren Gateway API (audren-gateway/v1)",
     "version": "1.0.0",
-    "description": "Zero-indexer Solana gMA privacy relay for Audren shielded Vault transfers, DeFi swaps, Heavy-DeFi tickets, sponsored exits, and 1-TX post-quantum WOTS+ Spending Cards."
+    "description": "Optional zero-database Solana relay & witness API for Audren private payments (Shielded Vault transfers, isolated DeFi swaps, withdrawals, and Spending Cards)."
   },
   "paths": {
     "/v1/info": {
@@ -70,7 +70,7 @@
     },
     "/v1/relay/vault": {
       "post": {
-        "summary": "Relay a SmallWood+GKR Vault proof via adaptive 0x09 WriteProofChunk + auto-closed ProofBuf (or 1-TX at 12 kB) into 0x04/0x05/0x0D/0x0E",
+        "summary": "Relay a shielded Vault proof via adaptive chunk upload into settlement (0x04/0x05/0x0D/0x0E)",
         "requestBody": {
           "required": true,
           "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RelayVaultRequest" } } }
@@ -86,16 +86,18 @@
           },
           "400": { "description": "Invalid payload, unsupported suiteId, or mismatched settlement opcode" },
           "402": { "description": "Missing or insufficient relay fee for cost-recovery gateway" },
+          "403": { "description": "Origin not permitted by CORS_ORIGINS" },
           "413": { "description": "Request body exceeds 512 KiB limit (Node server)" },
           "422": { "description": "Quote scope/mint mismatch or invalid operator fee destination" },
           "429": { "description": "Rate limit or daily subsidized sponsorship cap reached" },
-          "503": { "description": "All concurrent proof slots busy" }
+          "500": { "description": "Unexpected internal error" },
+          "503": { "description": "All concurrent proof slots busy or RPC unavailable" }
         }
       }
     },
     "/v1/relay/card": {
       "post": {
-        "summary": "Relay a 1-TX post-quantum WOTS+ Spending Card instruction (0x0F CardPay, 0x11 CardReclaim, 0x12 CardSwap)",
+        "summary": "Relay a single-transaction Spending Card instruction (0x0F CardPay, 0x11 CardReclaim, 0x12 CardSwap)",
         "requestBody": {
           "required": true,
           "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RelayCardRequest" } } }
@@ -111,8 +113,10 @@
           },
           "400": { "description": "Invalid payload or disallowed opcode (only 0x0F, 0x11, 0x12 permitted)" },
           "402": { "description": "Unpaid card ATA creation rejected on cost-recovery gateway" },
+          "403": { "description": "Origin not permitted by CORS_ORIGINS" },
           "413": { "description": "Request body exceeds 512 KiB limit (Node server)" },
           "429": { "description": "Rate limit or daily operator sponsorship cap reached" },
+          "500": { "description": "Unexpected internal error" },
           "503": { "description": "Solana RPC temporarily unavailable" }
         }
       }
@@ -217,6 +221,7 @@
           "mint": { "type": "string" },
           "suiteId": { "type": "integer", "enum": [1, 2, 4] },
           "kemCount": { "type": "integer", "minimum": 0, "maximum": 1 },
+          "hasXwing": { "type": "boolean" },
           "nOut": { "type": "integer", "minimum": 0, "maximum": 3 },
           "createRecipientAta": { "type": "boolean" },
           "createEscrowAta": { "type": "boolean" },
@@ -242,6 +247,8 @@
           "feeMint": { "type": "string" },
           "feeAta": { "type": "string" },
           "feeAtaExists": { "type": "boolean" },
+          "feeDest": { "type": "string" },
+          "feeDestExists": { "type": "boolean" },
           "mintDecimals": { "type": "integer" },
           "tokenProgram": { "type": "string" },
           "transferFeeBps": { "type": "integer" },
@@ -315,6 +322,7 @@
         ],
         "properties": {
           "operationId": { "type": "string" },
+          "quoteId": { "type": "string" },
           "instructionBase64": { "type": "string", "description": "Raw 0x0F CardPay, 0x11 CardReclaim, or 0x12 CardSwap instruction bytes." },
           "serializedTxBase64": { "type": "string" },
           "accounts": { "type": "array", "items": { "$ref": "#/components/schemas/AccountMeta" } },

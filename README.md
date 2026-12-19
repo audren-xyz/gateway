@@ -1,8 +1,8 @@
 # Audren Gateway (`audren-gateway/v1`)
 
-**Zero-database, zero-indexer, zero-manual-ATA, zero-buffer-capital, non-custodial relay & witness gateway for Audren (`v1.0.0`) on Solana.**
+**Optional, zero-database, non-custodial relay & witness gateway for Audren private payments on Solana.**
 
-Deploy to **Cloudflare Workers** (`205.76 KiB` raw / `74.94 KiB` gzipped — including full `@audren-xyz/sdk`, Plonky3 `Poseidon2-KoalaBear-t32`, 256-shard Depth-30 IMT, and FIPS 204 `ML-DSA-44` SIMD-0759 TxV2 signer support) or self-host on **Node 22+**. Gateways are **100% optional** — users and developers can always submit directly to Solana without any gateway. Any operator can run an independent, multi-asset gateway in three steps using only a funded Solana keypair (`~0.10 SOL` working gas) and an ordinary Solana HTTPS RPC endpoint — no Postgres, no Geyser plugin, no manual fee ATAs, and zero pre-funded static proof buffers.
+Deploy to **Cloudflare Workers** (`207.66 KiB` raw / `75.62 KiB` gzipped) or self-host on **Node 22+**. Gateways are **100% optional** — users and developers can always submit directly to Solana without any gateway. Any operator can run an independent multi-asset gateway in three steps using only a funded Solana keypair (`~0.10 SOL` working gas) and an ordinary Solana HTTPS RPC endpoint — no database, no indexer, no manual fee ATAs, and no pre-funded proof buffers.
 
 ---
 
@@ -10,7 +10,7 @@ Deploy to **Cloudflare Workers** (`205.76 KiB` raw / `74.94 KiB` gzipped — inc
 
 | Directory | Package | Role |
 |---|---|---|
-| [`packages/gateway-core/`](packages/gateway-core/) | `@audren-xyz/gateway-core@1.6.2` | Direct `gMA` sync engine (`O(1)` Redundant 4-ary Forest + 256-shard Depth-30 IMT via `NullifierPage`), zero-capital-lockup `ProofBufSlotAllocator` (`0x09` auto-create + auto-close), dynamic `4 kB` / `8 kB` (`SIMD-0742`) / `12 kB` proof chunking & quote scaling, `SIMD-0759` TxV2 (`0x82`) FIPS 204 `ML-DSA-44` operator signer support, on-chain Classic SPL & Token-2022 mint inspector (for BOTH Vault & Spending Cards), Jupiter v3 price oracle, atomic `CreateAssociatedTokenAccountIdempotent` auto-creator, pre-upload quote-bound fee enforcement, `CORS_ORIGINS`, idempotent `operationId` store, Fetch-API `/v1/*` router |
+| [`packages/gateway-core/`](packages/gateway-core/) | `@audren-xyz/gateway-core@1.6.2` | Core Fetch-API `/v1/*` router, direct Solana RPC sync, dynamic SPL & Token-2022 inspection/quoting, Jupiter price oracle, automatic fee-ATA creation, adaptive `4/8/12 kB` chunking, auto-closed proof buffer allocator, `SIMD-0759` TxV2 signer support, and idempotent operation tracking |
 | [`cloudflare/`](cloudflare/) | `@audren-xyz/gateway-cloudflare@1.0.0` | Cloudflare Workers entrypoint (`wrangler.jsonc`, isolate warm cache, cron >= 85% page pre-open, live Miniflare Rung-0 test suite) |
 | [`node/`](node/) | `audren-gateway-node@1.0.0` | Self-hosted Node 22+ HTTP server |
 | [`tools/conformance/`](tools/conformance/) | `@audren-xyz/gateway-conformance@1.3.0` | Black-box HTTP conformance suite for any `audren-gateway/v1` deployment (cost-recovery or subsidized, arbitrary SPL & Token-2022 mints, optional `--require-ready`) |
@@ -22,8 +22,8 @@ Deploy to **Cloudflare Workers** (`205.76 KiB` raw / `74.94 KiB` gzipped — inc
 - `GET /v1/health` — Syncs directly from Solana RPC via `getMultipleAccounts`, verifies both `MaspPool` forest roots and every touched `ImtShard` root, and returns page fill percentages, operator SOL balance, and readiness checklist (`ready`, `blockers[]`).
 - `POST /v1/quote` — Inspects any Classic SPL or Token-2022 mint on-chain (for Vault AND Spending Cards), rejects `PermanentDelegate`/`NonTransferable`/`Frozen` mints upfront, derives per-mint fee ATAs automatically, and returns transparent adaptive TX count, base fee, amortized rent, and one-time missing-ATA rent.
 - `POST /v1/witness` — Returns fresh variable-length Depth-30 IMT non-membership witness(es) (`72 + activeDepth × 32` B each; supports both 1-in and 2-in spends, including same-shard pairs).
-- `POST /v1/relay/vault` — Enforces fee policy before uploading chunk 0, chunks proofs adaptively into auto-created & auto-closed `ProofBuf` PDAs (or settles in **1 TX** at `12 kB` with `0` uploads!), refreshes IMT witness(es) & `NullifierPage` PDAs live, auto-creates missing ATAs, and confirms settlement (`0x04`, `0x05`, `0x0D`, `0x0E`).
-- `POST /v1/relay/card` — Relays a 1-TX post-quantum WOTS+ Spending Card instruction (`0x0F CardPay`, `0x11 CardReclaim`, `0x12 CardSwap`) across SPL & Token-2022 mints.
+- `POST /v1/relay/vault` — Enforces fee policy before uploading chunk 0, chunks proofs adaptively into auto-created & auto-closed `ProofBuf` PDAs (fitting repeat/self `SUITE_1IN_COMPACT` spends in 1 TX once planned `12 kB` Solana transactions activate with an Ed25519 fee-payer), refreshes IMT witness(es) & `NullifierPage` PDAs live, auto-creates missing ATAs, and confirms settlement (`0x04`, `0x05`, `0x0D`, `0x0E`).
+- `POST /v1/relay/card` — Relays a signed Spending Card transaction (`0x0F CardPay`, `0x11 CardReclaim`, `0x12 CardSwap`) across Native SOL, Classic SPL, and compatible Token-2022 mints.
 - `GET /v1/operations/:operationId` — Recovers status & signatures for an idempotent relay request.
 
 ## Verify Locally (Unit + Node + Live Cloudflare Worker)
@@ -54,6 +54,39 @@ CI=1 npx --yes pnpm@10 --dir cloudflare deploy:dry-run
    npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-ready
    ```
 
-`MaspPool`, `PoolConfig`, fee-payer address, per-mint Classic SPL & Token-2022 fee ATAs, and transient `ProofBuf` PDAs are derived and managed automatically. When Solana activates `SIMD-0742` (`8,192 B`, Jan 2027) and `12,288 B` + `SIMD-0759` (`ML-DSA-44` TxV2, Feb 2027), set `MAX_TX_SIZE=8192` or `12288` (and optionally `RELAYER_SIGNER_SCHEME=ml-dsa-44`) to drop `SUITE_1IN_COMPACT` spends all the way to **`1 TX`** (`2 TX` for `SUITE_1IN_UNION` / `ML-DSA-44`) with zero program changes. Generate custom policy configs at **https://audren.xyz/gateways/**.
+## Self-Host on Node 22+ or Docker
+
+```bash
+pnpm install --frozen-lockfile && pnpm -r build
+CLUSTER=mainnet-beta SOLANA_RPC_URL=https://... RELAYER_SECRET_KEY="[...]" pnpm --dir node start
+```
+
+Or build from the **repository root** with Docker (`node/Dockerfile` copies the monorepo workspace):
+
+```bash
+docker build -f node/Dockerfile -t audren-gateway .
+docker run -p 8787:8787 -e CLUSTER=mainnet-beta -e SOLANA_RPC_URL=https://... -e RELAYER_SECRET_KEY="[...]" audren-gateway
+```
+
+### Common Environment Variables (Cloudflare Workers & Node 22+)
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `RELAYER_SECRET_KEY` | *(secret)* | Base58 or JSON byte-array operator signing key (`~0.10 SOL` working balance) |
+| `SOLANA_RPC_URL` | Public cluster RPC | Dedicated HTTPS Solana RPC endpoint (recommended on Mainnet) |
+| `CLUSTER` | `mainnet-beta` | `mainnet-beta`, `devnet`, or `localnet` |
+| `PRICING_MODE` | `cost-recovery` | `cost-recovery` (user pays token fee) or `subsidized` (`0` user fee) |
+| `MINT_POLICY` | `any` | `any` (all compatible SPL/Token-2022 mints) or `allowlist` |
+| `SUPPORTED_MINTS` | *(empty)* | Comma-separated mint allowlist when `MINT_POLICY=allowlist` |
+| `PRICE_ORACLE` | `jupiter` (Mainnet) / `static` (Devnet) | Live Jupiter Price v3 oracle or `static` operator rates |
+| `SOL_PRICE_USD` | *(unset on Mainnet)* | Static SOL/USD rate when `PRICE_ORACLE=static` |
+| `MARGIN_BPS` | `500` | Operator margin in basis points (`0..5000`) |
+| `MAX_DAILY_SPONSORED_SOL` | `0.25` | Daily operator SOL sponsorship cap |
+| `MAX_CONCURRENT_PROOFS` | `4` | Concurrent transient `ProofBuf` slots (`1..32`) |
+| `MAX_TX_SIZE` | `4096` | Adaptive tx byte cap (`4096`, `8192`, or `12288`) |
+| `RELAYER_SIGNER_SCHEME` | `ed25519` | `ed25519` or `ml-dsa-44` (`SIMD-0759`, requires `MAX_TX_SIZE >= 8192`) |
+| `CORS_ORIGINS` | `*` | Comma-separated allowed browser origins |
+
+`MaspPool`, `PoolConfig`, fee-payer address, per-mint Classic SPL & Token-2022 fee ATAs, and transient `ProofBuf` PDAs are derived and managed automatically. When Solana activates planned larger transactions (`SIMD-0742` `8,192 B`, follow-on `12,288 B`, and `SIMD-0759` `ML-DSA-44`), set `MAX_TX_SIZE=8192` or `12288` (and optionally `RELAYER_SIGNER_SCHEME=ml-dsa-44`) to run repeat/self `SUITE_1IN_COMPACT` spends in **`1 TX`** with an Ed25519 fee-payer (`2 TX` for first-contact X-Wing, `SUITE_1IN_UNION`, or `ML-DSA-44` fee-payers) with zero program changes. Generate custom policy configs at **https://audren.xyz/gateways/**.
 
 Never commit `wrangler.prod.jsonc`, `.dev.vars`, private RPC URLs, Cloudflare `account_id`s, or hot fee-payer secrets.

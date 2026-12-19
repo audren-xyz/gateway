@@ -661,4 +661,34 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
     )
   ).json();
   assert.ok(BigInt(qCardAta.totalFeeAtomic) > 0n, "M4: cost-recovery card_pay with createRecipientAta must quote >0 fee");
+
+  // Regression H6: cost-recovery card_pay with createRecipientAta=true under live oracle (no static SOL_PRICE_USD) MUST fetch oracle price instead of returning 503
+  let oracleLookupCount = 0;
+  const oraclePolicy = new GatewayPolicyEngine({
+    cluster: "mainnet-beta",
+    programId: pid,
+    epoch: 0,
+    poolPda: op.publicKey,
+    poolConfigPda: op.publicKey,
+    feePayer: op.publicKey,
+    feeOwner: op.publicKey,
+    pricingMode: "cost-recovery",
+    mintPolicy: "any",
+    priceOracle: {
+      async getUsdPrices(mints) {
+        oracleLookupCount += 1;
+        const out = {};
+        for (const m of mints) out[m] = { priceUsd: m === WSOL_MINT ? 150 : 1, timestampMs: Date.now() };
+        return out;
+      },
+    },
+  });
+  const qCardLiveOracle = await oraclePolicy.quoteAsync({
+    operation: "card_pay",
+    mint: USDC_MINT_MAINNET,
+    createRecipientAta: true,
+  });
+  assert.equal(oracleLookupCount, 1, "H6: card_pay with createRecipientAta=true must consult live oracle");
+  assert.ok(BigInt(qCardLiveOracle.totalFeeAtomic) > 0n, "H6: live-oracle card_pay with ATA creation must quote >0 USDC fee");
+  assert.equal(qCardLiveOracle.pricingSource, "stablecoin");
 });

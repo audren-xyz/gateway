@@ -631,11 +631,11 @@ export class GatewayPolicyEngine {
 
     const feeAta = this.resolveFeeAta(params.mint, mintInfo.tokenProgram);
     const isCardOp = isCardOperation(params.operation);
-    const needsFeeLeg = this.config.pricingMode === "cost-recovery" && !isCardOp;
+    const collectsTokenFee = this.config.pricingMode === "cost-recovery" && (!isCardOp || norm.extraAtaCount > 0);
 
     let feeAtaExists = true;
     let missingAtaCount = norm.extraAtaCount;
-    if (needsFeeLeg && this.inspector && this.config.autoCreateAtas && params.mint !== WSOL_MINT) {
+    if (collectsTokenFee && this.inspector && this.config.autoCreateAtas && params.mint !== WSOL_MINT) {
       const feeAcc = await this.inspector.getAccountInfo(feeAta);
       feeAtaExists = feeAcc !== null;
       if (!feeAtaExists) missingAtaCount += 1;
@@ -661,8 +661,7 @@ export class GatewayPolicyEngine {
     const stableNeedsSolUsd = !customRate && stableSet.has(params.mint) && this.config.solPriceUsd === undefined;
     const marketMintNeedsBoth = !customRate && !stableSet.has(params.mint);
     const needsLivePrice =
-      this.config.pricingMode === "cost-recovery" &&
-      !isCardOp &&
+      collectsTokenFee &&
       params.mint !== WSOL_MINT &&
       this.priceOracle !== undefined &&
       (customNeedsSolUsd || stableNeedsSolUsd || marketMintNeedsBoth);

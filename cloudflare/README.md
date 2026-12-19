@@ -1,6 +1,6 @@
 # Audren Cloudflare Workers Gateway (`audren-gateway/v1`)
 
-Zero-database Cloudflare Worker (`168.06 KiB` raw / `60.28 KiB` gzipped) implementing the full `audren-gateway/v1` specification with per-isolate warm `gMA` caching (`O(1)` Redundant Forest + 256-shard Depth-30 IMT via `NullifierPage`), adaptive `4/8/12 kB` proof chunking (reaching `1 TX` at `12 kB`), `SIMD-0759` TxV2 (`0x82`) FIPS 204 `ML-DSA-44` operator signing, on-chain SPL & Token-2022 TLV inspection (Vault & Spending Cards), zero-capital-lockup auto-closed `ProofBuf` PDAs, atomic `CreateIdempotent` ATA creation, and idempotent `operationId` reconciliation (`/v1/operations/:id`).
+Optional zero-database Cloudflare Worker (`207.66 KiB` raw / `75.62 KiB` gzipped) implementing `audren-gateway/v1` for Audren private payments on Solana—handling direct RPC state sync, dynamic SPL & Token-2022 quoting, adaptive transaction chunking, auto-closed proof buffers, automatic fee-ATA creation, and idempotent operation tracking.
 
 ## Local Development & Verification
 

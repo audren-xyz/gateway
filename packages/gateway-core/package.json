@@ -8,7 +8,7 @@
   "files": [
     "dist"
   ],
-  "description": "Zero-indexer gMA sync engine (O(1) 889M-note Redundant Forest + 256-shard Depth-30 IMT via NullifierPage), zero-capital-lockup ProofBuf nonce allocator, 85%-threshold page pre-opener, dynamic multi-asset policy engine, and audren-gateway/v1 Fetch-API router.",
+  "description": "Runtime-agnostic core engine for audren-gateway/v1 — zero-database Solana relay, dynamic multi-asset quoting, direct RPC state sync, and Fetch-API HTTP router.",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",

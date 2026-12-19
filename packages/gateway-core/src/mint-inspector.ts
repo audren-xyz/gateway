@@ -36,7 +36,7 @@ export interface OnChainMintInfo {
   hasTransferHook: boolean;
   /** Exact canonical ATA byte length (`165` SPL, `170`/`182`/`187` Token-2022 with extensions). */
   ataSpace: number;
-  /** Non-empty when the on-chain Audren Vault rejects this mint (`7036` / non-transferable / frozen). */
+  /** Non-empty when the on-chain Audren Vault rejects this mint (`7120 ForbiddenToken2022Ext` / `7132 FreezableMint` / non-transferable / frozen). */
   unsupportedReason?: string;
 }
 
