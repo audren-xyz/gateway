@@ -11,9 +11,9 @@ import {
   LEAF_PAGE_SIZE,
   NF_PAGE_CAP,
   NF_PAGE_SIZE,
-  SUITE_1IN_COMPACT,
+  STEALTH_XWING_MAIL_LEN,
   SUITE_1IN_UNION,
-  SUITE_2IN_COMPACT,
+  SUITE_2IN_UNION,
 } from "@audren-xyz/sdk";
 import {
   computeToken2022TransferFee,
@@ -201,9 +201,9 @@ export interface GatewayPolicyConfig {
 export interface QuoteRequestParams {
   operation: GatewayOperation;
   mint: string;
-  /** Proof suite (`1` = SUITE_1IN_UNION default, `2` = SUITE_1IN_COMPACT, `4` = SUITE_2IN_COMPACT). */
+  /** Zero-conjecture proof suite (`1` = SUITE_1IN_UNION default, `3` = SUITE_2IN_UNION 2-stage resumable). */
   suiteId?: number;
-  /** Number of 1,155 B X-Wing first-contact capsules (`0` for repeat Contact Channels / SelfBackup / exits; `1` for first-contact `@bob`). */
+  /** Number of 1,166 B X-Wing first-contact capsules (`0` for repeat Contact Channels / SelfBackup / exits; `1` for first-contact `@bob`). */
   kemCount?: number;
   /** Convenience boolean alias for `kemCount: 1`. */
   hasXwing?: boolean;
@@ -292,9 +292,8 @@ function isCardOperation(op: GatewayOperation): boolean {
 }
 
 function typicalProofBytesForSuite(suiteId: number): number {
-  if (suiteId === SUITE_1IN_COMPACT) return 11_381;
-  if (suiteId === SUITE_2IN_COMPACT) return 14_119;
-  return 15_103; // SUITE_1IN_UNION (0-conjecture default)
+  if (suiteId === SUITE_2IN_UNION) return 18_293;
+  return 15_103; // SUITE_1IN_UNION (zero-conjecture default)
 }
 
 interface StoredQuote {
@@ -457,7 +456,7 @@ export class GatewayPolicyEngine {
     const perLeafRent = (leafPageRent + BigInt(LEAF_PAGE_CAP - 1)) / BigInt(LEAF_PAGE_CAP);
     const perNfRent = (nfPageRent + BigInt(NF_PAGE_CAP - 1)) / BigInt(NF_PAGE_CAP);
     const perMemoRent = (memoPageRent + BigInt(COMPACT_MEMO_CAP - 1)) / BigInt(COMPACT_MEMO_CAP);
-    const perCtRent = (ctPageRent + 7n) / 8n; // 8 × 1,155 B X-Wing mails per 9,600 B CiphertextPage
+    const perCtRent = (ctPageRent + 7n) / 8n; // 8 × 1,166 B X-Wing mails per 9,600 B CiphertextPage
 
     if (isCardOperation(params.operation)) {
       const baseFee = 6_000n; // 1 TX today even with ML-DSA-44!
@@ -469,15 +468,24 @@ export class GatewayPolicyEngine {
 
     const sigBytes = this.config.signerScheme === "ml-dsa-44" ? 3_734 : this.config.txVersion === 2 ? 65 : 64;
     const proofBytes = typicalProofBytesForSuite(params.suiteId);
-    const nIn = params.suiteId === SUITE_2IN_COMPACT ? 2 : 1;
-    const settleOverhead =
-      (params.operation === "swap" ? 1_250 : 620) +
-      params.kemCount * 1_155 +
-      nIn * 140;
+    const is2InResumable = params.suiteId === SUITE_2IN_UNION;
+    const nIn = is2InResumable ? 2 : 1;
     const chunkPayload = Math.max(512, this.config.maxTxSize - sigBytes - 200);
-    const tailBudget = Math.max(0, this.config.maxTxSize - sigBytes - settleOverhead);
-    const uploadTxs = proofBytes <= tailBudget ? 0 : Math.ceil((proofBytes - tailBudget) / chunkPayload);
-    const extraSettleTx = params.operation === "heavy_swap" ? 1 : 0;
+    let uploadTxs: number;
+    let extraSettleTx = 0;
+    if (is2InResumable) {
+      // 2-stage zero-conjecture resumable verification: full proof uploaded to ProofBuf -> TX A (0x13) -> TX B (0x14)!
+      uploadTxs = Math.ceil(proofBytes / chunkPayload);
+      extraSettleTx = 1;
+    } else {
+      const settleOverhead =
+        (params.operation === "swap" ? 1_250 : 620) +
+        params.kemCount * STEALTH_XWING_MAIL_LEN +
+        nIn * 140;
+      const tailBudget = Math.max(0, this.config.maxTxSize - sigBytes - settleOverhead);
+      uploadTxs = proofBytes <= tailBudget ? 0 : Math.ceil((proofBytes - tailBudget) / chunkPayload);
+      extraSettleTx = params.operation === "heavy_swap" ? 1 : 0;
+    }
     const estimatedTxCount = uploadTxs + 1 + extraSettleTx;
 
     const baseFee = BigInt(estimatedTxCount) * this.config.baseTxFeeLamports;
@@ -577,11 +585,11 @@ export class GatewayPolicyEngine {
       throw new GatewayHttpError(400, "INVALID_REQUEST", "mint must be a valid Solana base58 public key.");
     }
     const suiteId = params.suiteId ?? SUITE_1IN_UNION;
-    if (suiteId !== SUITE_1IN_UNION && suiteId !== SUITE_1IN_COMPACT && suiteId !== SUITE_2IN_COMPACT) {
+    if (suiteId !== SUITE_1IN_UNION && suiteId !== SUITE_2IN_UNION) {
       throw new GatewayHttpError(
         400,
         "INVALID_REQUEST",
-        `Unsupported suiteId ${String(suiteId)}. Expected 1 (SUITE_1IN_UNION), 2 (SUITE_1IN_COMPACT), or 4 (SUITE_2IN_COMPACT).`,
+        `Unsupported suiteId ${String(suiteId)}. Expected 1 (SUITE_1IN_UNION) or 3 (SUITE_2IN_UNION).`,
       );
     }
     const rawKem = params.kemCount ?? (params.hasXwing ? 1 : 0);

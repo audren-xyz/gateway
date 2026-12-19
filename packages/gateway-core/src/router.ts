@@ -10,7 +10,7 @@
  * - Idempotent `operationId` tracking (`GET /v1/operations/:operationId`)
  */
 
-import { bytesToHex, hexToBytes, IX_TAG, SUITE_1IN_COMPACT, SUITE_1IN_UNION, SUITE_2IN_COMPACT } from "@audren-xyz/sdk";
+import { bytesToHex, hexToBytes, IX_TAG, SUITE_1IN_UNION, SUITE_2IN_UNION } from "@audren-xyz/sdk";
 import type { GmaSyncEngine } from "./gma-sync.js";
 import { deriveAssociatedTokenAddress, SPL_TOKEN_PROGRAM_ID } from "./pda.js";
 import {
@@ -34,7 +34,7 @@ export interface EnsureAtaSpec {
 }
 
 export interface RelayVaultParams {
-  kind: "spend" | "transact" | "escrow" | "heavy_open" | "heavy_settle" | "exit";
+  kind: "spend" | "resumable_spend" | "transact" | "escrow" | "heavy_open" | "heavy_settle" | "exit";
   suiteId: number;
   bufNonce: bigint;
   bufferAddress: string;
@@ -43,6 +43,12 @@ export interface RelayVaultParams {
   proofBytes: Uint8Array;
   settlementIxBytes: Uint8Array;
   settlementAccounts?: RelayAccountMeta[];
+  startIxBytes?: Uint8Array;
+  startAccounts?: RelayAccountMeta[];
+  startProofBufAccountIndex?: number;
+  startProofStateAccountIndex?: number;
+  proofStateAccountIndex?: number;
+  setupInstructions?: Array<{ programId: string; keys: RelayAccountMeta[]; data: Uint8Array }>;
   computeUnitLimit?: number;
   ensureAtas?: EnsureAtaSpec[];
   quoteId?: string;
@@ -74,7 +80,7 @@ export interface RelayExecutor {
 
 export interface GatewayOperationRecord {
   operationId: string;
-  kind: "spend" | "transact" | "escrow" | "heavy_open" | "heavy_settle" | "exit" | "card";
+  kind: "spend" | "resumable_spend" | "transact" | "escrow" | "heavy_open" | "heavy_settle" | "exit" | "card";
   status: "in_progress" | "submitted" | "confirmed" | "failed";
   signatures: string[];
   finalSignature?: string;
@@ -237,6 +243,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
           poolPda: deps.policy.config.poolPda,
           maspPoolPda: deps.policy.config.poolPda,
           poolConfigPda: deps.policy.config.poolConfigPda ?? deps.sync.addrs.poolConfigPda,
+          ...(deps.sync.addrs.checkpointRingPda ? { checkpointRingPda: deps.sync.addrs.checkpointRingPda } : {}),
           feePayer: deps.policy.config.feePayer,
           feeOwner: deps.policy.config.feeOwner,
           feeAtas: deps.policy.config.feeAtas,
@@ -258,7 +265,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
           activeLeafPage: snap.leafPageSeq,
           activeMemoPage: snap.memoPageSeq,
           activeCtPage: snap.ctPageSeq,
-          allowCompactSuite: snap.allowCompactSuite,
+          checkpointSeqs: snap.checkpointSeqs,
           paused: snap.paused,
           zeroIndexerGma: true,
           relayMode: deps.executor.isOperatorSigned ? "operator-signed" : "passthrough",
@@ -326,7 +333,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
             leafPageFillPct: snap.leafPageFillPct,
             memoPageFillPct: snap.memoPageFillPct,
             ctPageFillPct: snap.ctPageFillPct,
-            allowCompactSuite: snap.allowCompactSuite,
+            checkpointSeqs: snap.checkpointSeqs,
             paused: snap.paused,
             preopenActionsPending: snap.preopenActions.length,
           },
@@ -395,7 +402,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
             activeLeafPage: snap.leafPageSeq,
             activeMemoPage: snap.memoPageSeq,
             activeCtPage: snap.ctPageSeq,
-            allowCompactSuite: snap.allowCompactSuite,
+            checkpointSeqs: snap.checkpointSeqs,
             paused: snap.paused,
             shard0: s0,
             shard0RootHex: bytesToHex(imt.shards[s0].root()),
@@ -453,28 +460,41 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
         const body = (await req.json()) as {
           operationId?: string;
           quoteId?: string;
-          kind?: "spend" | "transact" | "escrow" | "heavy_open" | "heavy_settle" | "exit";
+          kind?: "spend" | "resumable_spend" | "transact" | "escrow" | "heavy_open" | "heavy_settle" | "exit";
           suiteId?: number;
           proofBase64?: string;
           settlementIxBase64?: string;
           settlementAccounts?: RelayAccountMeta[];
+          startIxBase64?: string;
+          startAccounts?: RelayAccountMeta[];
+          startProofBufAccountIndex?: number;
+          startProofStateAccountIndex?: number;
+          proofStateAccountIndex?: number;
+          setupInstructions?: Array<{ programId: string; keys: RelayAccountMeta[]; dataBase64: string }>;
           computeUnitLimit?: number;
           ensureAtas?: EnsureAtaSpec[];
         };
-        if (!body.kind || !body.settlementIxBase64 || (body.kind !== "heavy_settle" && !body.proofBase64)) {
-          return json({ error: "INVALID_REQUEST", message: "Missing required vault relay fields (kind, proofBase64, settlementIxBase64)" }, 400);
-        }
-        const suiteId = body.suiteId ?? SUITE_1IN_UNION;
         if (
-          body.kind !== "heavy_settle" &&
-          suiteId !== SUITE_1IN_UNION &&
-          suiteId !== SUITE_1IN_COMPACT &&
-          suiteId !== SUITE_2IN_COMPACT
+          !body.kind ||
+          !body.settlementIxBase64 ||
+          (body.kind !== "heavy_settle" && !body.proofBase64) ||
+          (body.kind === "resumable_spend" && (!body.startIxBase64 || !body.startAccounts?.length))
         ) {
           return json(
             {
               error: "INVALID_REQUEST",
-              message: `Unsupported suiteId ${String(suiteId)}. Expected 1 (SUITE_1IN_UNION), 2 (SUITE_1IN_COMPACT), or 4 (SUITE_2IN_COMPACT).`,
+              message:
+                "Missing required vault relay fields (kind, proofBase64, settlementIxBase64; plus startIxBase64/startAccounts for resumable_spend)",
+            },
+            400,
+          );
+        }
+        const suiteId = body.suiteId ?? SUITE_1IN_UNION;
+        if (body.kind !== "heavy_settle" && suiteId !== SUITE_1IN_UNION && suiteId !== SUITE_2IN_UNION) {
+          return json(
+            {
+              error: "INVALID_REQUEST",
+              message: `Unsupported suiteId ${String(suiteId)}. Expected 1 (SUITE_1IN_UNION) or 3 (SUITE_2IN_UNION).`,
             },
             400,
           );
@@ -521,6 +541,12 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
         try {
           const proofBytes = body.proofBase64 ? fromB64(body.proofBase64) : new Uint8Array(0);
           const settlementIxBytes = fromB64(body.settlementIxBase64);
+          const startIxBytes = body.startIxBase64 ? fromB64(body.startIxBase64) : undefined;
+          const setupInstructions = body.setupInstructions?.map((si) => ({
+            programId: si.programId,
+            keys: si.keys,
+            data: fromB64(si.dataBase64),
+          }));
 
           if (proofBytes.length > 32_768) {
             throw new GatewayHttpError(400, "PAYLOAD_TOO_LARGE", `Proof (${proofBytes.length} B) exceeds 32,768 B limit.`);
@@ -536,6 +562,8 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
               kind: body.kind,
               settlementIxBytes,
               settlementAccounts: body.settlementAccounts,
+              startIxBytes,
+              startAccounts: body.startAccounts,
               feeOwner: deps.policy.config.feeOwner,
             });
             const nonFeeAtas = new Set<string>();
@@ -611,6 +639,12 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
               proofBytes,
               settlementIxBytes,
               settlementAccounts: body.settlementAccounts,
+              startIxBytes,
+              startAccounts: body.startAccounts,
+              startProofBufAccountIndex: body.startProofBufAccountIndex,
+              startProofStateAccountIndex: body.startProofStateAccountIndex,
+              proofStateAccountIndex: body.proofStateAccountIndex,
+              setupInstructions,
               computeUnitLimit: body.computeUnitLimit,
               ensureAtas: body.ensureAtas,
               quoteId: body.quoteId,

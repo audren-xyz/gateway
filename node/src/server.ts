@@ -54,7 +54,7 @@ export function createNodeGatewayDeps(opts: {
   trustProxy?: boolean;
   configBlockers?: string[];
   fetch?: typeof fetch;
-}): GatewayRouterDeps & { preopenSubmitter?: PreopenSubmitter } {
+}): GatewayRouterDeps & { preopenSubmitter?: PreopenSubmitter; pinCheckpointSubmitter?: () => Promise<string | null> } {
   const cluster = opts.cluster ?? "mainnet-beta";
   const programId = opts.programId ?? DEFAULT_PROGRAM_ID;
   const epoch = opts.epoch ?? 0;
@@ -128,26 +128,41 @@ export function createNodeGatewayDeps(opts: {
     executor,
     trustProxy: opts.trustProxy ?? false,
     preopenSubmitter: executor.createPreopenSubmitter(addrs.poolConfigPda),
+    pinCheckpointSubmitter: executor.createPinCheckpointSubmitter(),
   };
 }
 
 export function startNodeGatewayServer(
   deps: GatewayRouterDeps,
   port = 8787,
-  opts?: { host?: string; preopenSubmitter?: PreopenSubmitter; preopenIntervalMs?: number },
+  opts?: {
+    host?: string;
+    preopenSubmitter?: PreopenSubmitter;
+    pinCheckpointSubmitter?: () => Promise<string | null>;
+    preopenIntervalMs?: number;
+  },
 ): Promise<{ server: http.Server; url: string; stop: () => void }> {
   const bindHost = opts?.host ?? "127.0.0.1";
   const handler = createGatewayHandler(deps);
-  const timer = opts?.preopenSubmitter
-    ? setInterval(async () => {
-        try {
-          await deps.sync.sync();
-          await deps.sync.executePreopenActions(opts.preopenSubmitter!);
-        } catch {
-          // Next tick retries cleanly
-        }
-      }, opts.preopenIntervalMs ?? 15_000)
-    : null;
+  const timer =
+    opts?.preopenSubmitter || opts?.pinCheckpointSubmitter
+      ? setInterval(async () => {
+          try {
+            const snap = await deps.sync.sync();
+            if (opts.preopenSubmitter) {
+              await deps.sync.executePreopenActions(opts.preopenSubmitter);
+            }
+            if (opts.pinCheckpointSubmitter && snap.nextSeq > 0) {
+              const latestPinned = snap.checkpointSeqs.length > 0 ? snap.checkpointSeqs[snap.checkpointSeqs.length - 1] : -1;
+              if (snap.nextSeq > latestPinned) {
+                await opts.pinCheckpointSubmitter().catch(() => {});
+              }
+            }
+          } catch {
+            // Next tick retries cleanly
+          }
+        }, opts.preopenIntervalMs ?? 15_000)
+      : null;
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -250,7 +265,7 @@ function parseNodeFiniteNumberEnv(
 export function createNodeGatewayDepsFromEnv(
   env: NodeJS.ProcessEnv,
   fetchImpl?: typeof fetch,
-): GatewayRouterDeps & { preopenSubmitter?: PreopenSubmitter } {
+): GatewayRouterDeps & { preopenSubmitter?: PreopenSubmitter; pinCheckpointSubmitter?: () => Promise<string | null> } {
   const configBlockers: string[] = [];
   const rawCluster = env.CLUSTER?.trim();
   let cluster: "mainnet-beta" | "devnet" | "localnet" = "mainnet-beta";
@@ -331,7 +346,11 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const deps = createNodeGatewayDepsFromEnv(process.env);
   const port = Number(process.env.PORT ?? "8787");
   const host = process.env.HOST?.trim() || "0.0.0.0";
-  startNodeGatewayServer(deps, port, { host, preopenSubmitter: deps.preopenSubmitter }).then(({ url }) =>
+  startNodeGatewayServer(deps, port, {
+    host,
+    preopenSubmitter: deps.preopenSubmitter,
+    pinCheckpointSubmitter: deps.pinCheckpointSubmitter,
+  }).then(({ url }) =>
     console.log(
       `Audren Gateway (zero-indexer gMA, ${deps.executor.isOperatorSigned ? "operator-signed" : "passthrough"}, ${deps.policy.config.pricingMode}, mints=${deps.policy.config.mintPolicy}) listening on ${host}:${port} (${url})`,
     ),

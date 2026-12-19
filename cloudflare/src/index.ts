@@ -283,10 +283,17 @@ export default {
   },
   async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
     const rt = buildRuntime(env);
-    await rt.sync.sync();
+    const snap = await rt.sync.sync();
     const submitter = rt.executor.createPreopenSubmitter(rt.poolConfigPda);
     if (submitter) {
       await rt.sync.executePreopenActions(submitter);
+    }
+    const pinCkpt = rt.executor.createPinCheckpointSubmitter();
+    if (pinCkpt && snap.nextSeq > 0) {
+      const latestPinned = snap.checkpointSeqs.length > 0 ? snap.checkpointSeqs[snap.checkpointSeqs.length - 1] : -1;
+      if (snap.nextSeq > latestPinned) {
+        await pinCkpt().catch(() => {});
+      }
     }
   },
 };

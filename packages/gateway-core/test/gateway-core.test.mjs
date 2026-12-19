@@ -29,14 +29,14 @@ import {
   SolanaRpcRelayExecutor,
   spliceFreshSettlementIx,
   SPL_TOKEN_PROGRAM_ID,
-  SUITE_1IN_COMPACT,
   SUITE_1IN_UNION,
-  SUITE_2IN_COMPACT,
+  SUITE_2IN_UNION,
   TOKEN_2022_PROGRAM_ID,
   USDC_MINT_MAINNET,
   WSOL_MINT,
 } from "../dist/index.js";
 import {
+  CHECKPOINT_RING_SIZE,
   COMPACT_MEMO_HDR,
   COMPACT_MEMO_PAGE_SIZE,
   CT_PAGE_HDR,
@@ -44,8 +44,10 @@ import {
   digestToBytes,
   IMT_SHARD_SIZE,
   ixExecViaEscrowMasp,
+  ixFinishResumableSpend,
   ixOpenDefiEscrow,
   ixSpendMasp,
+  ixStartResumableSpend,
   LEAF_PAGE_HDR,
   LEAF_PAGE_SIZE,
   MAGIC,
@@ -60,11 +62,12 @@ import {
   deriveNativeSolAssetId,
   deriveAssetId,
   SPEND_FLAGS,
+  STEALTH_XWING_MAIL_LEN,
 } from "@audren-xyz/sdk";
 
 const TE = new TextEncoder();
 
-function buildMockEpochAccounts({ leafCount = 225, spentNfs = [], memoCount = 0, allowCompact = true } = {}) {
+function buildMockEpochAccounts({ leafCount = 225, spentNfs = [], memoCount = 0 } = {}) {
   const forest = new RedundantForestClient();
   const imt = new ImtClient();
 
@@ -123,7 +126,17 @@ function buildMockEpochAccounts({ leafCount = 225, spentNfs = [], memoCount = 0,
   const cdv = new DataView(cfg.buffer);
   cdv.setUint32(8, 0, true);
   cfg[13] = 0; // PAUSE_LIVE
-  cfg[14] = allowCompact ? 1 : 0;
+
+  const ckpt = new Uint8Array(CHECKPOINT_RING_SIZE);
+  ckpt.set(TE.encode(MAGIC.CKPT), 0);
+  const kdv = new DataView(ckpt.buffer);
+  kdv.setUint32(8, 0, true);
+  ckpt[13] = 1; // head = 1
+  ckpt[14] = 1; // count = 1
+  kdv.setBigUint64(16, 420n, true); // last_pin_slot
+  // Entry 0 at CKPT_RING_HDR (64): seq = leafCount, slot = 420
+  kdv.setUint32(64, leafCount, true);
+  kdv.setBigUint64(68, 420n, true);
 
   const memo0 = new Uint8Array(COMPACT_MEMO_PAGE_SIZE);
   memo0.set(TE.encode(MAGIC.CMP), 0);
@@ -133,7 +146,7 @@ function buildMockEpochAccounts({ leafCount = 225, spentNfs = [], memoCount = 0,
   ct0.set(TE.encode(MAGIC.CTP), 0);
   new DataView(ct0.buffer).setUint16(16, CT_PAGE_HDR, true);
 
-  return { pool, cfg, leafPage, nfPage, memo0, ct0, shardAccounts, forest, imt };
+  return { pool, cfg, ckpt, leafPage, nfPage, memo0, ct0, shardAccounts, forest, imt };
 }
 
 test("GmaSyncEngine verifies O(1) Forest + 256-Shard IMT via NullifierPage, triggers >=85% pre-opener, and relays adaptive 4/8/12 kB & ML-DSA-44", async () => {
@@ -148,6 +161,7 @@ test("GmaSyncEngine verifies O(1) Forest + 256-Shard IMT via NullifierPage, trig
       return list.map((k) => {
         if (k === addrs.maspPoolPda) return mock.pool;
         if (k === addrs.poolConfigPda) return mock.cfg;
+        if (k === addrs.checkpointRingPda) return mock.ckpt;
         if (k === addrs.leafPagePda(0).address) return mock.leafPage;
         if (k === addrs.nfPagePda(0).address) return mock.nfPage;
         if (k === addrs.memoPagePda(0).address) return mock.memo0;
@@ -165,7 +179,7 @@ test("GmaSyncEngine verifies O(1) Forest + 256-Shard IMT via NullifierPage, trig
   assert.equal(snap.nextSeq, 225);
   assert.equal(snap.nfCount, 2);
   assert.equal(snap.forestRootHex, bytesToHex(mock.forest.snapshotHash()));
-  assert.equal(snap.allowCompactSuite, true);
+  assert.deepEqual(snap.checkpointSeqs, [225]);
   assert.ok(snap.leafPageFillPct >= 85 && snap.memoPageFillPct >= 85);
   assert.equal(snap.preopenActions.length, 2, "Both LeafPage & CompactMemoPage >= 85% trigger pre-open");
   assert.equal(snap.preopenActions[0].ixData[0], 0x0b); // InitLeafPage
@@ -179,7 +193,7 @@ test("GmaSyncEngine verifies O(1) Forest + 256-Shard IMT via NullifierPage, trig
   assert.deepEqual(opened, ["leaf", "memo"]);
   assert.deepEqual(sigs, ["open_leaf_1", "open_memo_1"]);
 
-  // Verify live operator-signed 4 kB (chunked 0x09 + 0x04) AND 12 kB (1-TX!) AND SIMD-0759 ML-DSA-44!
+  // Verify live operator-signed 4 kB (chunked 0x09 + 0x04) AND 8/12 kB (2-TX!) AND SIMD-0759 ML-DSA-44 on zero-conjecture SUITE_1IN_UNION!
   const opEd = parseOperatorSecretKey("11".repeat(32), "ed25519");
   const nfNew = new Uint8Array(32).fill(0x55);
   const witNew = sync.getImt().buildWitness(nfNew);
@@ -188,7 +202,7 @@ test("GmaSyncEngine verifies O(1) Forest + 256-Shard IMT via NullifierPage, trig
     programId: pid,
     payer: opEd.publicKey,
     epoch: 0,
-    suiteId: SUITE_1IN_COMPACT,
+    suiteId: SUITE_1IN_UNION,
     liveNextSeq: 225,
     liveNfCount: 2,
     nf1: nfNew,
@@ -202,7 +216,7 @@ test("GmaSyncEngine verifies O(1) Forest + 256-Shard IMT via NullifierPage, trig
     proofInline: new Uint8Array(0),
   });
 
-  // 4 kB: 11,381 B SUITE_1IN_COMPACT -> 3 chunk upload txs + 1 final 0x04 = 4 TX!
+  // 4 kB: 15,103 B SUITE_1IN_UNION -> 4 chunk upload txs + 1 final 0x04 = 5 TX!
   const sent4k = [];
   const exec4k = new SolanaRpcRelayExecutor({
     rpcUrl: "https://mock.local",
@@ -226,20 +240,20 @@ test("GmaSyncEngine verifies O(1) Forest + 256-Shard IMT via NullifierPage, trig
   });
   const res4k = await exec4k.relayVault({
     kind: "exit",
-    suiteId: SUITE_1IN_COMPACT,
+    suiteId: SUITE_1IN_UNION,
     bufNonce: 77n,
     bufferAddress: pid,
     bufferBump: 255,
     sessionId: 1,
-    proofBytes: new Uint8Array(11_381),
+    proofBytes: new Uint8Array(15_103),
     settlementIxBytes: baseIx.data,
     settlementAccounts: baseIx.keys,
   });
   assert.equal(res4k.status, "confirmed");
-  assert.equal(res4k.signatures.length, 4, "11.4 KB proof at 4 kB fits in 4 TX (3 upload + 1 settle)!");
-  assert.equal(res4k.uploadTxCount, 3);
+  assert.equal(res4k.signatures.length, 5, "15.1 KB zero-conjecture SUITE_1IN_UNION at 4 kB fits in 5 TX (4 upload + 1 settle)!");
+  assert.equal(res4k.uploadTxCount, 4);
 
-  // 12 kB (Feb 2027): SAME 11,381 B proof settles in 1 SINGLE TX (0 uploads)!
+  // 12 kB (Feb 2027): SAME 15,103 B SUITE_1IN_UNION settles in 2 TX (1 chunk + 1 settle)!
   const sent12k = [];
   const exec12k = new SolanaRpcRelayExecutor({
     rpcUrl: "https://mock.local",
@@ -262,17 +276,17 @@ test("GmaSyncEngine verifies O(1) Forest + 256-Shard IMT via NullifierPage, trig
   });
   const res12k = await exec12k.relayVault({
     kind: "exit",
-    suiteId: SUITE_1IN_COMPACT,
+    suiteId: SUITE_1IN_UNION,
     bufNonce: 78n,
     bufferAddress: pid,
     bufferBump: 255,
     sessionId: 2,
-    proofBytes: new Uint8Array(11_381),
+    proofBytes: new Uint8Array(15_103),
     settlementIxBytes: baseIx.data,
     settlementAccounts: baseIx.keys,
   });
-  assert.equal(res12k.signatures.length, 1, "11.4 KB proof at 12 kB MUST settle in 1 SINGLE TX!");
-  assert.equal(res12k.uploadTxCount, 0);
+  assert.equal(res12k.signatures.length, 2, "15.1 KB SUITE_1IN_UNION at 12 kB settles in 2 TX (1 upload + 1 settle)!");
+  assert.equal(res12k.uploadTxCount, 1);
 
   // SIMD-0759 ML-DSA-44 operator signer on 12 kB -> Tx v2 (0x82) with 3,734 B PQ signature!
   const opPq = parseOperatorSecretKey("22".repeat(32), "ml-dsa-44");
@@ -300,16 +314,16 @@ test("GmaSyncEngine verifies O(1) Forest + 256-Shard IMT via NullifierPage, trig
   });
   const resPq = await execPq.relayVault({
     kind: "exit",
-    suiteId: SUITE_1IN_COMPACT,
+    suiteId: SUITE_1IN_UNION,
     bufNonce: 79n,
     bufferAddress: pid,
     bufferBump: 255,
     sessionId: 3,
-    proofBytes: new Uint8Array(11_381),
+    proofBytes: new Uint8Array(15_103),
     settlementIxBytes: baseIx.data,
     settlementAccounts: baseIx.keys,
   });
-  assert.equal(resPq.signatures.length, 2, "ML-DSA-44 11.4 KB proof at 12 kB settles cleanly in 2 TX (1 chunk + 1 settle)!");
+  assert.equal(resPq.signatures.length, 2, "ML-DSA-44 15.1 KB zero-conjecture proof at 12 kB settles cleanly in 2 TX (1 chunk + 1 settle)!");
 });
 
 test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDelegate rejection, pre-upload fee check, CORS, idempotency", async () => {
@@ -427,12 +441,14 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
   assert.equal(qT22Card.status, 200, "Spending Card MUST support allowlisted Token-2022 mints!");
 
   // Regression: `spliceFreshSettlementIx` on `0x04 SpendMasp` MUST set `SPEND_FLAGS.AUTO_CLOSE_PROOF` (0x40),
-  // NEVER `0x10` (`SPEND_FLAGS.HAS_BOB_CH44`), which collides with `HAS_BOB_XWING` (0x20) -> 7101 ERR_BAD_IX!
+  // NEVER `0x10` (`SPEND_FLAGS.HAS_BOB_CH55`), and preserve `USE_CHECKPOINT` account cleanly!
   const xwingSpendIx = ixSpendMasp({
     programId: pid,
     payer: op.publicKey,
     epoch: 0,
     suiteId: SUITE_1IN_UNION,
+    targetSeq: 5,
+    useCheckpoint: true,
     liveNextSeq: 5,
     liveNfCount: 0,
     nf1: new Uint8Array(32).fill(9),
@@ -443,8 +459,8 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
     feeDest: op.publicKey,
     cmChg: [1, 2, 3, 4, 5, 6, 7, 8],
     cmBob: [9, 10, 11, 12, 13, 14, 15, 16],
-    sb44: { viewTag: new Uint8Array([1, 2, 3]), backup44: new Uint8Array(44).fill(3) },
-    bobXwing: new Uint8Array(1155).fill(4),
+    sb55: { viewTag: new Uint8Array([1, 2, 3]), backup55: new Uint8Array(55).fill(3) },
+    bobXwing: new Uint8Array(STEALTH_XWING_MAIL_LEN).fill(4),
     memoPage1: 0,
     ctPage: 0,
     proofInline: new Uint8Array(0),
@@ -455,6 +471,7 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
     settlementAccounts: xwingSpendIx.keys,
     feeOwner: op.publicKey,
   });
+  assert.equal(xwingPlan.feeDest, op.publicKey, "USE_CHECKPOINT 0x04 MUST resolve feeDest cleanly!");
   const splicedXwing = spliceFreshSettlementIx({
     plan: xwingPlan,
     programId: pid,
@@ -470,7 +487,7 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
   const splicedFlags = splicedXwing.data[2];
   assert.notEqual(splicedFlags & SPEND_FLAGS.PROOF_IN_ACC, 0, "PROOF_IN_ACC must be set");
   assert.notEqual(splicedFlags & SPEND_FLAGS.AUTO_CLOSE_PROOF, 0, "0x04 AUTO_CLOSE_PROOF (0x40) must be set");
-  assert.equal(splicedFlags & SPEND_FLAGS.HAS_BOB_CH44, 0, "0x04 HAS_BOB_CH44 (0x10) must NOT be set on X-Wing spend");
+  assert.equal(splicedFlags & SPEND_FLAGS.HAS_BOB_CH55, 0, "0x04 HAS_BOB_CH55 (0x10) must NOT be set on X-Wing spend");
   assert.notEqual(splicedFlags & SPEND_FLAGS.HAS_BOB_XWING, 0, "HAS_BOB_XWING (0x20) must be preserved");
 
   // PermanentDelegate rejected 422
@@ -515,7 +532,7 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
   assert.equal(Buffer.from(w2.witness1Base64, "base64").length, 72);
 
   // Unused imports check
-  assert.ok(AudrenLedgerState && hexToBytes("0011").length === 2 && SUITE_2IN_COMPACT === 4 && SOLANA_TX_SIZE_SIMD_0742 === 8192);
+  assert.ok(AudrenLedgerState && hexToBytes("0011").length === 2 && SUITE_2IN_UNION === 3 && SOLANA_TX_SIZE_SIMD_0742 === 8192);
   assert.ok(USDC_MINT_MAINNET && deriveAssociatedTokenAddress(op.publicKey, USDC_MINT_MAINNET) && deriveAssetId(USDC_MINT_MAINNET));
   assert.ok(measureV1TxSize({ feePayer: op.publicKey, instructions: [], heapSize: SOLANA_TX_V1_ZK_HEAP_SIZE }).fits);
   const v1WithHeap = compileAndSignV1Tx({
@@ -528,52 +545,119 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
   const cfgMask = new DataView(v1WithHeap.buffer, v1WithHeap.byteOffset + 4, 4).getUint32(0, true);
   assert.notEqual(cfgMask & 0b10000, 0, "V1 tx with heapSize MUST set CONFIG_MASK_HEAP_SIZE (0b10000)");
 
-  // Regression H8: Page-boundary account preservation across 0x04 (2-in/2-out seq=255), 0x05 (nfCount=255), and 0x0D (nfCount=255)
-  const spendSeq255 = ixSpendMasp({
+  // Zero-conjecture 2-Stage Resumable Spend (`0x09` full upload -> `0x13` TX A -> live IMT refresh -> `0x14` TX B at nfCount=255!)
+  const nf1R = new Uint8Array(32).fill(1);
+  const nf2R = new Uint8Array(32).fill(2);
+  const startBuild = ixStartResumableSpend({
     programId: pid,
     payer: op.publicKey,
     epoch: 0,
-    suiteId: SUITE_2IN_COMPACT,
-    liveNextSeq: 255,
-    liveNfCount: 90,
-    nf1: new Uint8Array(32).fill(1),
-    imtWit1: new Uint8Array(72),
-    nf2: { nf: new Uint8Array(32).fill(2), imtWit: new Uint8Array(72) },
+    suiteId: SUITE_2IN_UNION,
+    pstateNonce: 99n,
+    targetSeq: 5,
+    useCheckpoint: true,
+    nf1: nf1R,
+    nf2: nf2R,
     cmChg: [1, 2, 3, 4, 5, 6, 7, 8],
     cmBob: [9, 10, 11, 12, 13, 14, 15, 16],
-    assetKind: ASSET_KIND.NATIVE_SOL,
+    relayerFee: 50_000n,
     assetId: deriveNativeSolAssetId(),
-    proofInline: new Uint8Array(0),
+    feeDest: op.publicKey,
+    sb55: { viewTag: new Uint8Array([1, 2, 3]), backup55: new Uint8Array(55).fill(7) },
+    proofBuf: WSOL_MINT,
   });
-  const planSeq255 = parseSettlementPlan({ kind: "spend", settlementIxBytes: spendSeq255.data, settlementAccounts: spendSeq255.keys });
-  const splicedSeq255 = spliceFreshSettlementIx({
-    plan: planSeq255,
-    programId: pid,
-    epoch: 0,
-    baseIxBytes: spendSeq255.data,
-    baseAccounts: spendSeq255.keys,
-    operator: op.publicKey,
-    freshWit1: new Uint8Array(72),
-    freshWit2: new Uint8Array(72),
-    freshNfCount: 90,
-    proofInlineTail: new Uint8Array(0),
-  });
-  assert.equal(splicedSeq255.accounts.length, spendSeq255.keys.length, "H8: 2-in/2-out seq=255 MUST preserve leaf_page2");
-
-  const escNf255 = ixExecViaEscrowMasp({
+  const finIx = ixFinishResumableSpend({
     programId: pid,
     payer: op.publicKey,
     epoch: 0,
-    suiteId: SUITE_2IN_COMPACT,
+    suiteId: SUITE_2IN_UNION,
+    proofState: startBuild.proofStateAddress,
+    proofBuf: WSOL_MINT,
+    liveNextSeq: 255,
+    liveNfCount: 255,
+    nf1: nf1R,
+    imtWit1: new Uint8Array(72),
+    nf2: { nf: nf2R, imtWit: new Uint8Array(72) },
+    hasChg: true,
+    hasBob: true,
+    relayerFee: 50_000n,
+    assetKind: ASSET_KIND.NATIVE_SOL,
+    assetId: deriveNativeSolAssetId(),
+    feeDest: op.publicKey,
+    sb55: { viewTag: new Uint8Array([1, 2, 3]), backup55: new Uint8Array(55).fill(7) },
+    memoPage1: 0,
+  });
+  const resPlan = parseSettlementPlan({
+    kind: "resumable_spend",
+    startIxBytes: startBuild.instruction.data,
+    startAccounts: startBuild.instruction.keys,
+    settlementIxBytes: finIx.data,
+    settlementAccounts: finIx.keys,
+    feeOwner: op.publicKey,
+  });
+  assert.equal(resPlan.suiteId, SUITE_2IN_UNION);
+  assert.equal(resPlan.is2In, true);
+  assert.equal(resPlan.feeAmount, 50_000n);
+  assert.equal(resPlan.feeDest, op.publicKey);
+
+  let refreshCalled = 0;
+  const sentResumable = [];
+  const execResumable = new SolanaRpcRelayExecutor({
+    rpcUrl: "https://mock.local",
+    programId: pid,
+    operatorSigner: op,
+    maxTxSize: SOLANA_TX_V1_MAX_SIZE,
+    refreshWitness: async () => {
+      refreshCalled += 1;
+      return { wit1: new Uint8Array(72), wit2: new Uint8Array(72), nfCount: 255 };
+    },
+    async fetch(_u, init) {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      if (body.method === "getLatestBlockhash") return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: { blockhash: WSOL_MINT } } }));
+      if (body.method === "sendTransaction") {
+        const raw = Uint8Array.from(atob(body.params[0]), (c) => c.charCodeAt(0));
+        assert.ok(raw.length <= SOLANA_TX_V1_MAX_SIZE);
+        sentResumable.push(raw);
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: `sig_res_${sentResumable.length}` }));
+      }
+      if (body.method === "getSignatureStatuses") return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: [{ slot: 777, err: null, confirmationStatus: "confirmed" }] } }));
+      throw new Error(`unexpected ${body.method}`);
+    },
+  });
+  const res2In = await execResumable.relayVault({
+    kind: "resumable_spend",
+    suiteId: SUITE_2IN_UNION,
+    bufNonce: 88n,
+    bufferAddress: pid,
+    bufferBump: 255,
+    sessionId: 4,
+    proofBytes: new Uint8Array(18_293),
+    startIxBytes: startBuild.instruction.data,
+    startAccounts: startBuild.instruction.keys,
+    settlementIxBytes: finIx.data,
+    settlementAccounts: finIx.keys,
+  });
+  assert.equal(res2In.status, "confirmed");
+  assert.equal(refreshCalled, 1, "resumable_spend MUST refresh IMT witnesses AFTER TX A confirms!");
+  assert.equal(res2In.uploadTxCount, 5, "18,293 B SUITE_2IN_UNION uploads in 5 chunks at 4 kB");
+  assert.equal(res2In.signatures.length, 7, "5 upload + TX A (0x13) + TX B (0x14) = 7 TX at 4 kB!");
+
+  // Regression: 0x05 ExecViaEscrowMasp & 0x0D OpenDefiEscrow with USE_CHECKPOINT preserve exact feeDest & nfPage
+  const escCkpt = ixExecViaEscrowMasp({
+    programId: pid,
+    payer: op.publicKey,
+    epoch: 0,
+    suiteId: SUITE_1IN_UNION,
     targetSeq: 10,
+    useCheckpoint: true,
     liveNextSeq: 10,
     liveNfCount: 255,
     nf1: new Uint8Array(32).fill(1),
     imtWit1: new Uint8Array(72),
-    nf2: { nf: new Uint8Array(32).fill(2), imtWit: new Uint8Array(72) },
     swapInAmount: 100n,
-    relayerFee: 0n,
+    relayerFee: 500n,
     minOut: 90n,
+    refundLeftover: false,
     srcAssetId: deriveAssetId(USDC_MINT_MAINNET),
     srcMint: USDC_MINT_MAINNET,
     srcTokProg: SPL_TOKEN_PROGRAM_ID,
@@ -586,41 +670,42 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
     routerAccs: [{ pubkey: op.publicKey, isSigner: false, isWritable: false }],
     routerIxData: new Uint8Array([1]),
     recBundle: new Uint8Array(146).fill(1),
+    feeAta: op.publicKey,
     memoPage1: 0,
     proofInline: new Uint8Array(0),
   });
-  const planEsc255 = parseSettlementPlan({ kind: "escrow", settlementIxBytes: escNf255.data, settlementAccounts: escNf255.keys });
-  const splicedEsc255 = spliceFreshSettlementIx({
-    plan: planEsc255,
+  const planEsc = parseSettlementPlan({ kind: "escrow", settlementIxBytes: escCkpt.data, settlementAccounts: escCkpt.keys });
+  assert.equal(planEsc.feeDest, op.publicKey, "0x05 with USE_CHECKPOINT must resolve feeDest");
+  const splicedEsc = spliceFreshSettlementIx({
+    plan: planEsc,
     programId: pid,
     epoch: 0,
-    baseIxBytes: escNf255.data,
-    baseAccounts: escNf255.keys,
+    baseIxBytes: escCkpt.data,
+    baseAccounts: escCkpt.keys,
     operator: op.publicKey,
     freshWit1: new Uint8Array(72),
-    freshWit2: new Uint8Array(72),
-    freshNfCount: 255,
+    freshNfCount: 256,
     proofInlineTail: new Uint8Array(0),
   });
-  assert.equal(splicedEsc255.accounts.length, escNf255.keys.length, "H8: 0x05 nfCount=255 MUST NOT duplicate nf_page0");
-  assert.equal(splicedEsc255.accounts.at(-2).pubkey, nfPagePda(pid, 0, 0).address);
-  assert.equal(splicedEsc255.accounts.at(-1).pubkey, nfPagePda(pid, 0, 1).address);
+  assert.equal(splicedEsc.accounts.length, escCkpt.keys.length);
+  assert.equal(splicedEsc.accounts.at(-1).pubkey, nfPagePda(pid, 0, 1).address);
 
-  const openNf255 = ixOpenDefiEscrow({
+  const openCkpt = ixOpenDefiEscrow({
     programId: pid,
     payer: op.publicKey,
     epoch: 0,
-    suiteId: SUITE_2IN_COMPACT,
+    suiteId: SUITE_1IN_UNION,
     targetSeq: 10,
+    useCheckpoint: true,
     liveNextSeq: 10,
     liveNfCount: 255,
     nf1: new Uint8Array(32).fill(1),
     imtWit1: new Uint8Array(72),
-    nf2: { nf: new Uint8Array(32).fill(2), imtWit: new Uint8Array(72) },
     swapInAmount: 100n,
-    relayerFee: 0n,
+    relayerFee: 500n,
     minOut: 90n,
     expirySlot: 1000n,
+    refundLeftover: false,
     nRouter: 1,
     srcAssetId: deriveAssetId(USDC_MINT_MAINNET),
     srcMint: USDC_MINT_MAINNET,
@@ -632,24 +717,24 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
     routerIxHash: new Uint8Array(32),
     routerAccsHash: new Uint8Array(32),
     recBundle: new Uint8Array(146).fill(1),
+    feeAta: op.publicKey,
     proofInline: new Uint8Array(0),
   });
-  const planOpen255 = parseSettlementPlan({ kind: "heavy_open", settlementIxBytes: openNf255.data, settlementAccounts: openNf255.keys });
-  const splicedOpen255 = spliceFreshSettlementIx({
-    plan: planOpen255,
+  const planOpen = parseSettlementPlan({ kind: "heavy_open", settlementIxBytes: openCkpt.data, settlementAccounts: openCkpt.keys });
+  assert.equal(planOpen.feeDest, op.publicKey, "0x0D with USE_CHECKPOINT must resolve feeDest");
+  const splicedOpen = spliceFreshSettlementIx({
+    plan: planOpen,
     programId: pid,
     epoch: 0,
-    baseIxBytes: openNf255.data,
-    baseAccounts: openNf255.keys,
+    baseIxBytes: openCkpt.data,
+    baseAccounts: openCkpt.keys,
     operator: op.publicKey,
     freshWit1: new Uint8Array(72),
-    freshWit2: new Uint8Array(72),
-    freshNfCount: 255,
+    freshNfCount: 256,
     proofInlineTail: new Uint8Array(0),
   });
-  assert.equal(splicedOpen255.accounts.length, openNf255.keys.length, "H8: 0x0D nfCount=255 MUST NOT duplicate nf_page0");
-  assert.equal(splicedOpen255.accounts.at(-2).pubkey, nfPagePda(pid, 0, 0).address);
-  assert.equal(splicedOpen255.accounts.at(-1).pubkey, nfPagePda(pid, 0, 1).address);
+  assert.equal(splicedOpen.accounts.length, openCkpt.keys.length);
+  assert.equal(splicedOpen.accounts.at(-1).pubkey, nfPagePda(pid, 0, 1).address);
 
   // Regression M4: cost-recovery card_pay with createRecipientAta=true MUST quote non-zero fee
   const qCardAta = await (

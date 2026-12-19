@@ -10,6 +10,7 @@ import {
   base58Encode,
   cardAtaPda,
   cardPda,
+  checkpointRingPda,
   ctPagePda,
   DEFAULT_PROGRAM_ID,
   defiTicketPda,
@@ -22,6 +23,7 @@ import {
   nfPagePda,
   poolConfigPda,
   proofBufPda,
+  proofStatePda,
   rootHistPda,
   SPL_TOKEN_PROGRAM_ID,
   SYSTEM_PROGRAM_ID,
@@ -44,6 +46,7 @@ export {
   base58Encode,
   cardAtaPda,
   cardPda,
+  checkpointRingPda,
   ctPagePda,
   DEFAULT_PROGRAM_ID,
   defiTicketPda,
@@ -56,6 +59,7 @@ export {
   nfPagePda,
   poolConfigPda,
   proofBufPda,
+  proofStatePda,
   rootHistPda,
   SPL_TOKEN_PROGRAM_ID,
   SYSTEM_PROGRAM_ID,
@@ -73,6 +77,8 @@ export const USDC_MINT_MAINNET = USDC_MINT;
 export const deriveMaspPoolPda = (programId: string, epoch = 0): string => maspPoolPda(programId, epoch).address;
 export const derivePoolConfigPda = (programId: string, epoch = 0): string => poolConfigPda(programId, epoch).address;
 export const deriveRootHistPda = (programId: string, epoch = 0): string => rootHistPda(programId, epoch).address;
+export const deriveCheckpointRingPda = (programId: string, epoch = 0): string =>
+  checkpointRingPda(programId, epoch).address;
 export const deriveImtShardPda = (programId: string, epoch: number, shard: number): string =>
   imtShardPda(programId, epoch, shard).address;
 export const deriveLeafPagePda = (programId: string, epoch: number, pageId: number): string =>
@@ -85,6 +91,8 @@ export const deriveCtPagePda = (programId: string, epoch: number, pageId: number
   ctPagePda(programId, epoch, pageId).address;
 export const deriveProofBufPda = (programId: string, authority: string, nonce: bigint): { address: string; bump: number } =>
   proofBufPda(programId, authority, nonce);
+export const deriveProofStatePda = (programId: string, authority: string, nonce: bigint): { address: string; bump: number } =>
+  proofStatePda(programId, authority, nonce);
 
 export const deriveAssociatedTokenAddress = (
   owner: string,
@@ -107,6 +115,7 @@ export function createGmaAddressDeriver(
     epoch,
     maspPoolPda: maspPoolAddr,
     poolConfigPda: poolConfigPda(programId, epoch).address,
+    checkpointRingPda: checkpointRingPda(programId, epoch).address,
     leafPagePda: (pageId) => leafPagePda(programId, epoch, pageId),
     nfPagePda: (pageId) => nfPagePda(programId, epoch, pageId),
     memoPagePda: (pageId) => memoPagePda(programId, epoch, pageId),

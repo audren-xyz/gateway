@@ -5,7 +5,7 @@
 
 CLUSTER=mainnet-beta
 SOLANA_RPC_URL=https://api.mainnet-beta.solana.com
-PROGRAM_ID=AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De
+PROGRAM_ID=AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt
 EPOCH=0
 RELAYER_SECRET_KEY=
 PRICING_MODE=cost-recovery

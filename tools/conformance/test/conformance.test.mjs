@@ -36,7 +36,6 @@ function makeEmptyEpochMap(addrs) {
 
   const cfg = new Uint8Array(POOL_CONFIG_SIZE);
   cfg.set(TE.encode(MAGIC.CFG), 0);
-  cfg[14] = 1;
 
   const memo0 = new Uint8Array(COMPACT_MEMO_PAGE_SIZE);
   memo0.set(TE.encode(MAGIC.CMP), 0);

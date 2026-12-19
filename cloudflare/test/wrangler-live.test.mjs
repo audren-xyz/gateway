@@ -6,12 +6,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   createGmaAddressDeriver,
+  DEFAULT_PROGRAM_ID,
   RedundantForestClient,
   SPL_TOKEN_PROGRAM_ID,
   USDC_MINT_DEVNET,
   WSOL_MINT,
 } from "@audren-xyz/gateway-core";
 import {
+  CHECKPOINT_RING_SIZE,
   COMPACT_MEMO_PAGE_SIZE,
   CT_PAGE_HDR,
   CT_PAGE_SIZE,
@@ -25,7 +27,7 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfDir = path.resolve(__dirname, "..");
-const PROGRAM_ID = "AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De";
+const PROGRAM_ID = DEFAULT_PROGRAM_ID;
 const TEST_RELAYER_SECRET_KEY = "44".repeat(32);
 
 function toB64(buf) {
@@ -52,7 +54,9 @@ function buildMockSolanaAccounts() {
 
   const cfg = new Uint8Array(POOL_CONFIG_SIZE);
   cfg.set(TE.encode(MAGIC.CFG), 0);
-  cfg[14] = 1;
+
+  const ckpt = new Uint8Array(CHECKPOINT_RING_SIZE);
+  ckpt.set(TE.encode(MAGIC.CKPT), 0);
 
   const memo0 = new Uint8Array(COMPACT_MEMO_PAGE_SIZE);
   memo0.set(TE.encode(MAGIC.CMP), 0);
@@ -65,6 +69,7 @@ function buildMockSolanaAccounts() {
     map: new Map([
       [addrs.maspPoolPda, { b64: toB64(pool), owner: PROGRAM_ID }],
       [addrs.poolConfigPda, { b64: toB64(cfg), owner: PROGRAM_ID }],
+      [addrs.checkpointRingPda, { b64: toB64(ckpt), owner: PROGRAM_ID }],
       [addrs.memoPagePda(0).address, { b64: toB64(memo0), owner: PROGRAM_ID }],
       [addrs.ctPagePda(0).address, { b64: toB64(ct0), owner: PROGRAM_ID }],
       [WSOL_MINT, { b64: makeSplMintBytes(9), owner: SPL_TOKEN_PROGRAM_ID }],

@@ -22,6 +22,7 @@ import {
   IX_TAG,
   LEAF_PAGE_CAP,
   LEAF_PAGE_SIZE,
+  parseCheckpointRing,
   parseImtShard,
   parseMaspPool,
   parsePoolConfig,
@@ -44,6 +45,7 @@ export interface GmaAddressDeriver {
   epoch: number;
   maspPoolPda: string;
   poolConfigPda: string;
+  checkpointRingPda?: string;
   leafPagePda(pageId: number): PdaResult;
   nfPagePda(pageId: number): PdaResult;
   memoPagePda(pageId: number): PdaResult;
@@ -85,7 +87,8 @@ export interface GmaSyncSnapshot {
   totalMemos: number;
   totalKems: number;
   paused: number;
-  allowCompactSuite: boolean;
+  checkpointSeqs: number[];
+  lastCheckpointSlot: string;
   preopenActions: PagePreopenAction[];
 }
 
@@ -122,7 +125,8 @@ export class GmaSyncEngine {
   private totalMemos = 0;
   private totalKems = 0;
   private paused = 0;
-  private allowCompactSuite = false;
+  private checkpointSeqs: number[] = [];
+  private lastCheckpointSlot = 0n;
   private inflightSync: Promise<GmaSyncSnapshot> | null = null;
 
   constructor(provider: GmaAccountProvider, addrs: GmaAddressDeriver) {
@@ -193,7 +197,8 @@ export class GmaSyncEngine {
       totalMemos: this.totalMemos,
       totalKems: this.totalKems,
       paused: this.paused,
-      allowCompactSuite: this.allowCompactSuite,
+      checkpointSeqs: [...this.checkpointSeqs],
+      lastCheckpointSlot: this.lastCheckpointSlot.toString(),
       preopenActions,
     };
   }
@@ -272,7 +277,10 @@ export class GmaSyncEngine {
   }
 
   private async runSync(): Promise<GmaSyncSnapshot> {
-    const [poolRaw, cfgRaw] = await this.fetchBatched([this.addrs.maspPoolPda, this.addrs.poolConfigPda]);
+    const headerKeys = this.addrs.checkpointRingPda
+      ? [this.addrs.maspPoolPda, this.addrs.poolConfigPda, this.addrs.checkpointRingPda]
+      : [this.addrs.maspPoolPda, this.addrs.poolConfigPda];
+    const [poolRaw, cfgRaw, ckptRaw] = await this.fetchBatched(headerKeys);
     if (!poolRaw) throw new Error(`MaspPool (${this.addrs.maspPoolPda}) missing on RPC`);
     if (!cfgRaw) throw new Error(`PoolConfig (${this.addrs.poolConfigPda}) missing on RPC`);
 
@@ -348,7 +356,19 @@ export class GmaSyncEngine {
     this.totalMemos = ledger.memos.length;
     this.totalKems = ledger.mails.length;
     this.paused = config.paused;
-    this.allowCompactSuite = config.allowCompactSuite;
+    if (ckptRaw) {
+      try {
+        const ring = parseCheckpointRing(ckptRaw);
+        this.checkpointSeqs = ring.entries.map((e) => e.seq).sort((a, b) => a - b);
+        this.lastCheckpointSlot = ring.lastPinSlot;
+      } catch {
+        this.checkpointSeqs = [];
+        this.lastCheckpointSlot = 0n;
+      }
+    } else {
+      this.checkpointSeqs = [];
+      this.lastCheckpointSlot = 0n;
+    }
 
     // Exact active-page fill percentages for >= 85% proactive pre-opening!
     if (leafPagesRaw.length > 0) {

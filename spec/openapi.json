@@ -70,7 +70,7 @@
     },
     "/v1/relay/vault": {
       "post": {
-        "summary": "Relay a shielded Vault proof via adaptive chunk upload into settlement (0x04/0x05/0x0D/0x0E)",
+        "summary": "Relay a shielded Vault proof via adaptive chunk upload into settlement (0x04/0x05/0x0D/0x0E or 2-stage resumable 0x13/0x14)",
         "requestBody": {
           "required": true,
           "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RelayVaultRequest" } } }
@@ -160,6 +160,7 @@
           "poolPda": { "type": "string" },
           "maspPoolPda": { "type": "string" },
           "poolConfigPda": { "type": "string" },
+          "checkpointRingPda": { "type": "string" },
           "feePayer": { "type": "string" },
           "feeOwner": { "type": "string" },
           "feeAtas": { "type": "object", "additionalProperties": { "type": "string" } },
@@ -176,7 +177,7 @@
           "nfPageSeq": { "type": "integer" },
           "memoPageSeq": { "type": "integer" },
           "ctPageSeq": { "type": "integer" },
-          "allowCompactSuite": { "type": "boolean" },
+          "checkpointSeqs": { "type": "array", "items": { "type": "integer" } },
           "paused": { "type": "integer" },
           "zeroIndexerGma": { "type": "boolean", "const": true },
           "relayMode": { "type": "string", "enum": ["operator-signed", "passthrough"] }
@@ -208,7 +209,7 @@
           "leafPageFillPct": { "type": "number" },
           "memoPageFillPct": { "type": "number" },
           "ctPageFillPct": { "type": "number" },
-          "allowCompactSuite": { "type": "boolean" },
+          "checkpointSeqs": { "type": "array", "items": { "type": "integer" } },
           "paused": { "type": "integer" },
           "preopenActionsPending": { "type": "integer" }
         }
@@ -219,7 +220,7 @@
         "properties": {
           "operation": { "type": "string", "enum": ["spend", "transact", "swap", "heavy_swap", "exit", "card_pay", "card_swap", "card_reclaim"] },
           "mint": { "type": "string" },
-          "suiteId": { "type": "integer", "enum": [1, 2, 4] },
+          "suiteId": { "type": "integer", "enum": [1, 3] },
           "kemCount": { "type": "integer", "minimum": 0, "maximum": 1 },
           "hasXwing": { "type": "boolean" },
           "nOut": { "type": "integer", "minimum": 0, "maximum": 3 },
@@ -293,11 +294,16 @@
         "properties": {
           "operationId": { "type": "string" },
           "quoteId": { "type": "string" },
-          "kind": { "type": "string", "enum": ["spend", "transact", "escrow", "heavy_open", "heavy_settle", "exit"] },
-          "suiteId": { "type": "integer", "enum": [1, 2, 4] },
+          "kind": { "type": "string", "enum": ["spend", "resumable_spend", "transact", "escrow", "heavy_open", "heavy_settle", "exit"] },
+          "suiteId": { "type": "integer", "enum": [1, 3] },
           "proofBase64": { "type": "string" },
           "settlementIxBase64": { "type": "string" },
           "settlementAccounts": { "type": "array", "items": { "$ref": "#/components/schemas/AccountMeta" } },
+          "startIxBase64": { "type": "string" },
+          "startAccounts": { "type": "array", "items": { "$ref": "#/components/schemas/AccountMeta" } },
+          "startProofBufAccountIndex": { "type": "integer" },
+          "startProofStateAccountIndex": { "type": "integer" },
+          "proofStateAccountIndex": { "type": "integer" },
           "computeUnitLimit": { "type": "integer" },
           "ensureAtas": {
             "type": "array",
@@ -362,7 +368,7 @@
         "properties": {
           "ok": { "type": "boolean", "const": true },
           "operationId": { "type": "string" },
-          "kind": { "type": "string", "enum": ["spend", "transact", "escrow", "heavy_open", "heavy_settle", "exit", "card"] },
+          "kind": { "type": "string", "enum": ["spend", "resumable_spend", "transact", "escrow", "heavy_open", "heavy_settle", "exit", "card"] },
           "status": { "type": "string", "enum": ["in_progress", "submitted", "confirmed", "failed"] },
           "signatures": { "type": "array", "items": { "type": "string" } },
           "finalSignature": { "type": "string" },

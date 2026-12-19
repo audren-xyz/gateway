@@ -6,9 +6,8 @@ export {
   ImtClient,
   ImtShardClient,
   RedundantForestClient,
-  SUITE_1IN_COMPACT,
   SUITE_1IN_UNION,
-  SUITE_2IN_COMPACT,
+  SUITE_2IN_UNION,
 } from "@audren-xyz/sdk";
 export * from "./pda.js";
 export * from "./mint-inspector.js";
