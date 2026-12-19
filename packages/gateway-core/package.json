@@ -1,6 +1,6 @@
 {
   "name": "@audren-xyz/gateway-core",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "type": "module",
   "publishConfig": {
     "access": "public"
@@ -8,7 +8,7 @@
   "files": [
     "dist"
   ],
-  "description": "Zero-indexer gMA sync engine, Depth-30 IMT witness sequencer, pooled ProofBuffer manager, 85%-threshold OpenPage pre-opener, policy engine, and audren-gateway/v1 Fetch-API router.",
+  "description": "Zero-indexer gMA sync engine (O(1) 889M-note Redundant Forest + 256-shard Depth-30 IMT via NullifierPage), zero-capital-lockup ProofBuf nonce allocator, 85%-threshold page pre-opener, dynamic multi-asset policy engine, and audren-gateway/v1 Fetch-API router.",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -18,11 +18,12 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "node -e \"import('node:fs').then(f=>f.rmSync('dist',{recursive:true,force:true}))\" && tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit",
     "test": "pnpm build && node --test test/*.test.mjs"
   },
   "dependencies": {
+    "@audren-xyz/sdk": "^1.14.0",
     "@noble/curves": "^2.4.0",
     "@noble/hashes": "^2.4.0",
     "@noble/post-quantum": "^0.8.0"

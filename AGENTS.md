@@ -4,9 +4,9 @@ Standalone open-source reference implementation of **`audren-gateway/v1`** (`v1.
 
 ## Core Invariants
 
-1. **Zero Database / Zero Indexer:** `GmaSyncEngine` reconstructs BOTH the Depth-31 `Poseidon2-KB` commitment root (`cm_root`) and Depth-30 SHA-256 IMT root (`nf_root`) purely from on-chain `AUDRPOOL`, `AUDRLEDG`, and `AUDRKEMP` accounts via ordinary Solana `getMultipleAccounts`.
-2. **Exact Wire Parity with `audren-core`:** Seeds (`audren_pool`, `audren_ledger`, `audren_kem`), magics (`AUDRPOOL`, `AUDRLEDG`, `AUDRKEMP`), and IMT domains (`audren/pq/imt_leaf|`, `audren/pq/imt_node|`) MUST match `audren-xyz/audren` byte-for-byte.
-3. **Non-Custodial Boundary:** Never store or request user spending keys, viewing keys, or note plaintexts.
+1. **Zero Database / Zero Indexer:** `GmaSyncEngine` delegates directly to `@audren-xyz/sdk` (`AudrenLedgerState.fromGmaVerified`) to reconstruct BOTH the `O(1)` Redundant 4-ary `16×16` Commitment Forest (`AUDRMSP1` + `AUDRLFP1`) AND all 256 Depth-30 SHA-256 `ImtShard` trees (`AUDRNFP1` + `AUDRIM30`) plus `CompactMemoPage` (`AUDRMEM1`) & `CiphertextPage` (`AUDRCTP1`) purely via standard Solana `getMultipleAccounts`.
+2. **Zero Capital Lockup:** `ProofBufSlotAllocator` hands out fresh transient `u64` nonces for `0x09 WriteProofChunk` PDAs that auto-close inside `0x04`/`0x05`/`0x0D` (or via `0x0A CloseProofBuf` on error) with 100% rent refund.
+3. **Non-Custodial & Asset-Agnostic:** Never store or request user spending keys, viewing keys, or note plaintexts; accept any compatible Classic SPL or Token-2022 mint across both Vault and Spending Card flows.
 4. **Open-Source Hygiene:** Never commit `wrangler.prod.jsonc`, `.dev.vars`, Cloudflare `account_id`s, operator keypairs, or private RPC endpoints.
 
 ## Verification Commands

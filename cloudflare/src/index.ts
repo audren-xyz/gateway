@@ -1,13 +1,12 @@
 /**
  * Cloudflare Worker Entrypoint for Audren Gateway (`audren-gateway/v1`).
  *
- * Zero-database, zero-indexer, zero-manual-ATA architecture:
+ * Zero-database, zero-indexer, zero-manual-ATA, zero-buffer-capital architecture:
  * - Rung-0 deployment: set `RELAYER_SECRET_KEY` (and optional private `SOLANA_RPC_URL`) —
- *   `POOL_PDA`, `FEE_PAYER`, per-mint `fee_ata` (Classic SPL & Token-2022), and deterministic
- *   `36,048 B` `CreateAccountWithSeed` proof buffers are derived & provisioned automatically!
+ *   `MaspPool`, `PoolConfig`, `FEE_PAYER`, per-mint `fee_ata` (Classic SPL & Token-2022), and
+ *   transient auto-closed `ProofBuf` PDAs are derived & managed automatically!
  * - Accepts ANY compatible SPL or Token-2022 mint by default (or operator allowlist), with
  *   `cost-recovery` or `subsidized` pricing and pre-upload fee enforcement.
- * - Every derived default remains 100% overridable via environment variables.
  */
 
 import {
@@ -15,12 +14,11 @@ import {
   createGmaAddressDeriver,
   DEFAULT_PROGRAM_ID,
   defaultUsdcMintForCluster,
-  deriveDeterministicProofBuffers,
   GatewayPolicyEngine,
   GmaSyncEngine,
   JupiterPriceOracle,
   parseOperatorSecretKey,
-  ProofBufferPool,
+  ProofBufSlotAllocator,
   SolanaRpcGmaProvider,
   SolanaRpcMintInspector,
   SolanaRpcRelayExecutor,
@@ -35,47 +33,27 @@ export interface Env {
   SOLANA_RPC_URL?: string;
   CLUSTER?: "mainnet-beta" | "devnet" | "localnet";
   PROGRAM_ID?: string;
+  EPOCH?: string;
   POOL_PDA?: string;
   RELAYER_SECRET_KEY?: string;
-  /** Optional override when running read-only without `RELAYER_SECRET_KEY`. */
   FEE_PAYER?: string;
-  /** Optional cold wallet receiving collected fees (defaults to `FEE_PAYER`; ATAs derive automatically). */
   FEE_OWNER?: string;
-  /** Optional explicit JSON map `{ "<mint>": "<ata>" }` overriding auto-derived ATAs. */
   FEE_ATAS_JSON?: string;
-  /** Legacy/explicit ATA overrides (still supported for backwards compatibility). */
-  FEE_ATA?: string;
   FEE_ATA_WSOL?: string;
   FEE_ATA_USDC?: string;
-  /** Optional explicit comma-separated ProofBuffer addresses (auto-derived via `CreateAccountWithSeed` when unset). */
-  POOLED_BUFFERS?: string;
-  /** Number of deterministic auto-provisioned buffers when `POOLED_BUFFERS` is unset (default `2`, `1..16`). */
-  POOL_BUFFER_COUNT?: string;
-  /** `"cost-recovery"` (default) or `"subsidized"` ($0 user fee for any valid SPL/Token-2022 mint). */
+  /** Max concurrent in-flight chunked proof uploads (default `4`, `1..32`; zero pre-funded buffer rent!). */
+  MAX_CONCURRENT_PROOFS?: string;
   PRICING_MODE?: GatewayPricingMode;
-  /** `"any"` (default) or `"allowlist"` (restricts to `SUPPORTED_MINTS`). */
   MINT_POLICY?: GatewayMintPolicy;
-  /** Comma-separated mint list (used as allowlist when `MINT_POLICY=allowlist`, or advertised list when `MINT_POLICY=any`). */
   SUPPORTED_MINTS?: string;
-  /** Optional JSON map `{ "<mint>": { usdPrice?, tokensPerSol?, flatFeeAtomic? } }`. */
   MINT_RATES_JSON?: string;
-  /** `"jupiter"` (default on Mainnet for live SOL/USD & liquid SPL prices) or `"static"`. */
   PRICE_ORACLE?: "jupiter" | "static";
-  /** Optional static SOL/USD price fallback/override (e.g. for Devnet or offline tests). */
   SOL_PRICE_USD?: string;
-  /** Operator fee margin in basis points (default `500` = 5%). */
   MARGIN_BPS?: string;
-  /** Daily SOL cap (e.g. `"0.25"`) for `PRICING_MODE=subsidized` anti-drain safety. */
   MAX_DAILY_SPONSORED_SOL?: string;
-  /** `"true"` (default) or `"false"` to disable automatic `CreateAssociatedTokenAccountIdempotent`. */
   AUTO_CREATE_ATAS?: string;
-  /** `"true"` (default) or `"false"` to disable automatic `CreateAccountWithSeed` proof buffers. */
-  AUTO_PROVISION_BUFFERS?: string;
-  /** Maximum Solana transaction wire size in bytes (`"4096"` default; `"8192"` SIMD-0742 Jan 2027; `"12288"` Feb 2027). */
   MAX_TX_SIZE?: string;
-  /** Operator fee-payer signing scheme (`"ed25519"` default or `"ml-dsa-44"` FIPS 204 via SIMD-0759 TxV2). */
   RELAYER_SIGNER_SCHEME?: string;
-  /** Comma-separated allowed CORS origins (`"*"` default). */
   CORS_ORIGINS?: string;
 }
 
@@ -87,7 +65,7 @@ interface CachedRuntime {
   key: string;
   sync: GmaSyncEngine;
   executor: SolanaRpcRelayExecutor;
-  poolPda: string;
+  poolConfigPda: string;
   handler: (req: Request) => Promise<Response>;
 }
 
@@ -138,9 +116,7 @@ function buildRuntime(env: Env, fetchImpl?: typeof fetch): CachedRuntime {
     if (rawCluster === "mainnet-beta" || rawCluster === "devnet" || rawCluster === "localnet") {
       cluster = rawCluster;
     } else {
-      configBlockers.push(
-        `Invalid CLUSTER "${rawCluster}". Expected "mainnet-beta", "devnet", or "localnet".`,
-      );
+      configBlockers.push(`Invalid CLUSTER "${rawCluster}". Expected "mainnet-beta", "devnet", or "localnet".`);
     }
   }
   const explicitRpc = env.SOLANA_RPC_URL?.trim();
@@ -157,14 +133,13 @@ function buildRuntime(env: Env, fetchImpl?: typeof fetch): CachedRuntime {
         ? "http://127.0.0.1:8899"
         : DEFAULT_MAINNET_RPC);
   const programId = env.PROGRAM_ID?.trim() || DEFAULT_PROGRAM_ID;
+  const epoch = parseFiniteNumberEnv(env.EPOCH, "EPOCH", { fallback: 0, min: 0, max: 1_000_000, integer: true }, configBlockers);
+
   const rawScheme = env.RELAYER_SIGNER_SCHEME?.trim().toLowerCase();
   let signerScheme: OperatorSignerScheme = "ed25519";
   if (rawScheme) {
-    if (rawScheme === "ed25519" || rawScheme === "ml-dsa-44") {
-      signerScheme = rawScheme;
-    } else {
-      configBlockers.push(`Invalid RELAYER_SIGNER_SCHEME "${rawScheme}". Expected "ed25519" or "ml-dsa-44".`);
-    }
+    if (rawScheme === "ed25519" || rawScheme === "ml-dsa-44") signerScheme = rawScheme;
+    else configBlockers.push(`Invalid RELAYER_SIGNER_SCHEME "${rawScheme}". Expected "ed25519" or "ml-dsa-44".`);
   }
   const maxTxSize = parseFiniteNumberEnv(
     env.MAX_TX_SIZE,
@@ -196,23 +171,15 @@ function buildRuntime(env: Env, fetchImpl?: typeof fetch): CachedRuntime {
   let solPriceUsd: number | undefined;
   if (env.SOL_PRICE_USD?.trim()) {
     const parsed = Number(env.SOL_PRICE_USD.trim());
-    if (Number.isFinite(parsed) && parsed > 0) {
-      solPriceUsd = parsed;
-    } else {
-      configBlockers.push(`SOL_PRICE_USD must be a positive number (got "${env.SOL_PRICE_USD.trim()}").`);
-    }
+    if (Number.isFinite(parsed) && parsed > 0) solPriceUsd = parsed;
+    else configBlockers.push(`SOL_PRICE_USD must be a positive number (got "${env.SOL_PRICE_USD.trim()}").`);
   }
   const priceOracleMode = env.PRICE_ORACLE ?? (cluster === "mainnet-beta" ? "jupiter" : "static");
-  const marginBps = parseFiniteNumberEnv(
-    env.MARGIN_BPS,
-    "MARGIN_BPS",
-    { fallback: 500, min: 0, max: 5000, integer: true },
-    configBlockers,
-  );
-  const bufferCount = parseFiniteNumberEnv(
-    env.POOL_BUFFER_COUNT,
-    "POOL_BUFFER_COUNT",
-    { fallback: 2, min: 1, max: 16, integer: true },
+  const marginBps = parseFiniteNumberEnv(env.MARGIN_BPS, "MARGIN_BPS", { fallback: 500, min: 0, max: 5000, integer: true }, configBlockers);
+  const maxConcurrentProofs = parseFiniteNumberEnv(
+    env.MAX_CONCURRENT_PROOFS,
+    "MAX_CONCURRENT_PROOFS",
+    { fallback: 4, min: 1, max: 32, integer: true },
     configBlockers,
   );
   const maxDailySol = parseFiniteNumberEnv(
@@ -223,58 +190,22 @@ function buildRuntime(env: Env, fetchImpl?: typeof fetch): CachedRuntime {
   );
   const maxDailySponsoredLamports = BigInt(Math.max(0, Math.round(maxDailySol * 1e9)));
   const autoCreateAtas = parseBoolEnv(env.AUTO_CREATE_ATAS, true);
-  const autoProvisionBuffers = parseBoolEnv(env.AUTO_PROVISION_BUFFERS, true);
-  const corsOrigins = (env.CORS_ORIGINS ?? "*")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const corsOrigins = (env.CORS_ORIGINS ?? "*").split(",").map((s) => s.trim()).filter(Boolean);
 
   const cacheKey = JSON.stringify([
-    rpcUrl,
-    cluster,
-    programId,
-    env.POOL_PDA ?? "",
-    feePayer,
-    feeOwner,
-    env.FEE_ATA ?? "",
-    env.FEE_ATA_WSOL ?? "",
-    env.FEE_ATA_USDC ?? "",
-    env.FEE_ATAS_JSON ?? "",
-    env.POOLED_BUFFERS ?? "",
-    env.POOL_BUFFER_COUNT ?? "",
-    pricingMode,
-    mintPolicy,
-    rawSupported.join(","),
-    env.MINT_RATES_JSON ?? "",
-    priceOracleMode,
-    env.SOL_PRICE_USD ?? "",
-    env.MARGIN_BPS ?? "",
-    env.MAX_DAILY_SPONSORED_SOL ?? "",
-    autoCreateAtas,
-    autoProvisionBuffers,
-    maxTxSize,
-    signerScheme,
-    corsOrigins.join(","),
-    operatorSigner ? "1" : "0",
+    rpcUrl, cluster, programId, epoch, env.POOL_PDA ?? "", feePayer, feeOwner,
+    env.FEE_ATA_WSOL ?? "", env.FEE_ATA_USDC ?? "", env.FEE_ATAS_JSON ?? "",
+    maxConcurrentProofs, pricingMode, mintPolicy, rawSupported.join(","),
+    env.MINT_RATES_JSON ?? "", priceOracleMode, env.SOL_PRICE_USD ?? "",
+    marginBps, maxDailySol, autoCreateAtas, maxTxSize, signerScheme,
+    corsOrigins.join(","), operatorSigner ? "1" : "0",
   ]);
+  if (!fetchImpl && cached && cached.key === cacheKey) return cached;
 
-  if (!fetchImpl && cached && cached.key === cacheKey) {
-    return cached;
-  }
-
-  const addrs = createGmaAddressDeriver(programId, env.POOL_PDA?.trim() || undefined);
+  const addrs = createGmaAddressDeriver(programId, { epoch, poolPdaOverride: env.POOL_PDA?.trim() || undefined });
   const provider = new SolanaRpcGmaProvider(rpcUrl, fetchImpl);
   const sync = new GmaSyncEngine(provider, addrs);
-
-  const explicitBuffers = (env.POOLED_BUFFERS ?? "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const derivedSpecs =
-    explicitBuffers.length === 0 && autoProvisionBuffers && operatorSigner
-      ? deriveDeterministicProofBuffers(feePayer, programId, bufferCount)
-      : undefined;
-  const pool = new ProofBufferPool(explicitBuffers, 120_000, derivedSpecs);
+  const pool = new ProofBufSlotAllocator({ programId, feePayer, maxConcurrent: maxConcurrentProofs });
 
   const feeAtas: Record<string, string> = { ...parseJsonRecord<string>(env.FEE_ATAS_JSON, "FEE_ATAS_JSON", configBlockers) };
   if (env.FEE_ATA_WSOL?.trim()) feeAtas[WSOL_MINT] = env.FEE_ATA_WSOL.trim();
@@ -287,22 +218,21 @@ function buildRuntime(env: Env, fetchImpl?: typeof fetch): CachedRuntime {
   const policy = new GatewayPolicyEngine({
     cluster,
     programId,
-    poolPda: addrs.poolPda,
+    epoch,
+    poolPda: addrs.maspPoolPda,
+    poolConfigPda: addrs.poolConfigPda,
     feePayer,
     feeOwner,
-    feeAta: env.FEE_ATA?.trim() || undefined,
     feeAtas,
     supportedMints: rawSupported.length > 0 ? rawSupported : undefined,
     mintPolicy,
     pricingMode,
     mintRates,
-    // For devnet/localnet without an external price feed, use explicit SOL_PRICE_USD (or live oracle on Mainnet)
     solPriceUsd: solPriceUsd ?? (cluster !== "mainnet-beta" ? 150 : undefined),
     marginBps,
     maxDailySponsoredLamports,
     corsOrigins,
     autoCreateAtas,
-    autoProvisionBuffers,
     maxTxSize,
     txVersion,
     signerScheme,
@@ -314,16 +244,21 @@ function buildRuntime(env: Env, fetchImpl?: typeof fetch): CachedRuntime {
   const executor = new SolanaRpcRelayExecutor({
     rpcUrl,
     programId,
+    epoch,
     operatorSigner,
     feeOwner,
     fetch: fetchImpl,
     autoCreateAtas,
-    autoProvisionBuffers,
     maxTxSize: signerScheme === "ml-dsa-44" && maxTxSize < 8_192 ? 8_192 : maxTxSize,
     txVersion,
-    refreshImtWitnesses: async (nf0, nf1) => {
-      await sync.sync();
-      return sync.getImt().preparePair(nf0, nf1);
+    refreshWitness: async (nf1, nf2) => {
+      const snap = await sync.sync();
+      const imt = sync.getImt();
+      if (nf2) {
+        const [wit1, wit2] = sync.prepareWitnessPair(nf1, nf2);
+        return { wit1, wit2, nfCount: snap.nfCount };
+      }
+      return { wit1: imt.buildWitness(nf1), nfCount: snap.nfCount };
     },
   });
 
@@ -331,13 +266,10 @@ function buildRuntime(env: Env, fetchImpl?: typeof fetch): CachedRuntime {
     key: cacheKey,
     sync,
     executor,
-    poolPda: addrs.poolPda,
+    poolConfigPda: addrs.poolConfigPda,
     handler: createGatewayHandler({ sync, pool, policy, executor }),
   };
-
-  if (!fetchImpl) {
-    cached = runtime;
-  }
+  if (!fetchImpl) cached = runtime;
   return runtime;
 }
 
@@ -352,7 +284,7 @@ export default {
   async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
     const rt = buildRuntime(env);
     await rt.sync.sync();
-    const submitter = rt.executor.createPreopenSubmitter(rt.poolPda);
+    const submitter = rt.executor.createPreopenSubmitter(rt.poolConfigPda);
     if (submitter) {
       await rt.sync.executePreopenActions(submitter);
     }

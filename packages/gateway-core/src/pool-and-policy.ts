@@ -1,8 +1,20 @@
 /**
- * Pooled `36 KB` `ProofBuffer` Lease Allocator, Multi-Asset Policy & Fee Quoter,
+ * Zero-Capital-Lockup `ProofBuf` Slot Allocator, Dynamic Multi-Asset Policy & Fee Quoter,
  * and Pre-Upload Enforcement Engine for `audren-gateway/v1`.
  */
 
+import {
+  COMPACT_MEMO_CAP,
+  COMPACT_MEMO_PAGE_SIZE,
+  CT_PAGE_SIZE,
+  LEAF_PAGE_CAP,
+  LEAF_PAGE_SIZE,
+  NF_PAGE_CAP,
+  NF_PAGE_SIZE,
+  SUITE_1IN_COMPACT,
+  SUITE_1IN_UNION,
+  SUITE_2IN_COMPACT,
+} from "@audren-xyz/sdk";
 import {
   computeToken2022TransferFee,
   grossUpForToken2022Fee,
@@ -14,13 +26,13 @@ import {
 } from "./mint-inspector.js";
 import {
   deriveAssociatedTokenAddress,
+  deriveProofBufPda,
   SPL_TOKEN_PROGRAM_ID,
   USDC_MINT_DEVNET,
   USDC_MINT_MAINNET,
   USDS_MINT_MAINNET,
   USDT_MINT_MAINNET,
   WSOL_MINT,
-  type DeterministicProofBuffer,
 } from "./pda.js";
 
 export class GatewayHttpError extends Error {
@@ -37,12 +49,13 @@ export class GatewayHttpError extends Error {
   }
 }
 
-export interface PooledBufferLease {
+export interface ProofBufLease {
+  slotId: number;
+  bufNonce: bigint;
   bufferAddress: string;
+  bufferBump: number;
   sessionId: number;
   expiresAtMs: number;
-  /** Present when the buffer was deterministically derived via `CreateAccountWithSeed` and can auto-provision. */
-  seedSpec?: DeterministicProofBuffer;
 }
 
 function randomSessionId(): number {
@@ -51,68 +64,74 @@ function randomSessionId(): number {
   return (arr[0] | 1) >>> 0;
 }
 
-export class ProofBufferPool {
-  private readonly buffers: string[];
-  private readonly seedSpecs = new Map<string, DeterministicProofBuffer>();
-  private readonly leases = new Map<string, PooledBufferLease>();
-  private readonly ttlMs: number;
+function randomNonce64(): bigint {
+  const arr = new Uint32Array(2);
+  crypto.getRandomValues(arr);
+  return (BigInt(arr[0]) << 32n) | BigInt(arr[1] | 1);
+}
 
-  constructor(buffers: string[], ttlMs = 120_000, seedSpecs?: DeterministicProofBuffer[]) {
-    this.buffers = [...buffers];
-    this.ttlMs = ttlMs;
-    if (seedSpecs) {
-      for (const spec of seedSpecs) {
-        this.seedSpecs.set(spec.address, spec);
-        if (!this.buffers.includes(spec.address)) this.buffers.push(spec.address);
-      }
-    }
+/**
+ * Concurrency-bounded transient `ProofBuf` PDA nonce allocator (`["audren_pbuf", feePayer, nonce_u64]`).
+ *
+ * Because `0x09 WriteProofChunk` auto-creates the `ProofBuf` PDA on chunk 0 and `0x04`/`0x05`/`0x0D`
+ * auto-closes it for a 100% rent refund in the same settlement transaction (with `0x0A CloseProofBuf`
+ * cleanup on error), operators lock ZERO permanent buffer capital!
+ */
+export class ProofBufSlotAllocator {
+  private readonly programId: string;
+  private readonly feePayer: string;
+  private readonly maxConcurrent: number;
+  private readonly ttlMs: number;
+  private readonly leases = new Map<number, ProofBufLease>();
+
+  constructor(opts: { programId: string; feePayer: string; maxConcurrent?: number; ttlMs?: number }) {
+    this.programId = opts.programId;
+    this.feePayer = opts.feePayer;
+    this.maxConcurrent = Math.max(1, Math.min(32, Math.floor(opts.maxConcurrent ?? 4)));
+    this.ttlMs = opts.ttlMs ?? 120_000;
   }
 
   totalCount(): number {
-    return this.buffers.length;
-  }
-
-  getBufferAddresses(): string[] {
-    return [...this.buffers];
-  }
-
-  getSeedSpec(bufferAddress: string): DeterministicProofBuffer | undefined {
-    return this.seedSpecs.get(bufferAddress);
+    return this.maxConcurrent;
   }
 
   availableCount(nowMs = Date.now()): number {
     this.evictExpired(nowMs);
-    return this.buffers.length - this.leases.size;
+    return this.maxConcurrent - this.leases.size;
   }
 
-  acquire(nowMs = Date.now()): PooledBufferLease | null {
+  acquire(nowMs = Date.now()): ProofBufLease | null {
     this.evictExpired(nowMs);
-    for (const addr of this.buffers) {
-      if (!this.leases.has(addr)) {
-        const lease: PooledBufferLease = {
-          bufferAddress: addr,
+    for (let slot = 0; slot < this.maxConcurrent; slot++) {
+      if (!this.leases.has(slot)) {
+        const bufNonce = randomNonce64();
+        const pda = deriveProofBufPda(this.programId, this.feePayer, bufNonce);
+        const lease: ProofBufLease = {
+          slotId: slot,
+          bufNonce,
+          bufferAddress: pda.address,
+          bufferBump: pda.bump,
           sessionId: randomSessionId(),
           expiresAtMs: nowMs + this.ttlMs,
-          seedSpec: this.seedSpecs.get(addr),
         };
-        this.leases.set(addr, lease);
+        this.leases.set(slot, lease);
         return lease;
       }
     }
     return null;
   }
 
-  renew(bufferAddress: string, sessionId: number, nowMs = Date.now()): boolean {
-    const cur = this.leases.get(bufferAddress);
+  renew(slotId: number, sessionId: number, nowMs = Date.now()): boolean {
+    const cur = this.leases.get(slotId);
     if (!cur || cur.sessionId !== sessionId) return false;
     cur.expiresAtMs = nowMs + this.ttlMs;
     return true;
   }
 
-  release(bufferAddress: string, sessionId: number): void {
-    const cur = this.leases.get(bufferAddress);
+  release(slotId: number, sessionId: number): void {
+    const cur = this.leases.get(slotId);
     if (!cur || cur.sessionId !== sessionId) return;
-    this.leases.delete(bufferAddress);
+    this.leases.delete(slotId);
   }
 
   private evictExpired(nowMs: number): void {
@@ -123,12 +142,14 @@ export class ProofBufferPool {
 }
 
 export type GatewayOperation =
+  | "spend"
   | "transact"
   | "swap"
+  | "heavy_swap"
   | "exit"
   | "card_pay"
   | "card_swap"
-  | "emergency_sweep";
+  | "card_reclaim";
 
 export type GatewayPricingMode = "cost-recovery" | "subsidized";
 export type GatewayMintPolicy = "any" | "allowlist";
@@ -145,45 +166,33 @@ export interface CustomMintRate {
 export interface GatewayPolicyConfig {
   cluster: "mainnet-beta" | "devnet" | "localnet";
   programId: string;
+  epoch?: number;
   poolPda: string;
+  poolConfigPda?: string;
   feePayer: string;
-  /** Wallet receiving collected fees; defaults to `feePayer` (set to a cold wallet to separate fee custody). */
+  /** Wallet receiving collected fees; defaults to `feePayer`. */
   feeOwner?: string;
-  /** Legacy fallback fee ATA (only used if ATA derivation fails on invalid pubkeys). */
-  feeAta?: string;
   /** Explicit per-mint fee token account overrides (`mint -> ATA`). Derived automatically for every other mint! */
   feeAtas?: Record<string, string>;
-  /**
-   * Advertised mint list (backwards-compatible `supportedMints: string[]` on `/v1/info`).
-   * When `mintPolicy === "allowlist"`, only these mints are accepted; when `mintPolicy === "any"`,
-   * ANY compatible SPL or Token-2022 mint is accepted (subject to pricing availability in `cost-recovery`).
-   */
+  /** Advertised mint list (used as allowlist when `mintPolicy === "allowlist"`, or hint list when `mintPolicy === "any"`). */
   supportedMints?: string[];
   mintPolicy?: GatewayMintPolicy;
   pricingMode?: GatewayPricingMode;
-  /** Operator-configured custom rates for arbitrary SPL / Token-2022 mints. */
   mintRates?: Record<string, CustomMintRate>;
-  /** Optional static SOL/USD price override (used when `priceOracle` is unset or offline). */
   solPriceUsd?: number;
-  /** Live lamports-per-byte rent factor (Mainnet SIMD-0437-3 = `2,575` lpb -> `26,697,600` lam / `10,240 B` page). */
+  /** Live lamports-per-byte rent factor (Mainnet SIMD-0437-3 = `2,575` lpb). */
   lamportsPerByte?: number;
   baseTxFeeLamports?: bigint;
   marginBps?: number;
   maxRequestsPerMinute?: number;
   quoteTtlMs?: number;
-  /** Daily SOL sponsorship cap (lamports) for `pricingMode === "subsidized"` anti-drain protection. */
   maxDailySponsoredLamports?: bigint;
-  /** Allowed CORS origins (`["*"]` by default; exact origin allowlist when configured). */
   corsOrigins?: string[];
   autoCreateAtas?: boolean;
-  autoProvisionBuffers?: boolean;
-  /** Maximum Solana transaction wire size in bytes (`4096` default today; `8192` SIMD-0742; `12288` Feb 2027). */
+  /** Maximum Solana transaction wire size in bytes (`4096` today; `8192` SIMD-0742 Jan 2027; `12288` Feb 2027). */
   maxTxSize?: number;
-  /** Transaction wire version (`1` = `0x81` default; `2` = `0x82` SIMD-0759 typed signers). */
   txVersion?: 1 | 2;
-  /** Operator signing scheme (`"ed25519"` default or `"ml-dsa-44"` FIPS 204 via SIMD-0759). */
   signerScheme?: "ed25519" | "ml-dsa-44";
-  /** Optional configuration warnings/errors surfaced directly in `/v1/health` (`ready: false`). */
   configBlockers?: string[];
   inspector?: MintAndAccountInspector;
   priceOracle?: PriceOracle;
@@ -192,13 +201,14 @@ export interface GatewayPolicyConfig {
 export interface QuoteRequestParams {
   operation: GatewayOperation;
   mint: string;
+  /** Proof suite (`1` = SUITE_1IN_UNION default, `2` = SUITE_1IN_COMPACT, `4` = SUITE_2IN_COMPACT). */
+  suiteId?: number;
+  /** Number of 1,155 B X-Wing first-contact capsules (`0` for repeat Contact Channels / SelfBackup / exits; `1` for first-contact `@bob`). */
   kemCount?: number;
-  nOut?: 1 | 2 | 3;
-  /** Set true if the recipient token account does not exist yet and should be auto-created by the Gateway. */
+  /** Number of private output notes (`0..3`, e.g. `0` for full exit, `1` for self/1-out, `2` for change + recipient). */
+  nOut?: 0 | 1 | 2 | 3;
   createRecipientAta?: boolean;
-  /** Set true if an escrow shard ATA does not exist yet and should be auto-created by the Gateway. */
   createEscrowAta?: boolean;
-  /** Number of additional missing ATAs expected (0..3). */
   extraAtaCount?: number;
 }
 
@@ -206,6 +216,8 @@ export interface FeeQuoteResult {
   quoteId: string;
   expiresAtMs: number;
   operation: GatewayOperation;
+  suiteId: number;
+  estimatedTxCount: number;
   baseFeeLamports: string;
   amortizedLedgerRentLamports: string;
   amortizedKemRentLamports: string;
@@ -221,7 +233,6 @@ export interface FeeQuoteResult {
   pricingMode: GatewayPricingMode;
   pricingSource: "native-sol" | "stablecoin" | "operator-rate" | "jupiter-price" | "subsidized";
   priceTimestampMs?: number;
-  /** Non-zero when the mint is a Token-2022 TransferFeeConfig mint (totalFeeAtomic is grossed up so net fee covers costs). */
   transferFeeBps?: number;
 }
 
@@ -242,13 +253,11 @@ function pow10BigInt(decimals: number): bigint {
   return out;
 }
 
-/** Exact integer ceiling conversion from lamports to a token's atomic units given `tokensPerSol` (whole tokens per 1 SOL). */
 function convertLamportsToTokenAtomic(totalLamports: bigint, tokensPerSol: number, decimals: number): bigint {
   if (totalLamports <= 0n) return 0n;
   if (!Number.isFinite(tokensPerSol) || tokensPerSol <= 0) {
     throw new GatewayHttpError(422, "UNPRICED_MINT", "Invalid positive exchange rate for token pricing.");
   }
-  // Scale `tokensPerSol` by 1e9 for high precision (handles meme coins down to 1e-9 and BTC up to 1e9).
   const SCALE = 1_000_000_000n;
   const scaledRate = BigInt(Math.max(1, Math.round(tokensPerSol * 1_000_000_000)));
   const decScale = pow10BigInt(Math.max(0, Math.min(18, decimals)));
@@ -259,19 +268,36 @@ function convertLamportsToTokenAtomic(totalLamports: bigint, tokensPerSol: numbe
 }
 
 const VALID_OPERATIONS = new Set<GatewayOperation>([
+  "spend",
   "transact",
   "swap",
+  "heavy_swap",
   "exit",
   "card_pay",
   "card_swap",
-  "emergency_sweep",
+  "card_reclaim",
 ]);
+
+function canonicalOp(op: GatewayOperation): GatewayOperation {
+  return op === "transact" ? "spend" : op;
+}
+
+function isCardOperation(op: GatewayOperation): boolean {
+  return op === "card_pay" || op === "card_swap" || op === "card_reclaim";
+}
+
+function typicalProofBytesForSuite(suiteId: number): number {
+  if (suiteId === SUITE_1IN_COMPACT) return 11_381;
+  if (suiteId === SUITE_2IN_COMPACT) return 14_119;
+  return 15_103; // SUITE_1IN_UNION (0-conjecture default)
+}
 
 interface StoredQuote {
   quote: FeeQuoteResult;
   operation: GatewayOperation;
+  suiteId: number;
   kemCount: number;
-  nOut: 1 | 2 | 3;
+  nOut: number;
   extraAtaCount: number;
   minRequiredAtomic: bigint;
   expectedFeeAta: string;
@@ -280,10 +306,11 @@ interface StoredQuote {
 export interface ResolvedGatewayPolicyConfig {
   cluster: "mainnet-beta" | "devnet" | "localnet";
   programId: string;
+  epoch: number;
   poolPda: string;
+  poolConfigPda?: string;
   feePayer: string;
   feeOwner: string;
-  feeAta: string;
   feeAtas: Record<string, string>;
   supportedMints: string[];
   mintPolicy: GatewayMintPolicy;
@@ -298,7 +325,6 @@ export interface ResolvedGatewayPolicyConfig {
   maxDailySponsoredLamports: bigint;
   corsOrigins: string[];
   autoCreateAtas: boolean;
-  autoProvisionBuffers: boolean;
   maxTxSize: number;
   txVersion: 1 | 2;
   signerScheme: "ed25519" | "ml-dsa-44";
@@ -334,21 +360,10 @@ export class GatewayPolicyEngine {
         try {
           feeAtas[mint] = deriveAssociatedTokenAddress(feeOwner, mint, SPL_TOKEN_PROGRAM_ID);
         } catch {
-          if (cfg.feeAta) feeAtas[mint] = cfg.feeAta;
+          // Derived dynamically once a valid feeOwner key is supplied
         }
       }
     }
-
-    const defaultWsolAta =
-      feeAtas[WSOL_MINT] ??
-      cfg.feeAta ??
-      (() => {
-        try {
-          return deriveAssociatedTokenAddress(feeOwner, WSOL_MINT, SPL_TOKEN_PROGRAM_ID);
-        } catch {
-          return feeOwner;
-        }
-      })();
 
     this.explicitFeeAtas = explicitFeeAtas;
     this.inspector = cfg.inspector;
@@ -356,25 +371,25 @@ export class GatewayPolicyEngine {
     this.config = {
       cluster: cfg.cluster,
       programId: cfg.programId,
+      epoch: cfg.epoch ?? 0,
       poolPda: cfg.poolPda,
+      poolConfigPda: cfg.poolConfigPda,
       feePayer: cfg.feePayer,
       feeOwner,
-      feeAta: defaultWsolAta,
       feeAtas,
       supportedMints: advertisedMints,
       mintPolicy,
       pricingMode,
       mintRates: { ...(cfg.mintRates ?? {}) },
       solPriceUsd: cfg.solPriceUsd,
-      lamportsPerByte: cfg.lamportsPerByte ?? 2575,
-      baseTxFeeLamports: cfg.baseTxFeeLamports ?? 10_000n,
+      lamportsPerByte: cfg.lamportsPerByte ?? 2_575,
+      baseTxFeeLamports: cfg.baseTxFeeLamports ?? 6_000n,
       marginBps: cfg.marginBps ?? 500,
       maxRequestsPerMinute: cfg.maxRequestsPerMinute ?? 120,
       quoteTtlMs: cfg.quoteTtlMs ?? 60_000,
-      maxDailySponsoredLamports: cfg.maxDailySponsoredLamports ?? 250_000_000n, // 0.25 SOL/day default cap
+      maxDailySponsoredLamports: cfg.maxDailySponsoredLamports ?? 250_000_000n,
       corsOrigins: cfg.corsOrigins && cfg.corsOrigins.length > 0 ? [...cfg.corsOrigins] : ["*"],
       autoCreateAtas: cfg.autoCreateAtas ?? true,
-      autoProvisionBuffers: cfg.autoProvisionBuffers ?? true,
       maxTxSize: cfg.maxTxSize ?? 4_096,
       signerScheme: cfg.signerScheme ?? "ed25519",
       txVersion: cfg.txVersion ?? (cfg.signerScheme === "ml-dsa-44" ? 2 : 1),
@@ -384,12 +399,9 @@ export class GatewayPolicyEngine {
 
   checkRateLimit(clientKey: string, nowMs = Date.now()): boolean {
     const winStart = nowMs - 60_000;
-    // Periodically evict stale buckets so rate-limit state remains strictly bounded in long-lived servers
     if (this.reqLog.size >= 1_024) {
       for (const [k, ts] of this.reqLog) {
-        if (ts.length === 0 || ts[ts.length - 1] <= winStart) {
-          this.reqLog.delete(k);
-        }
+        if (ts.length === 0 || ts[ts.length - 1] <= winStart) this.reqLog.delete(k);
       }
       while (this.reqLog.size >= 10_000) {
         const oldest = this.reqLog.keys().next().value;
@@ -416,77 +428,63 @@ export class GatewayPolicyEngine {
     return derived;
   }
 
-  /** Computes the underlying lamport cost components (base Solana txs + amortized ledger/KEM page rent). */
+  /** Computes exact lamport cost components (adaptive 4/8/12 kB TX count + amortized Leaf/NF/Memo/CT page rent). */
   private computeLamportComponents(params: {
     operation: GatewayOperation;
-    kemCount?: number;
-    nOut?: 1 | 2 | 3;
-    ataCreationRentLamports?: bigint;
+    suiteId: number;
+    kemCount: number;
+    nOut: number;
+    ataCreationRentLamports: bigint;
   }): {
+    estimatedTxCount: number;
     baseFee: bigint;
     ledgerAmort: bigint;
     kemAmort: bigint;
     ataRent: bigint;
     totalLamports: bigint;
   } {
-    const pageRent = BigInt(10240 + 128) * BigInt(this.config.lamportsPerByte);
-    let ledgerAmort = 0n;
-    let kemAmort = 0n;
-    let baseFee = this.config.baseTxFeeLamports;
+    const lpb = BigInt(this.config.lamportsPerByte);
+    const leafPageRent = BigInt(LEAF_PAGE_SIZE + 128) * lpb;
+    const nfPageRent = BigInt(NF_PAGE_SIZE + 128) * lpb;
+    const memoPageRent = BigInt(COMPACT_MEMO_PAGE_SIZE + 128) * lpb;
+    const ctPageRent = BigInt(CT_PAGE_SIZE + 128) * lpb;
 
-    const sigBytes = this.config.signerScheme === "ml-dsa-44" ? 3_734 : this.config.txVersion === 2 ? 65 : 64;
-    const estVaultTxCount = (kind: "exit" | "transact"): bigint => {
-      if (this.config.maxTxSize === 4_096 && this.config.signerScheme === "ed25519") {
-        return kind === "exit" ? 10n : 11n;
-      }
-      const chunkPayload = Math.max(512, this.config.maxTxSize - sigBytes - 220);
-      const tailBudget =
-        kind === "exit"
-          ? Math.max(0, this.config.maxTxSize - sigBytes - 3_050)
-          : Math.max(0, this.config.maxTxSize - sigBytes - 650);
-      const typicalProofBytes = 29_000 + (params.kemCount ?? 0) * 1_120;
-      const uploadTxs = Math.max(1, Math.ceil(Math.max(0, typicalProofBytes - tailBudget) / chunkPayload));
-      return BigInt(uploadTxs + (kind === "exit" ? 1 : 2));
-    };
+    const perLeafRent = (leafPageRent + BigInt(LEAF_PAGE_CAP - 1)) / BigInt(LEAF_PAGE_CAP);
+    const perNfRent = (nfPageRent + BigInt(NF_PAGE_CAP - 1)) / BigInt(NF_PAGE_CAP);
+    const perMemoRent = (memoPageRent + BigInt(COMPACT_MEMO_CAP - 1)) / BigInt(COMPACT_MEMO_CAP);
+    const perCtRent = (ctPageRent + 7n) / 8n; // 8 × 1,155 B X-Wing mails per 9,600 B CiphertextPage
 
-    switch (params.operation) {
-      case "card_pay":
-      case "card_swap":
-        baseFee = 6_000n; // 1 TX (5,000 base signature + 1,000 priority fee)
-        ledgerAmort = 0n;
-        kemAmort = 0n;
-        break;
-      case "exit":
-        // Dynamic TX count: 10 TX at 4 kB (60,000 lam) -> 4 TX at 8 kB (24,000 lam) -> 3 TX at 12 kB (18,000 lam)
-        baseFee =
-          this.config.maxTxSize === 4_096 && this.config.signerScheme === "ed25519"
-            ? 60_000n
-            : estVaultTxCount("exit") * 6_000n;
-        ledgerAmort = (pageRent + 151n) / 152n;
-        break;
-      case "transact":
-      case "swap": {
-        // Dynamic TX count: 10-11 TX at 4 kB (65,000 lam) -> 5 TX at 8 kB (30,000 lam) -> 4 TX at 12 kB (24,000 lam)
-        // CompactLedgerPage payload (10,224 B): 1-out=113 B (90/page), 2-out=158 B (64/page), 3-out=203 B (50/page)
-        baseFee =
-          this.config.maxTxSize === 4_096 && this.config.signerScheme === "ed25519"
-            ? 65_000n
-            : estVaultTxCount("transact") * 6_000n;
-        const perPage = params.nOut === 1 ? 90n : params.nOut === 3 ? 50n : 64n;
-        ledgerAmort = (pageRent + perPage - 1n) / perPage;
-        kemAmort = BigInt(params.kemCount ?? 0) * ((pageRent + 8n) / 9n);
-        break;
-      }
-      case "emergency_sweep":
-        baseFee = 6_000n;
-        ledgerAmort = 2n * ((pageRent + 181n) / 182n);
-        break;
+    if (isCardOperation(params.operation)) {
+      const baseFee = 6_000n; // 1 TX today even with ML-DSA-44!
+      const ataRent = params.ataCreationRentLamports;
+      const sub = baseFee + ataRent;
+      const totalLamports = (sub * BigInt(10_000 + this.config.marginBps)) / 10_000n;
+      return { estimatedTxCount: 1, baseFee, ledgerAmort: 0n, kemAmort: 0n, ataRent, totalLamports };
     }
 
-    const ataRent = params.ataCreationRentLamports ?? 0n;
+    const sigBytes = this.config.signerScheme === "ml-dsa-44" ? 3_734 : this.config.txVersion === 2 ? 65 : 64;
+    const proofBytes = typicalProofBytesForSuite(params.suiteId);
+    const nIn = params.suiteId === SUITE_2IN_COMPACT ? 2 : 1;
+    const settleOverhead =
+      (params.operation === "swap" ? 1_250 : 620) +
+      params.kemCount * 1_155 +
+      nIn * 140;
+    const chunkPayload = Math.max(512, this.config.maxTxSize - sigBytes - 200);
+    const tailBudget = Math.max(0, this.config.maxTxSize - sigBytes - settleOverhead);
+    const uploadTxs = proofBytes <= tailBudget ? 0 : Math.ceil((proofBytes - tailBudget) / chunkPayload);
+    const extraSettleTx = params.operation === "heavy_swap" ? 1 : 0;
+    const estimatedTxCount = uploadTxs + 1 + extraSettleTx;
+
+    const baseFee = BigInt(estimatedTxCount) * this.config.baseTxFeeLamports;
+    const nOutputs = params.operation === "exit" ? 0 : Math.max(1, params.nOut);
+    const nCompactMemos = params.operation === "exit" ? 0 : Math.max(0, nOutputs - params.kemCount);
+    const ledgerAmort =
+      BigInt(nIn) * perNfRent + BigInt(nOutputs) * perLeafRent + BigInt(nCompactMemos) * perMemoRent;
+    const kemAmort = BigInt(params.kemCount) * perCtRent;
+    const ataRent = params.ataCreationRentLamports;
     const sub = baseFee + ledgerAmort + kemAmort + ataRent;
     const totalLamports = (sub * BigInt(10_000 + this.config.marginBps)) / 10_000n;
-    return { baseFee, ledgerAmort, kemAmort, ataRent, totalLamports };
+    return { estimatedTxCount, baseFee, ledgerAmort, kemAmort, ataRent, totalLamports };
   }
 
   private assertMintAllowedByPolicy(mint: string): void {
@@ -502,12 +500,13 @@ export class GatewayPolicyEngine {
 
   private recordQuote(
     quote: FeeQuoteResult,
-    meta: { kemCount: number; nOut: 1 | 2 | 3; extraAtaCount: number },
+    meta: { suiteId: number; kemCount: number; nOut: number; extraAtaCount: number },
   ): void {
     const now = Date.now();
     this.storedQuotes.set(quote.quoteId, {
       quote,
-      operation: quote.operation,
+      operation: canonicalOp(quote.operation),
+      suiteId: meta.suiteId,
       kemCount: meta.kemCount,
       nOut: meta.nOut,
       extraAtaCount: meta.extraAtaCount,
@@ -536,7 +535,6 @@ export class GatewayPolicyEngine {
     return rec;
   }
 
-  /** Track and enforce daily SOL sponsorship cap for `subsidized` mode. */
   reserveSponsoredLamports(lamports: bigint, nowMs = Date.now()): void {
     const dayKey = new Date(nowMs).toISOString().slice(0, 10);
     if (this.dailySponsored.dayKey !== dayKey) {
@@ -546,7 +544,7 @@ export class GatewayPolicyEngine {
       throw new GatewayHttpError(
         429,
         "DAILY_SPONSOR_CAP_REACHED",
-        `This subsidized gateway has reached its daily sponsorship budget (${Number(this.config.maxDailySponsoredLamports) / 1e9} SOL/day). Submit directly on Solana (Direct Self-Pay) or try again after UTC midnight.`,
+        `This subsidized gateway has reached its daily sponsorship budget (${Number(this.config.maxDailySponsoredLamports) / 1e9} SOL/day). Submit directly on Solana (Direct Self-Pay) or retry after UTC midnight.`,
       );
     }
     this.dailySponsored.lamports += lamports;
@@ -558,64 +556,61 @@ export class GatewayPolicyEngine {
   }
 
   private normalizeQuoteParams(params: QuoteRequestParams): {
+    suiteId: number;
     kemCount: number;
-    nOut: 1 | 2 | 3;
+    nOut: number;
     extraAtaCount: number;
   } {
     if (!VALID_OPERATIONS.has(params.operation)) {
       throw new GatewayHttpError(
         400,
         "INVALID_REQUEST",
-        `Unsupported operation "${String(params.operation)}". Expected one of: transact, swap, exit, card_pay, card_swap, emergency_sweep.`,
+        `Unsupported operation "${String(params.operation)}". Expected: spend, transact, swap, heavy_swap, exit, card_pay, card_swap, card_reclaim.`,
       );
     }
     if (!params.mint || typeof params.mint !== "string" || params.mint.length < 32 || params.mint.length > 48) {
       throw new GatewayHttpError(400, "INVALID_REQUEST", "mint must be a valid Solana base58 public key.");
     }
-    const rawKem = params.kemCount ?? 0;
-    if (typeof rawKem !== "number" || !Number.isInteger(rawKem) || rawKem < 0 || rawKem > 2) {
-      throw new GatewayHttpError(400, "INVALID_REQUEST", "kemCount must be an integer between 0 and 2.");
-    }
-    const rawNOut = params.nOut ?? 2;
-    if (typeof rawNOut !== "number" || !Number.isInteger(rawNOut) || rawNOut < 1 || rawNOut > 3) {
-      throw new GatewayHttpError(400, "INVALID_REQUEST", "nOut must be an integer between 1 and 3.");
-    }
-    if (params.operation === "transact" && rawKem > 0 && rawNOut <= rawKem) {
+    const suiteId = params.suiteId ?? SUITE_1IN_UNION;
+    if (suiteId !== SUITE_1IN_UNION && suiteId !== SUITE_1IN_COMPACT && suiteId !== SUITE_2IN_COMPACT) {
       throw new GatewayHttpError(
         400,
         "INVALID_REQUEST",
-        `Invalid Transact shape: nOut (${rawNOut}) must exceed kemCount (${rawKem}) because output slot 0 is reserved for private change.`,
+        `Unsupported suiteId ${String(suiteId)}. Expected 1 (SUITE_1IN_UNION), 2 (SUITE_1IN_COMPACT), or 4 (SUITE_2IN_COMPACT).`,
       );
+    }
+    const rawKem = params.kemCount ?? 0;
+    if (typeof rawKem !== "number" || !Number.isInteger(rawKem) || rawKem < 0 || rawKem > 1) {
+      throw new GatewayHttpError(400, "INVALID_REQUEST", "kemCount must be 0 or 1.");
+    }
+    const defaultNOut = params.operation === "exit" || isCardOperation(params.operation) ? 0 : 2;
+    const rawNOut = params.nOut ?? defaultNOut;
+    if (typeof rawNOut !== "number" || !Number.isInteger(rawNOut) || rawNOut < 0 || rawNOut > 3) {
+      throw new GatewayHttpError(400, "INVALID_REQUEST", "nOut must be an integer between 0 and 3.");
     }
     const rawExtra = params.extraAtaCount ?? 0;
     if (typeof rawExtra !== "number" || !Number.isInteger(rawExtra) || rawExtra < 0 || rawExtra > 4) {
       throw new GatewayHttpError(400, "INVALID_REQUEST", "extraAtaCount must be an integer between 0 and 4.");
     }
-    const extraAtaCount =
-      (params.createRecipientAta ? 1 : 0) + (params.createEscrowAta ? 1 : 0) + rawExtra;
-    return { kemCount: rawKem, nOut: rawNOut as 1 | 2 | 3, extraAtaCount };
+    const extraAtaCount = (params.createRecipientAta ? 1 : 0) + (params.createEscrowAta ? 1 : 0) + rawExtra;
+    return { suiteId, kemCount: rawKem, nOut: rawNOut, extraAtaCount };
   }
 
-  /**
-   * Synchronous quote helper (preserves backwards compatibility for offline callers/tests).
-   * Rejects unpriced unknown mints with `422 UNPRICED_MINT` instead of mispricing lamports as token units!
-   */
   quote(params: QuoteRequestParams, nowMs = Date.now()): FeeQuoteResult {
     const norm = this.normalizeQuoteParams(params);
     this.assertMintAllowedByPolicy(params.mint);
     const mintInfo = offlineFallbackMintInfo(params.mint);
-    return this.buildFinalQuote({ ...params, ...norm }, mintInfo, true, 0n, null, nowMs, norm);
+    return this.buildFinalQuote(params, mintInfo, true, 0n, null, nowMs, norm);
   }
 
   /**
-   * Full async multi-asset quote with on-chain mint inspection (Classic SPL & Token-2022),
+   * Full async multi-asset quote with on-chain mint inspection (Classic SPL & Token-2022 for BOTH Vault & Card!),
    * PermanentDelegate/NonTransferable rejection, missing ATA rent accounting, and live oracle pricing.
    */
   async quoteAsync(params: QuoteRequestParams, nowMs = Date.now()): Promise<FeeQuoteResult> {
     const norm = this.normalizeQuoteParams(params);
     this.assertMintAllowedByPolicy(params.mint);
 
-    // 1. Inspect mint on-chain when RPC inspector is configured
     const mintInfo: OnChainMintInfo = this.inspector
       ? await this.inspector.inspectMint(params.mint)
       : offlineFallbackMintInfo(params.mint);
@@ -629,31 +624,13 @@ export class GatewayPolicyEngine {
       });
     }
 
-    if (
-      (params.operation === "card_pay" ||
-        params.operation === "card_swap" ||
-        params.operation === "emergency_sweep") &&
-      mintInfo.isToken2022
-    ) {
-      throw new GatewayHttpError(
-        422,
-        "CARD_SPL_ONLY",
-        `Everyday Spending Cards support Classic SPL tokens only (Token-2022 mint ${params.mint} stays in your Private Vault).`,
-        { mint: params.mint, tokenProgram: mintInfo.tokenProgram },
-      );
-    }
-
-    // 2. Compute exact ATA existence & missing ATA rent
     const feeAta = this.resolveFeeAta(params.mint, mintInfo.tokenProgram);
-    const needsFeeLeg =
-      this.config.pricingMode === "cost-recovery" &&
-      params.operation !== "card_pay" &&
-      params.operation !== "card_swap" &&
-      params.operation !== "emergency_sweep";
+    const isCardOp = isCardOperation(params.operation);
+    const needsFeeLeg = this.config.pricingMode === "cost-recovery" && !isCardOp;
 
     let feeAtaExists = true;
     let missingAtaCount = norm.extraAtaCount;
-    if (needsFeeLeg && this.inspector && this.config.autoCreateAtas) {
+    if (needsFeeLeg && this.inspector && this.config.autoCreateAtas && params.mint !== WSOL_MINT) {
       const feeAcc = await this.inspector.getAccountInfo(feeAta);
       feeAtaExists = feeAcc !== null;
       if (!feeAtaExists) missingAtaCount += 1;
@@ -667,7 +644,6 @@ export class GatewayPolicyEngine {
       ataRentLamports = perAtaRent * BigInt(missingAtaCount);
     }
 
-    // 3. Resolve live market prices when needed (including SOL/USD for stablecoins AND usdPrice custom rates!)
     let livePrices: Record<string, { priceUsd: number; timestampMs: number }> | null = null;
     const stableSet = verifiedUsdStablecoinsForCluster(this.config.cluster);
     const customRate = this.config.mintRates[params.mint];
@@ -679,10 +655,6 @@ export class GatewayPolicyEngine {
       this.config.solPriceUsd === undefined;
     const stableNeedsSolUsd = !customRate && stableSet.has(params.mint) && this.config.solPriceUsd === undefined;
     const marketMintNeedsBoth = !customRate && !stableSet.has(params.mint);
-    const isCardOp =
-      params.operation === "card_pay" ||
-      params.operation === "card_swap" ||
-      params.operation === "emergency_sweep";
     const needsLivePrice =
       this.config.pricingMode === "cost-recovery" &&
       !isCardOp &&
@@ -695,7 +667,7 @@ export class GatewayPolicyEngine {
       livePrices = await this.priceOracle.getUsdPrices(lookupMints);
     }
 
-    return this.buildFinalQuote({ ...params, ...norm }, mintInfo, feeAtaExists, ataRentLamports, livePrices, nowMs, norm);
+    return this.buildFinalQuote(params, mintInfo, feeAtaExists, ataRentLamports, livePrices, nowMs, norm);
   }
 
   private buildFinalQuote(
@@ -705,31 +677,28 @@ export class GatewayPolicyEngine {
     ataRentLamports: bigint,
     livePrices: Record<string, { priceUsd: number; timestampMs: number }> | null,
     nowMs: number,
-    norm: { kemCount: number; nOut: 1 | 2 | 3; extraAtaCount: number },
+    norm: { suiteId: number; kemCount: number; nOut: number; extraAtaCount: number },
   ): FeeQuoteResult {
-    const { baseFee, ledgerAmort, kemAmort, ataRent, totalLamports } = this.computeLamportComponents({
+    const { estimatedTxCount, baseFee, ledgerAmort, kemAmort, ataRent, totalLamports } = this.computeLamportComponents({
       operation: params.operation,
-      kemCount: params.kemCount,
-      nOut: params.nOut,
+      suiteId: norm.suiteId,
+      kemCount: norm.kemCount,
+      nOut: norm.nOut,
       ataCreationRentLamports: ataRentLamports,
     });
 
     const isUsdc = params.mint === USDC_MINT_MAINNET || params.mint === USDC_MINT_DEVNET;
-    const feeAta = this.resolveFeeAta(params.mint, mintInfo.tokenProgram);
+    const feeAta = params.mint === WSOL_MINT ? this.config.feeOwner : this.resolveFeeAta(params.mint, mintInfo.tokenProgram);
     const rand = crypto.getRandomValues(new Uint8Array(8));
     const qid = "q1_" + Array.from(rand, (b) => b.toString(16).padStart(2, "0")).join("");
 
-    // Subsidized mode OR 0-fee card relays (0x13..=0x16 have no on-chain relayer token fee leg; operator sponsors
-    // Solana network fee under MAX_DAILY_SPONSORED_SOL in all modes) while preserving transparent lamport accounting!
-    const isCardOp =
-      params.operation === "card_pay" ||
-      params.operation === "card_swap" ||
-      params.operation === "emergency_sweep";
-    if (this.config.pricingMode === "subsidized" || isCardOp) {
+    if (this.config.pricingMode === "subsidized" || isCardOperation(params.operation)) {
       const quote: FeeQuoteResult = {
         quoteId: qid,
         expiresAtMs: nowMs + this.config.quoteTtlMs,
         operation: params.operation,
+        suiteId: norm.suiteId,
+        estimatedTxCount,
         baseFeeLamports: baseFee.toString(),
         amortizedLedgerRentLamports: ledgerAmort.toString(),
         amortizedKemRentLamports: kemAmort.toString(),
@@ -750,7 +719,6 @@ export class GatewayPolicyEngine {
       return quote;
     }
 
-    // Cost-recovery mode: exact integer conversion with zero dangerous unknown-mint fallback!
     let netFeeAtomic: bigint;
     let feeDenomination: "lamports" | "micro-usdc" | "atomic";
     let pricingSource: FeeQuoteResult["pricingSource"];
@@ -792,14 +760,13 @@ export class GatewayPolicyEngine {
         throw new GatewayHttpError(
           503,
           "SOL_PRICE_UNAVAILABLE",
-          `Live SOL/USD price is unavailable to quote stablecoin ${params.mint}. Submit directly on Solana (Direct Self-Pay) or configure SOL_PRICE_USD on the gateway.`,
+          `Live SOL/USD price is unavailable to quote stablecoin ${params.mint}. Submit directly on Solana (Direct Self-Pay) or configure SOL_PRICE_USD.`,
         );
       }
       feeDenomination = isUsdc ? "micro-usdc" : "atomic";
       pricingSource = "stablecoin";
       priceTimestampMs = liveSol?.timestampMs ?? nowMs;
       const converted = convertLamportsToTokenAtomic(totalLamports, solUsd, mintInfo.decimals);
-      // Preserve micro-USDC floor of 100 ($0.0001) for 6-decimal stables
       const minFloor = mintInfo.decimals === 6 ? 100n : 1n;
       netFeeAtomic = converted < minFloor ? minFloor : converted;
     } else if (livePrices?.[WSOL_MINT] && livePrices?.[params.mint]) {
@@ -813,18 +780,16 @@ export class GatewayPolicyEngine {
       throw new GatewayHttpError(
         422,
         "UNPRICED_MINT",
-        `This gateway does not have a live price rate to collect relay fees in ${params.mint}. You can submit directly on Solana (Direct Self-Pay, zero gateway needed), use a subsidized gateway, or configure MINT_RATES_JSON / PRICE_ORACLE=jupiter on your gateway.`,
+        `This gateway has no live price rate to collect relay fees in ${params.mint}. Submit directly on Solana (Direct Self-Pay, zero gateway needed), use a subsidized gateway, or configure MINT_RATES_JSON / PRICE_ORACLE=jupiter.`,
         { mint: params.mint, pricingMode: this.config.pricingMode },
       );
     }
 
-    // Gross up for Token-2022 TransferFeeConfig so net fee received by operator covers real SOL costs!
     const totalFeeAtomic =
       mintInfo.transferFeeBps > 0
         ? grossUpForToken2022Fee(netFeeAtomic, mintInfo.transferFeeBps, mintInfo.transferFeeMax)
         : netFeeAtomic;
 
-    // Sanity check net fee received >= netFeeAtomic
     if (mintInfo.transferFeeBps > 0) {
       const t22Fee = computeToken2022TransferFee(totalFeeAtomic, mintInfo.transferFeeBps, mintInfo.transferFeeMax);
       if (totalFeeAtomic - t22Fee < netFeeAtomic) {
@@ -836,6 +801,8 @@ export class GatewayPolicyEngine {
       quoteId: qid,
       expiresAtMs: nowMs + this.config.quoteTtlMs,
       operation: params.operation,
+      suiteId: norm.suiteId,
+      estimatedTxCount,
       baseFeeLamports: baseFee.toString(),
       amortizedLedgerRentLamports: ledgerAmort.toString(),
       amortizedKemRentLamports: kemAmort.toString(),
@@ -857,34 +824,31 @@ export class GatewayPolicyEngine {
     return quote;
   }
 
-  /**
-   * Pre-upload fee & fee-account policy enforcement for `/v1/relay/vault`!
-   * Binds quote scope strictly to (operation, mint, feeAta, kemCount, nOut, extraAtaCount)
-   * so cheap quotes (e.g. `card_pay` or fewer KEMs/ATAs) cannot subsidize expensive relays.
-   */
+  /** Pre-upload fee & fee-account policy enforcement for `/v1/relay/vault` BEFORE uploading chunk 0! */
   async enforceVaultRelayPolicy(params: {
-    operation: "transact" | "swap" | "exit";
+    operation: "spend" | "swap" | "heavy_swap" | "exit";
+    suiteId: number;
     quoteId?: string;
     feeMint?: string;
-    feeAta?: string;
+    feeDest?: string;
     feeTokenProgram?: string;
     feeAmount: bigint;
-    nOut?: 1 | 2 | 3;
+    nOut?: number;
     kemCount?: number;
     missingAtaCount?: number;
   }): Promise<void> {
-    const actualKem = Math.max(0, Math.min(2, params.kemCount ?? 0));
-    const actualNOut = (params.nOut ?? 1) as 1 | 2 | 3;
+    const actualKem = Math.max(0, Math.min(1, params.kemCount ?? 0));
+    const actualNOut = Math.max(0, Math.min(3, params.nOut ?? 1));
     const actualExtraAtas = Math.max(0, Math.min(4, params.missingAtaCount ?? 0));
 
     if (this.config.pricingMode === "subsidized") {
-      // Enforce daily SOL sponsorship cap (amortized + base + any missing ATAs)
       const ataRent =
         actualExtraAtas > 0
           ? BigInt(actualExtraAtas) * BigInt(187 + 128) * BigInt(this.config.lamportsPerByte)
           : 0n;
       const { totalLamports } = this.computeLamportComponents({
         operation: params.operation,
+        suiteId: params.suiteId,
         kemCount: actualKem,
         nOut: actualNOut,
         ataCreationRentLamports: ataRent,
@@ -893,20 +857,18 @@ export class GatewayPolicyEngine {
       return;
     }
 
-    // Cost-recovery mode: MUST pay >= required fee to operator's fee ATA!
-    if (!params.feeMint || !params.feeAta) {
+    if (!params.feeMint || !params.feeDest || params.feeAmount <= 0n) {
       throw new GatewayHttpError(
         402,
         "FEE_REQUIRED",
-        "This cost-recovery gateway requires a fee transfer in the settlement instruction. Request POST /v1/quote first and include its feeMint, feeAta, and totalFeeAtomic (or submit directly via Direct Self-Pay).",
+        "This cost-recovery gateway requires a relayer fee in the settlement instruction. Call POST /v1/quote first and include its feeMint, feeAta, and totalFeeAtomic (or submit via Direct Self-Pay).",
       );
     }
 
-    // 1. Check bound quote if supplied — enforce FULL scope parity (operation, mint, feeAta, kemCount, nOut, extraAtas)!
     if (params.quoteId) {
       const bound = this.getStoredQuote(params.quoteId);
       if (bound) {
-        if (bound.operation !== params.operation) {
+        if (bound.operation !== canonicalOp(params.operation)) {
           throw new GatewayHttpError(
             422,
             "QUOTE_OPERATION_MISMATCH",
@@ -924,14 +886,14 @@ export class GatewayPolicyEngine {
           throw new GatewayHttpError(
             422,
             "QUOTE_SCOPE_MISMATCH",
-            `Quote ${params.quoteId} does not cover this relay's parameters (kem=${actualKem}, nOut=${actualNOut}, extraAtas=${actualExtraAtas}). Request a fresh quote.`,
+            `Quote ${params.quoteId} does not cover this relay's scope (kem=${actualKem}, nOut=${actualNOut}, extraAtas=${actualExtraAtas}).`,
           );
         }
-        if (bound.expectedFeeAta !== params.feeAta) {
+        if (bound.expectedFeeAta !== params.feeDest) {
           throw new GatewayHttpError(
             422,
             "INVALID_FEE_ACCOUNT",
-            `Fee account ${params.feeAta} does not match this gateway's fee account ${bound.expectedFeeAta} for ${params.feeMint}.`,
+            `Fee destination ${params.feeDest} does not match this gateway's expected fee destination ${bound.expectedFeeAta}.`,
           );
         }
         if (params.feeAmount < bound.minRequiredAtomic) {
@@ -945,24 +907,26 @@ export class GatewayPolicyEngine {
       }
     }
 
-    // 2. Fallback: verify against live policy quote for this exact mint, operation, KEMs, outputs, and extra ATAs
     const liveQuote = await this.quoteAsync({
       operation: params.operation,
       mint: params.feeMint,
+      suiteId: params.suiteId,
       kemCount: actualKem,
-      nOut: actualNOut,
+      nOut: actualNOut as 0 | 1 | 2 | 3,
       extraAtaCount: actualExtraAtas,
     });
-    const expectedFeeAta = this.resolveFeeAta(params.feeMint, params.feeTokenProgram ?? liveQuote.tokenProgram);
-    if (params.feeAta !== expectedFeeAta && params.feeAta !== liveQuote.feeAta) {
+    const expectedFeeDest =
+      params.feeMint === WSOL_MINT
+        ? this.config.feeOwner
+        : this.resolveFeeAta(params.feeMint, params.feeTokenProgram ?? liveQuote.tokenProgram);
+    if (params.feeDest !== expectedFeeDest && params.feeDest !== liveQuote.feeAta) {
       throw new GatewayHttpError(
         422,
         "INVALID_FEE_ACCOUNT",
-        `Fee account ${params.feeAta} does not match this gateway's fee account ${expectedFeeAta} for ${params.feeMint}.`,
+        `Fee destination ${params.feeDest} does not match this gateway's fee account ${expectedFeeDest} for ${params.feeMint}.`,
       );
     }
     const minRequired = BigInt(liveQuote.totalFeeAtomic);
-    // Allow 5% tolerance against minor live-oracle drift when no quoteId was supplied
     const minTolerated = (minRequired * 95n) / 100n;
     if (params.feeAmount < minTolerated) {
       throw new GatewayHttpError(

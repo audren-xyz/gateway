@@ -3,12 +3,12 @@
   "info": {
     "title": "Audren Gateway API (audren-gateway/v1)",
     "version": "1.0.0",
-    "description": "Zero-indexer Solana gMA privacy relay for Audren shielded Vault transfers, DeFi swaps, sponsored exits, and 1-TX Everyday Spending Cards."
+    "description": "Zero-indexer Solana gMA privacy relay for Audren shielded Vault transfers, DeFi swaps, Heavy-DeFi tickets, sponsored exits, and 1-TX post-quantum WOTS+ Spending Cards."
   },
   "paths": {
     "/v1/info": {
       "get": {
-        "summary": "Gateway metadata, cluster mints, per-mint fee ATAs, and pooled buffer availability",
+        "summary": "Gateway metadata, epoch, cluster mints, per-mint fee ATAs, and concurrent proof slot availability",
         "responses": {
           "200": {
             "description": "Gateway info",
@@ -19,7 +19,7 @@
     },
     "/v1/health": {
       "get": {
-        "summary": "Verified gMA cm_root, nf_root, page occupancy, and pending OpenPage actions",
+        "summary": "Verified gMA forestRootHex, nfRootHex, active page occupancy, and pending page pre-open actions",
         "responses": {
           "200": {
             "description": "Synced gMA health",
@@ -34,7 +34,7 @@
     },
     "/v1/quote": {
       "post": {
-        "summary": "Transparent amortized page-rollover rent + network fee quote in the requested mint's atomic units",
+        "summary": "Transparent adaptive TX count, amortized page rent, and network fee quote in any compatible SPL or Token-2022 mint",
         "requestBody": {
           "required": true,
           "content": { "application/json": { "schema": { "$ref": "#/components/schemas/QuoteRequest" } } }
@@ -44,23 +44,23 @@
             "description": "Fee quote",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/QuoteResponse" } } }
           },
-          "400": { "description": "Invalid request parameters (invalid operation, mint, kemCount, nOut, or transact shape with nOut <= kemCount when kemCount > 0)" },
+          "400": { "description": "Invalid request parameters" },
           "413": { "description": "Request body exceeds 512 KiB limit (Node server)" },
-          "422": { "description": "Unsupported mint (PermanentDelegate/NonTransferable/DefaultFrozen), Token-2022 Card restriction (CARD_SPL_ONLY), allowlist rejection, or unpriced mint (UNPRICED_MINT)" },
+          "422": { "description": "Unsupported mint (PermanentDelegate/NonTransferable/DefaultFrozen), allowlist rejection, or unpriced mint (UNPRICED_MINT)" },
           "503": { "description": "Live SOL/USD price temporarily unavailable" }
         }
       }
     },
     "/v1/witness": {
       "post": {
-        "summary": "Generate Depth-30 SHA-256 IMT non-membership witness pair (2 x 1,040 B) against live gMA state",
+        "summary": "Generate variable-length Depth-30 SHA-256 IMT non-membership witness(es) (72 + activeDepth*32 B each) against live gMA state",
         "requestBody": {
           "required": true,
           "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WitnessRequest" } } }
         },
         "responses": {
           "200": {
-            "description": "IMT witness pair",
+            "description": "IMT witness(es) and verified shard root(s)",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WitnessResponse" } } }
           },
           "400": { "description": "Invalid nullifier hex or already spent" },
@@ -70,7 +70,7 @@
     },
     "/v1/relay/vault": {
       "post": {
-        "summary": "Relay a SmallWood+GKR Vault proof via pooled 36 KB buffer (0x04/0x05 -> 0x08 -> 0x09/0x0A, or fused 0x0B) and confirm on-chain",
+        "summary": "Relay a SmallWood+GKR Vault proof via adaptive 0x09 WriteProofChunk + auto-closed ProofBuf (or 1-TX at 12 kB) into 0x04/0x05/0x0D/0x0E",
         "requestBody": {
           "required": true,
           "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RelayVaultRequest" } } }
@@ -84,18 +84,18 @@
             "description": "Duplicate operationId still in progress",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RelayResponse" } } }
           },
-          "400": { "description": "Invalid payload, unsupported proof mode (only 2..=4 accepted on-chain), mismatched settlement opcode, or on-chain rejection" },
+          "400": { "description": "Invalid payload, unsupported suiteId, or mismatched settlement opcode" },
           "402": { "description": "Missing or insufficient relay fee for cost-recovery gateway" },
           "413": { "description": "Request body exceeds 512 KiB limit (Node server)" },
-          "422": { "description": "Quote scope/mint mismatch or invalid operator fee account" },
+          "422": { "description": "Quote scope/mint mismatch or invalid operator fee destination" },
           "429": { "description": "Rate limit or daily subsidized sponsorship cap reached" },
-          "503": { "description": "All pooled ProofBuffers currently leased" }
+          "503": { "description": "All concurrent proof slots busy" }
         }
       }
     },
     "/v1/relay/card": {
       "post": {
-        "summary": "Relay a 1-TX Everyday Spending Card instruction (0x13 CardPay, 0x14 CardSwap, 0x15 CardSweepClose, 0x16 EmergencySweepCard) and confirm on-chain",
+        "summary": "Relay a 1-TX post-quantum WOTS+ Spending Card instruction (0x0F CardPay, 0x11 CardReclaim, 0x12 CardSwap)",
         "requestBody": {
           "required": true,
           "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RelayCardRequest" } } }
@@ -109,11 +109,11 @@
             "description": "Duplicate operationId still in progress",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RelayResponse" } } }
           },
-          "400": { "description": "Invalid payload, disallowed opcode (only 0x13..=0x16 permitted), or on-chain rejection" },
+          "400": { "description": "Invalid payload or disallowed opcode (only 0x0F, 0x11, 0x12 permitted)" },
           "402": { "description": "Unpaid card ATA creation rejected on cost-recovery gateway" },
           "413": { "description": "Request body exceeds 512 KiB limit (Node server)" },
-          "429": { "description": "Rate limit or daily operator sponsorship cap (MAX_DAILY_SPONSORED_SOL) reached on 0-fee card relays" },
-          "503": { "description": "Solana RPC temporarily unavailable for ATA inspection" }
+          "429": { "description": "Rate limit or daily operator sponsorship cap reached" },
+          "503": { "description": "Solana RPC temporarily unavailable" }
         }
       }
     },
@@ -121,12 +121,7 @@
       "get": {
         "summary": "Look up an idempotent relay operation status and transaction signatures by client operationId",
         "parameters": [
-          {
-            "name": "operationId",
-            "in": "path",
-            "required": true,
-            "schema": { "type": "string" }
-          }
+          { "name": "operationId", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
         "responses": {
           "200": {
@@ -151,13 +146,16 @@
       },
       "InfoResponse": {
         "type": "object",
-        "required": ["protocol", "protocolVersion", "cluster", "programId", "poolPda", "feePayer", "supportedMints", "pooledBuffersAvailable", "zeroIndexerGma"],
+        "required": ["protocol", "protocolVersion", "cluster", "epoch", "programId", "poolPda", "feePayer", "supportedMints", "maxConcurrentProofs", "availableProofSlots", "zeroIndexerGma"],
         "properties": {
           "protocol": { "type": "string", "const": "audren-gateway/v1" },
           "protocolVersion": { "type": "integer", "const": 1 },
           "cluster": { "type": "string", "enum": ["mainnet-beta", "devnet", "localnet"] },
+          "epoch": { "type": "integer" },
           "programId": { "type": "string" },
           "poolPda": { "type": "string" },
+          "maspPoolPda": { "type": "string" },
+          "poolConfigPda": { "type": "string" },
           "feePayer": { "type": "string" },
           "feeOwner": { "type": "string" },
           "feeAtas": { "type": "object", "additionalProperties": { "type": "string" } },
@@ -165,21 +163,24 @@
           "mintPolicy": { "type": "string", "enum": ["any", "allowlist"] },
           "pricingMode": { "type": "string", "enum": ["cost-recovery", "subsidized"] },
           "autoCreateAtas": { "type": "boolean" },
-          "autoProvisionBuffers": { "type": "boolean" },
-          "maxTxSize": { "type": "integer", "description": "Active Solana transaction wire limit (4096 today, 8192 SIMD-0742, 12288 Feb 2027)" },
-          "txVersion": { "type": "integer", "enum": [1, 2], "description": "Transaction wire version (1 = 0x81 SIMD-0385, 2 = 0x82 SIMD-0759)" },
-          "signerScheme": { "type": "string", "enum": ["ed25519", "ml-dsa-44"], "description": "Operator fee-payer signature scheme" },
-          "pooledBuffersTotal": { "type": "integer" },
-          "pooledBuffersAvailable": { "type": "integer" },
-          "ledgerPageSeq": { "type": "integer" },
-          "kemPageSeq": { "type": "integer" },
+          "maxTxSize": { "type": "integer" },
+          "txVersion": { "type": "integer", "enum": [1, 2] },
+          "signerScheme": { "type": "string", "enum": ["ed25519", "ml-dsa-44"] },
+          "maxConcurrentProofs": { "type": "integer" },
+          "availableProofSlots": { "type": "integer" },
+          "leafPageSeq": { "type": "integer" },
+          "nfPageSeq": { "type": "integer" },
+          "memoPageSeq": { "type": "integer" },
+          "ctPageSeq": { "type": "integer" },
+          "allowCompactSuite": { "type": "boolean" },
+          "paused": { "type": "integer" },
           "zeroIndexerGma": { "type": "boolean", "const": true },
           "relayMode": { "type": "string", "enum": ["operator-signed", "passthrough"] }
         }
       },
       "HealthResponse": {
         "type": "object",
-        "required": ["ok", "cmRootHex", "nfRootHex", "nextBundleIdx", "ledgerPageSeq", "kemPageSeq"],
+        "required": ["ok", "cmRootHex", "forestRootHex", "nfRootHex", "nextSeq", "nfCount"],
         "properties": {
           "ok": { "type": "boolean" },
           "ready": { "type": "boolean" },
@@ -187,29 +188,36 @@
           "relayMode": { "type": "string", "enum": ["operator-signed", "passthrough"] },
           "pricingMode": { "type": "string", "enum": ["cost-recovery", "subsidized"] },
           "mintPolicy": { "type": "string", "enum": ["any", "allowlist"] },
-          "pooledBuffersTotal": { "type": "integer" },
-          "pooledBuffersAvailable": { "type": "integer" },
-          "unprovisionedBuffers": { "type": "integer" },
+          "maxConcurrentProofs": { "type": "integer" },
+          "availableProofSlots": { "type": "integer" },
           "operatorBalanceLamports": { "type": "string" },
+          "epoch": { "type": "integer" },
+          "forestRootHex": { "type": "string", "minLength": 64, "maxLength": 64 },
           "cmRootHex": { "type": "string", "minLength": 64, "maxLength": 64 },
           "nfRootHex": { "type": "string", "minLength": 64, "maxLength": 64 },
-          "nextBundleIdx": { "type": "string" },
-          "ledgerPageSeq": { "type": "integer" },
-          "kemPageSeq": { "type": "integer" },
-          "ledgerPageFillPct": { "type": "number" },
-          "kemPageFillPct": { "type": "number" },
+          "nextSeq": { "type": "integer" },
+          "nfCount": { "type": "integer" },
+          "leafPageSeq": { "type": "integer" },
+          "nfPageSeq": { "type": "integer" },
+          "memoPageSeq": { "type": "integer" },
+          "ctPageSeq": { "type": "integer" },
+          "leafPageFillPct": { "type": "number" },
+          "memoPageFillPct": { "type": "number" },
+          "ctPageFillPct": { "type": "number" },
+          "allowCompactSuite": { "type": "boolean" },
+          "paused": { "type": "integer" },
           "preopenActionsPending": { "type": "integer" }
         }
       },
       "QuoteRequest": {
         "type": "object",
         "required": ["operation", "mint"],
-        "description": "For operation=\"transact\" with kemCount > 0, nOut must strictly exceed kemCount (slot 0 is reserved for private change).",
         "properties": {
-          "operation": { "type": "string", "enum": ["transact", "swap", "exit", "card_pay", "card_swap", "emergency_sweep"] },
+          "operation": { "type": "string", "enum": ["spend", "transact", "swap", "heavy_swap", "exit", "card_pay", "card_swap", "card_reclaim"] },
           "mint": { "type": "string" },
-          "kemCount": { "type": "integer", "minimum": 0, "maximum": 2 },
-          "nOut": { "type": "integer", "enum": [1, 2, 3] },
+          "suiteId": { "type": "integer", "enum": [1, 2, 4] },
+          "kemCount": { "type": "integer", "minimum": 0, "maximum": 1 },
+          "nOut": { "type": "integer", "minimum": 0, "maximum": 3 },
           "createRecipientAta": { "type": "boolean" },
           "createEscrowAta": { "type": "boolean" },
           "extraAtaCount": { "type": "integer", "minimum": 0, "maximum": 4 }
@@ -217,10 +225,12 @@
       },
       "QuoteResponse": {
         "type": "object",
-        "required": ["quoteId", "expiresAtMs", "baseFeeLamports", "amortizedLedgerRentLamports", "amortizedKemRentLamports", "quotedLamportsTotal", "feeDenomination", "totalFeeAtomic", "feeMint", "feeAta"],
+        "required": ["quoteId", "expiresAtMs", "operation", "suiteId", "estimatedTxCount", "baseFeeLamports", "amortizedLedgerRentLamports", "amortizedKemRentLamports", "quotedLamportsTotal", "feeDenomination", "totalFeeAtomic", "feeMint", "feeAta"],
         "properties": {
           "quoteId": { "type": "string" },
-          "operation": { "type": "string", "enum": ["transact", "swap", "exit", "card_pay", "card_swap", "emergency_sweep"] },
+          "operation": { "type": "string" },
+          "suiteId": { "type": "integer" },
+          "estimatedTxCount": { "type": "integer" },
           "expiresAtMs": { "type": "integer" },
           "baseFeeLamports": { "type": "string" },
           "amortizedLedgerRentLamports": { "type": "string" },
@@ -242,7 +252,7 @@
       },
       "WitnessRequest": {
         "type": "object",
-        "required": ["nf0Hex", "nf1Hex"],
+        "required": ["nf0Hex"],
         "properties": {
           "nf0Hex": { "type": "string", "minLength": 64, "maxLength": 64 },
           "nf1Hex": { "type": "string", "minLength": 64, "maxLength": 64 }
@@ -250,31 +260,37 @@
       },
       "WitnessResponse": {
         "type": "object",
-        "required": ["cmRootHex", "nfRootHex", "ledgerPageSeq", "kemPageSeq", "witness0Base64", "witness1Base64"],
+        "required": ["epoch", "forestRootHex", "cmRootHex", "nfRootHex", "nextSeq", "nfCount", "shard0", "shard0RootHex", "witness0Base64"],
         "properties": {
+          "epoch": { "type": "integer" },
+          "forestRootHex": { "type": "string" },
           "cmRootHex": { "type": "string" },
           "nfRootHex": { "type": "string" },
-          "ledgerPageSeq": { "type": "integer" },
-          "kemPageSeq": { "type": "integer" },
+          "nextSeq": { "type": "integer" },
+          "nfCount": { "type": "integer" },
+          "leafPageSeq": { "type": "integer" },
+          "nfPageSeq": { "type": "integer" },
+          "memoPageSeq": { "type": "integer" },
+          "ctPageSeq": { "type": "integer" },
+          "shard0": { "type": "integer" },
+          "shard0RootHex": { "type": "string" },
+          "shard1": { "type": "integer" },
+          "shard1RootHex": { "type": "string" },
           "witness0Base64": { "type": "string" },
           "witness1Base64": { "type": "string" }
         }
       },
       "RelayVaultRequest": {
         "type": "object",
-        "required": ["kind", "mode", "proofBase64", "pubInputsBase64", "settlementIxBase64"],
+        "required": ["kind", "settlementIxBase64"],
         "properties": {
           "operationId": { "type": "string" },
           "quoteId": { "type": "string" },
-          "kind": { "type": "string", "enum": ["transact", "escrow", "exit"] },
-          "mode": { "type": "integer", "minimum": 2, "maximum": 4, "description": "On-chain proof verification mode (2 = Transact 1-in, 3 = Transact 2-in, 4 = Fused Exit; offline balance/receipt modes 0 and 1 are rejected on-chain)." },
+          "kind": { "type": "string", "enum": ["spend", "transact", "escrow", "heavy_open", "heavy_settle", "exit"] },
+          "suiteId": { "type": "integer", "enum": [1, 2, 4] },
           "proofBase64": { "type": "string" },
-          "pubInputsBase64": { "type": "string" },
-          "auxBase64": { "type": "string" },
           "settlementIxBase64": { "type": "string" },
           "settlementAccounts": { "type": "array", "items": { "$ref": "#/components/schemas/AccountMeta" } },
-          "ticketAccountIndex": { "type": "integer" },
-          "bufferAccountIndex": { "type": "integer" },
           "computeUnitLimit": { "type": "integer" },
           "ensureAtas": {
             "type": "array",
@@ -299,8 +315,8 @@
         ],
         "properties": {
           "operationId": { "type": "string" },
-          "instructionBase64": { "type": "string", "description": "Raw 0x13 CardPay, 0x14 CardSwap, 0x15 CardSweepClose, or 0x16 EmergencySweepCard instruction bytes (preferred for operator-signed mode)." },
-          "serializedTxBase64": { "type": "string", "description": "Pre-signed serialized transaction (passthrough mode) or alias for instructionBase64." },
+          "instructionBase64": { "type": "string", "description": "Raw 0x0F CardPay, 0x11 CardReclaim, or 0x12 CardSwap instruction bytes." },
+          "serializedTxBase64": { "type": "string" },
           "accounts": { "type": "array", "items": { "$ref": "#/components/schemas/AccountMeta" } },
           "computeUnitLimit": { "type": "integer" },
           "ensureAtas": {
@@ -338,7 +354,7 @@
         "properties": {
           "ok": { "type": "boolean", "const": true },
           "operationId": { "type": "string" },
-          "kind": { "type": "string", "enum": ["transact", "escrow", "exit", "card"] },
+          "kind": { "type": "string", "enum": ["spend", "transact", "escrow", "heavy_open", "heavy_settle", "exit", "card"] },
           "status": { "type": "string", "enum": ["in_progress", "submitted", "confirmed", "failed"] },
           "signatures": { "type": "array", "items": { "type": "string" } },
           "finalSignature": { "type": "string" },

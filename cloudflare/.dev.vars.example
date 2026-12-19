@@ -1,15 +1,16 @@
 # Local Cloudflare Wrangler secrets for Audren Gateway (`audren-gateway/v1`).
 # Copy to `.dev.vars` (gitignored) — only RELAYER_SECRET_KEY (and optional private SOLANA_RPC_URL) are needed!
-# POOL_PDA, FEE_PAYER, per-mint fee ATAs (Classic SPL & Token-2022), and deterministic 36 KB ProofBuffers
-# are derived and created automatically on first use.
+# MaspPool, PoolConfig, FEE_PAYER, per-mint fee ATAs (Classic SPL & Token-2022), and transient
+# auto-closed ProofBuf PDAs are derived and managed automatically on first use.
 
 CLUSTER=mainnet-beta
 SOLANA_RPC_URL=https://api.mainnet-beta.solana.com
 PROGRAM_ID=AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De
+EPOCH=0
 RELAYER_SECRET_KEY=
 PRICING_MODE=cost-recovery
 MINT_POLICY=any
-POOL_BUFFER_COUNT=2
+MAX_CONCURRENT_PROOFS=4
 # Optional advanced overrides:
 # FEE_OWNER=<cold-wallet-pubkey>
 # MARGIN_BPS=500

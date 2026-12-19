@@ -6,18 +6,26 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   createGmaAddressDeriver,
-  GatewayImtSequencer,
-  GatewayCommitmentTree,
+  RedundantForestClient,
   SPL_TOKEN_PROGRAM_ID,
-  WSOL_MINT,
   USDC_MINT_DEVNET,
+  WSOL_MINT,
 } from "@audren-xyz/gateway-core";
+import {
+  COMPACT_MEMO_PAGE_SIZE,
+  CT_PAGE_HDR,
+  CT_PAGE_SIZE,
+  digestToBytes,
+  MAGIC,
+  MASP_ACT_BP_OFF,
+  MASP_POOL_SIZE,
+  MASP_ROOTS_OFF,
+  POOL_CONFIG_SIZE,
+} from "@audren-xyz/sdk";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfDir = path.resolve(__dirname, "..");
-
 const PROGRAM_ID = "AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De";
-// Deterministic test operator keypair seed (32-byte hex) — ZERO manual FEE_PAYER, FEE_ATA, or POOLED_BUFFERS needed!
 const TEST_RELAYER_SECRET_KEY = "44".repeat(32);
 
 function toB64(buf) {
@@ -27,37 +35,38 @@ function toB64(buf) {
 function makeSplMintBytes(decimals) {
   const b = new Uint8Array(82);
   b[44] = decimals;
-  b[45] = 1; // is_initialized
+  b[45] = 1;
   return toB64(b);
 }
 
 function buildMockSolanaAccounts() {
-  const addrs = createGmaAddressDeriver(PROGRAM_ID);
-  const cm = new GatewayCommitmentTree();
-  const imt = new GatewayImtSequencer();
+  const addrs = createGmaAddressDeriver(PROGRAM_ID, { epoch: 0 });
+  const forest = new RedundantForestClient();
+  const TE = new TextEncoder();
 
-  const pool = new Uint8Array(8384);
-  pool.set(new TextEncoder().encode("AUDRPOOL"), 0);
-  pool[8] = 1;
-  pool.set(cm.rootBytes(), 24);
-  pool.set(imt.root(), 72);
+  const pool = new Uint8Array(MASP_POOL_SIZE);
+  pool.set(TE.encode(MAGIC.POOL), 0);
+  const pdv = new DataView(pool.buffer);
+  for (let i = 0; i < 44; i++) pdv.setUint32(MASP_ACT_BP_OFF + i * 4, forest.activeBasePos[i], true);
+  for (let i = 0; i < 256; i++) pool.set(digestToBytes(forest.roots[i]), MASP_ROOTS_OFF + i * 32);
 
-  const ledger0 = new Uint8Array(10240);
-  ledger0.set(new TextEncoder().encode("AUDRLEDG"), 0);
-  new DataView(ledger0.buffer).setUint32(8, 0, true);
-  new DataView(ledger0.buffer).setUint32(12, 16, true);
+  const cfg = new Uint8Array(POOL_CONFIG_SIZE);
+  cfg.set(TE.encode(MAGIC.CFG), 0);
+  cfg[14] = 1;
 
-  const kem0 = new Uint8Array(10240);
-  kem0.set(new TextEncoder().encode("AUDRKEMP"), 0);
-  new DataView(kem0.buffer).setUint32(8, 0, true);
-  new DataView(kem0.buffer).setUint32(12, 16, true);
+  const memo0 = new Uint8Array(COMPACT_MEMO_PAGE_SIZE);
+  memo0.set(TE.encode(MAGIC.CMP), 0);
+
+  const ct0 = new Uint8Array(CT_PAGE_SIZE);
+  ct0.set(TE.encode(MAGIC.CTP), 0);
+  new DataView(ct0.buffer).setUint16(16, CT_PAGE_HDR, true);
 
   return {
-    poolPda: addrs.poolPda,
     map: new Map([
-      [addrs.poolPda, { b64: toB64(pool), owner: PROGRAM_ID }],
-      [addrs.ledgerPagePda(0), { b64: toB64(ledger0), owner: PROGRAM_ID }],
-      [addrs.kemPagePda(0), { b64: toB64(kem0), owner: PROGRAM_ID }],
+      [addrs.maspPoolPda, { b64: toB64(pool), owner: PROGRAM_ID }],
+      [addrs.poolConfigPda, { b64: toB64(cfg), owner: PROGRAM_ID }],
+      [addrs.memoPagePda(0).address, { b64: toB64(memo0), owner: PROGRAM_ID }],
+      [addrs.ctPagePda(0).address, { b64: toB64(ct0), owner: PROGRAM_ID }],
       [WSOL_MINT, { b64: makeSplMintBytes(9), owner: SPL_TOKEN_PROGRAM_ID }],
       [USDC_MINT_DEVNET, { b64: makeSplMintBytes(6), owner: SPL_TOKEN_PROGRAM_ID }],
     ]),
@@ -78,7 +87,7 @@ async function waitForReady(url, timeoutMs = 25000) {
   throw new Error(`wrangler dev did not become ready at ${url} within ${timeoutMs}ms`);
 }
 
-test("LIVE Cloudflare Worker (wrangler dev) boots Rung-0 zero-config (no manual FEE_PAYER/ATAs/BUFFERS) & passes full conformance", async () => {
+test("LIVE Cloudflare Worker (wrangler dev) boots Rung-0 zero-config & passes full conformance", async () => {
   const { map } = buildMockSolanaAccounts();
   let rpcSendCount = 0;
 
@@ -97,8 +106,7 @@ test("LIVE Cloudflare Worker (wrangler dev) boots Rung-0 zero-config (no manual 
         }),
       };
     } else if (body.method === "getAccountInfo") {
-      const k = body.params?.[0];
-      const hit = map.get(k);
+      const hit = map.get(body.params?.[0]);
       result = {
         context: { slot: 123456 },
         value: hit ? { data: [hit.b64, "base64"], executable: false, lamports: 2039280, owner: hit.owner } : null,
@@ -106,8 +114,7 @@ test("LIVE Cloudflare Worker (wrangler dev) boots Rung-0 zero-config (no manual 
     } else if (body.method === "getBalance") {
       result = { context: { slot: 123456 }, value: 500_000_000 };
     } else if (body.method === "getMinimumBalanceForRentExemption") {
-      const space = Number(body.params?.[0] ?? 165);
-      result = (space + 128) * 2575;
+      result = (Number(body.params?.[0] ?? 165) + 128) * 2575;
     } else if (body.method === "getEpochInfo") {
       result = { epoch: 800, slotIndex: 1, slotsInEpoch: 432000 };
     } else if (body.method === "sendTransaction") {
@@ -121,9 +128,7 @@ test("LIVE Cloudflare Worker (wrangler dev) boots Rung-0 zero-config (no manual 
   });
 
   await new Promise((resolve) => rpcServer.listen(0, "127.0.0.1", resolve));
-  const rpcPort = rpcServer.address().port;
-  const rpcUrl = `http://127.0.0.1:${rpcPort}`;
-
+  const rpcUrl = `http://127.0.0.1:${rpcServer.address().port}`;
   const workerPort = 18799;
   const wranglerBin = path.join(cfDir, "node_modules/.bin/wrangler");
   const child = spawn(
@@ -133,7 +138,6 @@ test("LIVE Cloudflare Worker (wrangler dev) boots Rung-0 zero-config (no manual 
       "--ip", "127.0.0.1",
       "--port", String(workerPort),
       "--inspector-port", "0",
-      // Rung 0: ONLY RPC + RELAYER_SECRET_KEY + CLUSTER — ZERO manual FEE_PAYER, FEE_ATA_*, or POOLED_BUFFERS!
       "--var", `SOLANA_RPC_URL:${rpcUrl}`,
       "--var", "CLUSTER:localnet",
       "--var", `RELAYER_SECRET_KEY:${TEST_RELAYER_SECRET_KEY}`,
@@ -153,71 +157,40 @@ test("LIVE Cloudflare Worker (wrangler dev) boots Rung-0 zero-config (no manual 
   try {
     await waitForReady(baseUrl);
 
-    // /v1/info: auto-derived feePayer, auto-derived 2 deterministic proof buffers, mintPolicy=any!
-    const infoRes = await fetch(`${baseUrl}/v1/info`);
-    assert.equal(infoRes.status, 200);
-    const info = await infoRes.json();
+    const info = await (await fetch(`${baseUrl}/v1/info`)).json();
     assert.equal(info.protocol, "audren-gateway/v1");
     assert.equal(info.zeroIndexerGma, true);
-    assert.equal(info.cluster, "localnet");
     assert.equal(info.mintPolicy, "any");
-    assert.equal(info.autoCreateAtas, true);
-    assert.equal(info.autoProvisionBuffers, true);
-    assert.equal(info.pooledBuffersTotal, 2, "Must auto-derive 2 deterministic ProofBuffers without POOLED_BUFFERS!");
-    assert.notEqual(info.feePayer, "11111111111111111111111111111111", "Must auto-derive feePayer from RELAYER_SECRET_KEY!");
+    assert.equal(info.maxConcurrentProofs, 4);
+    assert.notEqual(info.feePayer, "11111111111111111111111111111111");
 
-    // /v1/health: ready=true with balance check & zero blockers!
-    const healthRes = await fetch(`${baseUrl}/v1/health`);
-    assert.equal(healthRes.status, 200);
-    const health = await healthRes.json();
+    const health = await (await fetch(`${baseUrl}/v1/health`)).json();
     assert.equal(health.ok, true);
     assert.equal(health.ready, true);
     assert.deepEqual(health.blockers, []);
     assert.equal(health.cmRootHex.length, 64);
     assert.equal(health.nfRootHex.length, 64);
 
-    // /v1/quote: WSOL + Devnet USDC both auto-derive distinct feeAtas & include missing ATA rent!
-    const qCard = await (
-      await fetch(`${baseUrl}/v1/quote`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ operation: "card_pay", mint: WSOL_MINT }),
-      })
-    ).json();
-    assert.equal(qCard.amortizedLedgerRentLamports, "0");
-
-    const qWsol = await (
-      await fetch(`${baseUrl}/v1/quote`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ operation: "transact", mint: WSOL_MINT, kemCount: 1 }),
-      })
-    ).json();
-    assert.ok(BigInt(qWsol.amortizedKemRentLamports) > 0n);
-
     const qUsdc = await (
       await fetch(`${baseUrl}/v1/quote`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ operation: "transact", mint: USDC_MINT_DEVNET, kemCount: 0 }),
+        body: JSON.stringify({ operation: "spend", mint: USDC_MINT_DEVNET, kemCount: 0 }),
       })
     ).json();
     assert.equal(qUsdc.feeDenomination, "micro-usdc");
-    assert.notEqual(qUsdc.feeAta, qWsol.feeAta);
     assert.equal(qUsdc.feeAtaExists, false);
     assert.ok(BigInt(qUsdc.ataCreationRentLamports) > 0n);
 
-    // /v1/witness
-    const witRes = await fetch(`${baseUrl}/v1/witness`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ nf0Hex: "aa".repeat(32), nf1Hex: "bb".repeat(32) }),
-    });
-    assert.equal(witRes.status, 200);
-    const wit = await witRes.json();
-    assert.equal(Buffer.from(wit.witness0Base64, "base64").length, 1040);
+    const wit = await (
+      await fetch(`${baseUrl}/v1/witness`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ nf0Hex: "aa".repeat(32), nf1Hex: "bb".repeat(32) }),
+      })
+    ).json();
+    assert.equal(Buffer.from(wit.witness0Base64, "base64").length, 72);
 
-    // /v1/relay/card + /v1/operations/probe -> 404
     const rc = await (
       await fetch(`${baseUrl}/v1/relay/card`, {
         method: "POST",
@@ -227,11 +200,6 @@ test("LIVE Cloudflare Worker (wrangler dev) boots Rung-0 zero-config (no manual 
     ).json();
     assert.equal(rc.ok, true);
     assert.ok(rpcSendCount >= 1);
-
-    const optRes = await fetch(`${baseUrl}/v1/info`, { method: "OPTIONS" });
-    assert.equal(optRes.status, 204);
-    assert.equal((await fetch(`${baseUrl}/v1/nonexistent`)).status, 404);
-    assert.equal((await fetch(`${baseUrl}/v1/operations/probe_missing`)).status, 404);
   } catch (err) {
     console.error("wrangler dev logs:\n", logs);
     throw err;
@@ -243,26 +211,18 @@ test("LIVE Cloudflare Worker (wrangler dev) boots Rung-0 zero-config (no manual 
   }
 });
 
-test("Cloudflare Worker buildRuntime blocks CLUSTER=localnet without SOLANA_RPC_URL instead of falling back to Mainnet", async () => {
+test("Cloudflare Worker buildRuntime blocks CLUSTER=localnet without SOLANA_RPC_URL", async () => {
   const { createCloudflareGatewayHandler } = await import("../dist/index.js");
   const seenUrls = [];
   const handler = createCloudflareGatewayHandler(
     { CLUSTER: "localnet" },
     async (url) => {
       seenUrls.push(String(url));
-      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: "no local rpc" } }), {
-        status: 200,
-      });
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: "no local rpc" } }));
     },
   );
-  const res = await handler(new Request("https://gw.test/v1/health"));
-  const body = await res.json();
+  const body = await (await handler(new Request("https://gw.test/v1/health"))).json();
   assert.equal(body.ready, false);
-  assert.ok(
-    body.blockers.some((b) => /SOLANA_RPC_URL must be explicitly set when CLUSTER=localnet/i.test(b)),
-    `Expected explicit localnet RPC blocker, got: ${JSON.stringify(body.blockers)}`,
-  );
-  for (const u of seenUrls) {
-    assert.equal(u, "http://127.0.0.1:8899", `CLUSTER=localnet must NEVER target Mainnet, got ${u}`);
-  }
+  assert.ok(body.blockers.some((b) => /SOLANA_RPC_URL must be explicitly set when CLUSTER=localnet/i.test(b)));
+  for (const u of seenUrls) assert.equal(u, "http://127.0.0.1:8899");
 });

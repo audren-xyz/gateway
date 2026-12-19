@@ -1,83 +1,128 @@
 /**
- * Zero-Indexer `getMultipleAccounts` (`gMA`) Sync Engine & 85%-Threshold `0x03 OpenPage` Pre-Opener.
+ * Zero-Indexer `getMultipleAccounts` (`gMA`) Sync Engine & 85%-Threshold Page Pre-Opener.
  *
- * Reconstructs BOTH the Depth-31 `Poseidon2-KB` Commitment Tree AND Depth-30 `SHA-256` IMT AND
- * syncs ALL `CompactLedgerPage #0..ledgerSeq` and `KemPage #0..kemSeq` pages purely via ordinary
- * Solana `getMultipleAccounts` RPC calls, verifying BOTH consensus roots against `PoolState`!
+ * Reconstructs BOTH the `O(1)` `889,192,448`-note/epoch Redundant 4-ary `16×16` Commitment Forest
+ * AND ALL `256` Depth-30 `SHA-256` Indexed Nullifier Merkle Tree shards (`ImtShard`) purely via
+ * standard Solana `getMultipleAccounts` (`MaspPool`, `PoolConfig`, `LeafPage`, `NullifierPage`,
+ * `CompactMemoPage`, `CiphertextPage`, and touched `ImtShard`s) — cryptographically verifying EVERY
+ * consensus root on-chain with ZERO external indexer!
  */
 
-import { GatewayCommitmentTree } from "./cm-tree.js";
-import { bytesEqual, bytesToHex, GatewayImtSequencer } from "./imt.js";
+import {
+  AudrenLedgerState,
+  bytesEqual,
+  bytesToHex,
+  COMPACT_MEMO_CAP,
+  COMPACT_MEMO_PAGE_SIZE,
+  CT_PAGE_HDR,
+  CT_PAGE_SIZE,
+  CT_REC_HDR,
+  ImtClient,
+  ImtShardClient,
+  IX_TAG,
+  LEAF_PAGE_CAP,
+  LEAF_PAGE_SIZE,
+  parseImtShard,
+  parseMaspPool,
+  parsePoolConfig,
+  RedundantForestClient,
+  sha256Slices,
+  STEALTH_XWING_MAIL_LEN,
+  type PdaResult,
+} from "@audren-xyz/sdk";
 
-export const POOL_LEN = 8384;
-export const PAGE_LEN = 10240;
-export const PAGE_HDR_LEN = 16;
-export const PREOPEN_ONCHAIN_THRESHOLD_PCT = 75;
 export const PREOPEN_PROACTIVE_THRESHOLD_PCT = 85;
-
-const TE = new TextEncoder();
-const MAGIC_POOL = TE.encode("AUDRPOOL");
-const MAGIC_LEDGER = TE.encode("AUDRLEDG");
-const MAGIC_KEM = TE.encode("AUDRKEMP");
-const ZERO_32 = new Uint8Array(32);
+const CT_REC_TOTAL = CT_REC_HDR + STEALTH_XWING_MAIL_LEN;
+const CT_PAGE_CAP_EST = Math.floor((CT_PAGE_SIZE - CT_PAGE_HDR) / CT_REC_TOTAL); // 8 X-Wing mails/page
 
 export interface GmaAccountProvider {
   getMultipleAccounts(addresses: string[]): Promise<Array<Uint8Array | null>>;
 }
 
 export interface GmaAddressDeriver {
-  poolPda: string;
-  ledgerPagePda(seq: number): string;
-  kemPagePda(seq: number): string;
+  programId: string;
+  epoch: number;
+  maspPoolPda: string;
+  poolConfigPda: string;
+  leafPagePda(pageId: number): PdaResult;
+  nfPagePda(pageId: number): PdaResult;
+  memoPagePda(pageId: number): PdaResult;
+  ctPagePda(pageId: number): PdaResult;
+  imtShardPda(shard: number): PdaResult;
 }
 
+export type PreopenPageKind = "leaf" | "memo" | "ct";
+
 export interface PagePreopenAction {
-  kind: 0 | 1; // 0 = CompactLedgerPage, 1 = KemPage
-  currentSeq: number;
-  targetSeq: number;
-  currentPagePda: string;
+  kind: PreopenPageKind;
+  epoch: number;
+  currentPageId: number;
+  targetPageId: number;
   targetPagePda: string;
+  targetPageBump: number;
   fillPct: number;
   ixData: Uint8Array;
 }
 
 export interface GmaSyncSnapshot {
+  epoch: number;
+  forestRootHex: string;
+  /** Alias of `forestRootHex` for clean `audren-gateway/v1` API compatibility. */
   cmRootHex: string;
+  /** SHA-256 commitment across all 256 `ImtShard` roots (`64` hex chars). */
   nfRootHex: string;
-  nextBundleIdx: bigint;
-  ledgerPageSeq: number;
-  kemPageSeq: number;
-  ledgerPageFillPct: number;
-  kemPageFillPct: number;
-  totalRecords: number;
-  totalKems: number;
+  nextSeq: number;
+  nfCount: number;
+  leafPageSeq: number;
+  nfPageSeq: number;
+  memoPageSeq: number;
+  ctPageSeq: number;
+  leafPageFillPct: number;
+  memoPageFillPct: number;
+  ctPageFillPct: number;
+  totalLeaves: number;
   totalNullifiers: number;
+  totalMemos: number;
+  totalKems: number;
+  paused: number;
+  allowCompactSuite: boolean;
   preopenActions: PagePreopenAction[];
 }
 
 export type PreopenSubmitter = (action: PagePreopenAction) => Promise<string>;
 
+function u32le(v: number): Uint8Array {
+  const b = new Uint8Array(4);
+  new DataView(b.buffer).setUint32(0, v >>> 0, true);
+  return b;
+}
+
+function hashAllImtRoots(imt: ImtClient): Uint8Array {
+  const roots = imt.shards.map((s) => s.root());
+  return sha256Slices(...roots);
+}
+
 export class GmaSyncEngine {
   private readonly provider: GmaAccountProvider;
-  private readonly addrs: GmaAddressDeriver;
-  private cmTree = new GatewayCommitmentTree();
-  private imt = new GatewayImtSequencer();
-  private syncedLedgerSeq = -1;
-  private syncedLedgerCursors = new Map<number, number>();
-  private syncedKemSeq = -1;
-  private syncedKemCursors = new Map<number, number>();
-  private cmRootHex = bytesToHex(this.cmTree.rootBytes());
-  private nfRootHex = bytesToHex(this.imt.root());
-  private nextBundleIdx = 0n;
-  private ledgerPageSeq = 0;
-  private kemPageSeq = 0;
-  private ledgerFillPct = 0;
-  private kemFillPct = 0;
-  private ledgerUsedBytes = 0;
-  private kemUsedBytes = 0;
-  private totalRecords = 0;
+  readonly addrs: GmaAddressDeriver;
+  private ledger: AudrenLedgerState | null = null;
+  private forest = new RedundantForestClient();
+  private imt = new ImtClient();
+  private forestRootHex = bytesToHex(this.forest.snapshotHash());
+  private nfRootHex = bytesToHex(hashAllImtRoots(this.imt));
+  private nextSeq = 0;
+  private nfCount = 0;
+  private leafPageSeq = 0;
+  private nfPageSeq = 0;
+  private memoPageSeq = 0;
+  private ctPageSeq = 0;
+  private leafFillPct = 0;
+  private memoFillPct = 0;
+  private ctFillPct = 0;
+  private totalMemos = 0;
   private totalKems = 0;
-  private minExpectedKems = 0;
+  private paused = 0;
+  private allowCompactSuite = false;
   private inflightSync: Promise<GmaSyncSnapshot> | null = null;
 
   constructor(provider: GmaAccountProvider, addrs: GmaAddressDeriver) {
@@ -85,244 +130,250 @@ export class GmaSyncEngine {
     this.addrs = addrs;
   }
 
-  getImt(): GatewayImtSequencer {
+  getImt(): ImtClient {
     return this.imt;
   }
 
-  getCmTree(): GatewayCommitmentTree {
-    return this.cmTree;
+  getForest(): RedundantForestClient {
+    return this.forest;
+  }
+
+  getLedger(): AudrenLedgerState | null {
+    return this.ledger;
+  }
+
+  /** Non-mutating Depth-30 IMT witness pair builder (handles both distinct-shard AND same-shard 2-in spends cleanly!). */
+  prepareWitnessPair(nf0: Uint8Array, nf1: Uint8Array): [Uint8Array, Uint8Array] {
+    const w0 = this.imt.buildWitness(nf0);
+    if (nf0[0] !== nf1[0]) {
+      return [w0, this.imt.buildWitness(nf1)];
+    }
+    const shard = new ImtShardClient();
+    const spent = this.ledger?.spentNullifiers ?? [];
+    for (const prev of spent) {
+      if (prev[0] === nf0[0]) shard.insert(prev);
+    }
+    shard.insert(nf0);
+    return [w0, shard.buildWitness(nf1)];
   }
 
   snapshot(): GmaSyncSnapshot {
-    const payloadCap = PAGE_LEN - PAGE_HDR_LEN;
     const preopenActions: PagePreopenAction[] = [];
-    if (this.ledgerUsedBytes * 100 >= payloadCap * PREOPEN_PROACTIVE_THRESHOLD_PCT) {
-      preopenActions.push(this.buildOpenPageAction(0, this.ledgerPageSeq, this.ledgerFillPct));
+    if (this.leafFillPct >= PREOPEN_PROACTIVE_THRESHOLD_PCT) {
+      const target = this.leafPageSeq + 1;
+      const pda = this.addrs.leafPagePda(target);
+      preopenActions.push(this.buildOpenPageAction("leaf", this.leafPageSeq, target, pda, this.leafFillPct));
     }
-    if (this.kemUsedBytes * 100 >= payloadCap * PREOPEN_PROACTIVE_THRESHOLD_PCT) {
-      preopenActions.push(this.buildOpenPageAction(1, this.kemPageSeq, this.kemFillPct));
+    if (this.memoFillPct >= PREOPEN_PROACTIVE_THRESHOLD_PCT) {
+      const target = this.memoPageSeq + 1;
+      const pda = this.addrs.memoPagePda(target);
+      preopenActions.push(this.buildOpenPageAction("memo", this.memoPageSeq, target, pda, this.memoFillPct));
+    }
+    if (this.ctFillPct >= PREOPEN_PROACTIVE_THRESHOLD_PCT) {
+      const target = this.ctPageSeq + 1;
+      const pda = this.addrs.ctPagePda(target);
+      preopenActions.push(this.buildOpenPageAction("ct", this.ctPageSeq, target, pda, this.ctFillPct));
     }
     return {
-      cmRootHex: this.cmRootHex,
+      epoch: this.addrs.epoch,
+      forestRootHex: this.forestRootHex,
+      cmRootHex: this.forestRootHex,
       nfRootHex: this.nfRootHex,
-      nextBundleIdx: this.nextBundleIdx,
-      ledgerPageSeq: this.ledgerPageSeq,
-      kemPageSeq: this.kemPageSeq,
-      ledgerPageFillPct: this.ledgerFillPct,
-      kemPageFillPct: this.kemFillPct,
-      totalRecords: this.totalRecords,
+      nextSeq: this.nextSeq,
+      nfCount: this.nfCount,
+      leafPageSeq: this.leafPageSeq,
+      nfPageSeq: this.nfPageSeq,
+      memoPageSeq: this.memoPageSeq,
+      ctPageSeq: this.ctPageSeq,
+      leafPageFillPct: this.leafFillPct,
+      memoPageFillPct: this.memoFillPct,
+      ctPageFillPct: this.ctFillPct,
+      totalLeaves: this.nextSeq,
+      totalNullifiers: this.nfCount,
+      totalMemos: this.totalMemos,
       totalKems: this.totalKems,
-      totalNullifiers: this.imt.size - 1,
+      paused: this.paused,
+      allowCompactSuite: this.allowCompactSuite,
       preopenActions,
     };
   }
 
-  private buildOpenPageAction(kind: 0 | 1, curSeq: number, fillPct: number): PagePreopenAction {
-    const targetSeq = curSeq + 1;
-    const ixData = new Uint8Array(6);
-    ixData[0] = 0x03; // IxTag::OpenPage
-    ixData[1] = kind;
-    new DataView(ixData.buffer).setUint32(2, targetSeq, true);
+  private buildOpenPageAction(
+    kind: PreopenPageKind,
+    currentPageId: number,
+    targetPageId: number,
+    pda: PdaResult,
+    fillPct: number,
+  ): PagePreopenAction {
+    const disc =
+      kind === "leaf"
+        ? IX_TAG.InitLeafPage
+        : kind === "memo"
+          ? IX_TAG.InitCompactMemoPage
+          : IX_TAG.InitCiphertextPage;
+    const ixData = new Uint8Array(10);
+    ixData[0] = disc;
+    ixData.set(u32le(this.addrs.epoch), 1);
+    ixData.set(u32le(targetPageId), 5);
+    ixData[9] = pda.bump;
     return {
       kind,
-      currentSeq: curSeq,
-      targetSeq,
-      currentPagePda: kind === 0 ? this.addrs.ledgerPagePda(curSeq) : this.addrs.kemPagePda(curSeq),
-      targetPagePda: kind === 0 ? this.addrs.ledgerPagePda(targetSeq) : this.addrs.kemPagePda(targetSeq),
+      epoch: this.addrs.epoch,
+      currentPageId,
+      targetPageId,
+      targetPagePda: pda.address,
+      targetPageBump: pda.bump,
       fillPct,
       ixData,
     };
   }
 
-  /** Execute any pending `>= 85%` `0x03 OpenPage` pre-open actions via the supplied operator submitter (idempotently skipping already-opened target pages). */
+  /** Execute any pending `>= 85%` sequential page pre-open actions (`0x0B` / `0x08` / `0x07`), idempotently skipping already-opened pages. */
   async executePreopenActions(submitter: PreopenSubmitter): Promise<string[]> {
     const actions = this.snapshot().preopenActions;
     if (actions.length === 0) return [];
     const existing = await this.provider.getMultipleAccounts(actions.map((a) => a.targetPagePda));
     const sigs: string[] = [];
     for (let i = 0; i < actions.length; i++) {
-      if (existing[i] && existing[i]!.length === PAGE_LEN) continue; // Already opened on-chain!
+      const expectedLen =
+        actions[i].kind === "leaf"
+          ? LEAF_PAGE_SIZE
+          : actions[i].kind === "memo"
+            ? COMPACT_MEMO_PAGE_SIZE
+            : CT_PAGE_SIZE;
+      if (existing[i] && existing[i]!.length === expectedLen) continue;
       sigs.push(await submitter(actions[i]));
     }
     return sigs;
   }
 
-  private resetState(): void {
-    this.cmTree = new GatewayCommitmentTree();
-    this.imt = new GatewayImtSequencer();
-    this.syncedLedgerSeq = -1;
-    this.syncedKemSeq = -1;
-    this.syncedLedgerCursors.clear();
-    this.syncedKemCursors.clear();
-    this.totalRecords = 0;
-    this.totalKems = 0;
-    this.minExpectedKems = 0;
-    this.ledgerFillPct = 0;
-    this.kemFillPct = 0;
-    this.ledgerUsedBytes = 0;
-    this.kemUsedBytes = 0;
+  private async fetchBatched(keys: string[]): Promise<Array<Uint8Array | null>> {
+    if (keys.length === 0) return [];
+    const out: Array<Uint8Array | null> = [];
+    for (let i = 0; i < keys.length; i += 100) {
+      const batch = keys.slice(i, i + 100);
+      const res = await this.provider.getMultipleAccounts(batch);
+      if (res.length !== batch.length) {
+        throw new Error(`Truncated RPC getMultipleAccounts response (expected ${batch.length}, got ${res.length})`);
+      }
+      out.push(...res);
+    }
+    return out;
   }
 
-  /** Incremental `gMA` catch-up sync (100-account batches) verifying BOTH `cm_root` and `nf_root`, with single-flight coalescing and automatic cold re-sync on reorg! */
-  async sync(allowReset = true): Promise<GmaSyncSnapshot> {
-    if (this.inflightSync) {
-      return this.inflightSync;
-    }
-    const p = this.runSync(allowReset).finally(() => {
+  /** Full verified `gMA` sync (single-flight coalesced) verifying `MaspPool` + every touched `ImtShard` root! */
+  async sync(): Promise<GmaSyncSnapshot> {
+    if (this.inflightSync) return this.inflightSync;
+    const p = this.runSync().finally(() => {
       if (this.inflightSync === p) this.inflightSync = null;
     });
     this.inflightSync = p;
     return p;
   }
 
-  private async runSync(allowReset: boolean): Promise<GmaSyncSnapshot> {
-    const [poolRaw] = await this.provider.getMultipleAccounts([this.addrs.poolPda]);
-    if (!poolRaw || poolRaw.length < POOL_LEN || !bytesEqual(poolRaw.subarray(0, 8), MAGIC_POOL)) {
-      throw new Error("PoolState account missing or invalid");
-    }
-    const pdv = new DataView(poolRaw.buffer, poolRaw.byteOffset, POOL_LEN);
-    const nextBundles = pdv.getBigUint64(16, true);
-    const onchainCmRoot = poolRaw.subarray(24, 56);
-    const onchainNfRoot = poolRaw.subarray(72, 104);
-    const nextLedgerSeq = pdv.getUint32(112, true);
-    const nextKemSeq = pdv.getUint32(116, true);
-    if (nextBundles < this.nextBundleIdx || nextLedgerSeq < this.syncedLedgerSeq || nextKemSeq < this.syncedKemSeq) {
-      this.resetState();
-    }
-    this.nextBundleIdx = nextBundles;
-    this.ledgerPageSeq = nextLedgerSeq;
-    this.kemPageSeq = nextKemSeq;
+  private async runSync(): Promise<GmaSyncSnapshot> {
+    const [poolRaw, cfgRaw] = await this.fetchBatched([this.addrs.maspPoolPda, this.addrs.poolConfigPda]);
+    if (!poolRaw) throw new Error(`MaspPool (${this.addrs.maspPoolPda}) missing on RPC`);
+    if (!cfgRaw) throw new Error(`PoolConfig (${this.addrs.poolConfigPda}) missing on RPC`);
 
-    // 1. Sync ALL CompactLedgerPages `#start..ledgerPageSeq` (fail closed on missing pages!)
-    const startLedger = Math.max(0, this.syncedLedgerSeq);
-    const ledgerTargets: { seq: number; addr: string }[] = [];
-    for (let s = startLedger; s <= this.ledgerPageSeq; s++) {
-      ledgerTargets.push({ seq: s, addr: this.addrs.ledgerPagePda(s) });
+    const pool = parseMaspPool(poolRaw);
+    const config = parsePoolConfig(cfgRaw);
+    if (pool.epoch !== this.addrs.epoch || config.epoch !== this.addrs.epoch) {
+      throw new Error(`Epoch mismatch on RPC: pool=${pool.epoch}, cfg=${config.epoch}, expected=${this.addrs.epoch}`);
     }
-    for (let i = 0; i < ledgerTargets.length; i += 100) {
-      const batch = ledgerTargets.slice(i, i + 100);
-      const accs = await this.provider.getMultipleAccounts(batch.map((b) => b.addr));
-      for (let j = 0; j < batch.length; j++) {
-        const raw = accs[j];
-        if (!raw) {
-          if (this.nextBundleIdx > 0n || batch[j].seq > 0) {
-            throw new Error(`Missing CompactLedgerPage #${batch[j].seq} from RPC response`);
-          }
-          continue;
+
+    const leafKeys = Array.from({ length: pool.leafPageCount }, (_, i) => this.addrs.leafPagePda(i).address);
+    const nfKeys = Array.from({ length: pool.nfPageCount }, (_, i) => this.addrs.nfPagePda(i).address);
+    const memoKeys = Array.from({ length: config.activeMemoPage + 1 }, (_, i) => this.addrs.memoPagePda(i).address);
+    const ctKeys = Array.from({ length: config.activeCtPage + 1 }, (_, i) => this.addrs.ctPagePda(i).address);
+
+    const allData = await this.fetchBatched([...leafKeys, ...nfKeys, ...memoKeys, ...ctKeys]);
+    let off = 0;
+    const leafPagesRaw = allData.slice(off, off + leafKeys.length);
+    off += leafKeys.length;
+    for (let i = 0; i < leafPagesRaw.length; i++) {
+      if (!leafPagesRaw[i]) throw new Error(`Missing LeafPage #${i} from RPC response`);
+    }
+    const nfPagesRaw = allData.slice(off, off + nfKeys.length);
+    off += nfKeys.length;
+    for (let i = 0; i < nfPagesRaw.length; i++) {
+      if (!nfPagesRaw[i]) throw new Error(`Missing NullifierPage #${i} from RPC response`);
+    }
+    const memoPages = allData.slice(off, off + memoKeys.length);
+    off += memoKeys.length;
+    const ctPages = allData.slice(off);
+
+    const ledger = AudrenLedgerState.fromGmaVerified({
+      poolData: poolRaw,
+      cfgData: cfgRaw,
+      leafPages: leafPagesRaw as Uint8Array[],
+      nfPages: nfPagesRaw as Uint8Array[],
+      memoPages,
+      ctPages,
+    });
+
+    // Verify EVERY touched `ImtShard` root directly against on-chain `ImtShard` accounts via `gMA`!
+    if (ledger.spentNullifiers.length > 0) {
+      const touched = Array.from(new Set(ledger.spentNullifiers.map((nf) => nf[0])));
+      const shardAccs = await this.fetchBatched(touched.map((s) => this.addrs.imtShardPda(s).address));
+      for (let i = 0; i < touched.length; i++) {
+        const s = touched[i];
+        const raw = shardAccs[i];
+        if (!raw) throw new Error(`Missing on-chain ImtShard #${s} referenced by NullifierPage`);
+        const onchain = parseImtShard(raw);
+        const local = ledger.imt.shards[s];
+        if (onchain.epoch !== this.addrs.epoch || onchain.shard !== s) {
+          throw new Error(`ImtShard #${s} epoch/shard mismatch`);
         }
-        this.applyLedgerPageDelta(batch[j].seq, raw);
-      }
-    }
-
-    // 2. Sync ALL KemPages `#start..kemPageSeq`.
-    // When `kemPageSeq === 0 && minExpectedKems === 0` and RPC explicitly returns `null` for `KemPage #0`
-    // (a fresh self-deposit pool that has never emitted an X-Wing capsule yet), allow absent page #0 while
-    // failing closed whenever `kemPageSeq > 0`, `minExpectedKems > 0`, `seq > 0`, or the RPC batch is truncated.
-    const startKem = Math.max(0, this.syncedKemSeq);
-    const kemTargets: { seq: number; addr: string }[] = [];
-    for (let s = startKem; s <= this.kemPageSeq; s++) {
-      kemTargets.push({ seq: s, addr: this.addrs.kemPagePda(s) });
-    }
-    for (let i = 0; i < kemTargets.length; i += 100) {
-      const batch = kemTargets.slice(i, i + 100);
-      const accs = await this.provider.getMultipleAccounts(batch.map((b) => b.addr));
-      if (accs.length !== batch.length) {
-        throw new Error(`Truncated RPC response for KemPage batch (expected ${batch.length}, got ${accs.length})`);
-      }
-      for (let j = 0; j < batch.length; j++) {
-        const raw = accs[j];
-        if (!raw) {
-          if (this.kemPageSeq > 0 || this.minExpectedKems > 0 || batch[j].seq > 0) {
-            throw new Error(`Missing KemPage #${batch[j].seq} from RPC response`);
-          }
-          continue;
+        if (onchain.nextIdx !== local.nextIdx() || !bytesEqual(onchain.root, local.root())) {
+          throw new Error(
+            `ImtShard #${s} root mismatch: local=${bytesToHex(local.root())} != onchain=${bytesToHex(onchain.root)}`,
+          );
         }
-        this.applyKemPageDelta(batch[j].seq, raw);
+        ledger.imtShards.set(s, onchain);
       }
-    }
-    if (this.totalKems < this.minExpectedKems) {
-      throw new Error(
-        `Incomplete KEM recovery: verified ledger references at least ${this.minExpectedKems} X-Wing capsules, synced only ${this.totalKems}`,
-      );
     }
 
-    if (!bytesEqual(this.cmTree.rootBytes(), onchainCmRoot) || !bytesEqual(this.imt.root(), onchainNfRoot)) {
-      if (allowReset && this.syncedLedgerSeq >= 0) {
-        this.resetState();
-        return this.runSync(false);
-      }
-      if (!bytesEqual(this.cmTree.rootBytes(), onchainCmRoot)) {
-        throw new Error(
-          `CM cm_root mismatch: local=${bytesToHex(this.cmTree.rootBytes())} != onchain=${bytesToHex(onchainCmRoot)}`,
-        );
-      }
-      throw new Error(
-        `IMT nf_root mismatch: local=${bytesToHex(this.imt.root())} != onchain=${bytesToHex(onchainNfRoot)}`,
-      );
+    this.ledger = ledger;
+    this.forest = ledger.forest;
+    this.imt = ledger.imt;
+    this.forestRootHex = bytesToHex(ledger.forestSnapshotHash());
+    this.nfRootHex = bytesToHex(hashAllImtRoots(ledger.imt));
+    this.nextSeq = pool.nextSeq;
+    this.nfCount = pool.nfCount;
+    this.leafPageSeq = pool.leafPageCount > 0 ? pool.leafPageCount - 1 : 0;
+    this.nfPageSeq = pool.nfPageCount > 0 ? pool.nfPageCount - 1 : 0;
+    this.memoPageSeq = config.activeMemoPage;
+    this.ctPageSeq = config.activeCtPage;
+    this.totalMemos = ledger.memos.length;
+    this.totalKems = ledger.mails.length;
+    this.paused = config.paused;
+    this.allowCompactSuite = config.allowCompactSuite;
+
+    // Exact active-page fill percentages for >= 85% proactive pre-opening!
+    if (leafPagesRaw.length > 0) {
+      const last = leafPagesRaw[leafPagesRaw.length - 1]!;
+      const cnt = new DataView(last.buffer, last.byteOffset, last.byteLength).getUint16(16, true);
+      this.leafFillPct = Math.round((cnt / LEAF_PAGE_CAP) * 1000) / 10;
+    } else {
+      this.leafFillPct = 0;
     }
-    this.cmRootHex = bytesToHex(onchainCmRoot);
-    this.nfRootHex = bytesToHex(onchainNfRoot);
+    const activeMemoRaw = memoPages[memoPages.length - 1];
+    if (activeMemoRaw && activeMemoRaw.length === COMPACT_MEMO_PAGE_SIZE) {
+      const cnt = new DataView(activeMemoRaw.buffer, activeMemoRaw.byteOffset, activeMemoRaw.byteLength).getUint16(16, true);
+      this.memoFillPct = Math.round((cnt / COMPACT_MEMO_CAP) * 1000) / 10;
+    } else {
+      this.memoFillPct = 0;
+    }
+    const activeCtRaw = ctPages[ctPages.length - 1];
+    if (activeCtRaw && activeCtRaw.length === CT_PAGE_SIZE) {
+      const cnt = new DataView(activeCtRaw.buffer, activeCtRaw.byteOffset, activeCtRaw.byteLength).getUint16(18, true);
+      this.ctFillPct = Math.round((cnt / Math.max(1, CT_PAGE_CAP_EST)) * 1000) / 10;
+    } else {
+      this.ctFillPct = 0;
+    }
+
     return this.snapshot();
-  }
-
-  private applyLedgerPageDelta(seq: number, raw: Uint8Array): void {
-    if (raw.length !== PAGE_LEN || !bytesEqual(raw.subarray(0, 8), MAGIC_LEDGER)) {
-      throw new Error(`Invalid CompactLedgerPage #${seq}`);
-    }
-    const dv = new DataView(raw.buffer, raw.byteOffset, PAGE_LEN);
-    const cur = dv.getUint32(12, true);
-    let p = this.syncedLedgerCursors.get(seq) ?? PAGE_HDR_LEN;
-    while (p + 2 <= cur) {
-      const rlen = dv.getUint16(p, true);
-      p += 2;
-      const rec = raw.subarray(p, p + rlen);
-      p += rlen;
-      const kind = rec[0];
-      if (kind === 1) {
-        this.cmTree.appendBundleBytes(rec.subarray(1, 33), ZERO_32, ZERO_32);
-      } else if (kind === 2) {
-        const nOut = rec[1] & 0x03;
-        this.minExpectedKems += (rec[1] >> 2) & 0x03;
-        this.imt.insert(rec.slice(2, 34));
-        this.imt.insert(rec.slice(34, 66));
-        const c0 = nOut >= 1 ? rec.subarray(66, 98) : ZERO_32;
-        const c1 = nOut >= 2 ? rec.subarray(98, 130) : ZERO_32;
-        const c2 = nOut >= 3 ? rec.subarray(130, 162) : ZERO_32;
-        this.cmTree.appendBundleBytes(c0, c1, c2);
-      } else if (kind === 3) {
-        this.imt.insert(rec.slice(1, 33));
-        this.imt.insert(rec.slice(33, 65));
-      } else {
-        throw new Error(`Unknown ledger record kind ${kind}`);
-      }
-      this.totalRecords++;
-    }
-    this.syncedLedgerCursors.set(seq, p);
-    this.syncedLedgerSeq = Math.max(this.syncedLedgerSeq, seq);
-    if (seq === this.ledgerPageSeq) {
-      this.ledgerUsedBytes = Math.max(0, cur - PAGE_HDR_LEN);
-      this.ledgerFillPct = Math.round((this.ledgerUsedBytes / (PAGE_LEN - PAGE_HDR_LEN)) * 1000) / 10;
-    }
-  }
-
-  private applyKemPageDelta(seq: number, raw: Uint8Array): void {
-    if (raw.length !== PAGE_LEN || !bytesEqual(raw.subarray(0, 8), MAGIC_KEM)) {
-      throw new Error(`Invalid KemPage #${seq}`);
-    }
-    const dv = new DataView(raw.buffer, raw.byteOffset, PAGE_LEN);
-    const cur = dv.getUint32(12, true);
-    let p = this.syncedKemCursors.get(seq) ?? PAGE_HDR_LEN;
-    while (p + 2 <= cur) {
-      const rlen = dv.getUint16(p, true);
-      p += 2 + rlen;
-      this.totalKems++;
-    }
-    this.syncedKemCursors.set(seq, p);
-    this.syncedKemSeq = Math.max(this.syncedKemSeq, seq);
-    if (seq === this.kemPageSeq) {
-      this.kemUsedBytes = Math.max(0, cur - PAGE_HDR_LEN);
-      this.kemFillPct = Math.round((this.kemUsedBytes / (PAGE_LEN - PAGE_HDR_LEN)) * 1000) / 10;
-    }
   }
 }
 

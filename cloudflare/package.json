@@ -19,7 +19,7 @@
   "cloudflare": {
     "bindings": {
       "RELAYER_SECRET_KEY": {
-        "description": "Hot operator Ed25519 keypair (base58 or 64-byte JSON array). Fee payer, per-mint fee ATAs, and deterministic proof buffers derive automatically."
+        "description": "Hot operator Ed25519 (or ML-DSA-44) keypair (base58 or 64-byte JSON array). Fee payer, per-mint fee ATAs, and auto-closed ProofBuf PDAs derive automatically."
       },
       "SOLANA_RPC_URL": {
         "description": "Optional Solana HTTPS RPC endpoint (defaults to cluster RPC; swap anytime for QuickNode, Helius, or Triton)."
@@ -39,6 +39,7 @@
     }
   },
   "devDependencies": {
+    "@audren-xyz/sdk": "^1.14.0",
     "@cloudflare/workers-types": "^4.20250401.0",
     "typescript": "7.0.2",
     "wrangler": "^4.166.0"

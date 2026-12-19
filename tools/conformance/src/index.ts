@@ -1,9 +1,14 @@
 /**
  * `@audren-xyz/gateway-conformance` — Black-Box HTTP Conformance Runner for `audren-gateway/v1`.
  *
- * Supports BOTH `cost-recovery` and `subsidized` gateways, arbitrary SPL & Token-2022 mints
- * (`"lamports" | "micro-usdc" | "atomic"`), `mintPolicy: "any" | "allowlist"`, readiness checks,
- * and `GET /v1/operations/:id` idempotency envelopes.
+ * Validates:
+ * 1. `GET /v1/info` (`audren-gateway/v1`, `zeroIndexerGma=true`, mint policy, zero-lockup slots)
+ * 2. `GET /v1/health` (verified `gMA` `forestRootHex`/`cmRootHex` & `nfRootHex`, `--require-ready`)
+ * 3. `POST /v1/quote` (0 ledger rent for `card_pay` across SPL & Token-2022, amortized rent for `spend`, per-mint ATAs)
+ * 4. `POST /v1/witness` (valid variable-length 256-shard Depth-30 IMT witness `72 + actD * 32` B for 1-in & 2-in)
+ * 5. `POST /v1/relay/vault` & `/v1/relay/card` strict validation
+ * 6. `OPTIONS` CORS preflight `204`
+ * 7. Unknown route & unknown `operationId` return `404` JSON
  */
 
 export interface ConformanceReport {
@@ -18,6 +23,10 @@ const VALID_DENOMS = new Set(["lamports", "micro-usdc", "atomic"]);
 export interface ConformanceOptions {
   /** When true, fail if `/v1/health` reports `ready !== true` or non-empty `blockers[]`. */
   requireReady?: boolean;
+}
+
+function isValidImtWitnessLen(byteLen: number): boolean {
+  return byteLen >= 72 && byteLen <= 1_032 && (byteLen - 72) % 32 === 0;
 }
 
 export async function runGatewayConformance(
@@ -53,7 +62,7 @@ export async function runGatewayConformance(
     if (typeof j.pricingMode === "string") pricingMode = j.pricingMode;
   });
 
-  await run("GET /v1/health returns verified gMA cmRoot & nfRoot plus readiness envelope", async () => {
+  await run("GET /v1/health returns verified gMA forestRoot & nfRoot plus readiness envelope", async () => {
     const r = await fetch(`${url}/v1/health`);
     if (r.status !== 200) throw new Error(`status ${r.status}`);
     const j = (await r.json()) as Record<string, unknown>;
@@ -80,7 +89,7 @@ export async function runGatewayConformance(
     }
   });
 
-  await run("POST /v1/quote enforces 0 ledger rent for card_pay, amortized rent for transact, and per-mint ATAs", async () => {
+  await run("POST /v1/quote enforces 0 ledger rent for card_pay, amortized rent for spend, and per-mint ATAs", async () => {
     const primaryMint = supportedMints.includes(WSOL_MINT) ? WSOL_MINT : (supportedMints[0] ?? WSOL_MINT);
 
     const r1 = await fetch(`${url}/v1/quote`, {
@@ -88,27 +97,19 @@ export async function runGatewayConformance(
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ operation: "card_pay", mint: primaryMint }),
     });
-    if (r1.status === 422) {
-      const err1 = (await r1.json()) as Record<string, unknown>;
-      if (err1.error !== "CARD_SPL_ONLY") {
-        throw new Error(`card quote status 422 (${String(err1.error ?? "unknown")})`);
-      }
-    } else if (r1.status === 200) {
-      const j1 = (await r1.json()) as Record<string, unknown>;
-      if (j1.amortizedLedgerRentLamports !== "0") throw new Error("card_pay must have 0 ledger rent");
-      if (typeof j1.feeDenomination !== "string" || !VALID_DENOMS.has(j1.feeDenomination)) {
-        throw new Error(`invalid feeDenomination: ${String(j1.feeDenomination)}`);
-      }
-    } else {
-      throw new Error(`card quote status ${r1.status}`);
+    if (r1.status !== 200) throw new Error(`card quote status ${r1.status}`);
+    const j1 = (await r1.json()) as Record<string, unknown>;
+    if (j1.amortizedLedgerRentLamports !== "0") throw new Error("card_pay must have 0 ledger rent");
+    if (typeof j1.feeDenomination !== "string" || !VALID_DENOMS.has(j1.feeDenomination)) {
+      throw new Error(`invalid feeDenomination: ${String(j1.feeDenomination)}`);
     }
 
     const r2 = await fetch(`${url}/v1/quote`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ operation: "transact", mint: primaryMint, kemCount: 1 }),
+      body: JSON.stringify({ operation: "spend", mint: primaryMint, kemCount: 1 }),
     });
-    if (r2.status !== 200) throw new Error(`tx quote status ${r2.status}`);
+    if (r2.status !== 200) throw new Error(`spend quote status ${r2.status}`);
     const j2 = (await r2.json()) as Record<string, unknown>;
     if (BigInt(String(j2.amortizedKemRentLamports ?? "0")) <= 0n) {
       throw new Error("1-KEM quote must include transparent amortized KEM rent");
@@ -122,7 +123,7 @@ export async function runGatewayConformance(
       const r3 = await fetch(`${url}/v1/quote`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ operation: "transact", mint: secondMint, kemCount: 0 }),
+        body: JSON.stringify({ operation: "spend", mint: secondMint, kemCount: 0 }),
       });
       if (r3.status !== 200) throw new Error(`second mint (${secondMint}) quote status ${r3.status}`);
       const j3 = (await r3.json()) as Record<string, unknown>;
@@ -135,7 +136,7 @@ export async function runGatewayConformance(
     }
   });
 
-  await run("POST /v1/witness returns valid Depth-30 IMT witness pair (2 × 1,040 B = 2,080 B)", async () => {
+  await run("POST /v1/witness returns valid variable-length Depth-30 IMT witness pair (72 + actD*32 B each)", async () => {
     const r = await fetch(`${url}/v1/witness`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -143,8 +144,10 @@ export async function runGatewayConformance(
     });
     if (r.status !== 200) throw new Error(`witness status ${r.status}`);
     const j = (await r.json()) as Record<string, string>;
-    if (atob(j.witness0Base64).length !== 1040 || atob(j.witness1Base64).length !== 1040) {
-      throw new Error("witnesses must be 1,040 B each");
+    const len0 = atob(j.witness0Base64).length;
+    const len1 = atob(j.witness1Base64).length;
+    if (!isValidImtWitnessLen(len0) || !isValidImtWitnessLen(len1)) {
+      throw new Error(`invalid Depth-30 IMT witness byte lengths: ${len0}, ${len1}`);
     }
   });
 

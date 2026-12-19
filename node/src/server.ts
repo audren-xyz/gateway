@@ -2,8 +2,6 @@
  * Self-Hosted Node 22+ HTTP Server for Audren Gateway (Zero Database / Zero Indexer / Zero Manual ATAs!).
  *
  * Rung-0 startup: only `RELAYER_SECRET_KEY` (and optional `SOLANA_RPC_URL`) required.
- * Pool PDA, fee payer, per-mint fee ATAs (Classic SPL & Token-2022), and deterministic `36,048 B`
- * `CreateAccountWithSeed` proof buffers derive and provision automatically!
  */
 
 import http from "node:http";
@@ -13,12 +11,11 @@ import {
   createGmaAddressDeriver,
   DEFAULT_PROGRAM_ID,
   defaultUsdcMintForCluster,
-  deriveDeterministicProofBuffers,
   GatewayPolicyEngine,
   GmaSyncEngine,
   JupiterPriceOracle,
   parseOperatorSecretKey,
-  ProofBufferPool,
+  ProofBufSlotAllocator,
   SolanaRpcGmaProvider,
   SolanaRpcMintInspector,
   SolanaRpcRelayExecutor,
@@ -35,13 +32,12 @@ export function createNodeGatewayDeps(opts: {
   rpcUrl: string;
   cluster?: "mainnet-beta" | "devnet" | "localnet";
   programId?: string;
+  epoch?: number;
   poolPda?: string;
   feePayer?: string;
   feeOwner?: string;
-  feeAta?: string;
   feeAtas?: Record<string, string>;
-  pooledBuffers?: string[];
-  poolBufferCount?: number;
+  maxConcurrentProofs?: number;
   relayerSecretKey?: string;
   pricingMode?: GatewayPricingMode;
   mintPolicy?: GatewayMintPolicy;
@@ -53,7 +49,6 @@ export function createNodeGatewayDeps(opts: {
   maxDailySponsoredLamports?: bigint;
   corsOrigins?: string[];
   autoCreateAtas?: boolean;
-  autoProvisionBuffers?: boolean;
   maxTxSize?: number;
   signerScheme?: OperatorSignerScheme;
   trustProxy?: boolean;
@@ -62,6 +57,7 @@ export function createNodeGatewayDeps(opts: {
 }): GatewayRouterDeps & { preopenSubmitter?: PreopenSubmitter } {
   const cluster = opts.cluster ?? "mainnet-beta";
   const programId = opts.programId ?? DEFAULT_PROGRAM_ID;
+  const epoch = opts.epoch ?? 0;
   const signerScheme: OperatorSignerScheme = opts.signerScheme ?? "ed25519";
   const maxTxSize = opts.maxTxSize ?? 4_096;
   const txVersion: 1 | 2 = signerScheme === "ml-dsa-44" ? 2 : 1;
@@ -70,16 +66,9 @@ export function createNodeGatewayDeps(opts: {
     : undefined;
   const feePayer = operatorSigner?.publicKey ?? opts.feePayer ?? "11111111111111111111111111111111";
   const feeOwner = opts.feeOwner?.trim() || feePayer;
-  const addrs = createGmaAddressDeriver(programId, opts.poolPda);
+  const addrs = createGmaAddressDeriver(programId, { epoch, poolPdaOverride: opts.poolPda });
   const sync = new GmaSyncEngine(new SolanaRpcGmaProvider(opts.rpcUrl, opts.fetch), addrs);
-
-  const explicitBuffers = (opts.pooledBuffers ?? []).map((s) => s.trim()).filter(Boolean);
-  const autoProvisionBuffers = opts.autoProvisionBuffers ?? true;
-  const derivedSpecs =
-    explicitBuffers.length === 0 && autoProvisionBuffers && operatorSigner
-      ? deriveDeterministicProofBuffers(feePayer, programId, opts.poolBufferCount ?? 2)
-      : undefined;
-  const pool = new ProofBufferPool(explicitBuffers, 120_000, derivedSpecs);
+  const pool = new ProofBufSlotAllocator({ programId, feePayer, maxConcurrent: opts.maxConcurrentProofs ?? 4 });
 
   const inspector = new SolanaRpcMintInspector(opts.rpcUrl, opts.fetch);
   const oracleMode = opts.priceOracle ?? (cluster === "mainnet-beta" ? "jupiter" : "static");
@@ -88,10 +77,11 @@ export function createNodeGatewayDeps(opts: {
   const policy = new GatewayPolicyEngine({
     cluster,
     programId,
-    poolPda: addrs.poolPda,
+    epoch,
+    poolPda: addrs.maspPoolPda,
+    poolConfigPda: addrs.poolConfigPda,
     feePayer,
     feeOwner,
-    feeAta: opts.feeAta,
     feeAtas: opts.feeAtas,
     supportedMints: opts.supportedMints,
     mintPolicy: opts.mintPolicy ?? (opts.supportedMints && opts.supportedMints.length > 0 ? "allowlist" : "any"),
@@ -102,7 +92,6 @@ export function createNodeGatewayDeps(opts: {
     maxDailySponsoredLamports: opts.maxDailySponsoredLamports,
     corsOrigins: opts.corsOrigins,
     autoCreateAtas: opts.autoCreateAtas ?? true,
-    autoProvisionBuffers,
     maxTxSize,
     txVersion,
     signerScheme,
@@ -114,16 +103,21 @@ export function createNodeGatewayDeps(opts: {
   const executor = new SolanaRpcRelayExecutor({
     rpcUrl: opts.rpcUrl,
     programId,
+    epoch,
     operatorSigner,
     feeOwner,
     fetch: opts.fetch,
     autoCreateAtas: opts.autoCreateAtas ?? true,
-    autoProvisionBuffers,
     maxTxSize: signerScheme === "ml-dsa-44" && maxTxSize < 8_192 ? 8_192 : maxTxSize,
     txVersion,
-    refreshImtWitnesses: async (nf0, nf1) => {
-      await sync.sync();
-      return sync.getImt().preparePair(nf0, nf1);
+    refreshWitness: async (nf1, nf2) => {
+      const snap = await sync.sync();
+      const imt = sync.getImt();
+      if (nf2) {
+        const [wit1, wit2] = sync.prepareWitnessPair(nf1, nf2);
+        return { wit1, wit2, nfCount: snap.nfCount };
+      }
+      return { wit1: imt.buildWitness(nf1), nfCount: snap.nfCount };
     },
   });
 
@@ -133,7 +127,7 @@ export function createNodeGatewayDeps(opts: {
     policy,
     executor,
     trustProxy: opts.trustProxy ?? false,
-    preopenSubmitter: executor.createPreopenSubmitter(addrs.poolPda),
+    preopenSubmitter: executor.createPreopenSubmitter(addrs.poolConfigPda),
   };
 }
 
@@ -177,7 +171,7 @@ export function startNodeGatewayServer(
         if (totalBytes > MAX_BODY_BYTES) {
           tooLarge = true;
           chunks.length = 0;
-          continue; // Drain remaining request stream cleanly so HTTP clients receive 413 instead of EPIPE
+          continue;
         }
         chunks.push(bufChunk);
       }
@@ -190,15 +184,10 @@ export function startNodeGatewayServer(
       }
       const body =
         chunks.length > 0 && req.method !== "GET" && req.method !== "HEAD" ? Buffer.concat(chunks) : undefined;
-      const webReq = new Request(url, {
-        method: req.method,
-        headers: sanitizedHeaders,
-        body,
-      });
+      const webReq = new Request(url, { method: req.method, headers: sanitizedHeaders, body });
       const webRes = await handler(webReq);
       res.writeHead(webRes.status, Object.fromEntries(webRes.headers.entries()));
-      const buf = Buffer.from(await webRes.arrayBuffer());
-      res.end(buf);
+      res.end(Buffer.from(await webRes.arrayBuffer()));
     } catch (err) {
       res.writeHead(500, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: "INTERNAL_ERROR", message: String(err) }));
@@ -234,9 +223,7 @@ function parseNodeJsonRecord<T>(raw: string | undefined, name: string, blockers:
   if (!raw?.trim()) return {};
   try {
     const parsed = JSON.parse(raw) as unknown;
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, T>;
-    }
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, T>;
     blockers.push(`${name} must be a JSON object.`);
   } catch (err) {
     blockers.push(`${name} contains invalid JSON: ${err instanceof Error ? err.message : String(err)}`);
@@ -267,72 +254,39 @@ export function createNodeGatewayDepsFromEnv(
   const rawCluster = env.CLUSTER?.trim();
   let cluster: "mainnet-beta" | "devnet" | "localnet" = "mainnet-beta";
   if (rawCluster) {
-    if (rawCluster === "mainnet-beta" || rawCluster === "devnet" || rawCluster === "localnet") {
-      cluster = rawCluster;
-    } else {
-      configBlockers.push(
-        `Invalid CLUSTER "${rawCluster}". Expected "mainnet-beta", "devnet", or "localnet".`,
-      );
-    }
+    if (rawCluster === "mainnet-beta" || rawCluster === "devnet" || rawCluster === "localnet") cluster = rawCluster;
+    else configBlockers.push(`Invalid CLUSTER "${rawCluster}". Expected "mainnet-beta", "devnet", or "localnet".`);
   }
   const programId = env.PROGRAM_ID?.trim() || DEFAULT_PROGRAM_ID;
+  const epoch = parseNodeFiniteNumberEnv(env.EPOCH, "EPOCH", { fallback: 0, min: 0, max: 1_000_000, integer: true }, configBlockers);
   const usdcMint = defaultUsdcMintForCluster(cluster);
   const feeAtas = parseNodeJsonRecord<string>(env.FEE_ATAS_JSON, "FEE_ATAS_JSON", configBlockers);
   if (env.FEE_ATA_WSOL?.trim()) feeAtas[WSOL_MINT] = env.FEE_ATA_WSOL.trim();
   if (env.FEE_ATA_USDC?.trim()) feeAtas[usdcMint] = env.FEE_ATA_USDC.trim();
-  const supportedMints = (env.SUPPORTED_MINTS ?? "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0 && s !== "*");
+  const supportedMints = (env.SUPPORTED_MINTS ?? "").split(",").map((s) => s.trim()).filter((s) => s.length > 0 && s !== "*");
   const mintPolicy: GatewayMintPolicy =
     env.MINT_POLICY === "any"
       ? "any"
       : env.MINT_POLICY === "allowlist" || (env.MINT_POLICY === undefined && supportedMints.length > 0)
         ? "allowlist"
         : "any";
-  const maxDailySol = parseNodeFiniteNumberEnv(
-    env.MAX_DAILY_SPONSORED_SOL,
-    "MAX_DAILY_SPONSORED_SOL",
-    { fallback: 0.25, min: 0, max: 1000 },
-    configBlockers,
-  );
+  const maxDailySol = parseNodeFiniteNumberEnv(env.MAX_DAILY_SPONSORED_SOL, "MAX_DAILY_SPONSORED_SOL", { fallback: 0.25, min: 0, max: 1000 }, configBlockers);
   const maxDailySponsoredLamports = BigInt(Math.max(0, Math.round(maxDailySol * 1e9)));
   let solPriceUsd: number | undefined;
   if (env.SOL_PRICE_USD?.trim()) {
     const parsed = Number(env.SOL_PRICE_USD.trim());
-    if (Number.isFinite(parsed) && parsed > 0) {
-      solPriceUsd = parsed;
-    } else {
-      configBlockers.push(`SOL_PRICE_USD must be a positive number (got "${env.SOL_PRICE_USD.trim()}").`);
-    }
+    if (Number.isFinite(parsed) && parsed > 0) solPriceUsd = parsed;
+    else configBlockers.push(`SOL_PRICE_USD must be a positive number (got "${env.SOL_PRICE_USD.trim()}").`);
   }
-  const marginBps = parseNodeFiniteNumberEnv(
-    env.MARGIN_BPS,
-    "MARGIN_BPS",
-    { fallback: 500, min: 0, max: 5000, integer: true },
-    configBlockers,
-  );
-  const poolBufferCount = parseNodeFiniteNumberEnv(
-    env.POOL_BUFFER_COUNT,
-    "POOL_BUFFER_COUNT",
-    { fallback: 2, min: 1, max: 16, integer: true },
-    configBlockers,
-  );
+  const marginBps = parseNodeFiniteNumberEnv(env.MARGIN_BPS, "MARGIN_BPS", { fallback: 500, min: 0, max: 5000, integer: true }, configBlockers);
+  const maxConcurrentProofs = parseNodeFiniteNumberEnv(env.MAX_CONCURRENT_PROOFS, "MAX_CONCURRENT_PROOFS", { fallback: 4, min: 1, max: 32, integer: true }, configBlockers);
   const rawScheme = env.RELAYER_SIGNER_SCHEME?.trim().toLowerCase();
   let signerScheme: OperatorSignerScheme = "ed25519";
   if (rawScheme) {
-    if (rawScheme === "ed25519" || rawScheme === "ml-dsa-44") {
-      signerScheme = rawScheme;
-    } else {
-      configBlockers.push(`Invalid RELAYER_SIGNER_SCHEME "${rawScheme}". Expected "ed25519" or "ml-dsa-44".`);
-    }
+    if (rawScheme === "ed25519" || rawScheme === "ml-dsa-44") signerScheme = rawScheme;
+    else configBlockers.push(`Invalid RELAYER_SIGNER_SCHEME "${rawScheme}". Expected "ed25519" or "ml-dsa-44".`);
   }
-  const maxTxSize = parseNodeFiniteNumberEnv(
-    env.MAX_TX_SIZE,
-    "MAX_TX_SIZE",
-    { fallback: 4_096, min: 4_096, max: 32_768, integer: true },
-    configBlockers,
-  );
+  const maxTxSize = parseNodeFiniteNumberEnv(env.MAX_TX_SIZE, "MAX_TX_SIZE", { fallback: 4_096, min: 4_096, max: 32_768, integer: true }, configBlockers);
   if (signerScheme === "ml-dsa-44" && maxTxSize < 8_192) {
     configBlockers.push(`RELAYER_SIGNER_SCHEME=ml-dsa-44 requires MAX_TX_SIZE >= 8192 (got ${maxTxSize}).`);
   }
@@ -347,13 +301,12 @@ export function createNodeGatewayDepsFromEnv(
           : "https://api.mainnet-beta.solana.com"),
     cluster,
     programId,
+    epoch,
     poolPda: env.POOL_PDA?.trim() || undefined,
     feePayer: env.FEE_PAYER?.trim() || undefined,
     feeOwner: env.FEE_OWNER?.trim() || undefined,
-    feeAta: env.FEE_ATA?.trim() || undefined,
     feeAtas,
-    pooledBuffers: (env.POOLED_BUFFERS ?? "").split(",").map((s) => s.trim()).filter(Boolean),
-    poolBufferCount,
+    maxConcurrentProofs,
     relayerSecretKey: env.RELAYER_SECRET_KEY?.trim() || undefined,
     pricingMode: env.PRICING_MODE === "subsidized" ? "subsidized" : "cost-recovery",
     mintPolicy,
@@ -364,7 +317,6 @@ export function createNodeGatewayDepsFromEnv(
     marginBps,
     maxDailySponsoredLamports,
     autoCreateAtas: parseNodeBoolEnv(env.AUTO_CREATE_ATAS, true),
-    autoProvisionBuffers: parseNodeBoolEnv(env.AUTO_PROVISION_BUFFERS, true),
     maxTxSize,
     signerScheme,
     trustProxy: parseNodeBoolEnv(env.TRUST_PROXY, false),
