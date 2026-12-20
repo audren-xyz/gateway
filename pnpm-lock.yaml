@@ -11,12 +11,12 @@ importers:
   cloudflare:
     dependencies:
       '@audren-xyz/gateway-core':
-        specifier: workspace:*
+        specifier: ^1.10.1
         version: link:../packages/gateway-core
-    devDependencies:
       '@audren-xyz/sdk':
-        specifier: ^1.17.0
-        version: 1.17.0
+        specifier: ^1.20.0
+        version: 1.20.0
+    devDependencies:
       '@cloudflare/workers-types':
         specifier: ^4.20250401.0
         version: 4.20260702.1
@@ -32,6 +32,9 @@ importers:
       '@audren-xyz/gateway-core':
         specifier: workspace:*
         version: link:../packages/gateway-core
+      '@audren-xyz/sdk':
+        specifier: ^1.20.0
+        version: 1.20.0
     devDependencies:
       '@types/node':
         specifier: ^22.0.0
@@ -43,8 +46,8 @@ importers:
   packages/gateway-core:
     dependencies:
       '@audren-xyz/sdk':
-        specifier: ^1.17.0
-        version: 1.17.0
+        specifier: ^1.20.0
+        version: 1.20.0
       '@noble/curves':
         specifier: ^2.4.0
         version: 2.5.0
@@ -78,6 +81,10 @@ packages:
 
   '@audren-xyz/sdk@1.17.0':
     resolution: {integrity: sha512-rJ1SJ1JU9oFiwJhTitS9D4QLZaOOxVNVQJXLk8PSG582Rns2FJNS2FN4nFm+v0J0XEo759xHPjGQ/ufoS2Y9AA==}
+    engines: {node: '>=22'}
+
+  '@audren-xyz/sdk@1.20.0':
+    resolution: {integrity: sha512-ZzYg6nLmmzHyKGutcuzPKRA3fvLX9de8RElOsmKGWdcHRECTk4N85p6nz3t0nftB2hkp/Kyo9fpYKV9wP2TPWw==}
     engines: {node: '>=22'}
 
   '@cloudflare/kv-asset-handler@0.5.1':
@@ -904,6 +911,12 @@ packages:
 snapshots:
 
   '@audren-xyz/sdk@1.17.0':
+    dependencies:
+      '@noble/curves': 2.5.1
+      '@noble/hashes': 2.5.1
+      '@noble/post-quantum': 0.8.0
+
+  '@audren-xyz/sdk@1.20.0':
     dependencies:
       '@noble/curves': 2.5.1
       '@noble/hashes': 2.5.1

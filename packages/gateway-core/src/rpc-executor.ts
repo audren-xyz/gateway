@@ -8,7 +8,12 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { ml_dsa44 } from "@noble/post-quantum/ml-dsa.js";
 import {
+  computeDefiCtx,
+  computeSpendCtx,
+  computeTicketOpenCtx,
+  DEFAULT_PROGRAM_ID,
   DEFI_REC_LEN,
+  deriveAssetId,
   EXEC_EXT_FLAGS,
   EXEC_FLAGS,
   FINISH_FLAGS,
@@ -18,11 +23,14 @@ import {
   planProofChunks,
   PROOF_ASM_CAP,
   proofStatePda,
+  sha256Slices,
   SPEND_EXT_FLAGS,
   SPEND_FLAGS,
+  STEALTH_XWING_MAIL_LEN,
   SUITE_1IN_UNION,
   SUITE_2IN_UNION,
   TKT_FLAGS,
+  type AssetIdKb,
 } from "@audren-xyz/sdk";
 
 const CU_LIMIT_START_RESUMABLE = 1_300_000;
@@ -104,6 +112,10 @@ function u64le(n: bigint): Uint8Array {
 
 function readU16Le(bytes: Uint8Array, off: number): number {
   return new DataView(bytes.buffer, bytes.byteOffset + off, 2).getUint16(0, true);
+}
+
+function readU32Le(bytes: Uint8Array, off: number): number {
+  return new DataView(bytes.buffer, bytes.byteOffset + off, 4).getUint32(0, true);
 }
 
 function readU64Le(bytes: Uint8Array, off: number): bigint {
@@ -356,6 +368,21 @@ export function compileAndSignV1Tx(params: {
 
 export const compileAndSignGatewayTx = compileAndSignV1Tx;
 
+export interface ParsedProofVerifyContext {
+  suiteId: 1 | 3;
+  targetSeq: number;
+  useCheckpoint: boolean;
+  domainCtx: Uint8Array;
+  nf1: Uint8Array;
+  nf2?: Uint8Array;
+  cmChg?: Uint8Array;
+  hasChg: boolean;
+  cmBob?: Uint8Array;
+  hasBob: boolean;
+  pubTotal: bigint;
+  pubAsset: AssetIdKb;
+}
+
 export interface ParsedSettlementPlan {
   operation: "spend" | "swap" | "heavy_swap" | "exit";
   discriminant: number;
@@ -371,6 +398,8 @@ export interface ParsedSettlementPlan {
   kemCount: number;
   /** Optional user-set on-chain proof expiry slot (`validUntilSlot`) parsed from `0x04`, `0x05`, or `0x13`. */
   validUntilSlot?: bigint;
+  /** Exact public inputs extracted from the instruction + accounts for pre-upload local SmallWood+GKR verification. */
+  proofVerify?: ParsedProofVerifyContext;
   /** Byte offsets inside `settlementIxBytes` for surgical live IMT witness + `proofInline` splicing. */
   offsets: {
     flagsOff: number;
@@ -402,6 +431,12 @@ function isSupportedTokenProgram(pk?: string): boolean {
  * and `0x0D OpenDefiEscrow`. Extracts fee amount/mint/dest, exact IMT/proof byte offsets,
  * `nf_page` account positions, and typed auto-ATAs BEFORE uploading chunk 0!
  */
+const ZERO32 = new Uint8Array(32);
+const UTF8 = new TextEncoder();
+// Solana SystemProgram create_account CPI inside 0x09 WriteProofChunk caps initial allocation at 10,240 B (48 B header + 10,192 B data),
+// and each subsequent resize() CPI caps growth at +10,240 B; capping every chunk at 10,192 B guarantees safety across 4 kB, 8 kB, 12 kB, and 32 kB txs!
+const MAX_PROOF_CHUNK_BYTES = 10_192;
+
 export function parseSettlementPlan(params: {
   kind: "spend" | "resumable_spend" | "transact" | "escrow" | "heavy_open" | "exit";
   settlementIxBytes: Uint8Array;
@@ -409,7 +444,11 @@ export function parseSettlementPlan(params: {
   startIxBytes?: Uint8Array;
   startAccounts?: RelayAccountMeta[];
   feeOwner?: string;
+  programId?: string;
+  epoch?: number;
 }): ParsedSettlementPlan {
+  const pid = params.programId ?? DEFAULT_PROGRAM_ID;
+  const epoch = params.epoch ?? 0;
   const accs = params.settlementAccounts ?? [];
   const d = params.settlementIxBytes;
   const autoAtas: ParsedSettlementPlan["autoAtas"] = [];
@@ -452,15 +491,19 @@ export function parseSettlementPlan(params: {
     const hasSb55 = (flags & SPEND_FLAGS.HAS_SB55) !== 0;
     const hasBobCh55 = (flags & SPEND_FLAGS.HAS_BOB_CH55) !== 0;
     const hasBobXwing = (flags & SPEND_FLAGS.HAS_BOB_XWING) !== 0;
+    const hasBoundRelayer = (flags & SPEND_FLAGS.BOUND_RELAYER) !== 0;
     const hasPubAmount = (extFlags & SPEND_EXT_FLAGS.HAS_PUB_AMOUNT) !== 0;
     const hasRelayerFee = (extFlags & SPEND_EXT_FLAGS.HAS_RELAYER_FEE) !== 0;
     const hasTargetSeq = (extFlags & SPEND_EXT_FLAGS.HAS_TARGET_SEQ) !== 0;
+    const useCheckpoint = (extFlags & SPEND_EXT_FLAGS.USE_CHECKPOINT) !== 0;
     const hasValidUntil = (extFlags & SPEND_EXT_FLAGS.HAS_VALID_UNTIL) !== 0;
 
     const nf1 = s.slice(21, 53);
     let pos = 53;
+    let targetSeq = 0xffff_ffff;
     if (hasTargetSeq) {
       if (s.length < pos + 4) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x13 targetSeq.");
+      targetSeq = readU32Le(s, pos);
       pos += 4;
     }
     let validUntilSlot: bigint | undefined;
@@ -485,6 +528,42 @@ export function parseSettlementPlan(params: {
       throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x13 nf2.");
     }
     const nf2 = is2In ? s.slice(pos, pos + 32) : undefined;
+    if (is2In) pos += 32;
+    const cmChg = hasChg && s.length >= pos + 32 ? s.slice(pos, pos + 32) : undefined;
+    if (hasChg) {
+      if (s.length < pos + 32) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x13 cmChg.");
+      pos += 32;
+    }
+    const cmBob = hasBob && s.length >= pos + 32 ? s.slice(pos, pos + 32) : undefined;
+    if (hasBob) {
+      if (s.length < pos + 32) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x13 cmBob.");
+      pos += 32;
+    }
+    const recipBytes = pubAmount > 0n ? (s.length >= pos + 32 ? s.slice(pos, pos + 32) : null) : ZERO32;
+    if (pubAmount > 0n) {
+      if (!recipBytes) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x13 recipient.");
+      pos += 32;
+    }
+    const feeDestBytes = relayerFee > 0n ? (s.length >= pos + 32 ? s.slice(pos, pos + 32) : null) : ZERO32;
+    if (relayerFee > 0n) {
+      if (!feeDestBytes) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x13 feeDest.");
+      pos += 32;
+    }
+    const sbHash = hasSb55 ? (s.length >= pos + 32 ? s.slice(pos, pos + 32) : null) : ZERO32;
+    if (hasSb55) {
+      if (!sbHash) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x13 sbHash.");
+      pos += 32;
+    }
+    const bobMailHash = hasBobCh55 || hasBobXwing ? (s.length >= pos + 32 ? s.slice(pos, pos + 32) : null) : ZERO32;
+    if (hasBobCh55 || hasBobXwing) {
+      if (!bobMailHash) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x13 bobMailHash.");
+      pos += 32;
+    }
+    const boundRelayerBytes = hasBoundRelayer ? (s.length >= pos + 32 ? s.slice(pos, pos + 32) : null) : ZERO32;
+    if (hasBoundRelayer) {
+      if (!boundRelayerBytes) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x13 boundRelayer.");
+      pos += 32;
+    }
 
     const finFlags = d[1];
     const hasMemoPage2 = (finFlags & FINISH_FLAGS.HAS_MEMO_PAGE2) !== 0;
@@ -542,6 +621,41 @@ export function parseSettlementPlan(params: {
     const hasNfPage2Acc = is2In && (remForNf >= 3 || (remForNf === 2 && !leaf2Possible));
     const nfPage1AccIdx = Math.max(cur, tailEnd - (hasNfPage2Acc ? 2 : 1));
     const isExit = !hasChg && !hasBob && pubAmount > 0n;
+    const pubTotal = pubAmount + relayerFee;
+    const semanticFlags = flags & ~(SPEND_FLAGS.PROOF_IN_ACC | SPEND_FLAGS.AUTO_CLOSE_PROOF);
+    const vaultBytes = pubTotal > 0n && sAccs[7] ? base58Decode(sAccs[7].pubkey) : ZERO32;
+    const domainCtxParts: Uint8Array[] = [
+      UTF8.encode("AUDR-SPEND-CTX|"),
+      base58Decode(pid),
+      u32le(epoch),
+      new Uint8Array([suiteId & 0xff, semanticFlags & 0xff]),
+      u32le(targetSeq),
+      u64le(pubAmount),
+      u64le(relayerFee),
+      recipBytes!,
+      feeDestBytes!,
+      vaultBytes,
+      sbHash!,
+      bobMailHash!,
+      boundRelayerBytes!,
+    ];
+    if (validUntilSlot !== undefined) {
+      domainCtxParts.push(UTF8.encode("VUS|"), u64le(validUntilSlot));
+    }
+    const proofVerify: ParsedProofVerifyContext = {
+      suiteId: suiteId as 1 | 3,
+      targetSeq,
+      useCheckpoint,
+      domainCtx: sha256Slices(...domainCtxParts),
+      nf1,
+      nf2,
+      cmChg,
+      hasChg,
+      cmBob,
+      hasBob,
+      pubTotal,
+      pubAsset: pubTotal > 0n ? deriveAssetId(feeMint ?? SYSTEM_PROGRAM_ID) : [0, 0],
+    };
     return {
       operation: isExit ? "exit" : "spend",
       discriminant: IX_TAG.FinishResumableSpend,
@@ -556,6 +670,7 @@ export function parseSettlementPlan(params: {
       nOut: (hasChg ? 1 : 0) + (hasBob ? 1 : 0),
       kemCount: hasBobXwing ? 1 : 0,
       ...(validUntilSlot !== undefined ? { validUntilSlot } : {}),
+      proofVerify,
       offsets: {
         flagsOff: 1,
         proofInlineLenOff: 0,
@@ -598,7 +713,10 @@ export function parseSettlementPlan(params: {
     const proofInAcc = (flags & SPEND_FLAGS.PROOF_IN_ACC) !== 0;
     const hasChg = (flags & SPEND_FLAGS.HAS_CHG) !== 0;
     const hasBob = (flags & SPEND_FLAGS.HAS_BOB) !== 0;
+    const hasSb55 = (flags & SPEND_FLAGS.HAS_SB55) !== 0;
+    const hasBobCh55 = (flags & SPEND_FLAGS.HAS_BOB_CH55) !== 0;
     const hasBobXwing = (flags & SPEND_FLAGS.HAS_BOB_XWING) !== 0;
+    const hasBoundRelayer = (flags & SPEND_FLAGS.BOUND_RELAYER) !== 0;
     const hasPubAmount = (extFlags & SPEND_EXT_FLAGS.HAS_PUB_AMOUNT) !== 0;
     const hasRelayerFee = (extFlags & SPEND_EXT_FLAGS.HAS_RELAYER_FEE) !== 0;
     const hasTargetSeq = (extFlags & SPEND_EXT_FLAGS.HAS_TARGET_SEQ) !== 0;
@@ -609,8 +727,10 @@ export function parseSettlementPlan(params: {
     const nf1 = d.slice(6, 38);
     const imtWit1Len = readU16Le(d, 38);
     let pos = 40;
+    let targetSeq = 0xffff_ffff;
     if (hasTargetSeq) {
       if (d.length < pos + 4) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x04 targetSeq.");
+      targetSeq = readU32Le(d, pos);
       pos += 4;
     }
     let validUntilSlot: bigint | undefined;
@@ -631,7 +751,9 @@ export function parseSettlementPlan(params: {
       relayerFee = readU64Le(d, pos);
       pos += 8;
     }
+    const cmChg = hasChg && d.length >= pos + 32 ? d.slice(pos, pos + 32) : undefined;
     if (hasChg) pos += 32;
+    const cmBob = hasBob && d.length >= pos + 32 ? d.slice(pos, pos + 32) : undefined;
     if (hasBob) pos += 32;
     const imtWit1Start = pos;
     pos += imtWit1Len;
@@ -640,6 +762,32 @@ export function parseSettlementPlan(params: {
     if (d.length < pos) {
       throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x04 witness/proof payload.");
     }
+    let sb55: { viewTag: Uint8Array; backup55: Uint8Array } | undefined;
+    if (hasSb55) {
+      if (d.length < pos + 58) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x04 sb55 memo.");
+      sb55 = { viewTag: d.slice(pos, pos + 3), backup55: d.slice(pos + 3, pos + 58) };
+      pos += 58;
+    }
+    let bobCh55: { viewTag: Uint8Array; memo55: Uint8Array } | undefined;
+    if (hasBobCh55) {
+      if (d.length < pos + 58) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x04 bobCh55 memo.");
+      bobCh55 = { viewTag: d.slice(pos, pos + 3), memo55: d.slice(pos + 3, pos + 58) };
+      pos += 58;
+    }
+    let bobXwing: Uint8Array | undefined;
+    if (hasBobXwing) {
+      if (d.length < pos + STEALTH_XWING_MAIL_LEN) {
+        throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x04 X-Wing mail.");
+      }
+      bobXwing = d.slice(pos, pos + STEALTH_XWING_MAIL_LEN);
+      pos += STEALTH_XWING_MAIL_LEN;
+    }
+    let boundRelayer: string | undefined;
+    if (hasBoundRelayer) {
+      if (d.length < pos + 32) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x04 boundRelayer.");
+      boundRelayer = base58Encode(d.subarray(pos, pos + 32));
+      pos += 32;
+    }
 
     // Parse account list layout matching `program/src/spend.rs`
     let cur = 6;
@@ -647,7 +795,10 @@ export function parseSettlementPlan(params: {
     let feeMint: string | undefined;
     let feeDest: string | undefined;
     let feeTokenProgram: string | undefined;
+    let assetVaultAcc: string | undefined;
+    let recipientAcc: string | undefined;
     if (pubAmount + relayerFee > 0n && accs.length > cur + 1) {
+      assetVaultAcc = accs[cur]?.pubkey;
       const maybeTokProg = accs[cur + 4]?.pubkey;
       const isSpl = isSupportedTokenProgram(maybeTokProg);
       cur += 2; // asset_vault, vault_auth
@@ -660,6 +811,7 @@ export function parseSettlementPlan(params: {
         feeTokenProgram = SYSTEM_PROGRAM_ID;
       }
       if (pubAmount > 0n) {
+        recipientAcc = accs[cur]?.pubkey;
         if (isSpl && accs[cur]) allowedTargets.add(accs[cur].pubkey);
         cur += 1;
       }
@@ -681,6 +833,36 @@ export function parseSettlementPlan(params: {
     const nfPage1AccIdx = Math.max(cur, tailEnd - 1);
 
     const isExit = !hasChg && !hasBob && pubAmount > 0n;
+    const pubTotal = pubAmount + relayerFee;
+    const proofVerify: ParsedProofVerifyContext = {
+      suiteId: SUITE_1IN_UNION,
+      targetSeq,
+      useCheckpoint,
+      domainCtx: computeSpendCtx({
+        programId: pid,
+        epoch,
+        suiteId,
+        flags,
+        targetSeq,
+        pubAmount,
+        relayerFee,
+        recipient: recipientAcc,
+        feeDest,
+        assetVault: assetVaultAcc,
+        sb55,
+        bobCh55,
+        bobXwing,
+        boundRelayer,
+        validUntilSlot,
+      }),
+      nf1,
+      cmChg,
+      hasChg,
+      cmBob,
+      hasBob,
+      pubTotal,
+      pubAsset: pubTotal > 0n ? deriveAssetId(feeMint ?? SYSTEM_PROGRAM_ID) : [0, 0],
+    };
     return {
       operation: isExit ? "exit" : "spend",
       discriminant: IX_TAG.SpendMasp,
@@ -694,6 +876,7 @@ export function parseSettlementPlan(params: {
       nOut: (hasChg ? 1 : 0) + (hasBob ? 1 : 0),
       kemCount: hasBobXwing ? 1 : 0,
       ...(validUntilSlot !== undefined ? { validUntilSlot } : {}),
+      proofVerify,
       offsets: {
         flagsOff: 2,
         proofInlineLenOff: 4,
@@ -735,22 +918,36 @@ export function parseSettlementPlan(params: {
     const useCheckpoint = (extFlags & EXEC_EXT_FLAGS.USE_CHECKPOINT) !== 0;
     const hasValidUntil = (extFlags & EXEC_EXT_FLAGS.HAS_VALID_UNTIL) !== 0;
     const nRouter = d[5];
+    const swapInAmount = readU64Le(d, 6);
     const relayerFee = readU64Le(d, 14);
+    const minOut = readU64Le(d, 22);
     const routerIxLen = readU16Le(d, 30);
     const proofInlineLen = readU16Le(d, 32);
+    const targetSeq = readU32Le(d, 34);
     const nf1 = d.slice(38, 70);
     const imtWit1Len = readU16Le(d, 70);
 
     let pos = 72;
+    const cmChg = hasChg && d.length >= pos + 32 ? d.slice(pos, pos + 32) : undefined;
     if (hasChg) pos += 32;
+    const recBundle = d.slice(pos, pos + DEFI_REC_LEN);
     pos += DEFI_REC_LEN;
     const imtWit1Start = pos;
     pos += imtWit1Len;
+    const routerIxData = d.slice(pos, pos + routerIxLen);
     pos += routerIxLen;
     const proofInlineStart = pos;
     pos += proofInlineLen;
-    if (hasSb55) pos += 58;
-    if (hasBoundRelayer) pos += 32;
+    let sb55: { viewTag: Uint8Array; backup55: Uint8Array } | undefined;
+    if (hasSb55) {
+      sb55 = { viewTag: d.slice(pos, pos + 3), backup55: d.slice(pos + 3, pos + 58) };
+      pos += 58;
+    }
+    let boundRelayer: string | undefined;
+    if (hasBoundRelayer) {
+      boundRelayer = base58Encode(d.subarray(pos, pos + 32));
+      pos += 32;
+    }
     let validUntilSlot: bigint | undefined;
     if (hasValidUntil) {
       if (d.length < pos + 8) {
@@ -802,8 +999,46 @@ export function parseSettlementPlan(params: {
       cur += 1;
     }
 
+    const dstVault = accs[cur]?.pubkey;
+    const routerProg = accs[16].pubkey;
+    const routerAccs = accs.slice(17, 17 + nRouter);
     const tailEnd = accs.length - (proofInAcc ? 1 : 0);
     const nfPage1AccIdx = Math.max(cur, tailEnd - 1);
+    const proofVerify: ParsedProofVerifyContext | undefined = dstVault
+      ? {
+          suiteId: SUITE_1IN_UNION,
+          targetSeq,
+          useCheckpoint,
+          domainCtx: computeDefiCtx({
+            programId: pid,
+            epoch,
+            suiteId,
+            flags,
+            targetSeq,
+            swapInAmount,
+            relayerFee,
+            minOut,
+            srcVault: accs[6].pubkey,
+            dstVault,
+            escrowSrcAta: escSrcAta,
+            escrowDstAta: escDstAta,
+            recBundle,
+            feeAta: feeDest,
+            routerProg,
+            routerIxData,
+            routerAccs,
+            sb55,
+            boundRelayer,
+            validUntilSlot,
+          }),
+          nf1,
+          cmChg,
+          hasChg,
+          hasBob: false,
+          pubTotal: swapInAmount + relayerFee,
+          pubAsset: deriveAssetId(srcMint),
+        }
+      : undefined;
     return {
       operation: "swap",
       discriminant: IX_TAG.ExecViaEscrowMasp,
@@ -817,6 +1052,7 @@ export function parseSettlementPlan(params: {
       nOut: 1 + (hasChg ? 1 : 0) + (refundLeftover ? 1 : 0),
       kemCount: 0,
       ...(validUntilSlot !== undefined ? { validUntilSlot } : {}),
+      ...(proofVerify ? { proofVerify } : {}),
       offsets: {
         flagsOff: 2,
         proofInlineLenOff: 32,
@@ -844,17 +1080,40 @@ export function parseSettlementPlan(params: {
     const flags = d[2];
     const proofInAcc = (flags & TKT_FLAGS.PROOF_IN_ACC) !== 0;
     const hasChg = (flags & TKT_FLAGS.HAS_CHG) !== 0;
+    const hasSb55 = (flags & TKT_FLAGS.HAS_SB55) !== 0;
+    const hasBoundRelayer = (flags & TKT_FLAGS.BOUND_RELAYER) !== 0;
     const useCheckpoint = (flags & TKT_FLAGS.USE_CHECKPOINT) !== 0;
+    const nRouter = d[5];
+    const targetSeq = readU32Le(d, 6);
+    const swapInAmount = readU64Le(d, 10);
     const relayerFee = readU64Le(d, 18);
+    const minOut = readU64Le(d, 26);
+    const expirySlot = readU64Le(d, 34);
     const proofInlineLen = readU16Le(d, 42);
     const imtWit1Len = readU16Le(d, 44);
     const nf1 = d.slice(46, 78);
+    const routerProg = base58Encode(d.subarray(78, 110));
+    const routerIxHash = d.slice(110, 142);
+    const routerAccsHash = d.slice(142, 174);
+    const recBundle = d.slice(174, 174 + DEFI_REC_LEN);
 
     let pos = 174 + DEFI_REC_LEN;
+    const cmChg = hasChg && d.length >= pos + 32 ? d.slice(pos, pos + 32) : undefined;
     if (hasChg) pos += 32;
     const imtWit1Start = pos;
     pos += imtWit1Len;
     const proofInlineStart = pos;
+    pos += proofInlineLen;
+    let sb55: { viewTag: Uint8Array; backup55: Uint8Array } | undefined;
+    if (hasSb55 && d.length >= pos + 58) {
+      sb55 = { viewTag: d.slice(pos, pos + 3), backup55: d.slice(pos + 3, pos + 58) };
+      pos += 58;
+    }
+    let boundRelayer: string | undefined;
+    if (hasBoundRelayer && d.length >= pos + 32) {
+      boundRelayer = base58Encode(d.subarray(pos, pos + 32));
+      pos += 32;
+    }
 
     const srcMint = accs[10].pubkey;
     const srcTokProg = accs[11].pubkey;
@@ -886,6 +1145,43 @@ export function parseSettlementPlan(params: {
     }
     const tailEnd = accs.length - (proofInAcc ? 1 : 0);
     const nfPage1AccIdx = Math.max(cur, tailEnd - 1);
+    const proofVerify: ParsedProofVerifyContext | undefined =
+      accs[7] && accs[15] && escDstAta
+        ? {
+            suiteId: SUITE_1IN_UNION,
+            targetSeq,
+            useCheckpoint,
+            domainCtx: computeTicketOpenCtx({
+              programId: pid,
+              epoch,
+              suiteId,
+              flags,
+              nRouter,
+              targetSeq,
+              swapInAmount,
+              relayerFee,
+              minOut,
+              expirySlot,
+              srcVault: accs[7].pubkey,
+              dstVault: accs[15].pubkey,
+              escrowSrcAta: escSrcAta,
+              escrowDstAta: escDstAta,
+              recBundle,
+              feeAta: feeDest,
+              routerProg,
+              routerIxHash,
+              routerAccsHash,
+              sb55,
+              boundRelayer,
+            }),
+            nf1,
+            cmChg,
+            hasChg,
+            hasBob: false,
+            pubTotal: swapInAmount + relayerFee,
+            pubAsset: deriveAssetId(srcMint),
+          }
+        : undefined;
     return {
       operation: "heavy_swap",
       discriminant: IX_TAG.OpenDefiEscrow,
@@ -898,6 +1194,7 @@ export function parseSettlementPlan(params: {
       feeTokenProgram: relayerFee > 0n ? srcTokProg : undefined,
       nOut: hasChg ? 1 : 0,
       kemCount: 0,
+      ...(proofVerify ? { proofVerify } : {}),
       offsets: {
         flagsOff: 2,
         proofInlineLenOff: 42,
@@ -1436,6 +1733,8 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         settlementIxBytes: params.settlementIxBytes,
         settlementAccounts: params.settlementAccounts,
         feeOwner: this.feeOwner,
+        programId: pid,
+        epoch: this.epoch,
       });
       const missingAtaIxs = await this.resolveMissingAtaIxs({ plan, callerEnsureAtas: params.ensureAtas });
       const chunkBase = measureV1TxSize({
@@ -1457,7 +1756,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         txVersion: this.txVersion,
         signerScheme: this.signerScheme,
       });
-      const maxChunk = Math.max(512, this.maxTxSize - chunkBase.wireLength - 24);
+      const maxChunk = Math.max(512, Math.min(MAX_PROOF_CHUNK_BYTES, this.maxTxSize - chunkBase.wireLength - 24));
       const { chunks } = planProofChunks(params.proofBytes, maxChunk, 0);
       const bufTotalLen = params.proofBytes.length;
 
@@ -1691,6 +1990,8 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         settlementIxBytes: params.settlementIxBytes,
         settlementAccounts: params.settlementAccounts,
         feeOwner: this.feeOwner,
+        programId: pid,
+        epoch: this.epoch,
       });
 
       const [missingAtaIxs, freshState] = await Promise.all([
@@ -1772,7 +2073,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         txVersion: this.txVersion,
         signerScheme: this.signerScheme,
       });
-      const maxChunk = Math.max(512, this.maxTxSize - chunkBase.wireLength - 24);
+      const maxChunk = Math.max(512, Math.min(MAX_PROOF_CHUNK_BYTES, this.maxTxSize - chunkBase.wireLength - 24));
 
       if (params.setupInstructions && params.setupInstructions.length > 0) {
         throw new GatewayHttpError(

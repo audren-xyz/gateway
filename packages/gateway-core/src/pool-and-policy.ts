@@ -575,6 +575,14 @@ export class GatewayPolicyEngine {
     this.dailySponsored.lamports += lamports;
   }
 
+  /** Refund a sponsorship reservation when a relayed transaction fails before broadcast. */
+  releaseSponsoredLamports(lamports: bigint, nowMs = Date.now()): void {
+    const dayKey = new Date(nowMs).toISOString().slice(0, 10);
+    if (this.dailySponsored.dayKey !== dayKey) return;
+    this.dailySponsored.lamports =
+      this.dailySponsored.lamports > lamports ? this.dailySponsored.lamports - lamports : 0n;
+  }
+
   getDailySponsoredLamports(nowMs = Date.now()): bigint {
     const dayKey = new Date(nowMs).toISOString().slice(0, 10);
     return this.dailySponsored.dayKey === dayKey ? this.dailySponsored.lamports : 0n;
@@ -877,7 +885,7 @@ export class GatewayPolicyEngine {
     nOut?: number;
     kemCount?: number;
     missingAtaCount?: number;
-  }): Promise<void> {
+  }): Promise<bigint> {
     const actualKem = Math.max(0, Math.min(1, params.kemCount ?? 0));
     const actualNOut = Math.max(0, Math.min(3, params.nOut ?? 1));
     const actualExtraAtas = Math.max(0, Math.min(4, params.missingAtaCount ?? 0));
@@ -896,7 +904,7 @@ export class GatewayPolicyEngine {
         ataCreationRentLamports: ataRent,
       });
       this.reserveSponsoredLamports(totalLamports);
-      return;
+      return totalLamports;
     }
 
     if (!params.feeMint || !params.feeDest || params.feeAmount <= 0n) {
@@ -975,7 +983,7 @@ export class GatewayPolicyEngine {
             );
           }
         }
-        return;
+        return 0n;
       }
     }
 
@@ -1008,5 +1016,6 @@ export class GatewayPolicyEngine {
         `Settlement fee ${params.feeAmount} is below required minimum ${minRequired} atomic units of ${params.feeMint}. Call POST /v1/quote first.`,
       );
     }
+    return 0n;
   }
 }

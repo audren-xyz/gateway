@@ -1394,7 +1394,7 @@ test("parseSettlementPlan validUntilSlot (0x04/0x05/0x13), strict wire guards, f
   // 1. 0x04 SpendMasp with validUntilSlot + relayerFee parses exact offsets & validUntilSlot!
   const ix04 = ixSpendMasp({
     programId: pid, payer: op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION,
-    targetSeq: 7, liveNextSeq: 7, nf1, imtWit1: new Uint8Array(72),
+    targetSeq: 7, liveNextSeq: 7, liveNfCount: 0, nf1, imtWit1: new Uint8Array(72),
     pubAmount: 500_000n, relayerFee: 10_000n, assetKind: ASSET_KIND.NATIVE_SOL, assetId: solAsset,
     recipient: op.publicKey, feeDest: op.publicKey, proofInline: new Uint8Array(32),
     validUntilSlot: 482_500n,
@@ -1434,7 +1434,7 @@ test("parseSettlementPlan validUntilSlot (0x04/0x05/0x13), strict wire guards, f
 
   // 3. 0x05 ExecViaEscrowMasp with validUntilSlot parses trailing validUntilSlot!
   const ix05 = ixExecViaEscrowMasp({
-    programId: pid, payer: op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, targetSeq: 7, liveNextSeq: 7,
+    programId: pid, payer: op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, targetSeq: 7, liveNextSeq: 7, liveNfCount: 0,
     nf1, imtWit1: new Uint8Array(72), swapInAmount: 100n, relayerFee: 5n, minOut: 50n, refundLeftover: true,
     srcAssetId: solAsset, srcMint: usdcMint, srcTokProg: SPL_TOKEN_PROGRAM_ID,
     escrowSrcAta: op.publicKey, escrowDstAta: op.publicKey, dstAssetId: solAsset,
@@ -1655,4 +1655,301 @@ test("GET /v1/ledger/pages serves paginated public raw pages verified locally wi
   assert.ok(callsAfterFirst >= 1);
   await ttlEngine.syncWithTtl(2_000);
   assert.equal(rpcBatchCalls, callsAfterFirst, "syncWithTtl within 2s MUST serve cached raw pages without extra RPC calls");
+});
+
+test("Red/Blue Audit Regressions (gateway-core 1.10.1): pre-upload WASM proof verify (0 SOL drain), CardPay budget refund, heavy_settle guard, and 12 KiB chunk-0 <= 10,192 B", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { createRequire } = await import("node:module");
+  const { AudrenWasmProver } = await import("@audren-xyz/sdk/prover");
+  const {
+    ASSET_KIND,
+    AudrenWallet,
+    computeSpendCtx,
+    deriveAssetId,
+    ixSpendMasp,
+    ixStartResumableSpend,
+    ixFinishResumableSpend,
+    sealSelfBackupRandom,
+    SPEND_FLAGS,
+    SYSTEM_PROGRAM_ID,
+  } = await import("@audren-xyz/sdk");
+
+  const req = createRequire(import.meta.url);
+  const prover = await AudrenWasmProver.fromBytes(
+    new Uint8Array(readFileSync(req.resolve("@audren-xyz/sdk/wasm/audren_prover.wasm"))),
+    true,
+  );
+  const pid = DEFAULT_PROGRAM_ID;
+  const op = parseOperatorSecretKey(JSON.stringify(Array.from(new Uint8Array(32).fill(0x88))));
+  const alice = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x33));
+  const solAsset = deriveAssetId(SYSTEM_PROGRAM_ID);
+  const dep = sealSelfBackupRandom(alice.selfBackupKey, alice.ownerPk, 1_000_000_000n, solAsset);
+  const forest = new RedundantForestClient();
+  const pos = forest.append(dep.cm);
+  const chg = sealSelfBackupRandom(alice.selfBackupKey, alice.ownerPk, 400_000_000n, solAsset);
+
+  const assetVaultAddr = (await import("@audren-xyz/sdk")).assetVaultPda(pid, 0, solAsset).address;
+  const spendFlags = SPEND_FLAGS.PROOF_IN_ACC | SPEND_FLAGS.AUTO_CLOSE_PROOF | SPEND_FLAGS.HAS_CHG | SPEND_FLAGS.HAS_SB55;
+  const domainCtx = computeSpendCtx({
+    programId: pid,
+    epoch: 0,
+    suiteId: SUITE_1IN_UNION,
+    flags: spendFlags,
+    targetSeq: 1,
+    pubAmount: 600_000_000n,
+    relayerFee: 0n,
+    recipient: op.publicKey,
+    assetVault: assetVaultAddr,
+    sb55: { viewTag: chg.viewTag, backup55: chg.backup55 },
+  });
+  const proved = prover.proveSpend({
+    suiteId: SUITE_1IN_UNION,
+    forestRoots: forest.forestRoots(),
+    forestBasePos: forest.forestBasePos(),
+    domainCtx,
+    in1: forest.witnessFor(alice.spendSk, alice.nk, dep.rho, 1_000_000_000n, solAsset, pos),
+    chgOwnerPk: alice.ownerPk,
+    chgRho: chg.rho,
+    chgAmount: 400_000_000n,
+    hasChg: true,
+    pubTotal: 600_000_000n,
+    pubAsset: solAsset,
+  });
+
+  const validIx = ixSpendMasp({
+    programId: pid,
+    payer: op.publicKey,
+    epoch: 0,
+    suiteId: SUITE_1IN_UNION,
+    targetSeq: 1,
+    liveNextSeq: 1,
+    liveNfCount: 0,
+    nf1: proved.nf1,
+    imtWit1: new Uint8Array(72),
+    cmChg: chg.cm,
+    pubAmount: 600_000_000n,
+    relayerFee: 0n,
+    assetKind: ASSET_KIND.NATIVE_SOL,
+    assetId: solAsset,
+    recipient: op.publicKey,
+    sb55: { viewTag: chg.viewTag, backup55: chg.backup55 },
+    memoPage1: 0,
+    proofBuf: { address: op.publicKey, autoClose: true },
+    proofInline: new Uint8Array(0),
+  });
+
+  const policy = new GatewayPolicyEngine({
+    programId: pid,
+    cluster: "mainnet-beta",
+    feePayer: op.publicKey,
+    mintPolicy: "any",
+    pricingMode: "subsidized",
+    solPriceUsd: 150,
+    maxDailySponsoredLamports: 10_000_000n,
+  });
+
+  let relayVaultCalls = 0;
+  let cardFail = true;
+  const mockSync = {
+    addrs: createGmaAddressDeriver(pid, 0),
+    getLedger: () => ({ leaves: [dep.cm], spentNullifiers: [] }),
+    getForestSnapshotAt: (targetSeq) =>
+      targetSeq === 1 || targetSeq === 0xffffffff
+        ? { forestRoots: forest.forestRoots(), forestBasePos: forest.forestBasePos() }
+        : null,
+    isNullifierSpent: () => false,
+    snapshot: () => ({ epoch: 0, nextSeq: 1, nfCount: 0, checkpointSeqs: [] }),
+    async sync() {
+      return this.snapshot();
+    },
+    async syncWithTtl() {
+      return this.snapshot();
+    },
+  };
+  const handler = createGatewayHandler({
+    sync: mockSync,
+    pool: new ProofBufSlotAllocator({ programId: pid, feePayer: op.publicKey, maxConcurrent: 2 }),
+    policy,
+    verifyProof: (vreq) => prover.verifySpend(vreq),
+    executor: {
+      isOperatorSigned: true,
+      async relayVault() {
+        relayVaultCalls += 1;
+        return { status: "confirmed", signatures: ["okSig"], finalSignature: "okSig" };
+      },
+      async relayCard() {
+        if (cardFail) throw new Error("Simulated pre-broadcast card failure");
+        return { status: "confirmed", signatures: ["cardSig"], finalSignature: "cardSig" };
+      },
+    },
+  });
+
+  // 1. Claude H1: Junk 15 KB proof MUST fail locally with 422 INVALID_PROOF and 0 relayVault calls (0 SOL spent)!
+  const junkProof = new Uint8Array(15_100).fill(0xab);
+  const badRes = await handler(
+    new Request("https://gw.test/v1/relay/vault", {
+      method: "POST",
+      body: JSON.stringify({
+        kind: "spend",
+        suiteId: SUITE_1IN_UNION,
+        proofBase64: Buffer.from(junkProof).toString("base64"),
+        settlementIxBase64: Buffer.from(validIx.data).toString("base64"),
+        settlementAccounts: validIx.keys,
+      }),
+    }),
+  );
+  assert.equal(badRes.status, 422);
+  assert.equal((await badRes.json()).error, "INVALID_PROOF");
+  assert.equal(relayVaultCalls, 0, "Junk proof MUST NEVER reach relayVault / upload chunks!");
+
+  // 2. Oversized 17 KB proof for SUITE_1IN_UNION rejected with 400 PAYLOAD_TOO_LARGE before WASM!
+  const tooBigRes = await handler(
+    new Request("https://gw.test/v1/relay/vault", {
+      method: "POST",
+      body: JSON.stringify({
+        kind: "spend",
+        suiteId: SUITE_1IN_UNION,
+        proofBase64: Buffer.from(new Uint8Array(17_000)).toString("base64"),
+        settlementIxBase64: Buffer.from(validIx.data).toString("base64"),
+        settlementAccounts: validIx.keys,
+      }),
+    }),
+  );
+  assert.equal(tooBigRes.status, 400);
+  assert.equal((await tooBigRes.json()).error, "PAYLOAD_TOO_LARGE");
+
+  // 3. Valid SmallWood+GKR proof PASSES local verification and relays cleanly!
+  const goodRes = await handler(
+    new Request("https://gw.test/v1/relay/vault", {
+      method: "POST",
+      body: JSON.stringify({
+        kind: "spend",
+        suiteId: SUITE_1IN_UNION,
+        proofBase64: Buffer.from(proved.proofBytes).toString("base64"),
+        settlementIxBase64: Buffer.from(validIx.data).toString("base64"),
+        settlementAccounts: validIx.keys,
+      }),
+    }),
+  );
+  assert.equal(goodRes.status, 200);
+  assert.equal(relayVaultCalls, 1);
+
+  // 4. Claude M1: Failed CardPay relay MUST refund daily sponsorship reservation so repeated failures cannot drain budget!
+  const dummyCardIx = new Uint8Array(924);
+  dummyCardIx[0] = 0x0f; // CardPay
+  const beforeSpent = policy.getDailySponsoredLamports();
+  const failCardRes = await handler(
+    new Request("https://gw.test/v1/relay/card", {
+      method: "POST",
+      body: JSON.stringify({
+        instructionBase64: Buffer.from(dummyCardIx).toString("base64"),
+        accounts: [
+          { pubkey: op.publicKey, isSigner: true, isWritable: true },
+          { pubkey: op.publicKey, isSigner: false, isWritable: true },
+          { pubkey: op.publicKey, isSigner: false, isWritable: true },
+        ],
+      }),
+    }),
+  );
+  assert.equal(failCardRes.status, 500);
+  assert.equal(
+    policy.getDailySponsoredLamports(),
+    beforeSpent,
+    "Failed pre-broadcast CardPay MUST refund daily sponsorship budget",
+  );
+
+  // 5. heavy_settle rejects non-0x0E opcode with 400!
+  const badHeavy = await handler(
+    new Request("https://gw.test/v1/relay/vault", {
+      method: "POST",
+      body: JSON.stringify({
+        kind: "heavy_settle",
+        settlementIxBase64: Buffer.from(new Uint8Array([0x04, 0x00])).toString("base64"),
+        settlementAccounts: [],
+      }),
+    }),
+  );
+  assert.equal(badHeavy.status, 400);
+
+  // 6. Codex M11: 12 KiB (MAX_TX_SIZE = 12_288) chunking caps every 0x09 WriteProofChunk payload at <= 10,192 B!
+  const sentChunkLens = [];
+  const exec12k = new SolanaRpcRelayExecutor({
+    rpcUrl: "https://mock-12k.rpc",
+    programId: pid,
+    epoch: 0,
+    operatorSigner: op,
+    maxTxSize: 12_288,
+    txVersion: 1,
+    fetch: async (_url, init) => {
+      const rpcReq = JSON.parse(String(init.body));
+      if (rpcReq.method === "getLatestBlockhash") {
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: { blockhash: "11111111111111111111111111111111" } } }),
+          { status: 200 },
+        );
+      }
+      if (rpcReq.method === "sendTransaction") {
+        const wire = Buffer.from(rpcReq.params[0], "base64");
+        // Find 0x09 WriteProofChunk instruction payload length in wire (or inspect wire size <= 10,500 B for upload chunks)
+        sentChunkLens.push(wire.length);
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: 1, result: "5".repeat(88) }),
+          { status: 200 },
+        );
+      }
+      if (rpcReq.method === "getSignatureStatuses") {
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: [{ slot: 10, confirmationStatus: "confirmed", err: null }] } }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: null } }), { status: 200 });
+    },
+  });
+  const start2 = ixStartResumableSpend({
+    programId: pid,
+    payer: op.publicKey,
+    epoch: 0,
+    suiteId: SUITE_2IN_UNION,
+    pstateNonce: 1n,
+    nf1: proved.nf1,
+    nf2: new Uint8Array(32).fill(0x44),
+    assetId: solAsset,
+    proofBuf: op.publicKey,
+  });
+  const fin2 = ixFinishResumableSpend({
+    programId: pid,
+    payer: op.publicKey,
+    epoch: 0,
+    suiteId: SUITE_2IN_UNION,
+    proofState: start2.proofStateAddress,
+    proofBuf: op.publicKey,
+    liveNextSeq: 1,
+    liveNfCount: 0,
+    nf1: proved.nf1,
+    imtWit1: new Uint8Array(72),
+    nf2: { nf: new Uint8Array(32).fill(0x44), imtWit: new Uint8Array(72) },
+    assetKind: ASSET_KIND.NATIVE_SOL,
+    assetId: solAsset,
+  });
+  await exec12k.relayVault({
+    kind: "resumable_spend",
+    suiteId: SUITE_2IN_UNION,
+    bufNonce: 1n,
+    bufferAddress: op.publicKey,
+    bufferBump: 255,
+    sessionId: 1,
+    proofBytes: new Uint8Array(18_293).fill(0x55),
+    startIxBytes: start2.instruction.data,
+    startAccounts: start2.instruction.keys,
+    settlementIxBytes: fin2.data,
+    settlementAccounts: fin2.keys,
+  });
+  // First 2 txs are upload chunks (10,192 B + 8,101 B); chunk 0 wire MUST stay <= 10,192 + ~260 B header (< 10,600 B)!
+  assert.ok(sentChunkLens.length >= 4, `Expected 2 upload chunks + Start + Finish, got ${sentChunkLens.length}`);
+  assert.ok(
+    sentChunkLens[0] <= 10_600,
+    `12 KiB chunk 0 wire (${sentChunkLens[0]} B) must respect 10,192 B CPI create_account cap`,
+  );
+  prover.clearSecrets();
 });

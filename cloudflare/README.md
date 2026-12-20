@@ -1,6 +1,6 @@
 # Audren Cloudflare Workers Gateway (`audren-gateway/v1`)
 
-Optional zero-database Cloudflare Worker (`222.63 KiB` raw / `79.27 KiB` gzipped) implementing `audren-gateway/v1` for Audren private payments on Solana—handling direct RPC state sync, dynamic SPL & Token-2022 quoting, adaptive transaction chunking, auto-closed proof buffers, automatic fee-ATA creation, and idempotent operation tracking.
+Optional zero-database Cloudflare Worker (`866.18 KiB` raw / `280.83 KiB` gzipped, including the statically bundled `audren_prover.wasm` verifier) implementing `audren-gateway/v1` for Audren private payments on Solana—handling pre-upload WASM proof verification, direct RPC state sync, dynamic SPL & Token-2022 quoting, adaptive transaction chunking, auto-closed proof buffers, automatic fee-ATA creation, and idempotent operation tracking.
 
 ## Local Development & Verification
 

@@ -4,7 +4,10 @@
  * Rung-0 startup: only `RELAYER_SECRET_KEY` (and optional `SOLANA_RPC_URL`) required.
  */
 
+import { readFileSync } from "node:fs";
 import http from "node:http";
+import { createRequire } from "node:module";
+import { AudrenWasmProver } from "@audren-xyz/sdk/prover";
 import {
   buildCorsHeaders,
   createGatewayHandler,
@@ -23,10 +26,21 @@ import {
   type CustomMintRate,
   type GatewayMintPolicy,
   type GatewayPricingMode,
+  type GatewayProofVerifyInput,
   type GatewayRouterDeps,
   type OperatorSignerScheme,
   type PreopenSubmitter,
 } from "@audren-xyz/gateway-core";
+
+const nodeRequire = createRequire(import.meta.url);
+let nodeProverPromise: Promise<AudrenWasmProver> | null = null;
+function getNodeWasmProver(): Promise<AudrenWasmProver> {
+  if (!nodeProverPromise) {
+    const wasmPath = nodeRequire.resolve("@audren-xyz/sdk/wasm/audren_prover.wasm");
+    nodeProverPromise = AudrenWasmProver.fromBytes(new Uint8Array(readFileSync(wasmPath)), true);
+  }
+  return nodeProverPromise;
+}
 
 export function createNodeGatewayDeps(opts: {
   rpcUrl: string;
@@ -53,6 +67,7 @@ export function createNodeGatewayDeps(opts: {
   signerScheme?: OperatorSignerScheme;
   trustProxy?: boolean;
   configBlockers?: string[];
+  verifyProof?: (req: GatewayProofVerifyInput) => Promise<boolean> | boolean;
   fetch?: typeof fetch;
 }): GatewayRouterDeps & { preopenSubmitter?: PreopenSubmitter; pinCheckpointSubmitter?: () => Promise<string | null> } {
   const cluster = opts.cluster ?? "mainnet-beta";
@@ -127,6 +142,12 @@ export function createNodeGatewayDeps(opts: {
     policy,
     executor,
     trustProxy: opts.trustProxy ?? false,
+    verifyProof:
+      opts.verifyProof ??
+      (async (req) => {
+        const prover = await getNodeWasmProver();
+        return prover.verifySpend(req);
+      }),
     preopenSubmitter: executor.createPreopenSubmitter(addrs.poolConfigPda),
     pinCheckpointSubmitter: executor.createPinCheckpointSubmitter(),
   };
@@ -181,7 +202,8 @@ export function startNodeGatewayServer(
       const sanitizedHeaders: Record<string, string> = {};
       for (const [k, v] of Object.entries(req.headers)) {
         const lower = k.toLowerCase();
-        if (lower === "x-audren-remote-addr" || lower === "cf-connecting-ip" || lower === "x-forwarded-for") continue;
+        if (lower === "x-audren-remote-addr") continue;
+        if (!deps.trustProxy && (lower === "cf-connecting-ip" || lower === "x-forwarded-for")) continue;
         if (typeof v === "string") sanitizedHeaders[k] = v;
         else if (Array.isArray(v)) sanitizedHeaders[k] = v.join(", ");
       }

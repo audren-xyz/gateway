@@ -54,4 +54,23 @@ test("Node Gateway server: CLUSTER=localnet never targets Mainnet, HTTP 413 retu
   } finally {
     stop();
   }
+
+  // Claude M3 REGRESSION: TRUST_PROXY=true MUST honor distinct X-Forwarded-For client IPs for rate limiting!
+  const proxyDeps = createNodeGatewayDepsFromEnv({
+    CLUSTER: "devnet",
+    TRUST_PROXY: "true",
+    SOLANA_RPC_URL: "http://127.0.0.1:8899",
+  });
+  proxyDeps.policy.config.maxRequestsPerMinute = 1;
+  const { url: proxyUrl, stop: stopProxy } = await startNodeGatewayServer(proxyDeps, 0, { host: "127.0.0.1" });
+  try {
+    const r1 = await fetch(`${proxyUrl}/v1/info`, { headers: { "x-forwarded-for": "203.0.113.10" } });
+    assert.equal(r1.status, 200);
+    const r2 = await fetch(`${proxyUrl}/v1/info`, { headers: { "x-forwarded-for": "203.0.113.10" } });
+    assert.equal(r2.status, 429, "Second request from same forwarded IP must be rate-limited");
+    const r3 = await fetch(`${proxyUrl}/v1/info`, { headers: { "x-forwarded-for": "203.0.113.11" } });
+    assert.equal(r3.status, 200, "Distinct X-Forwarded-For IP must NOT share rate limit when TRUST_PROXY=true");
+  } finally {
+    stopProxy();
+  }
 });

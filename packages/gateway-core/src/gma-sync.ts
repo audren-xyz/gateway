@@ -29,6 +29,7 @@ import {
   RedundantForestClient,
   sha256Slices,
   STEALTH_XWING_MAIL_LEN,
+  type DigestKb,
   type PdaResult,
 } from "@audren-xyz/sdk";
 
@@ -163,6 +164,32 @@ export class GmaSyncEngine {
 
   getRawPages(): RawLedgerPagesCache | null {
     return this.rawPages;
+  }
+
+  /**
+   * Reconstruct the exact 256-slot Redundant Forest snapshot `(forestRoots, forestBasePos)`
+   * at `targetSeq` (or the current live snapshot when `targetSeq === 0xffffffff` or `=== nextSeq`).
+   * Used by pre-upload WASM proof verification so historical `RootHistory` / `CheckpointRing` proofs verify locally!
+   */
+  getForestSnapshotAt(targetSeq: number): { forestRoots: DigestKb[]; forestBasePos: Uint32Array } | null {
+    if (!this.ledger) return null;
+    if (targetSeq === 0xffff_ffff || targetSeq === this.nextSeq) {
+      return {
+        forestRoots: this.forest.forestRoots(),
+        forestBasePos: this.forest.forestBasePos(),
+      };
+    }
+    if (!Number.isInteger(targetSeq) || targetSeq < 0 || targetSeq > this.ledger.leaves.length) {
+      return null;
+    }
+    const f = new RedundantForestClient();
+    for (let i = 0; i < targetSeq; i++) {
+      f.append(this.ledger.leaves[i]);
+    }
+    return {
+      forestRoots: f.forestRoots(),
+      forestBasePos: f.forestBasePos(),
+    };
   }
 
   /** Fast O(N_spent) check whether a 32-byte nullifier is already recorded on-chain (prevents wasting operator SOL on spent nullifiers). */

@@ -10,7 +10,8 @@
     "test": "pnpm build && node --test test/*.test.mjs"
   },
   "dependencies": {
-    "@audren-xyz/gateway-core": "workspace:*"
+    "@audren-xyz/gateway-core": "workspace:*",
+    "@audren-xyz/sdk": "^1.20.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

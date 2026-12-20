@@ -67,8 +67,8 @@
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/QuoteResponse" } } }
           },
           "400": { "description": "Invalid request parameters" },
-          "413": { "description": "Request body exceeds 512 KiB limit (Node server)" },
-          "422": { "description": "Unsupported mint (PermanentDelegate/NonTransferable/DefaultFrozen), allowlist rejection, or unpriced mint (UNPRICED_MINT)" },
+          "413": { "description": "Request body exceeds 512 KiB limit (Cloudflare Workers & Node server)" },
+          "422": { "description": "Unsupported mint (outside 7-extension Token-2022 allowlist: TransferFeeConfig, MetadataPointer, TokenMetadata, GroupPointer, TokenGroup, GroupMemberPointer, TokenGroupMember), allowlist rejection, or unpriced mint (UNPRICED_MINT)" },
           "503": { "description": "Live SOL/USD price temporarily unavailable" }
         }
       }
@@ -86,13 +86,13 @@
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WitnessResponse" } } }
           },
           "400": { "description": "Invalid nullifier hex or already spent" },
-          "413": { "description": "Request body exceeds 512 KiB limit (Node server)" }
+          "413": { "description": "Request body exceeds 512 KiB limit (Cloudflare Workers & Node server)" }
         }
       }
     },
     "/v1/relay/vault": {
       "post": {
-        "summary": "Relay a shielded Vault proof via adaptive chunk upload into settlement (0x04/0x05/0x0D/0x0E or 2-stage resumable 0x13/0x14)",
+        "summary": "Verify proof locally in WASM before chunk 0, then relay a shielded Vault proof via adaptive chunk upload into settlement (0x04/0x05/0x0D/0x0E or 2-stage resumable 0x13/0x14)",
         "requestBody": {
           "required": true,
           "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RelayVaultRequest" } } }
@@ -106,11 +106,12 @@
             "description": "Duplicate operationId still in progress",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RelayResponse" } } }
           },
-          "400": { "description": "Invalid payload, unsupported suiteId, or mismatched settlement opcode" },
+          "400": { "description": "Invalid payload, proof exceeds suite byte cap, unsupported suiteId, or mismatched settlement opcode" },
           "402": { "description": "Missing or insufficient relay fee for cost-recovery gateway" },
           "403": { "description": "Origin not permitted by CORS_ORIGINS" },
-          "413": { "description": "Request body exceeds 512 KiB limit (Node server)" },
-          "422": { "description": "Quote scope/mint mismatch, invalid operator fee destination, or expired user-set proof deadline (PROOF_EXPIRED)" },
+          "409": { "description": "Input nullifier already spent on-chain (NULLIFIER_ALREADY_SPENT)" },
+          "413": { "description": "Request body exceeds 512 KiB limit (Cloudflare Workers & Node server)" },
+          "422": { "description": "Invalid SmallWood+GKR proof rejected locally before upload (INVALID_PROOF), quote scope/mint mismatch, invalid operator fee destination, or expired user-set proof deadline (PROOF_EXPIRED)" },
           "429": { "description": "Rate limit or daily subsidized sponsorship cap reached" },
           "500": { "description": "Unexpected internal error" },
           "503": { "description": "All concurrent proof slots busy or RPC unavailable" }
@@ -136,7 +137,7 @@
           "400": { "description": "Invalid payload or disallowed opcode (only 0x0F, 0x11, 0x12 permitted)" },
           "402": { "description": "Unpaid card ATA creation rejected on cost-recovery gateway" },
           "403": { "description": "Origin not permitted by CORS_ORIGINS" },
-          "413": { "description": "Request body exceeds 512 KiB limit (Node server)" },
+          "413": { "description": "Request body exceeds 512 KiB limit (Cloudflare Workers & Node server)" },
           "429": { "description": "Rate limit or daily operator sponsorship cap reached" },
           "500": { "description": "Unexpected internal error" },
           "503": { "description": "Solana RPC temporarily unavailable" }
@@ -195,13 +196,19 @@
           "signerScheme": { "type": "string", "enum": ["ed25519", "ml-dsa-44"] },
           "maxConcurrentProofs": { "type": "integer" },
           "availableProofSlots": { "type": "integer" },
+          "nextSeq": { "type": "integer" },
+          "nfCount": { "type": "integer" },
           "leafPageSeq": { "type": "integer" },
           "nfPageSeq": { "type": "integer" },
           "memoPageSeq": { "type": "integer" },
           "ctPageSeq": { "type": "integer" },
+          "activeLeafPage": { "type": "integer" },
+          "activeMemoPage": { "type": "integer" },
+          "activeCtPage": { "type": "integer" },
           "checkpointSeqs": { "type": "array", "items": { "type": "integer" } },
           "paused": { "type": "integer" },
           "zeroIndexerGma": { "type": "boolean", "const": true },
+          "proofExpirySupported": { "type": "boolean" },
           "relayMode": { "type": "string", "enum": ["operator-signed", "passthrough"] }
         }
       },
@@ -324,6 +331,14 @@
           {
             "if": { "properties": { "suiteId": { "const": 3 } }, "required": ["suiteId"] },
             "then": { "properties": { "kind": { "const": "resumable_spend" } } }
+          },
+          {
+            "if": { "properties": { "kind": { "const": "resumable_spend" } }, "required": ["kind"] },
+            "then": { "required": ["proofBase64", "startIxBase64", "startAccounts"] }
+          },
+          {
+            "if": { "properties": { "kind": { "enum": ["spend", "transact", "escrow", "heavy_open", "exit"] } }, "required": ["kind"] },
+            "then": { "required": ["proofBase64"] }
           }
         ],
         "properties": {

@@ -10,7 +10,15 @@
  * - Idempotent `operationId` tracking (`GET /v1/operations/:operationId`)
  */
 
-import { bytesToHex, hexToBytes, IX_TAG, SUITE_1IN_UNION, SUITE_2IN_UNION } from "@audren-xyz/sdk";
+import {
+  bytesToHex,
+  hexToBytes,
+  IX_TAG,
+  SUITE_1IN_UNION,
+  SUITE_2IN_UNION,
+  type AssetIdKb,
+  type DigestKb,
+} from "@audren-xyz/sdk";
 import type { GmaSyncEngine } from "./gma-sync.js";
 import { deriveAssociatedTokenAddress, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID } from "./pda.js";
 import {
@@ -136,6 +144,22 @@ export class InMemoryOperationStore implements GatewayOperationStore {
   }
 }
 
+export interface GatewayProofVerifyInput {
+  suiteId: 1 | 3;
+  forestRoots: readonly DigestKb[];
+  forestBasePos: Uint32Array;
+  domainCtx: Uint8Array;
+  nf1: Uint8Array;
+  nf2?: Uint8Array;
+  cmChg?: Uint8Array;
+  hasChg: boolean;
+  cmBob?: Uint8Array;
+  hasBob: boolean;
+  pubTotal: bigint;
+  pubAsset: AssetIdKb;
+  proofBytes: Uint8Array;
+}
+
 export interface GatewayRouterDeps {
   sync: GmaSyncEngine;
   pool: ProofBufSlotAllocator;
@@ -143,6 +167,8 @@ export interface GatewayRouterDeps {
   executor: RelayExecutor;
   operations?: GatewayOperationStore;
   trustProxy?: boolean;
+  /** Optional local SmallWood+GKR verifier (wired by default in Node & Cloudflare Workers) that rejects invalid proofs BEFORE chunk 0! */
+  verifyProof?: (req: GatewayProofVerifyInput) => Promise<boolean> | boolean;
 }
 
 export function buildCorsHeaders(req: Request, allowedOrigins: string[]): Record<string, string> {
@@ -280,7 +306,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
         let snap: ReturnType<GmaSyncEngine["snapshot"]>;
         let syncFailed = false;
         try {
-          snap = await deps.sync.sync();
+          snap = await deps.sync.syncWithTtl(2_000);
         } catch (err) {
           syncFailed = true;
           snap = deps.sync.snapshot();
@@ -521,7 +547,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
         if (secondHex !== undefined && !/^[0-9a-fA-F]{64}$/.test(secondHex)) {
           return json({ error: "INVALID_REQUEST", message: "nf1Hex must be 64 hex chars when provided" }, 400);
         }
-        const snap = await deps.sync.sync();
+        const snap = await deps.sync.syncWithTtl(2_000);
         const imt = deps.sync.getImt();
         const nf0 = hexToBytes(firstHex);
         const s0 = nf0[0];
@@ -696,8 +722,26 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
             );
           }
 
-          if (proofBytes.length > 32_768) {
-            throw new GatewayHttpError(400, "PAYLOAD_TOO_LARGE", `Proof (${proofBytes.length} B) exceeds 32,768 B limit.`);
+          const maxProofForSuite = suiteId === SUITE_2IN_UNION ? 20_480 : 16_384;
+          if (body.kind !== "heavy_settle" && proofBytes.length > maxProofForSuite) {
+            throw new GatewayHttpError(
+              400,
+              "PAYLOAD_TOO_LARGE",
+              `Proof (${proofBytes.length} B) exceeds ${maxProofForSuite} B limit for suiteId=${suiteId}.`,
+            );
+          }
+
+          let reservedVaultLamports = 0n;
+          if (deps.executor.isOperatorSigned && body.kind === "heavy_settle") {
+            if (settlementIxBytes.length < 2 || settlementIxBytes[0] !== IX_TAG.SettleDefiEscrow) {
+              throw new GatewayHttpError(
+                400,
+                "INVALID_SETTLEMENT_IX",
+                "heavy_settle requires a valid 0x0E SettleDefiEscrow instruction.",
+              );
+            }
+            reservedVaultLamports = 10_000n;
+            deps.policy.reserveSponsoredLamports(reservedVaultLamports);
           }
 
           if (
@@ -713,6 +757,8 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
               startIxBytes,
               startAccounts: body.startAccounts,
               feeOwner: deps.policy.config.feeOwner,
+              programId: deps.policy.config.programId,
+              epoch: deps.policy.config.epoch,
             });
             if (!deps.sync.getLedger()) {
               await deps.sync.sync().catch(() => {});
@@ -777,23 +823,95 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
                 );
               }
             }
-            await deps.policy.enforceVaultRelayPolicy({
-              operation: plan.operation,
-              suiteId: plan.suiteId,
-              isResumable: body.kind === "resumable_spend",
-              quoteId: body.quoteId,
-              feeMint: plan.feeMint,
-              feeDest: plan.feeDest,
-              feeTokenProgram: plan.feeTokenProgram,
-              feeAmount: plan.feeAmount,
-              nOut: plan.nOut,
-              kemCount: plan.kemCount,
-              missingAtaCount,
-            });
+            const runProofVerify = async (): Promise<void> => {
+              if (!deps.verifyProof || !plan.proofVerify) return;
+              const pv = plan.proofVerify;
+              const fullProof =
+                proofBytes.length > 0
+                  ? proofBytes
+                  : settlementIxBytes.subarray(
+                      plan.offsets.proofInlineStart,
+                      plan.offsets.proofInlineStart + plan.offsets.proofInlineLen,
+                    );
+              if (fullProof.length === 0) {
+                throw new GatewayHttpError(422, "INVALID_PROOF", "Empty proof payload; refusing to upload.");
+              }
+              let forestSnap = deps.sync.getForestSnapshotAt(pv.targetSeq);
+              if (!forestSnap) {
+                await deps.sync.sync().catch(() => {});
+                forestSnap = deps.sync.getForestSnapshotAt(pv.targetSeq);
+              }
+              if (!forestSnap) {
+                throw new GatewayHttpError(
+                  422,
+                  "INVALID_PROOF",
+                  `Target forest snapshot (targetSeq=${pv.targetSeq}) is not available on-chain; refresh pool state and re-prove.`,
+                );
+              }
+              const verified = await deps.verifyProof({
+                suiteId: pv.suiteId,
+                forestRoots: forestSnap.forestRoots,
+                forestBasePos: forestSnap.forestBasePos,
+                domainCtx: pv.domainCtx,
+                nf1: pv.nf1,
+                nf2: pv.nf2,
+                cmChg: pv.cmChg,
+                hasChg: pv.hasChg,
+                cmBob: pv.cmBob,
+                hasBob: pv.hasBob,
+                pubTotal: pv.pubTotal,
+                pubAsset: pv.pubAsset,
+                proofBytes: fullProof,
+              });
+              if (!verified) {
+                throw new GatewayHttpError(
+                  422,
+                  "INVALID_PROOF",
+                  "SmallWood+GKR proof failed local verification against on-chain forest roots; refusing to upload or spend operator SOL.",
+                );
+              }
+            };
+
+            // In subsidized mode, verify proof BEFORE charging daily sponsorship budget (so junk proofs spend 0 budget & 0 RPC!).
+            // In cost-recovery mode, check fee policy first (rejecting underpaid requests with 402 without WASM CPU) then verify proof before chunk 0.
+            if (deps.policy.config.pricingMode === "subsidized") {
+              await runProofVerify();
+              reservedVaultLamports = await deps.policy.enforceVaultRelayPolicy({
+                operation: plan.operation,
+                suiteId: plan.suiteId,
+                isResumable: body.kind === "resumable_spend",
+                quoteId: body.quoteId,
+                feeMint: plan.feeMint,
+                feeDest: plan.feeDest,
+                feeTokenProgram: plan.feeTokenProgram,
+                feeAmount: plan.feeAmount,
+                nOut: plan.nOut,
+                kemCount: plan.kemCount,
+                missingAtaCount,
+              });
+            } else {
+              reservedVaultLamports = await deps.policy.enforceVaultRelayPolicy({
+                operation: plan.operation,
+                suiteId: plan.suiteId,
+                isResumable: body.kind === "resumable_spend",
+                quoteId: body.quoteId,
+                feeMint: plan.feeMint,
+                feeDest: plan.feeDest,
+                feeTokenProgram: plan.feeTokenProgram,
+                feeAmount: plan.feeAmount,
+                nOut: plan.nOut,
+                kemCount: plan.kemCount,
+                missingAtaCount,
+              });
+              await runProofVerify();
+            }
           }
 
           const lease = deps.pool.acquire();
           if (!lease) {
+            if (reservedVaultLamports > 0n) {
+              deps.policy.releaseSponsoredLamports(reservedVaultLamports);
+            }
             return json(
               {
                 error: "SLOTS_BUSY",
@@ -848,6 +966,9 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
             }
             return json({ ok: true, ...(opId ? { operationId: opId } : {}), ...res });
           } catch (err) {
+            if (reservedVaultLamports > 0n && !(err instanceof ConfirmationTimeoutError)) {
+              deps.policy.releaseSponsoredLamports(reservedVaultLamports);
+            }
             if (opId) {
               const cur = await opStore.get(opId);
               if (cur?.status !== "confirmed") {
@@ -1089,9 +1210,11 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
             ...nonFeeCardAtaMap.values(),
             ...(paidForAta && opFeeAtaSpec && missingOpFeeAta ? [opFeeAtaSpec] : []),
           ];
-          if (deps.executor.isOperatorSigned && !paidForAta) {
+          let reservedCardLamports = 0n;
+          if (deps.executor.isOperatorSigned && !paidForAta && body.accounts && body.accounts.length > 0) {
             const perAtaRent = BigInt(165 + 128) * BigInt(deps.policy.config.lamportsPerByte);
-            deps.policy.reserveSponsoredLamports(10_000n + BigInt(missingNonFeeAtaCount) * perAtaRent);
+            reservedCardLamports = 10_000n + BigInt(missingNonFeeAtaCount) * perAtaRent;
+            deps.policy.reserveSponsoredLamports(reservedCardLamports);
           }
           const startedAt = Date.now();
           if (opId) {
@@ -1125,6 +1248,9 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
             }
             return json({ ok: true, ...(opId ? { operationId: opId } : {}), ...res });
           } catch (err) {
+            if (reservedCardLamports > 0n && !(err instanceof ConfirmationTimeoutError)) {
+              deps.policy.releaseSponsoredLamports(reservedCardLamports);
+            }
             if (opId) {
               const cur = await opStore.get(opId);
               if (cur?.status !== "confirmed") {

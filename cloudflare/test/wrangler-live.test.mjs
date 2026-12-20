@@ -13,16 +13,21 @@ import {
   WSOL_MINT,
 } from "@audren-xyz/gateway-core";
 import {
+  ASSET_KIND,
   CHECKPOINT_RING_SIZE,
   COMPACT_MEMO_PAGE_SIZE,
   CT_PAGE_HDR,
   CT_PAGE_SIZE,
+  deriveAssetId,
   digestToBytes,
+  ixSpendMasp,
   MAGIC,
   MASP_ACT_BP_OFF,
   MASP_POOL_SIZE,
   MASP_ROOTS_OFF,
   POOL_CONFIG_SIZE,
+  SUITE_1IN_UNION,
+  SYSTEM_PROGRAM_ID,
 } from "@audren-xyz/sdk";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -196,6 +201,52 @@ test("LIVE Cloudflare Worker (wrangler dev) boots Rung-0 zero-config & passes fu
     ).json();
     assert.equal(Buffer.from(wit.witness0Base64, "base64").length, 72);
 
+    // Claude M4 REGRESSION: Cloudflare Worker MUST reject > 512 KiB POST with HTTP 413 + CORS headers!
+    const hugeRes = await fetch(`${baseUrl}/v1/quote`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://wallet.example" },
+      body: "x".repeat(600_000),
+    });
+    assert.equal(hugeRes.status, 413, "Cloudflare Worker must reject > 512 KiB payload with HTTP 413");
+    assert.equal(hugeRes.headers.get("access-control-allow-origin"), "*");
+    assert.equal((await hugeRes.json()).error, "PAYLOAD_TOO_LARGE");
+
+    // Claude H1 REGRESSION: Live workerd statically bundled audren_prover.wasm MUST reject a 15 KB junk proof with 422 INVALID_PROOF & 0 RPC sends!
+    const sendCountBeforeJunk = rpcSendCount;
+    const junkSpendIx = ixSpendMasp({
+      programId: PROGRAM_ID,
+      payer: info.feePayer,
+      epoch: 0,
+      suiteId: SUITE_1IN_UNION,
+      targetSeq: 0,
+      liveNextSeq: 0,
+      liveNfCount: 0,
+      nf1: new Uint8Array(32).fill(0x77),
+      imtWit1: new Uint8Array(72),
+      pubAmount: 100_000n,
+      relayerFee: 10_000_000n,
+      assetKind: ASSET_KIND.NATIVE_SOL,
+      assetId: deriveAssetId(SYSTEM_PROGRAM_ID),
+      recipient: info.feePayer,
+      feeDest: info.feePayer,
+      proofBuf: { address: info.feePayer, autoClose: true },
+      proofInline: new Uint8Array(0),
+    });
+    const junkRes = await fetch(`${baseUrl}/v1/relay/vault`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        kind: "spend",
+        suiteId: SUITE_1IN_UNION,
+        proofBase64: toB64(new Uint8Array(15_100).fill(0xcd)),
+        settlementIxBase64: toB64(junkSpendIx.data),
+        settlementAccounts: junkSpendIx.keys,
+      }),
+    });
+    assert.equal(junkRes.status, 422, "Live workerd WASM verifier MUST reject junk proof with HTTP 422");
+    assert.equal((await junkRes.json()).error, "INVALID_PROOF");
+    assert.equal(rpcSendCount, sendCountBeforeJunk, "Junk proof MUST spend 0 operator SOL (0 sendTransaction calls)!");
+
     const rc = await (
       await fetch(`${baseUrl}/v1/relay/card`, {
         method: "POST",
@@ -217,7 +268,7 @@ test("LIVE Cloudflare Worker (wrangler dev) boots Rung-0 zero-config & passes fu
 });
 
 test("Cloudflare Worker buildRuntime blocks CLUSTER=localnet without SOLANA_RPC_URL", async () => {
-  const { createCloudflareGatewayHandler } = await import("../dist/index.js");
+  const { createCloudflareGatewayHandler } = await import("../dist/runtime.js");
   const seenUrls = [];
   const handler = createCloudflareGatewayHandler(
     { CLUSTER: "localnet" },
