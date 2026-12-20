@@ -372,9 +372,15 @@
       },
       "RelayCardRequest": {
         "type": "object",
-        "anyOf": [
-          { "required": ["instructionBase64", "accounts"] },
-          { "required": ["serializedTxBase64"] }
+        "oneOf": [
+          {
+            "required": ["instructionBase64", "accounts"],
+            "not": { "required": ["serializedTxBase64"] }
+          },
+          {
+            "required": ["serializedTxBase64"],
+            "not": { "required": ["instructionBase64"] }
+          }
         ],
         "properties": {
           "operationId": { "type": "string" },

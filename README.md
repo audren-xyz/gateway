@@ -2,7 +2,7 @@
 
 **Optional, zero-database, non-custodial relay & witness gateway for Audren private payments on Solana.**
 
-Deploy to **Cloudflare Workers** (`868.09 KiB` raw / `281.32 KiB` gzipped, including the statically bundled `audren_prover.wasm` verifier) or self-host on **Node 22+**. Gateways are **100% optional** — users and developers can always submit directly to Solana without any gateway. Any operator can run an independent multi-asset gateway in three steps using only a funded Solana keypair (`~0.10 SOL` working gas) and an ordinary Solana HTTPS RPC endpoint — no database, no indexer, no manual fee ATAs, and no pre-funded proof buffers.
+Deploy to **Cloudflare Workers** (`868.34 KiB` raw / `281.48 KiB` gzipped, including the statically bundled `audren_prover.wasm` verifier) or self-host on **Node 22+**. Gateways are **100% optional** — users and developers can always submit directly to Solana without any gateway. Any operator can run an independent multi-asset gateway in three steps using only a funded Solana keypair (`~0.10 SOL` working gas) and an ordinary Solana HTTPS RPC endpoint — no database, no indexer, no manual fee ATAs, and no pre-funded proof buffers.
 
 ---
 
@@ -10,7 +10,7 @@ Deploy to **Cloudflare Workers** (`868.09 KiB` raw / `281.32 KiB` gzipped, inclu
 
 | Directory | Package | Role |
 |---|---|---|
-| [`packages/gateway-core/`](packages/gateway-core/) | `@audren-xyz/gateway-core@1.10.2` | Core Fetch-API `/v1/*` router, pre-upload SmallWood+GKR WASM proof verification, direct Solana RPC sync (incl. `CheckpointRing` & `2s`-cached `GET /v1/ledger/pages` with `snapshotNextSeq` / `409`), dynamic SPL & Token-2022 inspection/quoting, Jupiter price oracle, automatic fee-ATA creation (incl. CardPay recipient + operator ATAs), adaptive `4/8/12 kB` chunking (capped at `10,192 B` per chunk), 1-click 2-stage resumable `SUITE_2IN_UNION` relay (`0x13`/`0x14`), fail-fast `validUntilSlot` expiry check, auto-closed proof buffer allocator, `SIMD-0759` TxV2 signer support, and idempotent operation tracking |
+| [`packages/gateway-core/`](packages/gateway-core/) | `@audren-xyz/gateway-core@1.10.3` | Core Fetch-API `/v1/*` router, pre-upload SmallWood+GKR WASM proof verification, direct Solana RPC sync (incl. `CheckpointRing` & `2s`-cached `GET /v1/ledger/pages` with `snapshotNextSeq` / `409`), dynamic SPL & Token-2022 inspection/quoting, Jupiter price oracle, automatic fee-ATA creation (incl. CardPay recipient + operator ATAs), adaptive `4/8/12 kB` chunking (capped at `10,192 B` per chunk), 1-click 2-stage resumable `SUITE_2IN_UNION` relay (`0x13`/`0x14`), fail-fast `validUntilSlot` expiry check, auto-closed proof buffer allocator, `SIMD-0759` TxV2 signer support, and idempotent operation tracking |
 | [`cloudflare/`](cloudflare/) | `@audren-xyz/gateway-cloudflare@1.0.0` | Cloudflare Workers entrypoint (`wrangler.jsonc`, isolate warm cache, cron >= 85% page pre-open & permissionless `0x16 PinCheckpoint`, live Miniflare Rung-0 test suite) |
 | [`node/`](node/) | `audren-gateway-node@1.0.0` | Self-hosted Node 22+ HTTP server |
 | [`tools/conformance/`](tools/conformance/) | `@audren-xyz/gateway-conformance@1.4.2` | Black-box HTTP conformance suite for any `audren-gateway/v1` deployment (cost-recovery or subsidized, arbitrary SPL & Token-2022 mints, optional `--require-ready`) |

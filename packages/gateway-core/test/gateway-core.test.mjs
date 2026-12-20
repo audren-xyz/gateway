@@ -2198,4 +2198,16 @@ test("Pass 1 Convergence Regressions (gateway-core 1.10.2): 0x05 fail-closed ver
   dummySync["checkpointSeqs"] = [50];
   assert.equal(dummySync.getForestSnapshotAt(10), null, "Unpinned targetSeq > 256 behind nextSeq must return null immediately");
   assert.ok(dummySync.getForestSnapshotAt(50) !== null, "Pinned checkpointSeq must still be allowed");
+
+  // 8. Pass 3 L1: /v1/relay/card MUST reject simultaneous instructionBase64 + serializedTxBase64 with 400 INVALID_REQUEST
+  const bothCardResp = await handler(
+    new Request("https://gw.test/v1/relay/card", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ instructionBase64: "Dw==", serializedTxBase64: "AAAA", accounts: [] }),
+    }),
+  );
+  assert.equal(bothCardResp.status, 400);
+  const bothCardJson = await bothCardResp.json();
+  assert.equal(bothCardJson.error, "INVALID_REQUEST");
 });

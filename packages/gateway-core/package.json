@@ -1,6 +1,6 @@
 {
   "name": "@audren-xyz/gateway-core",
-  "version": "1.10.2",
+  "version": "1.10.3",
   "type": "module",
   "publishConfig": {
     "access": "public"
@@ -23,7 +23,7 @@
     "test": "pnpm build && node --test test/*.test.mjs"
   },
   "dependencies": {
-    "@audren-xyz/sdk": "^1.20.2",
+    "@audren-xyz/sdk": "^1.20.3",
     "@noble/curves": "^2.4.0",
     "@noble/hashes": "^2.4.0",
     "@noble/post-quantum": "^0.8.0"

@@ -1050,7 +1050,18 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
           ensureAtas?: EnsureAtaSpec[];
           quoteId?: string;
         }>(req);
-        if (body.instructionBase64 && !body.serializedTxBase64 && (!Array.isArray(body.accounts) || body.accounts.length === 0)) {
+        const hasIx = typeof body.instructionBase64 === "string" && body.instructionBase64.length > 0;
+        const hasSer = typeof body.serializedTxBase64 === "string" && body.serializedTxBase64.length > 0;
+        if (hasIx && hasSer) {
+          return json(
+            {
+              error: "INVALID_REQUEST",
+              message: "Provide either instructionBase64 (with non-empty accounts) or serializedTxBase64, not both.",
+            },
+            400,
+          );
+        }
+        if (hasIx && (!Array.isArray(body.accounts) || body.accounts.length === 0)) {
           return json(
             {
               error: "INVALID_REQUEST",
@@ -1059,7 +1070,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
             400,
           );
         }
-        const rawB64 = body.instructionBase64 ?? body.serializedTxBase64;
+        const rawB64 = hasIx ? body.instructionBase64 : hasSer ? body.serializedTxBase64 : undefined;
         if (!rawB64) {
           return json({ error: "INVALID_REQUEST", message: "instructionBase64 or serializedTxBase64 required" }, 400);
         }
