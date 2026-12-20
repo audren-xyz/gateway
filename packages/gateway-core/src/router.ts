@@ -270,6 +270,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
           checkpointSeqs: snap.checkpointSeqs,
           paused: snap.paused,
           zeroIndexerGma: true,
+          proofExpirySupported: true,
           relayMode: deps.executor.isOperatorSigned ? "operator-signed" : "passthrough",
         });
       }

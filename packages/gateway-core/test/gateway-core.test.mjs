@@ -1372,7 +1372,7 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
   assert.equal(lastCardTxIxLen, lenWithCreate, "Pass-3 Astra M: warm executor MUST recreate closed ATA after findMissingAccounts eviction");
 });
 
-test("Option B: parseSettlementPlan validUntilSlot (0x04/0x05/0x13), fail-fast 422 PROOF_EXPIRED, and Token-2022 Group extensions (20..23)", async () => {
+test("parseSettlementPlan validUntilSlot (0x04/0x05/0x13), strict wire guards, fail-fast 422 PROOF_EXPIRED, and Token-2022 Group extensions (20..23)", async () => {
   const {
     ASSET_KIND,
     SUITE_1IN_UNION,
@@ -1447,6 +1447,32 @@ test("Option B: parseSettlementPlan validUntilSlot (0x04/0x05/0x13), fail-fast 4
   });
   assert.equal(p05.validUntilSlot, 482_700n);
   assert.equal(p05.feeAmount, 5n);
+
+  // 3b. Strict wire guards: unknown extFlags, trailing-byte spoofing on 0x05, and truncated validUntilSlot -> 400 INVALID_SETTLEMENT_IX
+  const badExt04 = ix04.data.slice();
+  badExt04[3] |= 0x40;
+  assert.throws(
+    () => parseSettlementPlan({ kind: "spend", settlementIxBytes: badExt04, settlementAccounts: ix04.keys, feeOwner: op.publicKey }),
+    (err) => err?.status === 400 && err?.code === "INVALID_SETTLEMENT_IX",
+  );
+  const badExt13 = ix13.data.slice();
+  badExt13[3] |= 0x80;
+  assert.throws(
+    () => parseSettlementPlan({ kind: "resumable_spend", startIxBytes: badExt13, startAccounts: ix13.keys, settlementIxBytes: ix14.data, settlementAccounts: ix14.keys, feeOwner: op.publicKey }),
+    (err) => err?.status === 400 && err?.code === "INVALID_SETTLEMENT_IX",
+  );
+  const spoof05 = new Uint8Array(ix05.data.length + 8);
+  spoof05.set(ix05.data, 0);
+  spoof05.fill(0xff, ix05.data.length);
+  assert.throws(
+    () => parseSettlementPlan({ kind: "escrow", settlementIxBytes: spoof05, settlementAccounts: ix05.keys, feeOwner: op.publicKey }),
+    (err) => err?.status === 400 && err?.code === "INVALID_SETTLEMENT_IX",
+  );
+  const trunc04 = ix04.data.slice(0, 46);
+  assert.throws(
+    () => parseSettlementPlan({ kind: "spend", settlementIxBytes: trunc04, settlementAccounts: ix04.keys, feeOwner: op.publicKey }),
+    (err) => err?.status === 400 && err?.code === "INVALID_SETTLEMENT_IX",
+  );
 
   // 4. Router rejects already-expired validUntilSlot with 422 PROOF_EXPIRED BEFORE uploading chunks!
   const pol = new GatewayPolicyEngine({

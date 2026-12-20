@@ -440,6 +440,13 @@ export function parseSettlementPlan(params: {
     const is2In = suiteId === SUITE_2IN_UNION;
     const flags = s[2];
     const extFlags = s[3];
+    if ((extFlags & ~0x3f) !== 0) {
+      throw new GatewayHttpError(
+        400,
+        "INVALID_SETTLEMENT_IX",
+        `Unsupported 0x13 StartResumableSpend extension flags 0x${extFlags.toString(16)}.`,
+      );
+    }
     const hasChg = (flags & SPEND_FLAGS.HAS_CHG) !== 0;
     const hasBob = (flags & SPEND_FLAGS.HAS_BOB) !== 0;
     const hasSb55 = (flags & SPEND_FLAGS.HAS_SB55) !== 0;
@@ -452,13 +459,31 @@ export function parseSettlementPlan(params: {
 
     const nf1 = s.slice(21, 53);
     let pos = 53;
-    if (hasTargetSeq) pos += 4;
-    const validUntilSlot = hasValidUntil && s.length >= pos + 8 ? readU64Le(s, pos) : undefined;
-    if (hasValidUntil) pos += 8;
-    const pubAmount = hasPubAmount ? readU64Le(s, pos) : 0n;
-    if (hasPubAmount) pos += 8;
-    const relayerFee = hasRelayerFee ? readU64Le(s, pos) : 0n;
-    if (hasRelayerFee) pos += 8;
+    if (hasTargetSeq) {
+      if (s.length < pos + 4) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x13 targetSeq.");
+      pos += 4;
+    }
+    let validUntilSlot: bigint | undefined;
+    if (hasValidUntil) {
+      if (s.length < pos + 8) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x13 validUntilSlot.");
+      validUntilSlot = readU64Le(s, pos);
+      pos += 8;
+    }
+    let pubAmount = 0n;
+    if (hasPubAmount) {
+      if (s.length < pos + 8) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x13 pubAmount.");
+      pubAmount = readU64Le(s, pos);
+      pos += 8;
+    }
+    let relayerFee = 0n;
+    if (hasRelayerFee) {
+      if (s.length < pos + 8) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x13 relayerFee.");
+      relayerFee = readU64Le(s, pos);
+      pos += 8;
+    }
+    if (is2In && s.length < pos + 32) {
+      throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x13 nf2.");
+    }
     const nf2 = is2In ? s.slice(pos, pos + 32) : undefined;
 
     const finFlags = d[1];
@@ -563,6 +588,13 @@ export function parseSettlementPlan(params: {
     const is2In = false;
     const flags = d[2];
     const extFlags = d[3];
+    if ((extFlags & ~0x3f) !== 0) {
+      throw new GatewayHttpError(
+        400,
+        "INVALID_SETTLEMENT_IX",
+        `Unsupported 0x04 SpendMasp extension flags 0x${extFlags.toString(16)}.`,
+      );
+    }
     const proofInAcc = (flags & SPEND_FLAGS.PROOF_IN_ACC) !== 0;
     const hasChg = (flags & SPEND_FLAGS.HAS_CHG) !== 0;
     const hasBob = (flags & SPEND_FLAGS.HAS_BOB) !== 0;
@@ -577,19 +609,37 @@ export function parseSettlementPlan(params: {
     const nf1 = d.slice(6, 38);
     const imtWit1Len = readU16Le(d, 38);
     let pos = 40;
-    if (hasTargetSeq) pos += 4;
-    const validUntilSlot = hasValidUntil && d.length >= pos + 8 ? readU64Le(d, pos) : undefined;
-    if (hasValidUntil) pos += 8;
-    const pubAmount = hasPubAmount ? readU64Le(d, pos) : 0n;
-    if (hasPubAmount) pos += 8;
-    const relayerFee = hasRelayerFee ? readU64Le(d, pos) : 0n;
-    if (hasRelayerFee) pos += 8;
+    if (hasTargetSeq) {
+      if (d.length < pos + 4) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x04 targetSeq.");
+      pos += 4;
+    }
+    let validUntilSlot: bigint | undefined;
+    if (hasValidUntil) {
+      if (d.length < pos + 8) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x04 validUntilSlot.");
+      validUntilSlot = readU64Le(d, pos);
+      pos += 8;
+    }
+    let pubAmount = 0n;
+    if (hasPubAmount) {
+      if (d.length < pos + 8) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x04 pubAmount.");
+      pubAmount = readU64Le(d, pos);
+      pos += 8;
+    }
+    let relayerFee = 0n;
+    if (hasRelayerFee) {
+      if (d.length < pos + 8) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x04 relayerFee.");
+      relayerFee = readU64Le(d, pos);
+      pos += 8;
+    }
     if (hasChg) pos += 32;
     if (hasBob) pos += 32;
     const imtWit1Start = pos;
     pos += imtWit1Len;
     const proofInlineStart = pos;
     pos += proofInlineLen;
+    if (d.length < pos) {
+      throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x04 witness/proof payload.");
+    }
 
     // Parse account list layout matching `program/src/spend.rs`
     let cur = 6;
@@ -670,12 +720,20 @@ export function parseSettlementPlan(params: {
     const is2In = false;
     const flags = d[2];
     const extFlags = d[3];
+    if ((extFlags & ~0x03) !== 0) {
+      throw new GatewayHttpError(
+        400,
+        "INVALID_SETTLEMENT_IX",
+        `Unsupported 0x05 ExecViaEscrowMasp extension flags 0x${extFlags.toString(16)}.`,
+      );
+    }
     const proofInAcc = (flags & EXEC_FLAGS.PROOF_IN_ACC) !== 0;
     const hasChg = (flags & EXEC_FLAGS.HAS_CHG) !== 0;
+    const hasSb55 = (flags & EXEC_FLAGS.HAS_SB55) !== 0;
+    const hasBoundRelayer = (flags & EXEC_FLAGS.BOUND_RELAYER) !== 0;
     const refundLeftover = (flags & EXEC_FLAGS.REFUND_LEFTOVER) !== 0;
     const useCheckpoint = (extFlags & EXEC_EXT_FLAGS.USE_CHECKPOINT) !== 0;
     const hasValidUntil = (extFlags & EXEC_EXT_FLAGS.HAS_VALID_UNTIL) !== 0;
-    const validUntilSlot = hasValidUntil && d.length >= 80 ? readU64Le(d, d.length - 8) : undefined;
     const nRouter = d[5];
     const relayerFee = readU64Le(d, 14);
     const routerIxLen = readU16Le(d, 30);
@@ -690,6 +748,24 @@ export function parseSettlementPlan(params: {
     pos += imtWit1Len;
     pos += routerIxLen;
     const proofInlineStart = pos;
+    pos += proofInlineLen;
+    if (hasSb55) pos += 58;
+    if (hasBoundRelayer) pos += 32;
+    let validUntilSlot: bigint | undefined;
+    if (hasValidUntil) {
+      if (d.length < pos + 8) {
+        throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x05 validUntilSlot tail.");
+      }
+      validUntilSlot = readU64Le(d, pos);
+      pos += 8;
+    }
+    if (pos !== d.length) {
+      throw new GatewayHttpError(
+        400,
+        "INVALID_SETTLEMENT_IX",
+        `Invalid 0x05 ExecViaEscrowMasp length (parsed ${pos} B, got ${d.length} B).`,
+      );
+    }
 
     const srcMint = accs[9].pubkey;
     const srcTokProg = accs[10].pubkey;

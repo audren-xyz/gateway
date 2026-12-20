@@ -88,7 +88,7 @@
           "402": { "description": "Missing or insufficient relay fee for cost-recovery gateway" },
           "403": { "description": "Origin not permitted by CORS_ORIGINS" },
           "413": { "description": "Request body exceeds 512 KiB limit (Node server)" },
-          "422": { "description": "Quote scope/mint mismatch or invalid operator fee destination" },
+          "422": { "description": "Quote scope/mint mismatch, invalid operator fee destination, or expired user-set proof deadline (PROOF_EXPIRED)" },
           "429": { "description": "Rate limit or daily subsidized sponsorship cap reached" },
           "500": { "description": "Unexpected internal error" },
           "503": { "description": "All concurrent proof slots busy or RPC unavailable" }
