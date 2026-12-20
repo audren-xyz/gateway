@@ -23,7 +23,7 @@
     "test": "pnpm build && node --test test/*.test.mjs"
   },
   "dependencies": {
-    "@audren-xyz/sdk": "^1.20.1",
+    "@audren-xyz/sdk": "^1.20.2",
     "@noble/curves": "^2.4.0",
     "@noble/hashes": "^2.4.0",
     "@noble/post-quantum": "^0.8.0"
