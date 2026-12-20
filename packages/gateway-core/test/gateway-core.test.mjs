@@ -1523,3 +1523,136 @@ test("parseSettlementPlan validUntilSlot (0x04/0x05/0x13), strict wire guards, f
   assert.equal(parseOnChainMintData("Grp1111111111111111111111111111111111111111", TOKEN_2022_PROGRAM_ID, mkT22([[20, 64], [21, 80], [22, 64], [23, 72]])).unsupportedReason, undefined);
   assert.match(parseOnChainMintData("Pau1111111111111111111111111111111111111111", TOKEN_2022_PROGRAM_ID, mkT22([[26, 33]])).unsupportedReason ?? "", /26/);
 });
+
+test("GET /v1/ledger/pages serves paginated public raw pages verified locally with zero user keys", async () => {
+  const pid = DEFAULT_PROGRAM_ID;
+  const op = parseOperatorSecretKey(JSON.stringify(Array.from(new Uint8Array(32).fill(0x7c))));
+  const poolRaw = new Uint8Array(MASP_POOL_SIZE);
+  poolRaw.set(new TextEncoder().encode(MAGIC.POOL), 0);
+  const cfgRaw = new Uint8Array(POOL_CONFIG_SIZE);
+  cfgRaw.set(new TextEncoder().encode(MAGIC.CFG), 0);
+  const leaf0 = new Uint8Array(LEAF_PAGE_SIZE);
+  leaf0.set(new TextEncoder().encode(MAGIC.LEAF), 0);
+  const leaf1 = new Uint8Array(LEAF_PAGE_SIZE);
+  leaf1.set(new TextEncoder().encode(MAGIC.LEAF), 0);
+  const memo0 = new Uint8Array(COMPACT_MEMO_PAGE_SIZE);
+  memo0.set(new TextEncoder().encode(MAGIC.CMP), 0);
+  const ct0 = new Uint8Array(CT_PAGE_SIZE);
+  ct0.set(new TextEncoder().encode(MAGIC.CTP), 0);
+
+  const rawPages = {
+    epoch: 0,
+    poolData: poolRaw,
+    cfgData: cfgRaw,
+    ckptData: null,
+    leafPages: [leaf0, leaf1],
+    nfPages: [],
+    memoPages: [memo0],
+    ctPages: [ct0],
+  };
+
+  let ttlSyncCalls = 0;
+  let fullSyncCalls = 0;
+  const handler = createGatewayHandler({
+    sync: {
+      async sync() {
+        fullSyncCalls += 1;
+        return { epoch: 0, nextSeq: 7, nfCount: 0, checkpointSeqs: [] };
+      },
+      async syncWithTtl() {
+        ttlSyncCalls += 1;
+        return { epoch: 0, nextSeq: 7, nfCount: 0, checkpointSeqs: [] };
+      },
+      getRawPages: () => rawPages,
+      getLedger: () => ({}),
+      snapshot: () => ({ epoch: 0, nextSeq: 7, nfCount: 0, checkpointSeqs: [] }),
+      isNullifierSpent: () => false,
+    },
+    policy: new GatewayPolicyEngine({
+      programId: pid,
+      cluster: "mainnet-beta",
+      feePayer: op.publicKey,
+      mintPolicy: "any",
+      pricingMode: "subsidized",
+      solPriceUsd: 150,
+    }),
+    pool: new ProofBufSlotAllocator({ programId: pid, feePayer: op.publicKey, maxConcurrent: 2 }),
+    executor: {
+      isOperatorSigned: true,
+      async relayVault() { throw new Error("unused"); },
+      async relayCard() { throw new Error("unused"); },
+    },
+  });
+
+  // Page 1 (limit=1) -> returns snapshotNextSeq=7, leaf0, memo0, ct0 and hasMore=true because leaf1 remains!
+  const r1 = await handler(new Request("https://gw.test/v1/ledger/pages?limit=1"));
+  assert.equal(r1.status, 200);
+  assert.match(r1.headers.get("cache-control") ?? "", /public/i);
+  const j1 = await r1.json();
+  assert.equal(j1.protocol, "audren-gateway/v1");
+  assert.equal(j1.snapshotNextSeq, 7);
+  assert.equal(j1.nextSeq, 7);
+  assert.equal(j1.leafPageCount, 2);
+  assert.equal(j1.leafPages.length, 1);
+  assert.equal(j1.leafPages[0].pageId, 0);
+  assert.equal(j1.hasMore, true);
+  assert.deepEqual(j1.nextCursor, { fromLeafPage: 1, fromNfPage: 0, fromMemoPage: 1, fromCtPage: 1 });
+  assert.equal(ttlSyncCalls, 1);
+  assert.equal(fullSyncCalls, 0);
+
+  // Page 2 using nextCursor + matching snapshotNextSeq -> returns leaf1 and hasMore=false!
+  const r2 = await handler(
+    new Request(
+      `https://gw.test/v1/ledger/pages?fromLeafPage=${j1.nextCursor.fromLeafPage}&fromNfPage=${j1.nextCursor.fromNfPage}&fromMemoPage=${j1.nextCursor.fromMemoPage}&fromCtPage=${j1.nextCursor.fromCtPage}&snapshotNextSeq=${j1.snapshotNextSeq}&limit=1`,
+    ),
+  );
+  assert.equal(r2.status, 200);
+  const j2 = await r2.json();
+  assert.equal(j2.snapshotNextSeq, 7);
+  assert.equal(j2.leafPages.length, 1);
+  assert.equal(j2.leafPages[0].pageId, 1);
+  assert.equal(j2.memoPages.length, 0);
+  assert.equal(j2.hasMore, false);
+
+  // Mismatched snapshotNextSeq MUST return 409 SNAPSHOT_CHANGED!
+  const rConflict = await handler(new Request("https://gw.test/v1/ledger/pages?snapshotNextSeq=6&limit=1"));
+  assert.equal(rConflict.status, 409);
+  const jConflict = await rConflict.json();
+  assert.equal(jConflict.error, "SNAPSHOT_CHANGED");
+  assert.equal(jConflict.snapshotNextSeq, 7);
+
+  // Invalid limit=0 and limit=101 MUST BOTH be rejected strictly with 400!
+  assert.equal((await handler(new Request("https://gw.test/v1/ledger/pages?limit=0"))).status, 400);
+  assert.equal((await handler(new Request("https://gw.test/v1/ledger/pages?limit=101"))).status, 400);
+
+  // Real GmaSyncEngine.syncWithTtl(2_000) MUST reuse cached raw pages without re-calling RPC!
+  let rpcBatchCalls = 0;
+  const addrs = createGmaAddressDeriver(pid, 0);
+  const emptyForest = new RedundantForestClient();
+  const emptyPool = new Uint8Array(MASP_POOL_SIZE);
+  emptyPool.set(new TextEncoder().encode(MAGIC.POOL), 0);
+  const epdv = new DataView(emptyPool.buffer);
+  emptyPool[14] = emptyForest.sealedCount;
+  epdv.setUint32(16, emptyForest.nextSeq, true);
+  emptyPool.set(emptyForest.digits, 20);
+  for (let i = 0; i < emptyForest.activeBasePos.length; i++) epdv.setUint32(MASP_ACT_BP_OFF + i * 4, emptyForest.activeBasePos[i], true);
+  for (let i = 0; i < emptyForest.roots.length; i++) emptyPool.set(digestToBytes(emptyForest.roots[i]), MASP_ROOTS_OFF + i * 32);
+  const emptyCfg = new Uint8Array(POOL_CONFIG_SIZE);
+  emptyCfg.set(new TextEncoder().encode(MAGIC.CFG), 0);
+  const ttlEngine = new GmaSyncEngine(
+    {
+      async getMultipleAccounts(keys) {
+        rpcBatchCalls += 1;
+        return keys.map((k) =>
+          k === addrs.maspPoolPda ? emptyPool : k === addrs.poolConfigPda ? emptyCfg : null,
+        );
+      },
+    },
+    addrs,
+  );
+  await ttlEngine.syncWithTtl(2_000);
+  const callsAfterFirst = rpcBatchCalls;
+  assert.ok(callsAfterFirst >= 1);
+  await ttlEngine.syncWithTtl(2_000);
+  assert.equal(rpcBatchCalls, callsAfterFirst, "syncWithTtl within 2s MUST serve cached raw pages without extra RPC calls");
+});

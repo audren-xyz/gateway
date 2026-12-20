@@ -32,6 +32,28 @@
         }
       }
     },
+    "/v1/ledger/pages": {
+      "get": {
+        "summary": "Optional public read-only paginated raw on-chain ledger pages (MaspPool, PoolConfig, CheckpointRing, LeafPage, NullifierPage, CompactMemoPage, CiphertextPage) for fast client-verified recovery with zero user keys or filters",
+        "parameters": [
+          { "name": "fromLeafPage", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0, "default": 0 } },
+          { "name": "fromNfPage", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0, "default": 0 } },
+          { "name": "fromMemoPage", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0, "default": 0 } },
+          { "name": "fromCtPage", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0, "default": 0 } },
+          { "name": "snapshotNextSeq", "in": "query", "required": false, "description": "Optional snapshot nextSeq pin returned by page 0; returns 409 SNAPSHOT_CHANGED if the ledger advances mid-pagination", "schema": { "type": "integer", "minimum": 0 } },
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 50 } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Raw base64 public ledger pages (verify against live Solana RPC via syncLedgerFromGateway(..., { rpc }))",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/LedgerPagesResponse" } } }
+          },
+          "400": { "description": "Invalid pagination cursor, snapshotNextSeq, or limit outside 1..100" },
+          "409": { "description": "Requested snapshotNextSeq no longer matches current ledger snapshot (SNAPSHOT_CHANGED)" },
+          "503": { "description": "Solana RPC unreachable during gMA sync" }
+        }
+      }
+    },
     "/v1/quote": {
       "post": {
         "summary": "Transparent adaptive TX count, amortized page rent, and network fee quote in any compatible SPL or Token-2022 mint",
@@ -390,6 +412,41 @@
           "error": { "type": "string" },
           "createdAtMs": { "type": "integer" },
           "updatedAtMs": { "type": "integer" }
+        }
+      },
+      "LedgerPagesResponse": {
+        "type": "object",
+        "required": ["protocol", "epoch", "programId", "cluster", "snapshotNextSeq", "nextSeq", "nfCount", "leafPageCount", "nfPageCount", "memoPageCount", "ctPageCount", "poolBase64", "configBase64", "checkpointRingBase64", "leafPages", "nfPages", "memoPages", "ctPages", "hasMore", "nextCursor"],
+        "properties": {
+          "protocol": { "type": "string", "const": "audren-gateway/v1" },
+          "epoch": { "type": "integer" },
+          "programId": { "type": "string" },
+          "cluster": { "type": "string", "enum": ["mainnet-beta", "devnet", "localnet"] },
+          "snapshotNextSeq": { "type": "integer" },
+          "nextSeq": { "type": "integer" },
+          "nfCount": { "type": "integer" },
+          "leafPageCount": { "type": "integer" },
+          "nfPageCount": { "type": "integer" },
+          "memoPageCount": { "type": "integer" },
+          "ctPageCount": { "type": "integer" },
+          "poolBase64": { "type": "string" },
+          "configBase64": { "type": "string" },
+          "checkpointRingBase64": { "type": ["string", "null"] },
+          "leafPages": { "type": "array", "items": { "type": "object", "required": ["pageId", "dataBase64"], "properties": { "pageId": { "type": "integer" }, "dataBase64": { "type": "string" } } } },
+          "nfPages": { "type": "array", "items": { "type": "object", "required": ["pageId", "dataBase64"], "properties": { "pageId": { "type": "integer" }, "dataBase64": { "type": "string" } } } },
+          "memoPages": { "type": "array", "items": { "type": "object", "required": ["pageId", "dataBase64"], "properties": { "pageId": { "type": "integer" }, "dataBase64": { "type": ["string", "null"] } } } },
+          "ctPages": { "type": "array", "items": { "type": "object", "required": ["pageId", "dataBase64"], "properties": { "pageId": { "type": "integer" }, "dataBase64": { "type": ["string", "null"] } } } },
+          "hasMore": { "type": "boolean" },
+          "nextCursor": {
+            "type": "object",
+            "required": ["fromLeafPage", "fromNfPage", "fromMemoPage", "fromCtPage"],
+            "properties": {
+              "fromLeafPage": { "type": "integer" },
+              "fromNfPage": { "type": "integer" },
+              "fromMemoPage": { "type": "integer" },
+              "fromCtPage": { "type": "integer" }
+            }
+          }
         }
       }
     }

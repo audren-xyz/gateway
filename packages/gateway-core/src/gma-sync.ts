@@ -106,10 +106,22 @@ function hashAllImtRoots(imt: ImtClient): Uint8Array {
   return sha256Slices(...roots);
 }
 
+export interface RawLedgerPagesCache {
+  epoch: number;
+  poolData: Uint8Array;
+  cfgData: Uint8Array;
+  ckptData: Uint8Array | null;
+  leafPages: Uint8Array[];
+  nfPages: Uint8Array[];
+  memoPages: Array<Uint8Array | null>;
+  ctPages: Array<Uint8Array | null>;
+}
+
 export class GmaSyncEngine {
   private readonly provider: GmaAccountProvider;
   readonly addrs: GmaAddressDeriver;
   private ledger: AudrenLedgerState | null = null;
+  private rawPages: RawLedgerPagesCache | null = null;
   private forest = new RedundantForestClient();
   private imt = new ImtClient();
   private forestRootHex = bytesToHex(this.forest.snapshotHash());
@@ -129,6 +141,7 @@ export class GmaSyncEngine {
   private checkpointSeqs: number[] = [];
   private lastCheckpointSlot = 0n;
   private minCkptIntervalSlots = 0n;
+  private lastSyncedAtMs = 0;
   private inflightSync: Promise<GmaSyncSnapshot> | null = null;
 
   constructor(provider: GmaAccountProvider, addrs: GmaAddressDeriver) {
@@ -146,6 +159,10 @@ export class GmaSyncEngine {
 
   getLedger(): AudrenLedgerState | null {
     return this.ledger;
+  }
+
+  getRawPages(): RawLedgerPagesCache | null {
+    return this.rawPages;
   }
 
   /** Fast O(N_spent) check whether a 32-byte nullifier is already recorded on-chain (prevents wasting operator SOL on spent nullifiers). */
@@ -289,6 +306,14 @@ export class GmaSyncEngine {
     return p;
   }
 
+  /** Serve cached verified snapshot & raw pages when younger than `maxAgeMs` (prevents O(P^2) RPC resync storms during paginated `/v1/ledger/pages` downloads). */
+  async syncWithTtl(maxAgeMs = 2_000): Promise<GmaSyncSnapshot> {
+    if (this.rawPages && this.lastSyncedAtMs > 0 && Date.now() - this.lastSyncedAtMs < maxAgeMs) {
+      return this.snapshot();
+    }
+    return this.sync();
+  }
+
   private async runSync(): Promise<GmaSyncSnapshot> {
     const headerKeys = this.addrs.checkpointRingPda
       ? [this.addrs.maspPoolPda, this.addrs.poolConfigPda, this.addrs.checkpointRingPda]
@@ -356,6 +381,16 @@ export class GmaSyncEngine {
     }
 
     this.ledger = ledger;
+    this.rawPages = {
+      epoch: this.addrs.epoch,
+      poolData: poolRaw,
+      cfgData: cfgRaw,
+      ckptData: ckptRaw ?? null,
+      leafPages: leafPagesRaw as Uint8Array[],
+      nfPages: nfPagesRaw as Uint8Array[],
+      memoPages,
+      ctPages,
+    };
     this.forest = ledger.forest;
     this.imt = ledger.imt;
     this.forestRootHex = bytesToHex(ledger.forestSnapshotHash());
@@ -407,6 +442,7 @@ export class GmaSyncEngine {
       this.ctFillPct = 0;
     }
 
+    this.lastSyncedAtMs = Date.now();
     return this.snapshot();
   }
 }

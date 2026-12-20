@@ -344,6 +344,140 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
         );
       }
 
+      if (req.method === "GET" && path === "/v1/ledger/pages") {
+        const parseNonNegInt = (raw: string | null, fallback: number): number | null => {
+          if (raw === null || raw === "") return fallback;
+          if (!/^\d+$/.test(raw)) return null;
+          const n = Number(raw);
+          return Number.isSafeInteger(n) && n >= 0 ? n : null;
+        };
+        const fromLeafPage = parseNonNegInt(url.searchParams.get("fromLeafPage"), 0);
+        const fromNfPage = parseNonNegInt(url.searchParams.get("fromNfPage"), 0);
+        const fromMemoPage = parseNonNegInt(url.searchParams.get("fromMemoPage"), 0);
+        const fromCtPage = parseNonNegInt(url.searchParams.get("fromCtPage"), 0);
+        const limitRaw = parseNonNegInt(url.searchParams.get("limit"), 50);
+        const snapParam = url.searchParams.get("snapshotNextSeq");
+        const requestedSnapSeq =
+          snapParam === null || snapParam === "" ? undefined : parseNonNegInt(snapParam, -1);
+        if (
+          fromLeafPage === null ||
+          fromNfPage === null ||
+          fromMemoPage === null ||
+          fromCtPage === null ||
+          limitRaw === null ||
+          limitRaw < 1 ||
+          limitRaw > 100 ||
+          requestedSnapSeq === null
+        ) {
+          return json(
+            {
+              error: "INVALID_REQUEST",
+              message:
+                "fromLeafPage, fromNfPage, fromMemoPage, fromCtPage, and optional snapshotNextSeq must be >= 0; limit must be 1..100.",
+            },
+            400,
+          );
+        }
+        const limit = limitRaw;
+        let snap: ReturnType<GmaSyncEngine["snapshot"]>;
+        try {
+          const syncFn = deps.sync as GmaSyncEngine & {
+            syncWithTtl?: (maxAgeMs?: number) => Promise<ReturnType<GmaSyncEngine["snapshot"]>>;
+          };
+          snap = await (typeof syncFn.syncWithTtl === "function" ? syncFn.syncWithTtl(2_000) : deps.sync.sync());
+        } catch (err) {
+          return json(
+            {
+              error: "RPC_UNAVAILABLE",
+              message: `Unable to sync ledger pages from Solana RPC: ${err instanceof Error ? err.message : String(err)}`,
+            },
+            503,
+          );
+        }
+        if (requestedSnapSeq !== undefined && snap.nextSeq !== requestedSnapSeq) {
+          return json(
+            {
+              error: "SNAPSHOT_CHANGED",
+              message: `Ledger snapshot advanced from nextSeq=${requestedSnapSeq} to nextSeq=${snap.nextSeq}; restart pagination from page 0.`,
+              snapshotNextSeq: snap.nextSeq,
+            },
+            409,
+          );
+        }
+        const raw = deps.sync.getRawPages();
+        if (!raw) {
+          return json({ error: "RPC_UNAVAILABLE", message: "Ledger pages cache unavailable." }, 503);
+        }
+        const sliceLeafEnd = Math.min(raw.leafPages.length, fromLeafPage + limit);
+        const sliceNfEnd = Math.min(raw.nfPages.length, fromNfPage + limit);
+        const sliceMemoEnd = Math.min(raw.memoPages.length, fromMemoPage + limit);
+        const sliceCtEnd = Math.min(raw.ctPages.length, fromCtPage + limit);
+
+        const leafPages = [];
+        for (let i = fromLeafPage; i < sliceLeafEnd; i++) {
+          leafPages.push({ pageId: i, dataBase64: toB64(raw.leafPages[i]) });
+        }
+        const nfPages = [];
+        for (let i = fromNfPage; i < sliceNfEnd; i++) {
+          nfPages.push({ pageId: i, dataBase64: toB64(raw.nfPages[i]) });
+        }
+        const memoPages = [];
+        for (let i = fromMemoPage; i < sliceMemoEnd; i++) {
+          const d = raw.memoPages[i];
+          memoPages.push({ pageId: i, dataBase64: d ? toB64(d) : null });
+        }
+        const ctPages = [];
+        for (let i = fromCtPage; i < sliceCtEnd; i++) {
+          const d = raw.ctPages[i];
+          ctPages.push({ pageId: i, dataBase64: d ? toB64(d) : null });
+        }
+
+        const nextCursor = {
+          fromLeafPage: sliceLeafEnd,
+          fromNfPage: sliceNfEnd,
+          fromMemoPage: sliceMemoEnd,
+          fromCtPage: sliceCtEnd,
+        };
+        const hasMore =
+          nextCursor.fromLeafPage < raw.leafPages.length ||
+          nextCursor.fromNfPage < raw.nfPages.length ||
+          nextCursor.fromMemoPage < raw.memoPages.length ||
+          nextCursor.fromCtPage < raw.ctPages.length;
+
+        return new Response(
+          JSON.stringify({
+            protocol: "audren-gateway/v1",
+            epoch: raw.epoch,
+            programId: deps.policy.config.programId,
+            cluster: deps.policy.config.cluster,
+            snapshotNextSeq: snap.nextSeq,
+            nextSeq: snap.nextSeq,
+            nfCount: snap.nfCount,
+            leafPageCount: raw.leafPages.length,
+            nfPageCount: raw.nfPages.length,
+            memoPageCount: raw.memoPages.length,
+            ctPageCount: raw.ctPages.length,
+            poolBase64: toB64(raw.poolData),
+            configBase64: toB64(raw.cfgData),
+            checkpointRingBase64: raw.ckptData ? toB64(raw.ckptData) : null,
+            leafPages,
+            nfPages,
+            memoPages,
+            ctPages,
+            hasMore,
+            nextCursor,
+          }),
+          {
+            status: 200,
+            headers: {
+              ...cors,
+              "content-type": "application/json",
+              "cache-control": "public, max-age=2",
+            },
+          },
+        );
+      }
+
       if (req.method === "POST" && path === "/v1/quote") {
         const body = (await req.json()) as {
           operation?: GatewayOperation;
