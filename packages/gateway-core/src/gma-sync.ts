@@ -179,7 +179,15 @@ export class GmaSyncEngine {
         forestBasePos: this.forest.forestBasePos(),
       };
     }
-    if (!Number.isInteger(targetSeq) || targetSeq < 0 || targetSeq > this.ledger.leaves.length) {
+    if (!Number.isInteger(targetSeq) || targetSeq < 0 || targetSeq > this.ledger.leaves.length || targetSeq > this.nextSeq) {
+      return null;
+    }
+    // Mirror on-chain `load_forest_at_target_seq` (`program/src/helpers.rs:753`):
+    // only accept roots within `HIST_OPS_CAP = 256` steps of `nextSeq` OR pinned in `CheckpointRing` (prevents arbitrary-seq rebuild DoS).
+    const HIST_OPS_CAP = 256;
+    const withinHistoryWindow = this.nextSeq - targetSeq <= HIST_OPS_CAP;
+    const isPinnedCheckpoint = this.checkpointSeqs.includes(targetSeq);
+    if (!withinHistoryWindow && !isPinnedCheckpoint) {
       return null;
     }
     const f = new RedundantForestClient();

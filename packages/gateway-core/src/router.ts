@@ -193,7 +193,27 @@ export function buildCorsHeaders(req: Request, allowedOrigins: string[]): Record
 }
 
 function fromB64(s: string): Uint8Array {
-  return Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+  if (typeof s !== "string") {
+    throw new GatewayHttpError(400, "INVALID_BASE64", "Expected base64 string payload.");
+  }
+  try {
+    return Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+  } catch {
+    throw new GatewayHttpError(400, "INVALID_BASE64", "Malformed base64 payload.");
+  }
+}
+
+async function parseJsonBody<T extends Record<string, unknown>>(req: Request): Promise<T> {
+  let raw: unknown;
+  try {
+    raw = await req.json();
+  } catch {
+    throw new GatewayHttpError(400, "INVALID_JSON", "Request body must be valid JSON.");
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new GatewayHttpError(400, "INVALID_JSON", "Request body must be a JSON object.");
+  }
+  return raw as T;
 }
 
 function toB64(b: Uint8Array): string {
@@ -505,7 +525,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
       }
 
       if (req.method === "POST" && path === "/v1/quote") {
-        const body = (await req.json()) as {
+        const body = await parseJsonBody<{
           operation?: GatewayOperation;
           mint?: string;
           isNativeSol?: boolean;
@@ -517,7 +537,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
           createRecipientAta?: boolean;
           createEscrowAta?: boolean;
           extraAtaCount?: number;
-        };
+        }>(req);
         if (!body.operation || !body.mint) {
           return json({ error: "INVALID_REQUEST", message: "operation and mint are required" }, 400);
         }
@@ -538,7 +558,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
       }
 
       if (req.method === "POST" && path === "/v1/witness") {
-        const body = (await req.json()) as { nf0Hex?: string; nf1Hex?: string; nf2Hex?: string };
+        const body = await parseJsonBody<{ nf0Hex?: string; nf1Hex?: string; nf2Hex?: string }>(req);
         const firstHex = body.nf0Hex ?? body.nf1Hex;
         const secondHex = body.nf0Hex !== undefined ? body.nf1Hex : body.nf2Hex;
         if (!firstHex || !/^[0-9a-fA-F]{64}$/.test(firstHex)) {
@@ -554,7 +574,17 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
         if (secondHex) {
           const nf1 = hexToBytes(secondHex);
           const s1 = nf1[0];
-          const [w0, w1] = deps.sync.prepareWitnessPair(nf0, nf1);
+          let w0: Uint8Array;
+          let w1: Uint8Array;
+          try {
+            [w0, w1] = deps.sync.prepareWitnessPair(nf0, nf1);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (/already present|already spent|duplicate/i.test(msg)) {
+              throw new GatewayHttpError(400, "NULLIFIER_ALREADY_SPENT", msg);
+            }
+            throw err;
+          }
           return json({
             epoch: snap.epoch,
             forestRootHex: snap.forestRootHex,
@@ -579,7 +609,16 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
             witness1Base64: toB64(w1),
           });
         }
-        const w0 = imt.buildWitness(nf0);
+        let w0: Uint8Array;
+        try {
+          w0 = imt.buildWitness(nf0);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/already present|already spent/i.test(msg)) {
+            throw new GatewayHttpError(400, "NULLIFIER_ALREADY_SPENT", msg);
+          }
+          throw err;
+        }
         return json({
           epoch: snap.epoch,
           forestRootHex: snap.forestRootHex,
@@ -629,7 +668,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
       }
 
       if (req.method === "POST" && path === "/v1/relay/vault") {
-        const body = (await req.json()) as {
+        const body = await parseJsonBody<{
           operationId?: string;
           quoteId?: string;
           kind?: "spend" | "resumable_spend" | "transact" | "escrow" | "heavy_open" | "heavy_settle" | "exit";
@@ -645,7 +684,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
           setupInstructions?: Array<{ programId: string; keys: RelayAccountMeta[]; dataBase64: string }>;
           computeUnitLimit?: number;
           ensureAtas?: EnsureAtaSpec[];
-        };
+        }>(req);
         if (
           !body.kind ||
           !body.settlementIxBase64 ||
@@ -824,7 +863,14 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
               }
             }
             const runProofVerify = async (): Promise<void> => {
-              if (!deps.verifyProof || !plan.proofVerify) return;
+              if (!deps.verifyProof) return;
+              if (!plan.proofVerify) {
+                throw new GatewayHttpError(
+                  400,
+                  "INVALID_SETTLEMENT_IX",
+                  "Settlement instruction is missing a verifiable proof context; refusing to upload.",
+                );
+              }
               const pv = plan.proofVerify;
               const fullProof =
                 proofBytes.length > 0
@@ -966,7 +1012,8 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
             }
             return json({ ok: true, ...(opId ? { operationId: opId } : {}), ...res });
           } catch (err) {
-            if (reservedVaultLamports > 0n && !(err instanceof ConfirmationTimeoutError)) {
+            const broadcastCount = (err as { broadcastCount?: number })?.broadcastCount ?? 0;
+            if (reservedVaultLamports > 0n && !(err instanceof ConfirmationTimeoutError) && broadcastCount === 0) {
               deps.policy.releaseSponsoredLamports(reservedVaultLamports);
             }
             if (opId) {
@@ -994,7 +1041,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
       }
 
       if (req.method === "POST" && path === "/v1/relay/card") {
-        const body = (await req.json()) as {
+        const body = await parseJsonBody<{
           operationId?: string;
           instructionBase64?: string;
           serializedTxBase64?: string;
@@ -1002,7 +1049,16 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
           computeUnitLimit?: number;
           ensureAtas?: EnsureAtaSpec[];
           quoteId?: string;
-        };
+        }>(req);
+        if (body.instructionBase64 && !body.serializedTxBase64 && (!Array.isArray(body.accounts) || body.accounts.length === 0)) {
+          return json(
+            {
+              error: "INVALID_REQUEST",
+              message: "instructionBase64 requires a non-empty accounts array (or provide a complete serializedTxBase64).",
+            },
+            400,
+          );
+        }
         const rawB64 = body.instructionBase64 ?? body.serializedTxBase64;
         if (!rawB64) {
           return json({ error: "INVALID_REQUEST", message: "instructionBase64 or serializedTxBase64 required" }, 400);
@@ -1248,7 +1304,8 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
             }
             return json({ ok: true, ...(opId ? { operationId: opId } : {}), ...res });
           } catch (err) {
-            if (reservedCardLamports > 0n && !(err instanceof ConfirmationTimeoutError)) {
+            const broadcastCount = (err as { broadcastCount?: number })?.broadcastCount ?? 0;
+            if (reservedCardLamports > 0n && !(err instanceof ConfirmationTimeoutError) && broadcastCount === 0) {
               deps.policy.releaseSponsoredLamports(reservedCardLamports);
             }
             if (opId) {

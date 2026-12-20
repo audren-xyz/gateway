@@ -373,15 +373,15 @@
       "RelayCardRequest": {
         "type": "object",
         "anyOf": [
-          { "required": ["instructionBase64"] },
+          { "required": ["instructionBase64", "accounts"] },
           { "required": ["serializedTxBase64"] }
         ],
         "properties": {
           "operationId": { "type": "string" },
           "quoteId": { "type": "string" },
-          "instructionBase64": { "type": "string", "description": "Raw 0x0F CardPay, 0x11 CardReclaim, or 0x12 CardSwap instruction bytes." },
+          "instructionBase64": { "type": "string", "description": "Raw 0x0F CardPay, 0x11 CardReclaim, or 0x12 CardSwap instruction bytes (requires non-empty accounts[])." },
           "serializedTxBase64": { "type": "string" },
-          "accounts": { "type": "array", "items": { "$ref": "#/components/schemas/AccountMeta" } },
+          "accounts": { "type": "array", "minItems": 1, "items": { "$ref": "#/components/schemas/AccountMeta" } },
           "computeUnitLimit": { "type": "integer" },
           "ensureAtas": {
             "type": "array",

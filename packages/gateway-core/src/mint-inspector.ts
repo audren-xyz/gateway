@@ -70,7 +70,7 @@ function isNonZero32(slice: Uint8Array): boolean {
 
 /**
  * Pure parser for Classic SPL (`Tokenkeg...`) and Token-2022 (`TokenzQd...`) mint accounts.
- * Mirrors `program/src/token.rs::load_mint_info` + adds NonTransferable / TransferFeeConfig / ATA sizing.
+ * Mirrors `program/src/helpers.rs::{validate_token_2022_mint,validate_classic_spl_mint}` + adds NonTransferable / TransferFeeConfig / ATA sizing.
  */
 export function parseOnChainMintData(
   mint: string,

@@ -1000,45 +1000,50 @@ export function parseSettlementPlan(params: {
     }
 
     const dstVault = accs[cur]?.pubkey;
+    if (!dstVault) {
+      throw new GatewayHttpError(
+        400,
+        "INVALID_SETTLEMENT_IX",
+        `0x05 ExecViaEscrowMasp missing required dstVault account at index ${cur} (got ${accs.length} accounts).`,
+      );
+    }
     const routerProg = accs[16].pubkey;
     const routerAccs = accs.slice(17, 17 + nRouter);
     const tailEnd = accs.length - (proofInAcc ? 1 : 0);
     const nfPage1AccIdx = Math.max(cur, tailEnd - 1);
-    const proofVerify: ParsedProofVerifyContext | undefined = dstVault
-      ? {
-          suiteId: SUITE_1IN_UNION,
-          targetSeq,
-          useCheckpoint,
-          domainCtx: computeDefiCtx({
-            programId: pid,
-            epoch,
-            suiteId,
-            flags,
-            targetSeq,
-            swapInAmount,
-            relayerFee,
-            minOut,
-            srcVault: accs[6].pubkey,
-            dstVault,
-            escrowSrcAta: escSrcAta,
-            escrowDstAta: escDstAta,
-            recBundle,
-            feeAta: feeDest,
-            routerProg,
-            routerIxData,
-            routerAccs,
-            sb55,
-            boundRelayer,
-            validUntilSlot,
-          }),
-          nf1,
-          cmChg,
-          hasChg,
-          hasBob: false,
-          pubTotal: swapInAmount + relayerFee,
-          pubAsset: deriveAssetId(srcMint),
-        }
-      : undefined;
+    const proofVerify: ParsedProofVerifyContext = {
+      suiteId: SUITE_1IN_UNION,
+      targetSeq,
+      useCheckpoint,
+      domainCtx: computeDefiCtx({
+        programId: pid,
+        epoch,
+        suiteId,
+        flags,
+        targetSeq,
+        swapInAmount,
+        relayerFee,
+        minOut,
+        srcVault: accs[6].pubkey,
+        dstVault,
+        escrowSrcAta: escSrcAta,
+        escrowDstAta: escDstAta,
+        recBundle,
+        feeAta: feeDest,
+        routerProg,
+        routerIxData,
+        routerAccs,
+        sb55,
+        boundRelayer,
+        validUntilSlot,
+      }),
+      nf1,
+      cmChg,
+      hasChg,
+      hasBob: false,
+      pubTotal: swapInAmount + relayerFee,
+      pubAsset: deriveAssetId(srcMint),
+    };
     return {
       operation: "swap",
       discriminant: IX_TAG.ExecViaEscrowMasp,
@@ -1619,8 +1624,18 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       txVersion: this.txVersion,
     });
     const signature = await this.sendRawTransaction(wire);
-    const slot = await this.confirmSignature(signature);
-    return { signature, slot };
+    try {
+      const slot = await this.confirmSignature(signature);
+      return { signature, slot };
+    } catch (err) {
+      if (err && typeof err === "object") {
+        (err as { broadcastCount?: number }).broadcastCount = Math.max(
+          1,
+          (err as { broadcastCount?: number }).broadcastCount ?? 0,
+        );
+      }
+      throw err;
+    }
   }
 
   private async resolveMissingAtaIxs(params: {
@@ -1693,17 +1708,29 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       const op = this.signer.publicKey;
       const accs = params.settlementAccounts.map((a) => ({ ...a }));
       accs[0] = { pubkey: op, isSigner: true, isWritable: true };
-      const res = await this.sendAndConfirm(
-        [{ programId: this.programId, keys: accs, data: params.settlementIxBytes }],
-        params.computeUnitLimit ?? 1_400_000,
-      );
-      return {
-        status: res.slot !== undefined ? "confirmed" : "submitted",
-        signatures: [res.signature],
-        finalSignature: res.signature,
-        slot: res.slot,
-        uploadTxCount: 0,
-      };
+      try {
+        const res = await this.sendAndConfirm(
+          [{ programId: this.programId, keys: accs, data: params.settlementIxBytes }],
+          params.computeUnitLimit ?? 1_400_000,
+        );
+        return {
+          status: res.slot !== undefined ? "confirmed" : "submitted",
+          signatures: [res.signature],
+          finalSignature: res.signature,
+          slot: res.slot,
+          uploadTxCount: 0,
+        };
+      } catch (err) {
+        if (err instanceof ConfirmationTimeoutError) {
+          return {
+            status: "submitted",
+            signatures: [err.signature],
+            finalSignature: err.signature,
+            uploadTxCount: 0,
+          };
+        }
+        throw err;
+      }
     }
 
     // Operator-Signed 2-Stage Zero-Conjecture Resumable Spend (`0x09` full upload -> `0x13` TX A -> live IMT refresh -> `0x14` TX B w/ 100% rent refund!)
@@ -1963,6 +1990,11 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
             // Ignore secondary cleanup error
           }
         }
+        if (err && typeof err === "object") {
+          const prev = (err as { broadcastCount?: number }).broadcastCount ?? 0;
+          const sent = Math.max(prev, signatures.length, uploadedToBuf || createdProofState ? 1 : 0);
+          if (sent > 0) (err as { broadcastCount?: number }).broadcastCount = sent;
+        }
         throw err;
       }
     }
@@ -2206,6 +2238,11 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
             // Ignore secondary cleanup error
           }
         }
+        if (err && typeof err === "object") {
+          const prev = (err as { broadcastCount?: number }).broadcastCount ?? 0;
+          const sent = Math.max(prev, signatures.length, uploadedToBuf ? 1 : 0);
+          if (sent > 0) (err as { broadcastCount?: number }).broadcastCount = sent;
+        }
         throw err;
       }
     }
@@ -2218,6 +2255,9 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     } catch (err) {
       if (err instanceof ConfirmationTimeoutError) {
         return { status: "submitted", signatures: [sig], finalSignature: sig };
+      }
+      if (err && typeof err === "object") {
+        (err as { broadcastCount?: number }).broadcastCount = 1;
       }
       throw err;
     }
@@ -2294,6 +2334,9 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     } catch (err) {
       if (err instanceof ConfirmationTimeoutError) {
         return { status: "submitted", signatures: [sig], finalSignature: sig };
+      }
+      if (err && typeof err === "object") {
+        (err as { broadcastCount?: number }).broadcastCount = 1;
       }
       throw err;
     }

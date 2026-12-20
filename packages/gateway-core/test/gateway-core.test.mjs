@@ -1953,3 +1953,249 @@ test("Red/Blue Audit Regressions (gateway-core 1.10.1): pre-upload WASM proof ve
   );
   prover.clearSecrets();
 });
+
+test("Pass 1 Convergence Regressions (gateway-core 1.10.2): 0x05 fail-closed verify, heavy_settle timeout -> submitted, post-broadcast budget retention, malformed JSON/base64 400, spent witness 400, card instructionBase64 accounts required, and historical targetSeq DoS cap", async () => {
+  const pid = DEFAULT_PROGRAM_ID;
+  const op = generateEd25519Signer().signer;
+  const imt = new ImtClient();
+  const spentNf = new Uint8Array(32).fill(0x99);
+  imt.insert(spentNf);
+
+  const policy = new GatewayPolicyEngine({
+    programId: pid,
+    cluster: "devnet",
+    feePayer: op.publicKey,
+    pricingMode: "subsidized",
+    maxDailySponsoredSol: 0.1,
+    mintPolicy: "any",
+  });
+
+  let verifyCalls = 0;
+  let relayVaultCalls = 0;
+  let failPostBroadcast = false;
+
+  const mockSync = {
+    getImt: () => imt,
+    getLedger: () => null,
+    getForestSnapshotAt: () => ({ forestRoots: new RedundantForestClient().forestRoots(), forestBasePos: new RedundantForestClient().forestBasePos() }),
+    prepareWitnessPair: (nf0, nf1) => {
+      const w0 = imt.buildWitness(nf0);
+      const w1 = imt.buildWitness(nf1);
+      return [w0, w1];
+    },
+    isNullifierSpent: (nf) => nf.every((b) => b === 0x99),
+    snapshot: () => ({
+      epoch: 0,
+      forestRootHex: "00".repeat(32),
+      cmRootHex: "00".repeat(32),
+      nfRootHex: "00".repeat(32),
+      nextSeq: 1,
+      nfCount: 1,
+      leafPageSeq: 0,
+      nfPageSeq: 0,
+      memoPageSeq: 0,
+      ctPageSeq: 0,
+      leafPageFillPct: 1,
+      memoPageFillPct: 1,
+      ctPageFillPct: 0,
+      totalLeaves: 1,
+      totalNullifiers: 1,
+      totalMemos: 1,
+      totalKems: 0,
+      paused: 0,
+      checkpointSeqs: [],
+      lastCheckpointSlot: "0",
+      minCkptIntervalSlots: "64",
+      preopenActions: [],
+    }),
+    async sync() { return this.snapshot(); },
+    async syncWithTtl() { return this.snapshot(); },
+  };
+
+  const handler = createGatewayHandler({
+    sync: mockSync,
+    pool: new ProofBufSlotAllocator({ programId: pid, feePayer: op.publicKey, maxConcurrent: 2 }),
+    policy,
+    verifyProof: () => {
+      verifyCalls += 1;
+      return true;
+    },
+    executor: {
+      isOperatorSigned: true,
+      async relayVault() {
+        relayVaultCalls += 1;
+        if (failPostBroadcast) {
+          const e = new Error("Settlement reverted after chunks were broadcast");
+          e.broadcastCount = 2;
+          throw e;
+        }
+        return { status: "confirmed", signatures: ["ok"], finalSignature: "ok" };
+      },
+      async relayCard() {
+        return { status: "confirmed", signatures: ["cardOk"], finalSignature: "cardOk" };
+      },
+    },
+  });
+
+  // 1. Live Red-Team Find: malformed JSON returns 400 INVALID_JSON (never 500)
+  const badJsonRes = await handler(
+    new Request("https://gw.test/v1/quote", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{bad-json",
+    }),
+  );
+  assert.equal(badJsonRes.status, 400);
+  assert.equal((await badJsonRes.json()).error, "INVALID_JSON");
+
+  // 2. Codex M13: already-spent nullifier on /v1/witness returns 400 NULLIFIER_ALREADY_SPENT (never 500)
+  const spentWitRes = await handler(
+    new Request("https://gw.test/v1/witness", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ nf0Hex: "99".repeat(32) }),
+    }),
+  );
+  assert.equal(spentWitRes.status, 400);
+  assert.equal((await spentWitRes.json()).error, "NULLIFIER_ALREADY_SPENT");
+
+  // 3. Codex M14: /v1/relay/card with instructionBase64 and missing accounts[] returns 400 INVALID_REQUEST
+  const noAccCardRes = await handler(
+    new Request("https://gw.test/v1/relay/card", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ instructionBase64: Buffer.from(new Uint8Array(64)).toString("base64") }),
+    }),
+  );
+  assert.equal(noAccCardRes.status, 400);
+  assert.equal((await noAccCardRes.json()).error, "INVALID_REQUEST");
+
+  // 4. Claude H1: 0x05 ExecViaEscrowMasp crafted with nRouter=5 & 22 accounts (omitting dstVault) MUST fail closed with 400 and 0 uploads!
+  const crafted05 = new Uint8Array(260);
+  crafted05[0] = 0x05; // ExecViaEscrowMasp
+  crafted05[1] = SUITE_1IN_UNION;
+  crafted05[2] = 0x08; // proof in buffer
+  crafted05[5] = 5;    // nRouter = 5 -> cur = 22
+  const accs22 = Array.from({ length: 22 }, (_, i) => ({
+    pubkey: i === 10 || i === 15 ? SPL_TOKEN_PROGRAM_ID : op.publicKey,
+    isSigner: i === 0,
+    isWritable: true,
+  }));
+  const bypassRes = await handler(
+    new Request("https://gw.test/v1/relay/vault", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        kind: "escrow",
+        suiteId: SUITE_1IN_UNION,
+        proofBase64: Buffer.from(new Uint8Array(15_000).fill(0xab)).toString("base64"),
+        settlementIxBase64: Buffer.from(crafted05).toString("base64"),
+        settlementAccounts: accs22,
+      }),
+    }),
+  );
+  assert.equal(bypassRes.status, 400);
+  assert.equal((await bypassRes.json()).error, "INVALID_SETTLEMENT_IX");
+  assert.equal(relayVaultCalls, 0);
+  assert.equal(verifyCalls, 0);
+
+  // 5. Claude M1: Post-broadcast error (broadcastCount > 0) MUST NOT refund daily sponsorship budget!
+  const validSpendIx = ixSpendMasp({
+    programId: pid,
+    payer: op.publicKey,
+    epoch: 0,
+    suiteId: SUITE_1IN_UNION,
+    targetSeq: 0,
+    liveNextSeq: 1,
+    liveNfCount: 1,
+    nf1: new Uint8Array(32).fill(0x41),
+    imtWit1: new Uint8Array(72),
+    pubAmount: 100_000n,
+    relayerFee: 0n,
+    assetKind: ASSET_KIND.NATIVE_SOL,
+    assetId: deriveAssetId(SYSTEM_PROGRAM_ID),
+    recipient: op.publicKey,
+    proofBuf: { address: op.publicKey, autoClose: true },
+    proofInline: new Uint8Array(0),
+  });
+  failPostBroadcast = true;
+  const spentBefore = policy.getDailySponsoredLamports();
+  const postBcRes = await handler(
+    new Request("https://gw.test/v1/relay/vault", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        kind: "spend",
+        suiteId: SUITE_1IN_UNION,
+        proofBase64: Buffer.from(new Uint8Array(15_000).fill(0xab)).toString("base64"),
+        settlementIxBase64: Buffer.from(validSpendIx.data).toString("base64"),
+        settlementAccounts: validSpendIx.keys,
+      }),
+    }),
+  );
+  assert.equal(postBcRes.status, 500);
+  assert.ok(
+    policy.getDailySponsoredLamports() > spentBefore,
+    "Post-broadcast failure must retain sponsorship budget charge!",
+  );
+
+  // 6. Codex H1: heavy_settle ConfirmationTimeoutError returns status="submitted" with preserved signature (never failed!)
+  const timeoutExec = new SolanaRpcRelayExecutor({
+    rpcUrl: "https://rpc.mock",
+    signer: op,
+    programId: pid,
+    epoch: 0,
+    confirmTimeoutMs: 1,
+    fetch: async (_u, init) => {
+      const req = JSON.parse(String(init?.body ?? "{}"));
+      if (req.method === "getLatestBlockhash") {
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: { blockhash: "11111111111111111111111111111111" } } }),
+          { status: 200 },
+        );
+      }
+      if (req.method === "sendTransaction") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "heavyTimeoutSig123" }), { status: 200 });
+      }
+      if (req.method === "getSignatureStatuses") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: [null] } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: null } }), { status: 200 });
+    },
+  });
+  const heavySettleIx = new Uint8Array([0x0e, 0, 0]);
+  const heavyOut = await timeoutExec.relayVault({
+    kind: "heavy_settle",
+    suiteId: SUITE_1IN_UNION,
+    bufNonce: 1n,
+    bufferAddress: op.publicKey,
+    bufferBump: 255,
+    sessionId: 1,
+    proofBytes: new Uint8Array(0),
+    settlementIxBytes: heavySettleIx,
+    settlementAccounts: [{ pubkey: op.publicKey, isSigner: true, isWritable: true }],
+  });
+  assert.equal(heavyOut.status, "submitted");
+  assert.deepEqual(heavyOut.signatures, ["heavyTimeoutSig123"]);
+  assert.equal(heavyOut.finalSignature, "heavyTimeoutSig123");
+
+  // 7. Claude M2: GmaSyncEngine.getForestSnapshotAt rejects targetSeq > 256 behind nextSeq unless pinned in checkpointSeqs
+  const dummySync = new GmaSyncEngine(
+    { getMultipleAccounts: async () => [] },
+    {
+      maspPoolPda: () => op.publicKey,
+      poolConfigPda: () => op.publicKey,
+      checkpointRingPda: () => op.publicKey,
+      leafPagePda: () => op.publicKey,
+      nfPagePda: () => op.publicKey,
+      memoPagePda: () => op.publicKey,
+      ctPagePda: () => op.publicKey,
+      imtShardPda: () => op.publicKey,
+    },
+  );
+  dummySync["ledger"] = { leaves: Array.from({ length: 400 }, () => new Uint32Array(8)) };
+  dummySync["nextSeq"] = 400;
+  dummySync["checkpointSeqs"] = [50];
+  assert.equal(dummySync.getForestSnapshotAt(10), null, "Unpinned targetSeq > 256 behind nextSeq must return null immediately");
+  assert.ok(dummySync.getForestSnapshotAt(50) !== null, "Pinned checkpointSeq must still be allowed");
+});

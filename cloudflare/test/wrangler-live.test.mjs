@@ -247,6 +247,33 @@ test("LIVE Cloudflare Worker (wrangler dev) boots Rung-0 zero-config & passes fu
     assert.equal((await junkRes.json()).error, "INVALID_PROOF");
     assert.equal(rpcSendCount, sendCountBeforeJunk, "Junk proof MUST spend 0 operator SOL (0 sendTransaction calls)!");
 
+    // Live CORS preflight (204), unknown route (404), unknown operation (404), and malformed JSON (400 INVALID_JSON)
+    const preflight = await fetch(`${baseUrl}/v1/relay/vault`, {
+      method: "OPTIONS",
+      headers: { origin: "https://wallet.example" },
+    });
+    assert.equal(preflight.status, 204);
+    assert.equal(preflight.headers.get("access-control-allow-origin"), "*");
+
+    const notFoundRoute = await fetch(`${baseUrl}/v1/nonexistent`, {
+      headers: { origin: "https://wallet.example" },
+    });
+    assert.equal(notFoundRoute.status, 404);
+    assert.equal((await notFoundRoute.json()).error, "NOT_FOUND");
+
+    const notFoundOp = await fetch(`${baseUrl}/v1/operations/missing-op-1234`, {
+      headers: { origin: "https://wallet.example" },
+    });
+    assert.equal(notFoundOp.status, 404);
+
+    const badJson = await fetch(`${baseUrl}/v1/quote`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://wallet.example" },
+      body: "{not-json",
+    });
+    assert.equal(badJson.status, 400);
+    assert.equal((await badJson.json()).error, "INVALID_JSON");
+
     const rc = await (
       await fetch(`${baseUrl}/v1/relay/card`, {
         method: "POST",
