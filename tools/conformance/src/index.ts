@@ -3,12 +3,20 @@
  *
  * Validates:
  * 1. `GET /v1/info` (`audren-gateway/v1`, `zeroIndexerGma=true`, mint policy, zero-lockup slots)
- * 2. `GET /v1/health` (verified `gMA` `forestRootHex`/`cmRootHex` & `nfRootHex`, `--require-ready`)
- * 3. `POST /v1/quote` (0 ledger rent for `card_pay` across SPL & Token-2022, amortized rent for `spend`, per-mint ATAs)
- * 4. `POST /v1/witness` (valid variable-length 256-shard Depth-30 IMT witness `72 + actD * 32` B for 1-in & 2-in)
+ * 2. `GET /v1/health` (64-hex `forestRootHex`, `cmRootHex` and `nfRootHex`; `--require-ready`)
+ * 3. `POST /v1/quote` (every relayable mint quotes `card_pay` with 0 ledger rent; every fee asset quotes `spend`
+ *    with amortized rent and a per-mint fee account; a relayable mint that is not a fee asset may answer
+ *    `422 UNPRICED_MINT`)
+ * 4. `POST /v1/witness` (valid variable-length Depth-30 IMT witness, `72 + actD * 32` B, for a two-input and a
+ *    one-input request)
  * 5. `POST /v1/relay/vault` & `/v1/relay/card` strict validation
  * 6. `OPTIONS` CORS preflight `204`
  * 7. Unknown route & unknown `operationId` return `404` JSON
+ * 8. Every error body is `{ error: UPPER_SNAKE_CODE, message, details? }`, and the info and error responses
+ *    probed carry `x-content-type-options: nosniff` + `cache-control: no-store` (the public
+ *    `/v1/ledger/pages` is cacheable for 2 s and is not part of this check)
+ * 9. Relay routes bound their inputs before doing any work (oversized pubkey, non-canonical base64,
+ *    relays without accounts, malformed `operationId` escapes all answer `400`)
  */
 
 export interface ConformanceReport {
@@ -22,6 +30,8 @@ const VALID_DENOMS = new Set(["lamports", "micro-usdc", "atomic"]);
 const VALID_MINT_POLICIES = new Set(["any", "allowlist"]);
 const VALID_PRICING_MODES = new Set(["cost-recovery", "subsidized"]);
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
+/** Relayable mints the quote check probes (two quotes each); bounds what a long allow-list costs the run. */
+const MAX_PROBED_MINTS = 2;
 
 export interface ConformanceOptions {
   /** When true, fail if `/v1/health` reports `ready !== true` or non-empty `blockers[]`. */
@@ -47,8 +57,27 @@ export async function runGatewayConformance(
     }
   };
 
+  /**
+   * Every request goes through here. A `429` is waited out for its `retry-after` (at most twice), so
+   * a run completes against a gateway whose rate limit is lower than the default; against the default
+   * (120 units a minute) the whole run costs about 95 units and never needs to wait.
+   */
+  const fetch = async (input: string, init?: RequestInit): Promise<Response> => {
+    for (let attempt = 0; ; attempt++) {
+      const res = await globalThis.fetch(input, init);
+      if (res.status !== 429 || attempt >= 2) return res;
+      const seconds = Math.min(60, Math.max(1, Number(res.headers.get("retry-after") ?? "1") || 1));
+      await res.arrayBuffer().catch(() => undefined);
+      await new Promise((resolve) => setTimeout(resolve, seconds * 1_000));
+    }
+  };
+
   let supportedMints: string[] = [];
   let pricingMode = "cost-recovery";
+  /** `"operator-signed"` gateways must validate relay input themselves; a key-less one may answer 503 first. */
+  let relayMode = "passthrough";
+  /** Relayable mints the gateway publishes a fee account for: the assets it prices relay fees in. */
+  let feeAssetMints = new Set<string>();
 
   await run("GET /v1/info advertises audren-gateway/v1, zeroIndexerGma=true, and valid mint policy", async () => {
     const r = await fetch(`${url}/v1/info`);
@@ -65,6 +94,9 @@ export async function runGatewayConformance(
     if (mintPolicy !== "any" && supportedMints.length === 0) {
       throw new Error("supportedMints must be non-empty when mintPolicy is allowlist");
     }
+    const feeAtas = j.feeAtas !== null && typeof j.feeAtas === "object" ? Object.keys(j.feeAtas as object) : [];
+    feeAssetMints = new Set(feeAtas.filter((m) => mintPolicy === "any" || supportedMints.includes(m)));
+    if (typeof j.relayMode === "string") relayMode = j.relayMode;
     if (typeof j.pricingMode === "string") {
       if (!VALID_PRICING_MODES.has(j.pricingMode)) {
         throw new Error(`invalid pricingMode: ${j.pricingMode}`);
@@ -79,6 +111,8 @@ export async function runGatewayConformance(
     const j = (await r.json()) as Record<string, unknown>;
     if (
       j.ok !== true ||
+      typeof j.forestRootHex !== "string" ||
+      !HEX_64_RE.test(j.forestRootHex) ||
       typeof j.nfRootHex !== "string" ||
       !HEX_64_RE.test(j.nfRootHex) ||
       typeof j.cmRootHex !== "string" ||
@@ -100,50 +134,62 @@ export async function runGatewayConformance(
     }
   });
 
-  await run("POST /v1/quote enforces 0 ledger rent for card_pay, amortized rent for spend, and per-mint ATAs", async () => {
-    const primaryMint = supportedMints.includes(WSOL_MINT) ? WSOL_MINT : (supportedMints[0] ?? WSOL_MINT);
+  await run("POST /v1/quote quotes every relayable mint for card_pay, every fee asset for spend, and answers UNPRICED_MINT for the rest", async () => {
+    const quote = (body: Record<string, unknown>) =>
+      fetch(`${url}/v1/quote`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    // Relay eligibility (`supportedMints`) and fee-pricing eligibility are separate properties. A mint
+    // the gateway relays must always quote a card tap, which collects no token fee. A spend quote must
+    // succeed for every fee asset: any relayable mint on a subsidized gateway, and on a cost-recovery
+    // gateway the relayable mints it publishes a fee account for in `feeAtas`. Any other relayable mint
+    // may answer `422 UNPRICED_MINT`.
+    const relayable = [...new Set(supportedMints.length > 0 ? supportedMints : [WSOL_MINT])].sort(
+      (a, b) => Number(b === WSOL_MINT) - Number(a === WSOL_MINT),
+    );
+    const probed = relayable.slice(0, MAX_PROBED_MINTS);
+    const isFeeAsset = (mint: string) => pricingMode === "subsidized" || feeAssetMints.has(mint);
 
-    const r1 = await fetch(`${url}/v1/quote`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ operation: "card_pay", mint: primaryMint }),
-    });
-    if (r1.status !== 200) throw new Error(`card quote status ${r1.status}`);
-    const j1 = (await r1.json()) as Record<string, unknown>;
-    if (j1.amortizedLedgerRentLamports !== "0") throw new Error("card_pay must have 0 ledger rent");
-    if (typeof j1.feeDenomination !== "string" || !VALID_DENOMS.has(j1.feeDenomination)) {
-      throw new Error(`invalid feeDenomination: ${String(j1.feeDenomination)}`);
-    }
-
-    const r2 = await fetch(`${url}/v1/quote`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ operation: "spend", mint: primaryMint, kemCount: 1 }),
-    });
-    if (r2.status !== 200) throw new Error(`spend quote status ${r2.status}`);
-    const j2 = (await r2.json()) as Record<string, unknown>;
-    if (BigInt(String(j2.amortizedKemRentLamports ?? "0")) <= 0n) {
-      throw new Error("1-KEM quote must include transparent amortized KEM rent");
-    }
-    if (pricingMode === "subsidized" && String(j2.totalFeeAtomic) !== "0") {
-      throw new Error(`subsidized gateway must quote totalFeeAtomic="0", got ${String(j2.totalFeeAtomic)}`);
-    }
-
-    const secondMint = supportedMints.find((m) => m !== primaryMint);
-    if (secondMint) {
-      const r3 = await fetch(`${url}/v1/quote`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ operation: "spend", mint: secondMint, kemCount: 0 }),
-      });
-      if (r3.status !== 200) throw new Error(`second mint (${secondMint}) quote status ${r3.status}`);
-      const j3 = (await r3.json()) as Record<string, unknown>;
-      if (typeof j3.feeDenomination !== "string" || !VALID_DENOMS.has(j3.feeDenomination)) {
-        throw new Error(`invalid second-mint feeDenomination: ${String(j3.feeDenomination)}`);
+    const feeAtaByMint = new Map<string, string>();
+    let kemRentChecked = false;
+    for (const mint of probed) {
+      const card = await quote({ operation: "card_pay", mint });
+      if (card.status !== 200) throw new Error(`card quote for relayable mint ${mint} status ${card.status}`);
+      const cj = (await card.json()) as Record<string, unknown>;
+      if (cj.amortizedLedgerRentLamports !== "0") throw new Error("card_pay must have 0 ledger rent");
+      if (typeof cj.feeDenomination !== "string" || !VALID_DENOMS.has(cj.feeDenomination)) {
+        throw new Error(`invalid feeDenomination: ${String(cj.feeDenomination)}`);
       }
-      if (j3.feeAta === j2.feeAta) {
-        throw new Error("distinct mints must resolve to distinct per-mint feeAtas");
+
+      const spend = await quote({ operation: "spend", mint, kemCount: 1 });
+      if (spend.status !== 200) {
+        const ej = (await spend.json().catch(() => ({}))) as Record<string, unknown>;
+        if (isFeeAsset(mint)) {
+          throw new Error(`fee asset ${mint} must quote a spend, got ${spend.status} ${String(ej.error ?? "")}`.trim());
+        }
+        if (spend.status !== 422 || ej.error !== "UNPRICED_MINT") {
+          throw new Error(
+            `relayable mint ${mint} without a fee account must quote or answer 422 UNPRICED_MINT, got ${spend.status} ${String(ej.error ?? "")}`.trim(),
+          );
+        }
+        continue;
       }
+      const sj = (await spend.json()) as Record<string, unknown>;
+      if (typeof sj.feeDenomination !== "string" || !VALID_DENOMS.has(sj.feeDenomination)) {
+        throw new Error(`invalid feeDenomination for ${mint}: ${String(sj.feeDenomination)}`);
+      }
+      if (BigInt(String(sj.amortizedKemRentLamports ?? "0")) <= 0n) {
+        throw new Error("1-KEM quote must include transparent amortized KEM rent");
+      }
+      kemRentChecked = true;
+      if (pricingMode === "subsidized" && String(sj.totalFeeAtomic) !== "0") {
+        throw new Error(`subsidized gateway must quote totalFeeAtomic="0", got ${String(sj.totalFeeAtomic)}`);
+      }
+      for (const [other, ata] of feeAtaByMint) {
+        if (ata === sj.feeAta) throw new Error(`mints ${other} and ${mint} must resolve to distinct per-mint feeAtas`);
+      }
+      feeAtaByMint.set(mint, String(sj.feeAta));
+    }
+    if (!kemRentChecked && probed.some(isFeeAsset)) {
+      throw new Error("no fee asset produced a spend quote");
     }
   });
 
@@ -159,6 +205,17 @@ export async function runGatewayConformance(
     const len1 = atob(j.witness1Base64).length;
     if (!isValidImtWitnessLen(len0) || !isValidImtWitnessLen(len1)) {
       throw new Error(`invalid Depth-30 IMT witness byte lengths: ${len0}, ${len1}`);
+    }
+    // A one-input spend asks for a single witness.
+    const single = await fetch(`${url}/v1/witness`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ nf0Hex: "cc".repeat(32) }),
+    });
+    if (single.status !== 200) throw new Error(`single witness status ${single.status}`);
+    const sj = (await single.json()) as Record<string, string>;
+    if (typeof sj.witness0Base64 !== "string" || !isValidImtWitnessLen(atob(sj.witness0Base64).length)) {
+      throw new Error("invalid single-input IMT witness");
     }
   });
 
@@ -194,6 +251,66 @@ export async function runGatewayConformance(
     const j2 = (await r2.json()) as Record<string, unknown>;
     if (typeof j2.error !== "string" || typeof j2.message !== "string") {
       throw new Error(`expected JSON { error, message } envelope on 404 operationId, got ${JSON.stringify(j2)}`);
+    }
+  });
+
+  await run("Error bodies are { error: UPPER_SNAKE_CODE, message } and these responses carry nosniff + no-store", async () => {
+    const responses = [
+      await fetch(`${url}/v1/info`),
+      await fetch(`${url}/v1/nonexistent`),
+      await fetch(`${url}/v1/quote`, { method: "POST", headers: { "content-type": "application/json" }, body: "{not-json" }),
+      await fetch(`${url}/v1/relay/card`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }),
+    ];
+    for (const r of responses) {
+      if (r.headers.get("x-content-type-options") !== "nosniff") {
+        throw new Error(`${r.url} is missing x-content-type-options: nosniff`);
+      }
+      if (r.headers.get("cache-control") !== "no-store") {
+        throw new Error(`${r.url} must be served with cache-control: no-store`);
+      }
+      if (r.ok) continue;
+      const j = (await r.json()) as Record<string, unknown>;
+      if (typeof j.error !== "string" || !/^[A-Z][A-Z0-9_]*$/.test(j.error) || typeof j.message !== "string") {
+        throw new Error(`${r.url} error body is not { error: UPPER_SNAKE_CODE, message }: ${JSON.stringify(j)}`);
+      }
+      if (j.details !== undefined && (j.details === null || typeof j.details !== "object")) {
+        throw new Error(`${r.url} error details must be an object when present`);
+      }
+    }
+  });
+
+  await run("Relay routes bound pubkeys, base64, accounts and operationId escapes before doing any work", async () => {
+    const postJson = (path: string, body: unknown) =>
+      fetch(`${url}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const hugeKey = "2".repeat(50_000);
+    const meta = (pubkey: string) => ({ pubkey, isSigner: false, isWritable: true });
+    const started = Date.now();
+    const cases: Array<[string, Response]> = [
+      [
+        "oversized pubkey in settlementAccounts",
+        await postJson("/v1/relay/vault", { kind: "spend", proofBase64: "AA==", settlementIxBase64: "BA==", settlementAccounts: [meta(hugeKey)] }),
+      ],
+      [
+        "oversized pubkey in card accounts",
+        await postJson("/v1/relay/card", { instructionBase64: "Dw==", accounts: [meta(hugeKey), meta(hugeKey), meta(hugeKey)] }),
+      ],
+      ["oversized quote mint", await postJson("/v1/quote", { operation: "spend", mint: hugeKey })],
+      [
+        "vault relay without settlementAccounts",
+        await postJson("/v1/relay/vault", { kind: "spend", proofBase64: "AA==", settlementIxBase64: "BA==" }),
+      ],
+      ["malformed operationId escape", await fetch(`${url}/v1/operations/%E0%A4%A`)],
+    ];
+    for (const [name, r] of cases) {
+      // A gateway without an operator key may refuse a relay with 503 before looking at it; one that
+      // signs relays must reject the malformed input itself.
+      const keylessRefusal = relayMode !== "operator-signed" && r.status === 503 && name !== "oversized quote mint" && name !== "malformed operationId escape";
+      if (r.status !== 400 && !keylessRefusal) {
+        throw new Error(`${name}: expected 400, got ${r.status}`);
+      }
+    }
+    if (Date.now() - started > 10_000) {
+      throw new Error("input-bound checks took over 10 s; malformed input must be rejected without expensive work");
     }
   });
 

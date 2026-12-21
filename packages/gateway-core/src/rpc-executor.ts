@@ -8,10 +8,26 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { ml_dsa44 } from "@noble/post-quantum/ml-dsa.js";
 import {
+  ASSET_KIND,
+  assetVaultPda,
+  checkpointRingPda,
   computeDefiCtx,
   computeSpendCtx,
   computeTicketOpenCtx,
   DEFAULT_PROGRAM_ID,
+  defiTicketPda,
+  escrowAuthPda,
+  imtShardPda,
+  ixFinishResumableSpend,
+  ixSpendMasp,
+  ixStartResumableSpend,
+  MAGIC,
+  maspPoolPda,
+  poolConfigPda,
+  PROOF_STATE_SIZE,
+  rootHistPda,
+  vaultAtaPda,
+  vaultAuthPda,
   DEFI_REC_LEN,
   deriveAssetId,
   EXEC_EXT_FLAGS,
@@ -34,6 +50,12 @@ import {
 } from "@audren-xyz/sdk";
 
 const CU_LIMIT_START_RESUMABLE = 1_300_000;
+/** `0x13 StartResumableSpend` account slots the gateway fills with its own `ProofBuf` and `ProofState`. */
+const START_PROOF_BUF_ACCOUNT_INDEX = 4;
+const START_PROOF_STATE_ACCOUNT_INDEX = 5;
+/** `0x14 FinishResumableSpend` account slots the gateway fills with its own `ProofState` and `ProofBuf`. */
+const FINISH_PROOF_STATE_ACCOUNT_INDEX = 4;
+const FINISH_PROOF_BUF_ACCOUNT_INDEX = 5;
 const CU_LIMIT_FINISH_RESUMABLE = 950_000;
 import type { PagePreopenAction, PreopenSubmitter } from "./gma-sync.js";
 import {
@@ -46,8 +68,21 @@ import {
   SYSTEM_PROGRAM_ID,
   TOKEN_2022_PROGRAM_ID,
 } from "./pda.js";
-import { GatewayHttpError } from "./pool-and-policy.js";
+import { JsonRpcClient, readAccountHeads, type RpcAccountHead } from "./bounded-fetch.js";
+import { LruMap } from "./bounds.js";
+import type { UpstreamBudget } from "./counter-store.js";
+import {
+  ConfirmationTimeoutError,
+  extractProgramErrorCode,
+  GatewayHttpError,
+  markBroadcast,
+  OnChainFailureError,
+  programErrorCodeOf,
+  UpstreamError,
+} from "./errors.js";
 import type { EnsureAtaSpec, RelayAccountMeta, RelayExecutor, RelayResult, RelayVaultParams } from "./router.js";
+import type { SettlementAccountLayout } from "./settlement-accounts.js";
+import { assertAudrenOnlyTransaction } from "./tx-inspect.js";
 
 export const SOLANA_TX_V1_PREFIX = 0x81;
 export const SOLANA_TX_V2_PREFIX = 0x82; // SIMD-0759 Typed Transaction Signers
@@ -69,15 +104,217 @@ const CONFIG_MASK_COMPUTE_UNIT_LIMIT = 0b100;
 const CONFIG_MASK_LOADED_DATA = 0b1000;
 const CONFIG_MASK_HEAP_SIZE = 0b10000;
 const VALID_CARD_RELAY_OPCODES = new Set<number>([IX_TAG.CardPay, IX_TAG.CardReclaim, IX_TAG.CardSwap]);
+/** Compute units a card instruction is given unless the caller asks for more. */
+const CU_LIMIT_CARD = 300_000;
+/** Compute units budgeted for one associated-token-account creation inside a settlement. */
+const ATA_CREATE_COMPUTE_UNITS = 40_000;
+/** Solana's per-transaction compute ceiling; no relay may request more. */
+export const MAX_COMPUTE_UNIT_LIMIT = 1_400_000;
+/** Longest IMT non-membership witness (`72 + 30 x 32` bytes at full Depth-30). */
+export const MAX_IMT_WITNESS_BYTES = 72 + 30 * 32;
+/** One more IMT level: the most a shard's witness can grow from one insertion to the next. */
+const IMT_LEVEL_BYTES = 32;
+const NF_PAGE_ENTRIES = 256;
+
+/** A witness one level deeper than `witness`: the size it can reach before settlement. */
+function grownWitness(witness: Uint8Array): Uint8Array {
+  return new Uint8Array(Math.min(MAX_IMT_WITNESS_BYTES, witness.length + IMT_LEVEL_BYTES));
+}
+
+/**
+ * `nfCount` as the settlement may find it for sizing purposes: when the active `NullifierPage` is
+ * within `appends` entries of its boundary, the count is moved to the boundary so the preview carries
+ * the second page account; otherwise it is left as it is.
+ */
+function nfCountForSizing(nfCount: number, appends: number): number {
+  const remaining = NF_PAGE_ENTRIES - (nfCount % NF_PAGE_ENTRIES);
+  return remaining <= appends ? nfCount - (nfCount % NF_PAGE_ENTRIES) + (NF_PAGE_ENTRIES - 1) : nfCount;
+}
+
+export interface SpendRelayShape {
+  programId: string;
+  epoch: number;
+  feePayer: string;
+  maxTxSize: number;
+  txVersion: 1 | 2;
+  signerScheme: OperatorSignerScheme;
+  /** 2-stage `0x13` / `0x14` relay (always the case for two inputs). */
+  resumable: boolean;
+  twoInputs: boolean;
+  hasChange: boolean;
+  hasRecipientNote: boolean;
+  /** How the recipient note's memo travels: a 58-byte compact memo or a 1,166-byte X-Wing mail. */
+  recipientMemo: "none" | "compact" | "xwing";
+  publicAmount: boolean;
+  relayerFee: boolean;
+  /** SPL / Token-2022 asset (three more accounts than native SOL). */
+  tokenAsset: boolean;
+  /** Bytes of each IMT witness the settlement may carry. */
+  witnessBytes: number;
+  liveNextSeq: number;
+  liveNfCount: number;
+  /** Token accounts created inside the settlement transaction. */
+  ataCreations: number;
+}
+
+function placeholderKey(label: string): string {
+  return base58Encode(sha256(UTF8_ENCODER.encode(`audren-gateway/size-preview/${label}`)));
+}
+const UTF8_ENCODER = new TextEncoder();
+
+/**
+ * Size of the largest transaction a spend of the given shape needs, measured on the instructions
+ * the SDK builds for it. The quote route uses it to refuse, before a client proves anything, a shape
+ * this gateway's transaction size cannot carry. A quote does not say which optional fields the
+ * relay will use, so every one the relay-time check would count is assumed present: the checkpoint
+ * account, a `validUntilSlot`, a bound relayer, a second memo page when two compact memos are
+ * written, and every token-account creation.
+ */
+export function measureSpendRelay(shape: SpendRelayShape): ReturnType<typeof measureV1TxSize> {
+  const nf1 = new Uint8Array(32).fill(1);
+  const nf2 = new Uint8Array(32).fill(2);
+  const witness = new Uint8Array(Math.min(MAX_IMT_WITNESS_BYTES, Math.max(72, shape.witnessBytes)));
+  const mint = placeholderKey("mint");
+  const digest = [1, 2, 3, 4, 5, 6, 7, 8] as unknown as Parameters<typeof ixSpendMasp>[0]["cmChg"];
+  const changeBackup = shape.hasChange
+    ? { viewTag: new Uint8Array(3), backup55: new Uint8Array(55) }
+    : undefined;
+  const compactMemo =
+    shape.hasRecipientNote && shape.recipientMemo === "compact"
+      ? { viewTag: new Uint8Array(3), memo55: new Uint8Array(55) }
+      : undefined;
+  const xwingMail =
+    shape.hasRecipientNote && shape.recipientMemo === "xwing" ? new Uint8Array(STEALTH_XWING_MAIL_LEN) : undefined;
+  const asset = {
+    assetKind: shape.tokenAsset ? ASSET_KIND.SPL_TOKEN : ASSET_KIND.NATIVE_SOL,
+    assetId: deriveAssetId(shape.tokenAsset ? mint : SYSTEM_PROGRAM_ID),
+    ...(shape.tokenAsset ? { mint, tokenProg: SPL_TOKEN_PROGRAM_ID } : {}),
+    ...(shape.publicAmount ? { pubAmount: 1n, recipient: placeholderKey("recipient") } : {}),
+    ...(shape.relayerFee ? { relayerFee: 1n, feeDest: placeholderKey("fee") } : {}),
+  };
+  const memoPages = { memoPage1: 0, ctPage: 0, ...(changeBackup && compactMemo ? { memoPage2: 1 } : {}) };
+  const ataIxs: CompiledIx[] = [];
+  for (let i = 0; i < shape.ataCreations; i++) {
+    ataIxs.push(
+      buildCreateAtaIdempotentIx({
+        payer: shape.feePayer,
+        ata: placeholderKey(`ata-${i}`),
+        owner: placeholderKey(`owner-${i}`),
+        mint,
+      }),
+    );
+  }
+  const measure = (instructions: CompiledIx[]) =>
+    measureV1TxSize({
+      feePayer: shape.feePayer,
+      instructions,
+      priorityFeeLamports: 1n,
+      heapSize: SOLANA_TX_V1_ZK_HEAP_SIZE,
+      maxTxSize: shape.maxTxSize,
+      txVersion: shape.txVersion,
+      signerScheme: shape.signerScheme,
+    });
+
+  if (shape.resumable || shape.twoInputs) {
+    const suiteId = shape.twoInputs ? SUITE_2IN_UNION : SUITE_1IN_UNION;
+    const start = ixStartResumableSpend({
+      programId: shape.programId,
+      payer: shape.feePayer,
+      epoch: shape.epoch,
+      suiteId,
+      pstateNonce: 1n,
+      targetSeq: shape.liveNextSeq,
+      useCheckpoint: true,
+      nf1,
+      ...(shape.twoInputs ? { nf2 } : {}),
+      cmChg: shape.hasChange ? digest : undefined,
+      cmBob: shape.hasRecipientNote ? digest : undefined,
+      assetId: asset.assetId,
+      ...(shape.publicAmount ? { pubAmount: 1n, recipient: placeholderKey("recipient") } : {}),
+      ...(shape.relayerFee ? { relayerFee: 1n, feeDest: placeholderKey("fee") } : {}),
+      sb55: changeBackup,
+      bobCh55: compactMemo,
+      bobXwing: xwingMail,
+      proofBuf: placeholderKey("proof-buf"),
+      boundRelayer: shape.feePayer,
+      validUntilSlot: 1n,
+    }).instruction;
+    const finish = ixFinishResumableSpend({
+      programId: shape.programId,
+      payer: shape.feePayer,
+      epoch: shape.epoch,
+      suiteId,
+      proofState: placeholderKey("proof-state"),
+      proofBuf: placeholderKey("proof-buf"),
+      liveNextSeq: shape.liveNextSeq,
+      liveNfCount: nfCountForSizing(shape.liveNfCount, shape.twoInputs ? 2 : 1),
+      nf1,
+      imtWit1: witness,
+      ...(shape.twoInputs ? { nf2: { nf: nf2, imtWit: witness } } : {}),
+      hasChg: shape.hasChange,
+      hasBob: shape.hasRecipientNote,
+      ...asset,
+      sb55: changeBackup,
+      bobCh55: compactMemo,
+      bobXwing: xwingMail,
+      ...memoPages,
+    });
+    const startFit = measure([start]);
+    const finishFit = measure([...ataIxs, finish]);
+    return !startFit.fits || (finishFit.fits && startFit.wireLength > finishFit.wireLength) ? startFit : finishFit;
+  }
+  const spend = ixSpendMasp({
+    programId: shape.programId,
+    payer: shape.feePayer,
+    epoch: shape.epoch,
+    suiteId: SUITE_1IN_UNION,
+    targetSeq: shape.liveNextSeq,
+    useCheckpoint: true,
+    liveNextSeq: shape.liveNextSeq,
+    liveNfCount: shape.liveNfCount,
+    nf1,
+    imtWit1: witness,
+    cmChg: shape.hasChange ? digest : undefined,
+    cmBob: shape.hasRecipientNote ? digest : undefined,
+    ...asset,
+    sb55: changeBackup,
+    bobCh55: compactMemo,
+    bobXwing: xwingMail,
+    ...memoPages,
+    proofBuf: { address: placeholderKey("proof-buf"), autoClose: true },
+    proofInline: new Uint8Array(0),
+    boundRelayer: shape.feePayer,
+    validUntilSlot: 1n,
+  });
+  return measure([...ataIxs, spend]);
+}
+/** Audren program errors the executor reacts to. */
+const ERR_BAD_IMT_WITNESS = 7_141;
+const ERR_CHECKPOINT_TOO_SOON = 7_146;
+/** A `ProofBuf` / `ProofState` untouched for this many slots (about 10 minutes) belongs to no live relay. */
+export const STALE_PROOF_ACCOUNT_SLOTS = 1_500;
+
+/**
+ * Compute-unit limit for one transaction. The gateway decides it: `required` is what the instruction
+ * kind needs, and a caller's value can only raise it (up to Solana's ceiling), never lower it, so a
+ * request cannot make the operator pay for a settlement that is certain to run out of compute.
+ */
+export function resolveComputeUnitLimit(requested: unknown, required: number): number {
+  if (requested === undefined || requested === null) return required;
+  if (typeof requested !== "number" || !Number.isInteger(requested) || requested < 1 || requested > MAX_COMPUTE_UNIT_LIMIT) {
+    throw new GatewayHttpError(
+      400,
+      "INVALID_REQUEST",
+      `computeUnitLimit must be an integer between 1 and ${MAX_COMPUTE_UNIT_LIMIT}.`,
+    );
+  }
+  return Math.max(required, requested);
+}
 
 function toB64(b: Uint8Array): string {
   let s = "";
   for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
   return btoa(s);
-}
-
-function fromB64(s: string): Uint8Array {
-  return Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 }
 
 function concat(...parts: Uint8Array[]): Uint8Array {
@@ -135,19 +372,31 @@ export interface OperatorSigner {
   signTyped?(message: Uint8Array): Uint8Array;
 }
 
+/**
+ * Parses the operator signing key (base58, hex, or JSON byte array; 32 or 64 bytes). A malformed
+ * value raises one fixed message: no part of the secret, and no parser error derived from it, is
+ * ever included in an error.
+ */
 export function parseOperatorSecretKey(raw: string, scheme: OperatorSignerScheme = "ed25519"): OperatorSigner {
-  const trimmed = raw.trim();
-  let bytes: Uint8Array;
-  if (trimmed.startsWith("[")) {
-    bytes = new Uint8Array(JSON.parse(trimmed) as number[]);
-  } else if (/^[0-9a-fA-F]{64,128}$/.test(trimmed)) {
-    bytes = new Uint8Array(trimmed.length / 2);
-    for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(trimmed.slice(i * 2, i * 2 + 2), 16);
-  } else {
-    bytes = base58Decode(trimmed);
+  let bytes: Uint8Array | null = null;
+  try {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("[")) {
+      const arr: unknown = JSON.parse(trimmed);
+      if (Array.isArray(arr) && arr.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
+        bytes = new Uint8Array(arr as number[]);
+      }
+    } else if (/^[0-9a-fA-F]{64}$/.test(trimmed) || /^[0-9a-fA-F]{128}$/.test(trimmed)) {
+      bytes = new Uint8Array(trimmed.length / 2);
+      for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(trimmed.slice(i * 2, i * 2 + 2), 16);
+    } else if (/^[1-9A-HJ-NP-Za-km-z]{32,90}$/.test(trimmed)) {
+      bytes = base58Decode(trimmed);
+    }
+  } catch {
+    bytes = null;
   }
-  if (bytes.length !== 32 && bytes.length !== 64) {
-    throw new Error(`Invalid RELAYER_SECRET_KEY length ${bytes.length} (expected 32 or 64 bytes)`);
+  if (!bytes || (bytes.length !== 32 && bytes.length !== 64)) {
+    throw new Error("RELAYER_SECRET_KEY is malformed (expected a 32- or 64-byte key as base58, hex, or a JSON byte array).");
   }
   const seed = bytes.slice(0, 32);
   if (scheme === "ml-dsa-44") {
@@ -259,6 +508,16 @@ export function measureV1TxSize(params: {
   };
 }
 
+export interface SignedGatewayTx {
+  wire: Uint8Array;
+  /**
+   * Transaction identifier computed from the signed bytes: base58 of the fee payer's raw signature
+   * (`64 B` Ed25519, `2,420 B` ML-DSA-44 per SIMD-0759). The gateway tracks its transactions by this
+   * value and never by a signature string an RPC returns.
+   */
+  signature: string;
+}
+
 export function compileAndSignV1Tx(params: {
   signer: OperatorSigner;
   recentBlockhash: string;
@@ -269,7 +528,7 @@ export function compileAndSignV1Tx(params: {
   maxTxSize?: number;
   maxAccountLocks?: number;
   txVersion?: 1 | 2;
-}): Uint8Array {
+}): SignedGatewayTx {
   const maxTxSize = params.maxTxSize ?? SOLANA_TX_V1_MAX_SIZE;
   const maxAccountLocks =
     params.maxAccountLocks ??
@@ -325,6 +584,13 @@ export function compileAndSignV1Tx(params: {
     mask |= CONFIG_MASK_PRIORITY_FEE;
     cfgVals.push(u64le(params.priorityFeeLamports));
   }
+  if (
+    !Number.isInteger(params.computeUnitLimit) ||
+    params.computeUnitLimit < 1 ||
+    params.computeUnitLimit > MAX_COMPUTE_UNIT_LIMIT
+  ) {
+    throw new RangeError(`Invalid computeUnitLimit: ${params.computeUnitLimit}`);
+  }
   cfgVals.push(u32le(params.computeUnitLimit));
   cfgVals.push(u32le(SOLANA_TX_V1_DEFAULT_LOADED_DATA));
   if (params.heapSize !== undefined) {
@@ -363,10 +629,9 @@ export function compileAndSignV1Tx(params: {
   if (wire.length > maxTxSize) {
     throw new Error(`Compiled V${txVersion} tx size ${wire.length} B exceeds ${maxTxSize} B`);
   }
-  return wire;
+  const rawSigLen = signerScheme === "ml-dsa-44" ? ML_DSA_44_SIG_LEN : 64;
+  return { wire, signature: base58Encode(sig.subarray(sig.length - rawSigLen)) };
 }
-
-export const compileAndSignGatewayTx = compileAndSignV1Tx;
 
 export interface ParsedProofVerifyContext {
   suiteId: 1 | 3;
@@ -394,6 +659,10 @@ export interface ParsedSettlementPlan {
   feeMint?: string;
   feeDest?: string;
   feeTokenProgram?: string;
+  /** Public amount paid out to `recipient` (0 for a private transfer or a swap). */
+  pubAmount: bigint;
+  /** Account credited with `pubAmount`: a token account for an SPL / Token-2022 asset, any account for native SOL. */
+  recipient?: { address: string; isTokenAccount: boolean };
   nOut: number;
   kemCount: number;
   /** Optional user-set on-chain proof expiry slot (`validUntilSlot`) parsed from `0x04`, `0x05`, or `0x13`. */
@@ -420,6 +689,12 @@ export interface ParsedSettlementPlan {
   hasProofBufAcc: boolean;
   autoAtas: Array<{ ata: string; owner: string; mint: string; tokenProgram: string; role: string }>;
   allowedRecipientOrTokenAccounts: Set<string>;
+  /** Every `(mint, tokenProgram)` the instruction names in its accounts (public asset, swap source and destination). */
+  visibleMints: Array<{ mint: string; tokenProgram: string }>;
+  /** Program-determined accounts of the settlement instruction. */
+  layout: SettlementAccountLayout;
+  /** Program-determined accounts of `0x13 StartResumableSpend` (resumable relays only). */
+  startLayout?: SettlementAccountLayout;
 }
 
 function isSupportedTokenProgram(pk?: string): boolean {
@@ -436,6 +711,56 @@ const UTF8 = new TextEncoder();
 // Solana SystemProgram create_account CPI inside 0x09 WriteProofChunk caps initial allocation at 10,240 B (48 B header + 10,192 B data),
 // and each subsequent resize() CPI caps growth at +10,240 B; capping every chunk at 10,192 B guarantees safety across 4 kB, 8 kB, 12 kB, and 32 kB txs!
 const MAX_PROOF_CHUNK_BYTES = 10_192;
+
+function spendAccountLayout(p: {
+  pid: string;
+  epoch: number;
+  head: SettlementAccountLayout["fixed"];
+  vaultIdx: number;
+  vaultIsSpl: boolean;
+  pubTotal: bigint;
+  mint?: string;
+  recipientIdx: number;
+  feeDestIdx: number;
+  pagesStart: number;
+  pagesEnd: number;
+  hasChg: boolean;
+  hasBob: boolean;
+  memoPages: number;
+  ctPages: number;
+  nfPagesMax: number;
+  invalidReason?: string;
+}): SettlementAccountLayout {
+  const fixed = [...p.head];
+  const caller: SettlementAccountLayout["caller"] = [];
+  let invalidReason = p.invalidReason;
+  if (p.pubTotal > 0n) {
+    if (p.vaultIdx < 0) {
+      invalidReason ??= "a public amount or relayer fee requires the asset vault accounts";
+    } else {
+      const assetId = deriveAssetId(p.vaultIsSpl && p.mint ? p.mint : SYSTEM_PROGRAM_ID);
+      fixed.push({ index: p.vaultIdx, role: "asset vault", pubkey: assetVaultPda(p.pid, p.epoch, assetId).address, writable: true });
+      fixed.push({ index: p.vaultIdx + 1, role: "vault authority", pubkey: vaultAuthPda(p.pid, p.epoch, assetId).address, writable: !p.vaultIsSpl });
+      if (p.vaultIsSpl) {
+        fixed.push({ index: p.vaultIdx + 2, role: "vault token account", pubkey: vaultAtaPda(p.pid, p.epoch, assetId).address, writable: true });
+      }
+      if (p.recipientIdx >= 0) caller.push({ index: p.recipientIdx, role: "recipient", writable: true });
+      if (p.feeDestIdx >= 0) caller.push({ index: p.feeDestIdx, role: "fee destination", writable: true });
+    }
+  }
+  return {
+    fixed,
+    caller,
+    pagesStart: p.pagesStart,
+    pagesEnd: p.pagesEnd,
+    leafPagesMax: p.hasChg || p.hasBob ? (p.hasChg && p.hasBob ? 2 : 1) : 0,
+    memoPages: p.memoPages,
+    ctPages: p.ctPages,
+    nfPagesMin: 1,
+    nfPagesMax: p.nfPagesMax,
+    ...(invalidReason ? { invalidReason } : {}),
+  };
+}
 
 export function parseSettlementPlan(params: {
   kind: "spend" | "resumable_spend" | "transact" | "escrow" | "heavy_open" | "exit";
@@ -564,11 +889,34 @@ export function parseSettlementPlan(params: {
       if (!boundRelayerBytes) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x13 boundRelayer.");
       pos += 32;
     }
+    // The program rejects an instruction with bytes after its last field, so the gateway does too.
+    if (pos !== s.length) {
+      throw new GatewayHttpError(
+        400,
+        "INVALID_SETTLEMENT_IX",
+        `Invalid 0x13 StartResumableSpend length (its fields end at ${pos} B, got ${s.length} B).`,
+      );
+    }
 
     const finFlags = d[1];
     const hasMemoPage2 = (finFlags & FINISH_FLAGS.HAS_MEMO_PAGE2) !== 0;
     const imtWit1Len = readU16Le(d, 2);
     const imtWit2Len = readU16Le(d, 4);
+    if (is2In !== imtWit2Len > 0) {
+      throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x14 carries a second witness exactly when the spend has two inputs.");
+    }
+    if (hasMemoPage2 && !(hasSb55 && hasBobCh55)) {
+      throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x14 names a second memo page without two compact memos to write.");
+    }
+    const finishLength =
+      6 + imtWit1Len + imtWit2Len + (hasSb55 ? 58 : 0) + (hasBobCh55 ? 58 : 0) + (hasBobXwing ? STEALTH_XWING_MAIL_LEN : 0);
+    if (d.length !== finishLength) {
+      throw new GatewayHttpError(
+        400,
+        "INVALID_SETTLEMENT_IX",
+        `Invalid 0x14 FinishResumableSpend length (its fields take ${finishLength} B, got ${d.length} B).`,
+      );
+    }
 
     // 0x14 FinishResumableSpend account list:
     // [0..7]: payer, pool, root_hist, pool_cfg, proof_state, proof_buf, imt_shard1, system
@@ -579,9 +927,15 @@ export function parseSettlementPlan(params: {
     let feeMint: string | undefined;
     let feeDest: string | undefined;
     let feeTokenProgram: string | undefined;
+    let vaultIdx = -1;
+    let vaultIsSpl = false;
+    let recipientIdx = -1;
+    let feeDestIdx = -1;
     if (pubAmount + relayerFee > 0n && accs.length > cur + 1) {
       const maybeTokProg = accs[cur + 4]?.pubkey;
       const isSpl = isSupportedTokenProgram(maybeTokProg);
+      vaultIdx = cur;
+      vaultIsSpl = isSpl;
       cur += 2; // asset_vault, vault_auth
       if (isSpl) {
         feeMint = accs[cur + 1].pubkey;
@@ -592,10 +946,12 @@ export function parseSettlementPlan(params: {
         feeTokenProgram = SYSTEM_PROGRAM_ID;
       }
       if (pubAmount > 0n) {
+        recipientIdx = cur;
         if (isSpl && accs[cur]) allowedTargets.add(accs[cur].pubkey);
         cur += 1;
       }
       if (relayerFee > 0n) {
+        feeDestIdx = cur;
         feeDest = accs[cur]?.pubkey;
         if (isSpl && feeDest) {
           allowedTargets.add(feeDest);
@@ -656,13 +1012,81 @@ export function parseSettlementPlan(params: {
       pubTotal,
       pubAsset: pubTotal > 0n ? deriveAssetId(feeMint ?? SYSTEM_PROGRAM_ID) : [0, 0],
     };
+    const poolWritten = hasChg || hasBob;
+    const cfgWritten = hasSb55 || hasBobCh55 || hasBobXwing;
+    const finishHead: SettlementAccountLayout["fixed"] = [
+      { index: 1, role: "MaspPool", pubkey: maspPoolPda(pid, epoch).address, writable: true },
+      { index: 2, role: "RootHistory", pubkey: rootHistPda(pid, epoch).address, writable: poolWritten },
+      { index: 3, role: "PoolConfig", pubkey: poolConfigPda(pid, epoch).address, writable: cfgWritten },
+      { index: 6, role: "ImtShard", pubkey: imtShardPda(pid, epoch, nf1[0]).address, writable: true },
+      { index: 7, role: "System Program", pubkey: SYSTEM_PROGRAM_ID, writable: false },
+    ];
+    if (is2In && nf2 && !sameShard) {
+      finishHead.push({ index: 8, role: "second ImtShard", pubkey: imtShardPda(pid, epoch, nf2[0]).address, writable: true });
+    }
+    const memoPagesExpected = hasSb55 || hasBobCh55 ? 1 + (hasMemoPage2 ? 1 : 0) : 0;
+    const layout = spendAccountLayout({
+      pid,
+      epoch,
+      head: finishHead,
+      vaultIdx,
+      vaultIsSpl,
+      pubTotal,
+      mint: feeMint,
+      recipientIdx,
+      feeDestIdx,
+      pagesStart: cur,
+      pagesEnd: accs.length,
+      hasChg,
+      hasBob,
+      memoPages: memoPagesExpected,
+      ctPages: hasBobXwing ? 1 : 0,
+      nfPagesMax: is2In ? 2 : 1,
+      invalidReason: hasMemoPage2 && memoPagesExpected === 0 ? "a second memo page was flagged without any memo" : undefined,
+    });
+    const startFixed: SettlementAccountLayout["fixed"] = [
+      { index: 1, role: "MaspPool", pubkey: maspPoolPda(pid, epoch).address, writable: false },
+      {
+        index: 2,
+        role: useCheckpoint ? "CheckpointRing" : "RootHistory",
+        pubkey: useCheckpoint ? checkpointRingPda(pid, epoch).address : rootHistPda(pid, epoch).address,
+        writable: false,
+      },
+      { index: 3, role: "PoolConfig", pubkey: poolConfigPda(pid, epoch).address, writable: false },
+      { index: 6, role: "System Program", pubkey: SYSTEM_PROGRAM_ID, writable: false },
+    ];
+    if (pubTotal > 0n) {
+      startFixed.push({
+        index: 7,
+        role: "asset vault",
+        pubkey: assetVaultPda(pid, epoch, deriveAssetId(vaultIsSpl && feeMint ? feeMint : SYSTEM_PROGRAM_ID)).address,
+        writable: false,
+      });
+    }
+    const startLen = 7 + (pubTotal > 0n ? 1 : 0);
+    const startLayout: SettlementAccountLayout = {
+      fixed: startFixed,
+      caller: [],
+      pagesStart: startLen,
+      pagesEnd: startLen,
+      leafPagesMax: 0,
+      memoPages: 0,
+      ctPages: 0,
+      nfPagesMin: 0,
+      nfPagesMax: 0,
+    };
     return {
+      visibleMints: pubTotal > 0n ? [{ mint: feeMint ?? SYSTEM_PROGRAM_ID, tokenProgram: feeTokenProgram ?? SYSTEM_PROGRAM_ID }] : [],
+      layout,
+      startLayout,
       operation: isExit ? "exit" : "spend",
       discriminant: IX_TAG.FinishResumableSpend,
       suiteId,
       is2In,
       nf1,
       nf2,
+      pubAmount,
+      recipient: recipientIdx >= 0 && accs[recipientIdx] ? { address: accs[recipientIdx].pubkey, isTokenAccount: vaultIsSpl } : undefined,
       feeAmount: relayerFee,
       feeMint: relayerFee > 0n ? feeMint : undefined,
       feeDest: relayerFee > 0n ? feeDest : undefined,
@@ -722,6 +1146,7 @@ export function parseSettlementPlan(params: {
     const hasTargetSeq = (extFlags & SPEND_EXT_FLAGS.HAS_TARGET_SEQ) !== 0;
     const useCheckpoint = (extFlags & SPEND_EXT_FLAGS.USE_CHECKPOINT) !== 0;
     const hasValidUntil = (extFlags & SPEND_EXT_FLAGS.HAS_VALID_UNTIL) !== 0;
+    const hasMemoPage2 = (extFlags & SPEND_EXT_FLAGS.HAS_MEMO_PAGE2) !== 0;
 
     const proofInlineLen = readU16Le(d, 4);
     const nf1 = d.slice(6, 38);
@@ -788,6 +1213,13 @@ export function parseSettlementPlan(params: {
       boundRelayer = base58Encode(d.subarray(pos, pos + 32));
       pos += 32;
     }
+    if (pos !== d.length) {
+      throw new GatewayHttpError(
+        400,
+        "INVALID_SETTLEMENT_IX",
+        `Invalid 0x04 SpendMasp length (its fields end at ${pos} B, got ${d.length} B).`,
+      );
+    }
 
     // Parse account list layout matching `program/src/spend.rs`
     let cur = 6;
@@ -795,12 +1227,18 @@ export function parseSettlementPlan(params: {
     let feeMint: string | undefined;
     let feeDest: string | undefined;
     let feeTokenProgram: string | undefined;
+    let vaultIdx = -1;
+    let vaultIsSpl = false;
+    let recipientIdx = -1;
+    let feeDestIdx = -1;
     let assetVaultAcc: string | undefined;
     let recipientAcc: string | undefined;
     if (pubAmount + relayerFee > 0n && accs.length > cur + 1) {
       assetVaultAcc = accs[cur]?.pubkey;
       const maybeTokProg = accs[cur + 4]?.pubkey;
       const isSpl = isSupportedTokenProgram(maybeTokProg);
+      vaultIdx = cur;
+      vaultIsSpl = isSpl;
       cur += 2; // asset_vault, vault_auth
       if (isSpl) {
         feeMint = accs[cur + 1].pubkey;
@@ -812,10 +1250,12 @@ export function parseSettlementPlan(params: {
       }
       if (pubAmount > 0n) {
         recipientAcc = accs[cur]?.pubkey;
+        recipientIdx = cur;
         if (isSpl && accs[cur]) allowedTargets.add(accs[cur].pubkey);
         cur += 1;
       }
       if (relayerFee > 0n) {
+        feeDestIdx = cur;
         feeDest = accs[cur]?.pubkey;
         if (isSpl && feeDest) {
           allowedTargets.add(feeDest);
@@ -863,12 +1303,46 @@ export function parseSettlementPlan(params: {
       pubTotal,
       pubAsset: pubTotal > 0n ? deriveAssetId(feeMint ?? SYSTEM_PROGRAM_ID) : [0, 0],
     };
+    const spendHead: SettlementAccountLayout["fixed"] = [
+      { index: 1, role: "MaspPool", pubkey: maspPoolPda(pid, epoch).address, writable: true },
+      { index: 2, role: "RootHistory", pubkey: rootHistPda(pid, epoch).address, writable: hasChg || hasBob },
+      { index: 3, role: "PoolConfig", pubkey: poolConfigPda(pid, epoch).address, writable: hasSb55 || hasBobCh55 || hasBobXwing },
+      { index: 4, role: "ImtShard", pubkey: imtShardPda(pid, epoch, nf1[0]).address, writable: true },
+      { index: 5, role: "System Program", pubkey: SYSTEM_PROGRAM_ID, writable: false },
+    ];
+    if (useCheckpoint) {
+      spendHead.push({ index: 6, role: "CheckpointRing", pubkey: checkpointRingPda(pid, epoch).address, writable: false });
+    }
+    const spendMemoPages = hasSb55 || hasBobCh55 ? 1 + (hasMemoPage2 ? 1 : 0) : 0;
+    const layout = spendAccountLayout({
+      pid,
+      epoch,
+      head: spendHead,
+      vaultIdx,
+      vaultIsSpl,
+      pubTotal,
+      mint: feeMint,
+      recipientIdx,
+      feeDestIdx,
+      pagesStart: cur,
+      pagesEnd: tailEnd,
+      hasChg,
+      hasBob,
+      memoPages: spendMemoPages,
+      ctPages: hasBobXwing ? 1 : 0,
+      nfPagesMax: 1,
+      invalidReason: hasMemoPage2 && spendMemoPages === 0 ? "a second memo page was flagged without any memo" : undefined,
+    });
     return {
+      visibleMints: pubTotal > 0n ? [{ mint: feeMint ?? SYSTEM_PROGRAM_ID, tokenProgram: feeTokenProgram ?? SYSTEM_PROGRAM_ID }] : [],
+      layout,
       operation: isExit ? "exit" : "spend",
       discriminant: IX_TAG.SpendMasp,
       suiteId,
       is2In,
       nf1,
+      pubAmount,
+      recipient: recipientIdx >= 0 && accs[recipientIdx] ? { address: accs[recipientIdx].pubkey, isTokenAccount: vaultIsSpl } : undefined,
       feeAmount: relayerFee,
       feeMint: relayerFee > 0n ? feeMint : undefined,
       feeDest: relayerFee > 0n ? feeDest : undefined,
@@ -1011,6 +1485,45 @@ export function parseSettlementPlan(params: {
     const routerAccs = accs.slice(17, 17 + nRouter);
     const tailEnd = accs.length - (proofInAcc ? 1 : 0);
     const nfPage1AccIdx = Math.max(cur, tailEnd - 1);
+    const srcAssetId = deriveAssetId(srcMint);
+    const execFixed: SettlementAccountLayout["fixed"] = [
+      { index: 1, role: "MaspPool", pubkey: maspPoolPda(pid, epoch).address, writable: true },
+      { index: 2, role: "RootHistory", pubkey: rootHistPda(pid, epoch).address, writable: true },
+      { index: 3, role: "PoolConfig", pubkey: poolConfigPda(pid, epoch).address, writable: true },
+      { index: 4, role: "ImtShard", pubkey: imtShardPda(pid, epoch, nf1[0]).address, writable: true },
+      { index: 5, role: "System Program", pubkey: SYSTEM_PROGRAM_ID, writable: false },
+      { index: 6, role: "source asset vault", pubkey: assetVaultPda(pid, epoch, srcAssetId).address, writable: true },
+      { index: 7, role: "source vault authority", pubkey: vaultAuthPda(pid, epoch, srcAssetId).address, writable: false },
+      { index: 8, role: "source vault token account", pubkey: vaultAtaPda(pid, epoch, srcAssetId).address, writable: true },
+      { index: 11, role: "escrow authority", pubkey: escrowAuthPda(pid, epoch, nf1).address, writable: false },
+    ];
+    const execCaller: SettlementAccountLayout["caller"] = [
+      { index: 12, role: "escrow source token account", writable: true },
+      { index: 13, role: "escrow destination token account", writable: true },
+    ];
+    let ckptIdx = 17 + nRouter;
+    if (useCheckpoint) {
+      execFixed.push({ index: ckptIdx, role: "CheckpointRing", pubkey: checkpointRingPda(pid, epoch).address, writable: false });
+      ckptIdx += 1;
+    }
+    if (relayerFee > 0n) execCaller.push({ index: ckptIdx, role: "fee destination", writable: true });
+    const dstAssetId = deriveAssetId(dstMint);
+    execFixed.push({ index: cur, role: "destination asset vault", pubkey: assetVaultPda(pid, epoch, dstAssetId).address, writable: true });
+    execFixed.push({ index: cur + 1, role: "destination vault token account", pubkey: vaultAtaPda(pid, epoch, dstAssetId).address, writable: true });
+    const layout: SettlementAccountLayout = {
+      fixed: execFixed,
+      caller: execCaller,
+      pagesStart: cur + 2,
+      pagesEnd: tailEnd,
+      leafPagesMax: 2,
+      memoPages: 1 + ((flags & EXEC_FLAGS.MEMO_PAGE2) !== 0 ? 1 : 0),
+      ctPages: 0,
+      nfPagesMin: 1,
+      nfPagesMax: 1,
+      ...(isSupportedTokenProgram(srcTokProg) && isSupportedTokenProgram(dstTokProg)
+        ? {}
+        : { invalidReason: "the source and destination token programs must be SPL Token or Token-2022" }),
+    };
     const proofVerify: ParsedProofVerifyContext = {
       suiteId: SUITE_1IN_UNION,
       targetSeq,
@@ -1045,11 +1558,17 @@ export function parseSettlementPlan(params: {
       pubAsset: deriveAssetId(srcMint),
     };
     return {
+      visibleMints: [
+        { mint: srcMint, tokenProgram: srcTokProg },
+        { mint: dstMint, tokenProgram: dstTokProg },
+      ],
+      layout,
       operation: "swap",
       discriminant: IX_TAG.ExecViaEscrowMasp,
       suiteId,
       is2In,
       nf1,
+      pubAmount: 0n,
       feeAmount: relayerFee,
       feeMint: relayerFee > 0n ? srcMint : undefined,
       feeDest: relayerFee > 0n ? feeDest : undefined,
@@ -1103,19 +1622,28 @@ export function parseSettlementPlan(params: {
     const recBundle = d.slice(174, 174 + DEFI_REC_LEN);
 
     let pos = 174 + DEFI_REC_LEN;
-    const cmChg = hasChg && d.length >= pos + 32 ? d.slice(pos, pos + 32) : undefined;
+    const openLength =
+      pos + (hasChg ? 32 : 0) + imtWit1Len + proofInlineLen + (hasSb55 ? 58 : 0) + (hasBoundRelayer ? 32 : 0);
+    if (d.length !== openLength) {
+      throw new GatewayHttpError(
+        400,
+        "INVALID_SETTLEMENT_IX",
+        `Invalid 0x0D OpenDefiEscrow length (its fields take ${openLength} B, got ${d.length} B).`,
+      );
+    }
+    const cmChg = hasChg ? d.slice(pos, pos + 32) : undefined;
     if (hasChg) pos += 32;
     const imtWit1Start = pos;
     pos += imtWit1Len;
     const proofInlineStart = pos;
     pos += proofInlineLen;
     let sb55: { viewTag: Uint8Array; backup55: Uint8Array } | undefined;
-    if (hasSb55 && d.length >= pos + 58) {
+    if (hasSb55) {
       sb55 = { viewTag: d.slice(pos, pos + 3), backup55: d.slice(pos + 3, pos + 58) };
       pos += 58;
     }
     let boundRelayer: string | undefined;
-    if (hasBoundRelayer && d.length >= pos + 32) {
+    if (hasBoundRelayer) {
       boundRelayer = base58Encode(d.subarray(pos, pos + 32));
       pos += 32;
     }
@@ -1150,6 +1678,42 @@ export function parseSettlementPlan(params: {
     }
     const tailEnd = accs.length - (proofInAcc ? 1 : 0);
     const nfPage1AccIdx = Math.max(cur, tailEnd - 1);
+    const openSrcAssetId = deriveAssetId(srcMint);
+    const openFixed: SettlementAccountLayout["fixed"] = [
+      { index: 1, role: "MaspPool", pubkey: maspPoolPda(pid, epoch).address, writable: true },
+      { index: 2, role: "RootHistory", pubkey: rootHistPda(pid, epoch).address, writable: hasChg },
+      { index: 3, role: "PoolConfig", pubkey: poolConfigPda(pid, epoch).address, writable: hasSb55 },
+      { index: 4, role: "ImtShard", pubkey: imtShardPda(pid, epoch, nf1[0]).address, writable: true },
+      { index: 5, role: "System Program", pubkey: SYSTEM_PROGRAM_ID, writable: false },
+      { index: 6, role: "DefiTicket", pubkey: defiTicketPda(pid, epoch, nf1).address, writable: true },
+      { index: 7, role: "source asset vault", pubkey: assetVaultPda(pid, epoch, openSrcAssetId).address, writable: true },
+      { index: 8, role: "source vault authority", pubkey: vaultAuthPda(pid, epoch, openSrcAssetId).address, writable: false },
+      { index: 9, role: "source vault token account", pubkey: vaultAtaPda(pid, epoch, openSrcAssetId).address, writable: true },
+      { index: 12, role: "escrow authority", pubkey: escrowAuthPda(pid, epoch, nf1).address, writable: false },
+    ];
+    const openCaller: SettlementAccountLayout["caller"] = [
+      { index: 13, role: "escrow source token account", writable: true },
+      { index: 14, role: "escrow destination token account", writable: false },
+      { index: 15, role: "destination asset vault", writable: false },
+    ];
+    let openIdx = 16;
+    if (useCheckpoint) {
+      openFixed.push({ index: openIdx, role: "CheckpointRing", pubkey: checkpointRingPda(pid, epoch).address, writable: false });
+      openIdx += 1;
+    }
+    if (relayerFee > 0n) openCaller.push({ index: openIdx, role: "fee destination", writable: true });
+    const layout: SettlementAccountLayout = {
+      fixed: openFixed,
+      caller: openCaller,
+      pagesStart: cur,
+      pagesEnd: tailEnd,
+      leafPagesMax: hasChg ? 1 : 0,
+      memoPages: hasSb55 ? 1 : 0,
+      ctPages: 0,
+      nfPagesMin: 1,
+      nfPagesMax: 1,
+      ...(isSupportedTokenProgram(srcTokProg) ? {} : { invalidReason: "the source token program must be SPL Token or Token-2022" }),
+    };
     const proofVerify: ParsedProofVerifyContext | undefined =
       accs[7] && accs[15] && escDstAta
         ? {
@@ -1188,11 +1752,14 @@ export function parseSettlementPlan(params: {
           }
         : undefined;
     return {
+      visibleMints: [{ mint: srcMint, tokenProgram: srcTokProg }],
+      layout,
       operation: "heavy_swap",
       discriminant: IX_TAG.OpenDefiEscrow,
       suiteId,
       is2In,
       nf1,
+      pubAmount: 0n,
       feeAmount: relayerFee,
       feeMint: relayerFee > 0n ? srcMint : undefined,
       feeDest: relayerFee > 0n ? feeDest : undefined,
@@ -1331,7 +1898,6 @@ export function spliceFreshFinishResumableIx(params: {
   operator: string;
   proofStateAddress: string;
   proofBufAddress: string;
-  proofStateAccountIndex?: number;
   freshWit1: Uint8Array;
   freshWit2?: Uint8Array;
   freshNfCount: number;
@@ -1373,13 +1939,8 @@ export function spliceFreshFinishResumableIx(params: {
   }
   const beforeNf = params.baseAccounts.slice(0, nfStartIdx).map((a) => ({ ...a }));
   beforeNf[0] = { pubkey: params.operator, isSigner: true, isWritable: true };
-  const psIdx = params.proofStateAccountIndex ?? 4;
-  if (psIdx < beforeNf.length) {
-    beforeNf[psIdx] = { pubkey: params.proofStateAddress, isSigner: false, isWritable: true };
-  }
-  if (5 < beforeNf.length) {
-    beforeNf[5] = { pubkey: params.proofBufAddress, isSigner: false, isWritable: true };
-  }
+  beforeNf[FINISH_PROOF_STATE_ACCOUNT_INDEX] = { pubkey: params.proofStateAddress, isSigner: false, isWritable: true };
+  beforeNf[FINISH_PROOF_BUF_ACCOUNT_INDEX] = { pubkey: params.proofBufAddress, isSigner: false, isWritable: true };
   const accounts: RelayAccountMeta[] = [
     ...beforeNf,
     { pubkey: nfPagePda(params.programId, params.epoch, nfp1).address, isSigner: false, isWritable: true },
@@ -1390,29 +1951,24 @@ export function spliceFreshFinishResumableIx(params: {
   return { data, accounts };
 }
 
-export type VaultTxCompiler = (params: RelayVaultParams) => Promise<Uint8Array[]>;
 export type LiveWitnessRefresher = (
   nf1: Uint8Array,
   nf2?: Uint8Array,
 ) => Promise<{ wit1: Uint8Array; wit2?: Uint8Array; nfCount: number }>;
 
-export class ConfirmationTimeoutError extends Error {
-  readonly signature: string;
-  constructor(signature: string, message: string) {
-    super(message);
-    this.name = "ConfirmationTimeoutError";
-    this.signature = signature;
-  }
+export interface ProofAccountSweepResult {
+  /** Signatures of the close transactions that confirmed. */
+  closed: string[];
+  /** Operator-owned proof accounts that were found but are still in use or too recent to close. */
+  kept: number;
 }
 
 export class SolanaRpcRelayExecutor implements RelayExecutor {
-  private readonly rpcUrl: string;
+  private readonly rpc: JsonRpcClient;
   private readonly programId?: string;
   private readonly epoch: number;
   private readonly signer?: OperatorSigner;
   private readonly feeOwner?: string;
-  private readonly fetchImpl: typeof fetch;
-  private readonly compileVaultTxs?: VaultTxCompiler;
   private readonly confirmOnChain: boolean;
   private readonly confirmTimeoutMs: number;
   private readonly priorityFeeLamports: bigint;
@@ -1422,7 +1978,8 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
   private readonly maxAccountLocks: number;
   private readonly txVersion: 1 | 2;
   private readonly signerScheme: OperatorSignerScheme;
-  private readonly existingAtasCache = new Set<string>();
+  /** `ProofBuf` / `ProofState` addresses of relays running in this instance; the sweep never closes them. */
+  private readonly activeProofAccounts = new Set<string>();
 
   constructor(opts: {
     rpcUrl: string;
@@ -1431,7 +1988,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     operatorSigner?: OperatorSigner;
     feeOwner?: string;
     fetch?: typeof fetch;
-    compileVaultTxs?: VaultTxCompiler;
+    rpcBudget?: UpstreamBudget;
     confirmOnChain?: boolean;
     confirmTimeoutMs?: number;
     priorityFeeLamports?: bigint;
@@ -1441,13 +1998,11 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     maxAccountLocks?: number;
     txVersion?: 1 | 2;
   }) {
-    this.rpcUrl = opts.rpcUrl;
+    this.rpc = new JsonRpcClient({ url: opts.rpcUrl, fetch: opts.fetch, budget: opts.rpcBudget });
     this.programId = opts.programId;
     this.epoch = opts.epoch ?? 0;
     this.signer = opts.operatorSigner;
     this.feeOwner = opts.feeOwner ?? opts.operatorSigner?.publicKey;
-    this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
-    this.compileVaultTxs = opts.compileVaultTxs;
     this.confirmOnChain = opts.confirmOnChain ?? true;
     this.confirmTimeoutMs = opts.confirmTimeoutMs ?? 45_000;
     this.priorityFeeLamports = opts.priorityFeeLamports ?? 1_000n;
@@ -1474,133 +2029,117 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     return this.signer?.publicKey;
   }
 
-  private async rpcCall<T>(method: string, params: unknown[]): Promise<T> {
-    const resp = await this.fetchImpl(this.rpcUrl, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-    });
-    if (!resp.ok) throw new Error(`RPC ${method} HTTP ${resp.status}`);
-    const j = (await resp.json()) as { result?: T; error?: { message?: string } };
-    if (j.error) throw new Error(j.error.message ?? `RPC ${method} error`);
-    return j.result as T;
-  }
-
   async getLatestBlockhash(): Promise<string> {
-    const r = await this.rpcCall<{ value: { blockhash: string } }>("getLatestBlockhash", [
-      { commitment: "confirmed" },
-    ]);
-    return r.value.blockhash;
+    const r = await this.rpc.call<{ value?: { blockhash?: unknown } }>(
+      "getLatestBlockhash",
+      [{ commitment: "confirmed" }],
+      { priority: "relay" },
+    );
+    const bh = r?.value?.blockhash;
+    if (typeof bh !== "string") throw new UpstreamError({ upstream: "rpc", method: "getLatestBlockhash", kind: "malformed" });
+    return bh;
   }
 
-  async getSlot(): Promise<bigint> {
-    const slot = await this.rpcCall<number>("getSlot", [{ commitment: "confirmed" }]);
+  async getSlot(priority: "public" | "relay" = "public"): Promise<bigint> {
+    const slot = await this.rpc.call<unknown>("getSlot", [{ commitment: "confirmed" }], { priority });
     if (typeof slot !== "number" || !Number.isFinite(slot) || slot < 0) {
-      throw new Error("RPC getSlot returned invalid slot");
+      throw new UpstreamError({ upstream: "rpc", method: "getSlot", kind: "malformed" });
     }
     return BigInt(Math.floor(slot));
   }
 
-  async getMultipleAccountsRaw(
-    addresses: string[],
-  ): Promise<Array<{ owner: string; lamports: bigint; data: Uint8Array } | null>> {
-    if (addresses.length === 0) return [];
-    const r = await this.rpcCall<{
-      value: Array<{ owner: string; lamports: number; data: [string, string] } | null>;
-    }>("getMultipleAccounts", [addresses, { encoding: "base64", commitment: "confirmed" }]);
-    const vals = r?.value ?? [];
-    if (vals.length !== addresses.length) {
-      throw new Error(`RPC getMultipleAccounts returned ${vals.length} entries for ${addresses.length} keys`);
-    }
-    return vals.map((v) => (v ? { owner: v.owner, lamports: BigInt(v.lamports), data: fromB64(v.data[0]) } : null));
-  }
-
   async getOperatorBalanceLamports(): Promise<bigint | undefined> {
     if (!this.signer) return undefined;
-    const r = await this.rpcCall<{ value: number }>("getBalance", [
+    const r = await this.rpc.call<{ value?: unknown }>("getBalance", [
       this.signer.publicKey,
       { commitment: "confirmed" },
     ]);
     if (typeof r?.value !== "number" || !Number.isFinite(r.value) || r.value < 0) {
-      throw new Error("RPC getBalance returned invalid operator balance");
+      throw new UpstreamError({ upstream: "rpc", method: "getBalance", kind: "malformed" });
     }
-    return BigInt(r.value);
+    return BigInt(Math.trunc(r.value));
   }
 
-  async getAccountInfo(address: string): Promise<{ owner: string; lamports: bigint; data: Uint8Array } | null> {
-    const res = await this.getMultipleAccountsRaw([address]);
-    return res[0] ?? null;
+  /** Reads at most `maxDataBytes` leading bytes of one account (`null` when it does not exist). */
+  async getAccountInfo(address: string, opts?: { maxDataBytes?: number; priority?: "public" | "relay" }): Promise<RpcAccountHead | null> {
+    const [head] = await readAccountHeads(this.rpc, [address], opts?.maxDataBytes ?? 0, { priority: opts?.priority ?? "public" });
+    return head;
   }
 
-  async findMissingAccounts(addresses: string[]): Promise<string[]> {
-    if (addresses.length === 0) return [];
+  /** Existence probe (zero data bytes requested) for up to a few hundred addresses. */
+  async findMissingAccounts(addresses: string[], priority: "public" | "relay" = "public"): Promise<string[]> {
     const missing: string[] = [];
     for (let off = 0; off < addresses.length; off += 100) {
       const batch = addresses.slice(off, off + 100);
-      const infos = await this.getMultipleAccountsRaw(batch);
+      const infos = await readAccountHeads(this.rpc, batch, 0, { priority });
       for (let i = 0; i < batch.length; i++) {
-        if (infos[i] === null) {
-          this.existingAtasCache.delete(batch[i]);
-          missing.push(batch[i]);
-        }
+        if (infos[i] === null) missing.push(batch[i]);
       }
     }
     return missing;
   }
 
-  async sendRawTransaction(txBytes: Uint8Array): Promise<string> {
-    return this.rpcCall<string>("sendTransaction", [
-      toB64(txBytes),
-      { encoding: "base64", skipPreflight: false, preflightCommitment: "confirmed", maxRetries: 5 },
-    ]);
+  /**
+   * Broadcasts a signed transaction with RPC preflight simulation. The signature string the RPC
+   * returns is not used: callers track the transaction by the signature in the bytes they signed.
+   */
+  async sendRawTransaction(txBytes: Uint8Array): Promise<void> {
+    await this.rpc.call<unknown>(
+      "sendTransaction",
+      [toB64(txBytes), { encoding: "base64", skipPreflight: false, preflightCommitment: "confirmed", maxRetries: 5 }],
+      { priority: "relay", timeoutMs: 20_000 },
+    );
   }
 
+  private async readSignatureStatus(
+    signature: string,
+    priority: "public" | "relay",
+  ): Promise<{ slot?: number; err: unknown; confirmed: boolean } | null> {
+    const r = await this.rpc.call<{ value?: unknown }>(
+      "getSignatureStatuses",
+      [[signature], { searchTransactionHistory: true }],
+      { priority, timeoutMs: 5_000 },
+    );
+    const st = Array.isArray(r?.value) ? (r.value[0] as { slot?: unknown; err?: unknown; confirmationStatus?: unknown } | null) : null;
+    if (!st || typeof st !== "object") return null;
+    return {
+      slot: typeof st.slot === "number" && Number.isSafeInteger(st.slot) ? st.slot : undefined,
+      err: st.err ?? null,
+      confirmed: st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized",
+    };
+  }
+
+  /**
+   * Polls until `signature` is confirmed and returns its slot. Returns `undefined` only when on-chain
+   * confirmation is disabled. Throws `OnChainFailureError` when the transaction landed and failed,
+   * and `ConfirmationTimeoutError` when no confirmation was observed in time.
+   */
   async confirmSignature(signature: string, timeoutMs = this.confirmTimeoutMs): Promise<number | undefined> {
     if (!this.confirmOnChain) return undefined;
     const deadline = Date.now() + timeoutMs;
-    let lastErr: Error | null = null;
     while (Date.now() < deadline) {
+      let st: Awaited<ReturnType<SolanaRpcRelayExecutor["readSignatureStatus"]>> = null;
       try {
-        const r = await this.rpcCall<{
-          value: Array<{ slot: number; err: unknown; confirmationStatus?: string } | null>;
-        }>("getSignatureStatuses", [[signature], { searchTransactionHistory: true }]);
-        lastErr = null;
-        const st = r?.value?.[0];
-        if (st) {
-          if (st.err) throw new Error(`Transaction ${signature} failed on-chain: ${JSON.stringify(st.err)}`);
-          if (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized") return st.slot;
-        }
+        st = await this.readSignatureStatus(signature, "relay");
       } catch (err) {
-        const e = err instanceof Error ? err : new Error(String(err));
-        if (e.message.includes("failed on-chain")) throw e;
-        lastErr = e;
+        if (!(err instanceof UpstreamError)) throw err;
+      }
+      if (st) {
+        if (st.err !== null) throw new OnChainFailureError(signature, extractProgramErrorCode(st.err));
+        if (st.confirmed && st.slot !== undefined) return st.slot;
       }
       await new Promise((res) => setTimeout(res, 700));
     }
-    throw new ConfirmationTimeoutError(
-      signature,
-      `Transaction ${signature} confirmation timed out${lastErr ? ` (last RPC error: ${lastErr.message})` : ""}`,
-    );
+    throw new ConfirmationTimeoutError(signature);
   }
 
   async checkSignatureStatus(
     signature: string,
-  ): Promise<{ status: "confirmed" | "failed" | "submitted"; slot?: number; error?: string }> {
-    const r = await this.rpcCall<{
-      value: Array<{ slot: number; err: unknown; confirmationStatus?: string } | null>;
-    }>("getSignatureStatuses", [[signature], { searchTransactionHistory: true }]);
-    const st = r?.value?.[0];
+  ): Promise<{ status: "confirmed" | "failed" | "submitted"; slot?: number; programErrorCode?: number }> {
+    const st = await this.readSignatureStatus(signature, "public");
     if (!st) return { status: "submitted" };
-    if (st.err) {
-      return {
-        status: "failed",
-        slot: st.slot,
-        error: `Transaction ${signature} failed on-chain: ${JSON.stringify(st.err)}`,
-      };
-    }
-    if (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized") {
-      return { status: "confirmed", slot: st.slot };
-    }
+    if (st.err !== null) return { status: "failed", slot: st.slot, programErrorCode: extractProgramErrorCode(st.err) };
+    if (st.confirmed && st.slot !== undefined) return { status: "confirmed", slot: st.slot };
     return { status: "submitted", slot: st.slot };
   }
 
@@ -1612,7 +2151,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
   ): Promise<{ signature: string; slot?: number }> {
     if (!this.signer) throw new Error("Operator signer not configured");
     const bh = blockhash ?? (await this.getLatestBlockhash());
-    const wire = compileAndSignV1Tx({
+    const { wire, signature } = compileAndSignV1Tx({
       signer: this.signer,
       recentBlockhash: bh,
       instructions,
@@ -1623,77 +2162,99 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       maxAccountLocks: this.maxAccountLocks,
       txVersion: this.txVersion,
     });
-    const signature = await this.sendRawTransaction(wire);
+    try {
+      await this.sendRawTransaction(wire);
+    } catch (err) {
+      // An RPC that answered with a JSON-RPC error (preflight failure, node behind, bad blockhash)
+      // or an HTTP 4xx did not broadcast. Any other upstream failure (a timeout, a dropped
+      // connection, a 5xx from a proxy, an unreadable answer) leaves it unknown whether the
+      // transaction went out, so it is tracked like one that did.
+      const refused =
+        err instanceof UpstreamError &&
+        (err.kind === "rpc" || (err.kind === "http" && err.httpStatus !== undefined && err.httpStatus >= 400 && err.httpStatus < 500));
+      if (refused || !(err instanceof UpstreamError)) throw err;
+    }
     try {
       const slot = await this.confirmSignature(signature);
       return { signature, slot };
     } catch (err) {
-      if (err && typeof err === "object") {
-        (err as { broadcastCount?: number }).broadcastCount = Math.max(
-          1,
-          (err as { broadcastCount?: number }).broadcastCount ?? 0,
-        );
-      }
+      markBroadcast(err, 1);
       throw err;
     }
   }
 
-  private async resolveMissingAtaIxs(params: {
-    plan: ParsedSettlementPlan;
-    callerEnsureAtas?: EnsureAtaSpec[];
-  }): Promise<CompiledIx[]> {
-    if (!this.autoCreateAtas || !this.signer) return [];
-    const candidates = new Map<string, { ata: string; owner: string; mint: string; tokenProgram: string }>();
-    for (const a of params.plan.autoAtas) candidates.set(a.ata, a);
-    for (const spec of (params.callerEnsureAtas ?? []).slice(0, 4)) {
-      if (!spec?.owner || !spec?.mint) continue;
-      const tp = spec.tokenProgram ?? SPL_TOKEN_PROGRAM_ID;
-      if (!isSupportedTokenProgram(tp)) continue;
-      const derived = deriveAssociatedTokenAddress(spec.owner, spec.mint, tp);
-      if (!params.plan.allowedRecipientOrTokenAccounts.has(derived)) continue;
-      if (!candidates.has(derived) && candidates.size < 4) {
-        candidates.set(derived, { ata: derived, owner: spec.owner, mint: spec.mint, tokenProgram: tp });
-      }
+  /**
+   * Throws `422 TX_TOO_LARGE` unless the instructions fit one transaction. The account limit counts
+   * the distinct keys of the compiled transaction; an instruction may reference a key more than once.
+   */
+  private assertFits(label: string, instructions: CompiledIx[], heapSize?: number): void {
+    const fit = this.measure(instructions, heapSize);
+    if (!fit.fits) {
+      throw new GatewayHttpError(
+        422,
+        "TX_TOO_LARGE",
+        `The ${label} transaction needs ${fit.wireLength} B / ${fit.accountCount} distinct accounts, above this gateway's ${this.maxTxSize} B / ${this.maxAccountLocks} account limit.`,
+        { wireBytes: fit.wireLength, uniqueAccounts: fit.accountCount, maxTxSize: this.maxTxSize },
+      );
     }
-    const toCheck = Array.from(candidates.values()).filter((c) => !this.existingAtasCache.has(c.ata));
-    if (toCheck.length === 0) return [];
-    const infos = await this.getMultipleAccountsRaw(toCheck.map((c) => c.ata));
-    const missingIxs: CompiledIx[] = [];
-    for (let i = 0; i < toCheck.length; i++) {
-      const c = toCheck[i];
-      if (infos[i] !== null) this.existingAtasCache.add(c.ata);
-      else {
-        missingIxs.push(
-          buildCreateAtaIdempotentIx({
-            payer: this.signer.publicKey,
-            ata: c.ata,
-            owner: c.owner,
-            mint: c.mint,
-            tokenProgram: c.tokenProgram,
-          }),
-        );
-      }
+  }
+
+  private measure(instructions: CompiledIx[], heapSize?: number): ReturnType<typeof measureV1TxSize> {
+    return measureV1TxSize({
+      feePayer: this.signer!.publicKey,
+      instructions,
+      priorityFeeLamports: this.priorityFeeLamports,
+      heapSize,
+      maxTxSize: this.maxTxSize,
+      maxAccountLocks: this.maxAccountLocks,
+      txVersion: this.txVersion,
+      signerScheme: this.signerScheme,
+    });
+  }
+
+  /**
+   * Create instructions for exactly the token accounts the router found missing and priced for this
+   * relay. The executor looks nothing up and adds nothing of its own: an account that was not priced
+   * is never created here, so if one has gone missing since the router's check the settlement is
+   * refused by Solana's preflight simulation instead of being paid for by the operator. Every create
+   * instruction travels inside the settlement transaction that collects the fee; an account that
+   * already exists by then makes its (idempotent) instruction a no-op.
+   */
+  private pricedAtaIxs(plan: ParsedSettlementPlan, createAtas: EnsureAtaSpec[] | undefined): CompiledIx[] {
+    const specs = createAtas ?? [];
+    if (specs.length === 0 || !this.signer) return [];
+    if (!this.autoCreateAtas) {
+      throw new GatewayHttpError(422, "ATA_REQUIRES_PRECREATION", "This gateway does not create token accounts (AUTO_CREATE_ATAS=false).");
     }
-    return missingIxs;
+    if (specs.length > 4) throw new GatewayHttpError(400, "INVALID_REQUEST", "A relay creates at most 4 token accounts.");
+    const settlementAccounts = new Set<string>([...plan.allowedRecipientOrTokenAccounts, ...plan.autoAtas.map((a) => a.ata)]);
+    const ixs = new Map<string, CompiledIx>();
+    for (const spec of specs) {
+      const tokenProgram = spec.tokenProgram ?? SPL_TOKEN_PROGRAM_ID;
+      // Token accounts are only created under SPL Token or Token-2022: any other "token program"
+      // would receive the rent the operator pays for the new account.
+      if (!isSupportedTokenProgram(tokenProgram)) {
+        throw new GatewayHttpError(400, "INVALID_REQUEST", "A token account can only be created under SPL Token or Token-2022.");
+      }
+      const ata = deriveAssociatedTokenAddress(spec.owner, spec.mint, tokenProgram);
+      if (!settlementAccounts.has(ata)) {
+        throw new GatewayHttpError(400, "INVALID_REQUEST", "A token account to create is not an account of the settlement instruction.");
+      }
+      ixs.set(ata, buildCreateAtaIdempotentIx({ payer: this.signer.publicKey, ata, owner: spec.owner, mint: spec.mint, tokenProgram }));
+    }
+    return [...ixs.values()];
   }
 
   async relayVault(params: RelayVaultParams): Promise<RelayResult> {
-    if (this.compileVaultTxs) {
-      const txs = await this.compileVaultTxs(params);
-      const signatures: string[] = [];
-      let lastSlot: number | undefined;
-      for (const tx of txs) {
-        const sig = await this.sendRawTransaction(tx);
-        lastSlot = await this.confirmSignature(sig);
-        signatures.push(sig);
-      }
-      return {
-        status: lastSlot !== undefined ? "confirmed" : "submitted",
-        signatures,
-        finalSignature: signatures[signatures.length - 1],
-        slot: lastSlot,
-        uploadTxCount: Math.max(0, signatures.length - 1),
-      };
+    if (!this.signer || !this.programId) {
+      throw new GatewayHttpError(
+        503,
+        "RELAY_UNAVAILABLE",
+        "This gateway holds no operator key and cannot relay Vault proofs. Submit directly on Solana (Direct Self-Pay) or use an operator-signed gateway.",
+      );
+    }
+    if (!params.settlementAccounts || params.settlementAccounts.length === 0) {
+      throw new GatewayHttpError(400, "INVALID_REQUEST", "settlementAccounts is required.");
     }
 
     // Special 1-TX path: `0x0E SettleDefiEscrow` (ZERO ZK proof, TX 2 of Heavy-DeFi Ticket!)
@@ -1708,10 +2269,12 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       const op = this.signer.publicKey;
       const accs = params.settlementAccounts.map((a) => ({ ...a }));
       accs[0] = { pubkey: op, isSigner: true, isWritable: true };
+      const settleIx: CompiledIx = { programId: this.programId, keys: accs, data: params.settlementIxBytes };
+      this.assertFits("0x0E SettleDefiEscrow", [settleIx]);
       try {
         const res = await this.sendAndConfirm(
-          [{ programId: this.programId, keys: accs, data: params.settlementIxBytes }],
-          params.computeUnitLimit ?? 1_400_000,
+          [settleIx],
+          resolveComputeUnitLimit(params.computeUnitLimit, MAX_COMPUTE_UNIT_LIMIT),
         );
         return {
           status: res.slot !== undefined ? "confirmed" : "submitted",
@@ -1749,7 +2312,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       if (params.proofBytes.length === 0 || params.proofBytes.length > PROOF_ASM_CAP) {
         throw new GatewayHttpError(
           400,
-          "PAYLOAD_TOO_LARGE",
+          "FIELD_TOO_LARGE",
           `Proof length ${params.proofBytes.length} B must be within 1..${PROOF_ASM_CAP} B.`,
         );
       }
@@ -1763,26 +2326,22 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         programId: pid,
         epoch: this.epoch,
       });
-      const missingAtaIxs = await this.resolveMissingAtaIxs({ plan, callerEnsureAtas: params.ensureAtas });
-      const chunkBase = measureV1TxSize({
-        feePayer: op,
-        instructions: [
-          {
-            programId: pid,
-            keys: [
-              { pubkey: op, isSigner: true, isWritable: true },
-              { pubkey: params.bufferAddress, isSigner: false, isWritable: true },
-              { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
-            ],
-            data: new Uint8Array(14),
-          },
-        ],
-        priorityFeeLamports: this.priorityFeeLamports,
-        maxTxSize: this.maxTxSize,
-        maxAccountLocks: this.maxAccountLocks,
-        txVersion: this.txVersion,
-        signerScheme: this.signerScheme,
-      });
+      const missingAtaIxs = this.pricedAtaIxs(plan, params.createAtas);
+      const finishCu = Math.min(
+        MAX_COMPUTE_UNIT_LIMIT,
+        resolveComputeUnitLimit(params.computeUnitLimit, CU_LIMIT_FINISH_RESUMABLE) + missingAtaIxs.length * ATA_CREATE_COMPUTE_UNITS,
+      );
+      const chunkBase = this.measure([
+        {
+          programId: pid,
+          keys: [
+            { pubkey: op, isSigner: true, isWritable: true },
+            { pubkey: params.bufferAddress, isSigner: false, isWritable: true },
+            { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+          ],
+          data: new Uint8Array(14),
+        },
+      ]);
       const maxChunk = Math.max(512, Math.min(MAX_PROOF_CHUNK_BYTES, this.maxTxSize - chunkBase.wireLength - 24));
       const { chunks } = planProofChunks(params.proofBytes, maxChunk, 0);
       const bufTotalLen = params.proofBytes.length;
@@ -1792,17 +2351,71 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       const pstateNonce = (BigInt(pstateNonceArr[0]) << 32n) | BigInt(pstateNonceArr[1] | 1);
       const pstate = proofStatePda(pid, op, pstateNonce);
 
-      if (params.setupInstructions && params.setupInstructions.length > 0) {
+      // TX A and TX B are sized before chunk 0 against the ledger as it is now: each witness at its
+      // shard's current depth plus the one level it can gain before settlement, and a second
+      // `NullifierPage` only when the active page is within this settlement's own appends of its
+      // boundary. TX B is sized with every priced token-account creation in it, because those are only
+      // ever sent inside TX B. A settlement that cannot fit is refused while refusing is still free.
+      const sizingWitness = this.refreshWitness
+        ? await this.refreshWitness(plan.nf1, plan.nf2)
+        : {
+            wit1: params.settlementIxBytes.subarray(plan.offsets.imtWit1Start, plan.offsets.imtWit1Start + plan.offsets.imtWit1Len),
+            wit2: plan.is2In
+              ? params.settlementIxBytes.subarray(
+                  plan.offsets.imtWit1Start + plan.offsets.imtWit1Len,
+                  plan.offsets.imtWit1Start + plan.offsets.imtWit1Len + plan.offsets.imtWit2Len,
+                )
+              : undefined,
+            nfCount: 0,
+          };
+      const startData = params.startIxBytes.slice();
+      new DataView(startData.buffer, startData.byteOffset, startData.byteLength).setBigUint64(4, pstateNonce, true);
+      startData[12] = pstate.bump;
+      const startKeys = params.startAccounts.map((a) => ({ ...a }));
+      startKeys[0] = { pubkey: op, isSigner: true, isWritable: true };
+      startKeys[START_PROOF_BUF_ACCOUNT_INDEX] = { pubkey: params.bufferAddress, isSigner: false, isWritable: false };
+      startKeys[START_PROOF_STATE_ACCOUNT_INDEX] = { pubkey: pstate.address, isSigner: false, isWritable: true };
+      const worstFinish = spliceFreshFinishResumableIx({
+        plan,
+        programId: pid,
+        epoch: this.epoch,
+        baseIxBytes: params.settlementIxBytes,
+        baseAccounts: params.settlementAccounts,
+        operator: op,
+        proofStateAddress: pstate.address,
+        proofBufAddress: params.bufferAddress,
+        freshWit1: grownWitness(sizingWitness.wit1),
+        freshWit2: plan.is2In ? grownWitness(sizingWitness.wit2 ?? sizingWitness.wit1) : undefined,
+        freshNfCount: nfCountForSizing(sizingWitness.nfCount, plan.is2In ? 2 : 1),
+      });
+      const startFit = this.measure([{ programId: pid, keys: startKeys, data: startData }], SOLANA_TX_V1_ZK_HEAP_SIZE);
+      const worstFinishIx: CompiledIx = { programId: pid, keys: worstFinish.accounts, data: worstFinish.data };
+      const finishAloneFit = this.measure([worstFinishIx], SOLANA_TX_V1_ZK_HEAP_SIZE);
+      const finishFit = this.measure([...missingAtaIxs, worstFinishIx], SOLANA_TX_V1_ZK_HEAP_SIZE);
+      if (!startFit.fits || !finishAloneFit.fits) {
+        const worst = !startFit.fits ? startFit : finishAloneFit;
         throw new GatewayHttpError(
-          400,
-          "SETUP_INSTRUCTIONS_NOT_ALLOWED",
-          "Arbitrary caller setupInstructions are rejected for operator key safety. Gateways pre-open ledger pages automatically and create allowlisted token accounts via ensureAtas.",
+          422,
+          "TX_TOO_LARGE",
+          `The ${!startFit.fits ? "0x13 StartResumableSpend" : "0x14 FinishResumableSpend"} transaction needs up to ${worst.wireLength} B / ${worst.accountCount} accounts, above this gateway's ${this.maxTxSize} B / ${this.maxAccountLocks} account limit.`,
+          { wireBytes: worst.wireLength, uniqueAccounts: worst.accountCount, maxTxSize: this.maxTxSize },
         );
       }
+      if (!finishFit.fits) {
+        throw new GatewayHttpError(
+          422,
+          "ATA_REQUIRES_PRECREATION",
+          `The settlement and the ${missingAtaIxs.length} token account(s) it needs created do not fit one transaction (${finishFit.wireLength} B / ${finishFit.accountCount} accounts against ${this.maxTxSize} B / ${this.maxAccountLocks}). Create the token account first, or submit directly on Solana (Direct Self-Pay).`,
+          { wireBytes: finishFit.wireLength, uniqueAccounts: finishFit.accountCount, maxTxSize: this.maxTxSize },
+        );
+      }
+
       const signatures: string[] = [];
       let uploadedToBuf = false;
       let createdProofState = false;
       let settlementSubmitted = false;
+      this.activeProofAccounts.add(params.bufferAddress);
+      this.activeProofAccounts.add(pstate.address);
 
       try {
         // Upload 100% of proof bytes to transient operator `ProofBuf` PDA
@@ -1837,16 +2450,6 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         }
 
         // TX A: `0x13 StartResumableSpend` (verifies proof stage 1/2 up to checkpoint & writes `ProofState` PDA)
-        const startData = params.startIxBytes.slice();
-        new DataView(startData.buffer, startData.byteOffset, startData.byteLength).setBigUint64(4, pstateNonce, true);
-        startData[12] = pstate.bump;
-        const startKeys = params.startAccounts.map((a) => ({ ...a }));
-        startKeys[0] = { pubkey: op, isSigner: true, isWritable: true };
-        const sBufIdx = params.startProofBufAccountIndex ?? 4;
-        const sPsIdx = params.startProofStateAccountIndex ?? 5;
-        if (sBufIdx < startKeys.length) startKeys[sBufIdx] = { pubkey: params.bufferAddress, isSigner: false, isWritable: false };
-        if (sPsIdx < startKeys.length) startKeys[sPsIdx] = { pubkey: pstate.address, isSigner: false, isWritable: true };
-
         createdProofState = true;
         const startRes = await this.sendAndConfirm(
           [{ programId: pid, keys: startKeys, data: startData }],
@@ -1858,7 +2461,6 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
 
         // Refresh live IMT witnesses & `nfCount` AFTER TX A confirms, with bounded retry on concurrent IMT shard race.
         // (If an output Leaf/Memo/Ciphertext page rolls over mid-upload, caller retries with refreshed page accounts.)
-        let ataPreCreated = false;
         let finRes: { signature: string; slot?: number } | undefined;
         for (let attempt = 0; attempt < 2; attempt++) {
           const finalWitness = this.refreshWitness
@@ -1883,56 +2485,31 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
             operator: op,
             proofStateAddress: pstate.address,
             proofBufAddress: params.bufferAddress,
-            proofStateAccountIndex: params.proofStateAccountIndex,
             freshWit1: finalWitness.wit1,
             freshWit2: finalWitness.wit2,
             freshNfCount: finalWitness.nfCount,
           });
-          const finishIx: CompiledIx = { programId: pid, keys: finSpliced.accounts, data: finSpliced.data };
-          let finalIxs: CompiledIx[] = [finishIx];
-          if (missingAtaIxs.length > 0 && !ataPreCreated) {
-            const combCheck = measureV1TxSize({
-              feePayer: op,
-              instructions: [...missingAtaIxs, finishIx],
-              priorityFeeLamports: this.priorityFeeLamports,
-              heapSize: SOLANA_TX_V1_ZK_HEAP_SIZE,
-              maxTxSize: this.maxTxSize,
-              maxAccountLocks: this.maxAccountLocks,
-              txVersion: this.txVersion,
-              signerScheme: this.signerScheme,
-            });
-            if (combCheck.fits) {
-              finalIxs = [...missingAtaIxs, finishIx];
-            } else {
-              const setupRes = await this.sendAndConfirm(missingAtaIxs, Math.min(400_000, 60_000 + missingAtaIxs.length * 40_000));
-              signatures.push(setupRes.signature);
-              for (const ix of missingAtaIxs) this.existingAtasCache.add(ix.keys[1].pubkey);
-              ataPreCreated = true;
-            }
-          }
+          // Token accounts are created in TX B itself or not at all: their rent is never spent on a
+          // settlement that then fails, and never in a transaction of its own.
+          const finalIxs: CompiledIx[] = [
+            ...missingAtaIxs,
+            { programId: pid, keys: finSpliced.accounts, data: finSpliced.data },
+          ];
+          this.assertFits("0x14 FinishResumableSpend", finalIxs, SOLANA_TX_V1_ZK_HEAP_SIZE);
 
           // TX B: `0x14 FinishResumableSpend` (completes verification, inserts IMTs + NullifierPages, settles outputs, closes PDAs!)
           settlementSubmitted = true;
           try {
-            finRes = await this.sendAndConfirm(
-              finalIxs,
-              params.computeUnitLimit ?? CU_LIMIT_FINISH_RESUMABLE,
-              undefined,
-              SOLANA_TX_V1_ZK_HEAP_SIZE,
-            );
+            finRes = await this.sendAndConfirm(finalIxs, finishCu, undefined, SOLANA_TX_V1_ZK_HEAP_SIZE);
             break;
           } catch (txBErr) {
-            const msg = txBErr instanceof Error ? txBErr.message : String(txBErr);
+            // A concurrent spend in the same IMT shard invalidates the witness; one retry with a fresh one.
             const isImtRace =
-              !(txBErr instanceof ConfirmationTimeoutError) &&
-              attempt === 0 &&
-              Boolean(this.refreshWitness) &&
-              /(?:custom program error:\s*0x1be5\b|"Custom"\s*:\s*7141\b|BadImtWitness|ImtRootMismatch|\bError Number:\s*7141\b)/i.test(msg);
+              attempt === 0 && Boolean(this.refreshWitness) && programErrorCodeOf(txBErr) === ERR_BAD_IMT_WITNESS;
             if (!isImtRace) throw txBErr;
             settlementSubmitted = false;
           }
         }
-        for (const ix of missingAtaIxs) this.existingAtasCache.add(ix.keys[1].pubkey);
         signatures.push(finRes!.signature);
         return {
           status: finRes!.slot !== undefined ? "confirmed" : "submitted",
@@ -1951,398 +2528,377 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
             uploadTxCount: chunks.length,
           };
         }
-        // Best-effort 100% rent reclamation (`0x15 CloseProofState` + `0x0A CloseProofBuf`) on failure or intermediate timeout!
-        if (createdProofState) {
-          try {
-            await this.sendAndConfirm(
-              [
-                {
-                  programId: pid,
-                  keys: [
-                    { pubkey: op, isSigner: true, isWritable: true },
-                    { pubkey: pstate.address, isSigner: false, isWritable: true },
-                  ],
-                  data: new Uint8Array([IX_TAG.CloseProofState]),
-                },
-              ],
-              30_000,
-            );
-          } catch {
-            // Ignore secondary cleanup error
-          }
-        }
-        if (uploadedToBuf) {
-          try {
-            await this.sendAndConfirm(
-              [
-                {
-                  programId: pid,
-                  keys: [
-                    { pubkey: op, isSigner: true, isWritable: true },
-                    { pubkey: params.bufferAddress, isSigner: false, isWritable: true },
-                  ],
-                  data: new Uint8Array([IX_TAG.CloseProofBuf]),
-                },
-              ],
-              30_000,
-            );
-          } catch {
-            // Ignore secondary cleanup error
-          }
-        }
-        if (err && typeof err === "object") {
-          const prev = (err as { broadcastCount?: number }).broadcastCount ?? 0;
-          const sent = Math.max(prev, signatures.length, uploadedToBuf || createdProofState ? 1 : 0);
-          if (sent > 0) (err as { broadcastCount?: number }).broadcastCount = sent;
-        }
+        // Rent reclamation on failure or intermediate timeout; whatever this cannot close is left for
+        // `sweepStaleProofAccounts`.
+        if (createdProofState) await this.closeProofAccount(pid, pstate.address, IX_TAG.CloseProofState);
+        if (uploadedToBuf) await this.closeProofAccount(pid, params.bufferAddress, IX_TAG.CloseProofBuf);
+        markBroadcast(err, Math.max(signatures.length, uploadedToBuf || createdProofState ? 1 : 0));
         throw err;
+      } finally {
+        this.activeProofAccounts.delete(params.bufferAddress);
+        this.activeProofAccounts.delete(pstate.address);
       }
     }
 
-    // Operator-Signed Adaptive `0x09 WriteProofChunk` + Auto-Close `ProofBuf` + Auto-ATA + Live Witness Settlement!
-    if (
-      this.signer &&
-      this.programId &&
-      params.settlementAccounts &&
-      params.settlementAccounts.length > 0 &&
-      params.kind !== "heavy_settle"
-    ) {
-      const pid = this.programId;
-      const op = this.signer.publicKey;
-      if (params.proofBytes.length === 0 || params.proofBytes.length > PROOF_ASM_CAP) {
-        throw new GatewayHttpError(
-          400,
-          "PAYLOAD_TOO_LARGE",
-          `Proof length ${params.proofBytes.length} B must be within 1..${PROOF_ASM_CAP} B.`,
-        );
-      }
+    // Operator-signed adaptive `0x09 WriteProofChunk` upload, then one settlement transaction that
+    // verifies the proof, pays the fee, and closes the `ProofBuf` with a full rent refund.
+    if (params.kind === "heavy_settle" || params.kind === "resumable_spend") {
+      throw new GatewayHttpError(
+        400,
+        "INVALID_SETTLEMENT_IX",
+        `kind="${params.kind}" does not match the supplied settlement instruction and accounts.`,
+      );
+    }
+    const pid = this.programId;
+    const op = this.signer.publicKey;
+    const settleCu = resolveComputeUnitLimit(params.computeUnitLimit, MAX_COMPUTE_UNIT_LIMIT);
+    if (params.proofBytes.length === 0 || params.proofBytes.length > PROOF_ASM_CAP) {
+      throw new GatewayHttpError(
+        400,
+        "FIELD_TOO_LARGE",
+        `Proof length ${params.proofBytes.length} B must be within 1..${PROOF_ASM_CAP} B.`,
+      );
+    }
 
-      const plan = parseSettlementPlan({
-        kind: params.kind,
-        settlementIxBytes: params.settlementIxBytes,
-        settlementAccounts: params.settlementAccounts,
-        feeOwner: this.feeOwner,
+    const plan = parseSettlementPlan({
+      kind: params.kind,
+      settlementIxBytes: params.settlementIxBytes,
+      settlementAccounts: params.settlementAccounts,
+      feeOwner: this.feeOwner,
+      programId: pid,
+      epoch: this.epoch,
+    });
+
+    const missingAtaIxs = this.pricedAtaIxs(plan, params.createAtas);
+    const [freshState] = await Promise.all([
+      this.refreshWitness
+        ? this.refreshWitness(plan.nf1, plan.nf2)
+        : Promise.resolve({
+            wit1: params.settlementIxBytes.subarray(plan.offsets.imtWit1Start, plan.offsets.imtWit1Start + plan.offsets.imtWit1Len),
+            wit2: undefined,
+            nfCount: 0,
+          }),
+    ]);
+
+    // The settlement envelope (no inline proof bytes) is sized before chunk 0 is uploaded, with the
+    // witness one level deeper than it is now, so the inline proof tail planned here still fits if the
+    // shard grows while the chunks are being uploaded.
+    const zeroTailPreview = spliceFreshSettlementIx({
+      plan,
+      programId: pid,
+      epoch: this.epoch,
+      baseIxBytes: params.settlementIxBytes,
+      baseAccounts: params.settlementAccounts,
+      operator: op,
+      freshWit1: grownWitness(freshState.wit1),
+      freshWit2: freshState.wit2,
+      freshNfCount: freshState.nfCount,
+      proofInlineTail: new Uint8Array(0),
+      proofBuf: { address: params.bufferAddress, autoClose: true },
+    });
+    const previewIx: CompiledIx = { programId: pid, keys: zeroTailPreview.accounts, data: zeroTailPreview.data };
+    const combinedBase = this.measure([...missingAtaIxs, previewIx], SOLANA_TX_V1_ZK_HEAP_SIZE);
+    const settleOnlyBase = this.measure([previewIx], SOLANA_TX_V1_ZK_HEAP_SIZE);
+    if (!settleOnlyBase.fits) {
+      throw new GatewayHttpError(
+        422,
+        "TX_TOO_LARGE",
+        `The settlement transaction needs ${settleOnlyBase.wireLength} B / ${settleOnlyBase.accountCount} accounts, above this gateway's ${this.maxTxSize} B / ${this.maxAccountLocks} account limit.`,
+      );
+    }
+    if (missingAtaIxs.length > 0 && !combinedBase.fits) {
+      // Token accounts are only ever created inside the settlement transaction, so their rent is
+      // never spent on a settlement that then fails.
+      throw new GatewayHttpError(
+        422,
+        "ATA_REQUIRES_PRECREATION",
+        "Missing token accounts do not fit atomically alongside settlement in this transaction size; create the recipient token account first or submit via Direct Self-Pay.",
+      );
+    }
+    const maxInlineTail = Math.max(0, this.maxTxSize - combinedBase.wireLength - 24);
+
+    const chunkBase = this.measure([
+      {
         programId: pid,
-        epoch: this.epoch,
-      });
+        keys: [
+          { pubkey: op, isSigner: true, isWritable: true },
+          { pubkey: params.bufferAddress, isSigner: false, isWritable: true },
+          { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+        ],
+        data: new Uint8Array(14),
+      },
+    ]);
+    const maxChunk = Math.max(512, Math.min(MAX_PROOF_CHUNK_BYTES, this.maxTxSize - chunkBase.wireLength - 24));
+    const { chunks, inlineTail: tail } = planProofChunks(params.proofBytes, maxChunk, maxInlineTail);
+    const bufTotalLen = params.proofBytes.length - tail.length;
+    const signatures: string[] = [];
+    let uploadedToBuf = false;
+    let settlementSubmitted = false;
+    this.activeProofAccounts.add(params.bufferAddress);
 
-      const [missingAtaIxs, freshState] = await Promise.all([
-        this.resolveMissingAtaIxs({ plan, callerEnsureAtas: params.ensureAtas }),
-        this.refreshWitness
-          ? this.refreshWitness(plan.nf1, plan.nf2)
-          : Promise.resolve({
-              wit1: params.settlementIxBytes.subarray(plan.offsets.imtWit1Start, plan.offsets.imtWit1Start + plan.offsets.imtWit1Len),
-              wit2: plan.is2In
-                ? params.settlementIxBytes.subarray(
-                    plan.offsets.imtWit1Start + plan.offsets.imtWit1Len,
-                    plan.offsets.imtWit1Start + plan.offsets.imtWit1Len + plan.offsets.imtWit2Len,
-                  )
-                : undefined,
-              nfCount: 0,
-            }),
-      ]);
-
-      // Compute exact non-throwing base settlement envelope (0 inline proof bytes) BEFORE uploading chunk 0!
-      const zeroTailPreview = spliceFreshSettlementIx({
-        plan,
-        programId: pid,
-        epoch: this.epoch,
-        baseIxBytes: params.settlementIxBytes,
-        baseAccounts: params.settlementAccounts,
-        operator: op,
-        freshWit1: freshState.wit1,
-        freshWit2: freshState.wit2,
-        freshNfCount: freshState.nfCount,
-        proofInlineTail: new Uint8Array(0),
-        proofBuf: { address: params.bufferAddress, autoClose: true },
-      });
-      const combinedBase = measureV1TxSize({
-        feePayer: op,
-        instructions: [...missingAtaIxs, { programId: pid, keys: zeroTailPreview.accounts, data: zeroTailPreview.data }],
-        priorityFeeLamports: this.priorityFeeLamports,
-        heapSize: SOLANA_TX_V1_ZK_HEAP_SIZE,
-        maxTxSize: this.maxTxSize,
-        maxAccountLocks: this.maxAccountLocks,
-        txVersion: this.txVersion,
-        signerScheme: this.signerScheme,
-      });
-      const settleOnlyBase = measureV1TxSize({
-        feePayer: op,
-        instructions: [{ programId: pid, keys: zeroTailPreview.accounts, data: zeroTailPreview.data }],
-        priorityFeeLamports: this.priorityFeeLamports,
-        heapSize: SOLANA_TX_V1_ZK_HEAP_SIZE,
-        maxTxSize: this.maxTxSize,
-        maxAccountLocks: this.maxAccountLocks,
-        txVersion: this.txVersion,
-        signerScheme: this.signerScheme,
-      });
-      if (!settleOnlyBase.fits) {
-        throw new Error(
-          `Settlement transaction requires ${settleOnlyBase.wireLength} B / ${settleOnlyBase.accountCount} accounts (max ${this.maxTxSize} B / ${this.maxAccountLocks}).`,
-        );
-      }
-
-      const inlineAtaBundle = missingAtaIxs.length > 0 && combinedBase.fits;
-      const effectiveBaseLen = inlineAtaBundle ? combinedBase.wireLength : settleOnlyBase.wireLength;
-      const maxInlineTail = Math.max(0, this.maxTxSize - effectiveBaseLen - 24);
-
-      const chunkBase = measureV1TxSize({
-        feePayer: op,
-        instructions: [
-          {
+    try {
+      if (chunks.length > 0) {
+        const bhUpload = await this.getLatestBlockhash();
+        for (let idx = 0; idx < chunks.length; idx++) {
+          const ch = chunks[idx];
+          const data09 = concat(
+            new Uint8Array([IX_TAG.WriteProofChunk]),
+            u64le(params.bufNonce),
+            new Uint8Array([params.bufferBump]),
+            u16le(ch.offset),
+            u16le(bufTotalLen),
+            ch.data,
+          );
+          const ix09: CompiledIx = {
             programId: pid,
             keys: [
               { pubkey: op, isSigner: true, isWritable: true },
               { pubkey: params.bufferAddress, isSigner: false, isWritable: true },
               { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
             ],
-            data: new Uint8Array(14),
-          },
-        ],
-        priorityFeeLamports: this.priorityFeeLamports,
-        maxTxSize: this.maxTxSize,
-        maxAccountLocks: this.maxAccountLocks,
-        txVersion: this.txVersion,
-        signerScheme: this.signerScheme,
-      });
-      const maxChunk = Math.max(512, Math.min(MAX_PROOF_CHUNK_BYTES, this.maxTxSize - chunkBase.wireLength - 24));
-
-      if (params.setupInstructions && params.setupInstructions.length > 0) {
-        throw new GatewayHttpError(
-          400,
-          "SETUP_INSTRUCTIONS_NOT_ALLOWED",
-          "Arbitrary caller setupInstructions are rejected for operator key safety.",
-        );
+            data: data09,
+          };
+          if (idx === 0) uploadedToBuf = true;
+          const res = await this.sendAndConfirm([ix09], idx === 0 ? 60_000 : 30_000, bhUpload);
+          signatures.push(res.signature);
+        }
       }
-      const { chunks, inlineTail: tail } = planProofChunks(params.proofBytes, maxChunk, maxInlineTail);
-      const bufTotalLen = params.proofBytes.length - tail.length;
-      const signatures: string[] = [];
-      let uploadedToBuf = false;
-      let settlementSubmitted = false;
 
-      try {
-        if (chunks.length > 0) {
-          const bhUpload = await this.getLatestBlockhash();
-          for (let idx = 0; idx < chunks.length; idx++) {
-            const ch = chunks[idx];
-            const data09 = concat(
-              new Uint8Array([IX_TAG.WriteProofChunk]),
-              u64le(params.bufNonce),
-              new Uint8Array([params.bufferBump]),
-              u16le(ch.offset),
-              u16le(bufTotalLen),
-              ch.data,
-            );
-            const ix09: CompiledIx = {
-              programId: pid,
-              keys: [
-                { pubkey: op, isSigner: true, isWritable: true },
-                { pubkey: params.bufferAddress, isSigner: false, isWritable: true },
-                { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
-              ],
-              data: data09,
-            };
-            if (idx === 0) uploadedToBuf = true;
-            const res = await this.sendAndConfirm([ix09], idx === 0 ? 60_000 : 30_000, bhUpload);
-            signatures.push(res.signature);
-          }
-        }
+      // The IMT witness and `nfCount` are refreshed right before settlement when chunks were uploaded.
+      const finalWitness =
+        uploadedToBuf && this.refreshWitness ? await this.refreshWitness(plan.nf1, plan.nf2) : freshState;
 
-        // Refresh IMT witness & `nfCount` right before settlement if chunks were uploaded
-        const finalWitness =
-          uploadedToBuf && this.refreshWitness ? await this.refreshWitness(plan.nf1, plan.nf2) : freshState;
+      const finalSpliced = spliceFreshSettlementIx({
+        plan,
+        programId: pid,
+        epoch: this.epoch,
+        baseIxBytes: params.settlementIxBytes,
+        baseAccounts: params.settlementAccounts,
+        operator: op,
+        freshWit1: finalWitness.wit1,
+        freshWit2: finalWitness.wit2,
+        freshNfCount: finalWitness.nfCount,
+        proofInlineTail: tail,
+        proofBuf: uploadedToBuf ? { address: params.bufferAddress, autoClose: true } : undefined,
+      });
+      const finalIxs: CompiledIx[] = [
+        ...missingAtaIxs,
+        { programId: pid, keys: finalSpliced.accounts, data: finalSpliced.data },
+      ];
 
-        const finalSpliced = spliceFreshSettlementIx({
-          plan,
-          programId: pid,
-          epoch: this.epoch,
-          baseIxBytes: params.settlementIxBytes,
-          baseAccounts: params.settlementAccounts,
-          operator: op,
-          freshWit1: finalWitness.wit1,
-          freshWit2: finalWitness.wit2,
-          freshNfCount: finalWitness.nfCount,
-          proofInlineTail: tail,
-          proofBuf: uploadedToBuf ? { address: params.bufferAddress, autoClose: true } : undefined,
-        });
-
-        const settleIx: CompiledIx = { programId: pid, keys: finalSpliced.accounts, data: finalSpliced.data };
-
-        let finalIxs: CompiledIx[] = [settleIx];
-        if (missingAtaIxs.length > 0) {
-          const combCheck = measureV1TxSize({
-            feePayer: op,
-            instructions: [...missingAtaIxs, settleIx],
-            priorityFeeLamports: this.priorityFeeLamports,
-            heapSize: SOLANA_TX_V1_ZK_HEAP_SIZE,
-            maxTxSize: this.maxTxSize,
-            maxAccountLocks: this.maxAccountLocks,
-            txVersion: this.txVersion,
-            signerScheme: this.signerScheme,
-          });
-          if (combCheck.fits) {
-            // Bundle ATA creation atomically inside the settlement TX so ATA rent is NEVER lost if proof verification fails!
-            finalIxs = [...missingAtaIxs, settleIx];
-          } else {
-            throw new GatewayHttpError(
-              422,
-              "ATA_REQUIRES_PRECREATION",
-              "Missing token accounts do not fit atomically alongside settlement in this transaction size; create the recipient token account first or submit via Direct Self-Pay.",
-            );
-          }
-        }
-
-        settlementSubmitted = true;
-        const setRes = await this.sendAndConfirm(
-          finalIxs,
-          params.computeUnitLimit ?? 1_400_000,
-          undefined,
-          SOLANA_TX_V1_ZK_HEAP_SIZE,
-        );
-        for (const ix of missingAtaIxs) this.existingAtasCache.add(ix.keys[1].pubkey);
-        signatures.push(setRes.signature);
+      settlementSubmitted = true;
+      const setRes = await this.sendAndConfirm(finalIxs, settleCu, undefined, SOLANA_TX_V1_ZK_HEAP_SIZE);
+      signatures.push(setRes.signature);
+      return {
+        status: setRes.slot !== undefined ? "confirmed" : "submitted",
+        signatures,
+        finalSignature: setRes.signature,
+        slot: setRes.slot,
+        uploadTxCount: chunks.length,
+      };
+    } catch (err) {
+      if (err instanceof ConfirmationTimeoutError && settlementSubmitted) {
+        signatures.push(err.signature);
         return {
-          status: setRes.slot !== undefined ? "confirmed" : "submitted",
+          status: "submitted",
           signatures,
-          finalSignature: setRes.signature,
-          slot: setRes.slot,
+          finalSignature: err.signature,
           uploadTxCount: chunks.length,
         };
-      } catch (err) {
-        if (err instanceof ConfirmationTimeoutError && settlementSubmitted) {
-          signatures.push(err.signature);
-          return {
-            status: "submitted",
-            signatures,
-            finalSignature: err.signature,
-            uploadTxCount: chunks.length,
-          };
-        }
-        // Best-effort `0x0A CloseProofBuf` rent reclamation if settlement reverted or an upload chunk timed out!
-        if (uploadedToBuf) {
-          try {
-            await this.sendAndConfirm(
-              [
-                {
-                  programId: pid,
-                  keys: [
-                    { pubkey: op, isSigner: true, isWritable: true },
-                    { pubkey: params.bufferAddress, isSigner: false, isWritable: true },
-                  ],
-                  data: new Uint8Array([IX_TAG.CloseProofBuf]),
-                },
-              ],
-              30_000,
-            );
-          } catch {
-            // Ignore secondary cleanup error
-          }
-        }
-        if (err && typeof err === "object") {
-          const prev = (err as { broadcastCount?: number }).broadcastCount ?? 0;
-          const sent = Math.max(prev, signatures.length, uploadedToBuf ? 1 : 0);
-          if (sent > 0) (err as { broadcastCount?: number }).broadcastCount = sent;
-        }
-        throw err;
       }
-    }
-
-    // Passthrough pre-signed transaction mode
-    const sig = await this.sendRawTransaction(params.settlementIxBytes);
-    try {
-      const slot = await this.confirmSignature(sig);
-      return { status: slot !== undefined ? "confirmed" : "submitted", signatures: [sig], finalSignature: sig, slot };
-    } catch (err) {
-      if (err instanceof ConfirmationTimeoutError) {
-        return { status: "submitted", signatures: [sig], finalSignature: sig };
-      }
-      if (err && typeof err === "object") {
-        (err as { broadcastCount?: number }).broadcastCount = 1;
-      }
+      // Rent reclamation when settlement reverted or an upload chunk timed out; whatever this cannot
+      // close is left for `sweepStaleProofAccounts`.
+      if (uploadedToBuf) await this.closeProofAccount(pid, params.bufferAddress, IX_TAG.CloseProofBuf);
+      markBroadcast(err, Math.max(signatures.length, uploadedToBuf ? 1 : 0));
       throw err;
+    } finally {
+      this.activeProofAccounts.delete(params.bufferAddress);
     }
   }
 
+  /** Closes one operator-owned proof account; returns the close signature, or `null` if it did not confirm. */
+  private async closeProofAccount(pid: string, address: string, closeTag: number): Promise<string | null> {
+    if (!this.signer) return null;
+    try {
+      const res = await this.sendAndConfirm(
+        [
+          {
+            programId: pid,
+            keys: [
+              { pubkey: this.signer.publicKey, isSigner: true, isWritable: true },
+              { pubkey: address, isSigner: false, isWritable: true },
+            ],
+            data: new Uint8Array([closeTag]),
+          },
+        ],
+        30_000,
+      );
+      return res.signature;
+    } catch {
+      return null;
+    }
+  }
+
+  private async listOperatorProofAccounts(
+    pid: string,
+    filters: unknown[],
+  ): Promise<string[]> {
+    const r = await this.rpc.call<unknown>(
+      "getProgramAccounts",
+      [pid, { encoding: "base64", commitment: "confirmed", dataSlice: { offset: 0, length: 0 }, filters }],
+      { priority: "relay", maxBytes: 512 * 1024, timeoutMs: 20_000 },
+    );
+    if (!Array.isArray(r)) throw new UpstreamError({ upstream: "rpc", method: "getProgramAccounts", kind: "malformed" });
+    const out: string[] = [];
+    for (const item of r) {
+      const pk = (item as { pubkey?: unknown } | null)?.pubkey;
+      if (typeof pk === "string") out.push(pk);
+    }
+    return out;
+  }
+
+  /**
+   * Closes `ProofBuf` and `ProofState` accounts this operator funded that no relay is using any more,
+   * returning their rent to the operator. An account is closed only when no transaction has touched
+   * it for `minIdleSlots` and it does not belong to a relay running in this instance.
+   */
+  async sweepStaleProofAccounts(opts?: { minIdleSlots?: number; maxClosures?: number }): Promise<ProofAccountSweepResult> {
+    if (!this.signer || !this.programId) return { closed: [], kept: 0 };
+    const pid = this.programId;
+    const op = this.signer.publicKey;
+    const minIdleSlots = BigInt(Math.max(1, Math.floor(opts?.minIdleSlots ?? STALE_PROOF_ACCOUNT_SLOTS)));
+    const maxClosures = Math.max(1, Math.floor(opts?.maxClosures ?? 8));
+    const magic = (m: string) => base58Encode(UTF8.encode(m));
+
+    const [bufs, states] = await Promise.all([
+      this.listOperatorProofAccounts(pid, [
+        { memcmp: { offset: 0, bytes: magic(MAGIC.PRF) } },
+        { memcmp: { offset: 8, bytes: op } },
+      ]),
+      this.listOperatorProofAccounts(pid, [
+        { dataSize: PROOF_STATE_SIZE },
+        { memcmp: { offset: 0, bytes: magic(MAGIC.PROOF_STATE) } },
+        { memcmp: { offset: 40, bytes: op } },
+      ]),
+    ]);
+    const candidates = [
+      ...states.map((address) => ({ address, closeTag: IX_TAG.CloseProofState as number })),
+      ...bufs.map((address) => ({ address, closeTag: IX_TAG.CloseProofBuf as number })),
+    ];
+    if (candidates.length === 0) return { closed: [], kept: 0 };
+
+    const curSlot = await this.getSlot("relay");
+    const closed: string[] = [];
+    let kept = 0;
+    for (const c of candidates) {
+      if (closed.length >= maxClosures || this.activeProofAccounts.has(c.address)) {
+        kept += 1;
+        continue;
+      }
+      const sigs = await this.rpc.call<unknown>(
+        "getSignaturesForAddress",
+        [c.address, { limit: 1, commitment: "confirmed" }],
+        { priority: "relay" },
+      );
+      const lastSlot = Array.isArray(sigs) ? (sigs[0] as { slot?: unknown } | undefined)?.slot : undefined;
+      // Without a last-activity slot the account's age is unknown, so it is left alone.
+      if (typeof lastSlot !== "number" || !Number.isSafeInteger(lastSlot) || curSlot - BigInt(lastSlot) < minIdleSlots) {
+        kept += 1;
+        continue;
+      }
+      const sig = await this.closeProofAccount(pid, c.address, c.closeTag);
+      if (sig) closed.push(sig);
+      else kept += 1;
+    }
+    return { closed, kept };
+  }
+
+  /**
+   * Relays one Spending Card instruction signed by the operator, or, on a gateway without an operator
+   * key, forwards a client-signed transaction that invokes only the Audren program.
+   */
   async relayCard(params: {
     serializedTxBytes: Uint8Array;
     accounts?: RelayAccountMeta[];
     computeUnitLimit?: number;
-    ensureAtas?: EnsureAtaSpec[];
+    createAtas?: EnsureAtaSpec[];
   }): Promise<RelayResult> {
-    if (this.signer && this.programId && params.accounts && params.accounts.length > 0) {
-      if (params.serializedTxBytes.length === 0 || !VALID_CARD_RELAY_OPCODES.has(params.serializedTxBytes[0])) {
+    if (!this.signer || !this.programId) {
+      if (params.accounts && params.accounts.length > 0) {
         throw new GatewayHttpError(
-          400,
-          "INVALID_CARD_INSTRUCTION",
-          "Card relay only signs Audren Spending Card instructions (0x0F CardPay, 0x11 CardReclaim, 0x12 CardSwap).",
+          503,
+          "RELAY_UNAVAILABLE",
+          "This gateway holds no operator key; send a complete signed transaction as serializedTxBase64.",
         );
       }
-      const op = this.signer.publicKey;
-      const accs = params.accounts.map((a) => ({ ...a }));
-      accs[0] = { pubkey: op, isSigner: true, isWritable: true };
-      const allowed = new Set(accs.map((a) => a.pubkey));
-      const ataIxs: CompiledIx[] = [];
-      if (this.autoCreateAtas && params.ensureAtas && params.ensureAtas.length > 0) {
-        const specs = params.ensureAtas.slice(0, 2).filter((s) => Boolean(s?.owner && s?.mint));
-        const derived = specs
-          .map((s) => {
-            const tp = s.tokenProgram ?? SPL_TOKEN_PROGRAM_ID;
-            return { ...s, tp, ata: deriveAssociatedTokenAddress(s.owner, s.mint, tp) };
-          })
-          .filter((x) => allowed.has(x.ata) && !this.existingAtasCache.has(x.ata));
-        if (derived.length > 0) {
-          const infos = await this.getMultipleAccountsRaw(derived.map((d) => d.ata));
-          for (let i = 0; i < derived.length; i++) {
-            if (infos[i] !== null) this.existingAtasCache.add(derived[i].ata);
-            else {
-              ataIxs.push(
-                buildCreateAtaIdempotentIx({
-                  payer: op,
-                  ata: derived[i].ata,
-                  owner: derived[i].owner,
-                  mint: derived[i].mint,
-                  tokenProgram: derived[i].tp,
-                }),
-              );
-            }
-          }
-        }
-      }
+      const tx = assertAudrenOnlyTransaction(params.serializedTxBytes, this.programId ?? DEFAULT_PROGRAM_ID);
+      await this.sendRawTransaction(params.serializedTxBytes);
       try {
-        const res = await this.sendAndConfirm(
-          [...ataIxs, { programId: this.programId, keys: accs, data: params.serializedTxBytes }],
-          Math.min(1_400_000, (params.computeUnitLimit ?? 300_000) + ataIxs.length * 40_000),
-        );
-        for (const ix of ataIxs) this.existingAtasCache.add(ix.keys[1].pubkey);
+        const slot = await this.confirmSignature(tx.signature);
         return {
-          status: res.slot !== undefined ? "confirmed" : "submitted",
-          signatures: [res.signature],
-          finalSignature: res.signature,
-          slot: res.slot,
+          status: slot !== undefined ? "confirmed" : "submitted",
+          signatures: [tx.signature],
+          finalSignature: tx.signature,
+          slot,
         };
       } catch (err) {
         if (err instanceof ConfirmationTimeoutError) {
-          return { status: "submitted", signatures: [err.signature], finalSignature: err.signature };
+          return { status: "submitted", signatures: [tx.signature], finalSignature: tx.signature };
         }
+        markBroadcast(err, 1);
         throw err;
       }
     }
-    const sig = await this.sendRawTransaction(params.serializedTxBytes);
+
+    if (!params.accounts || params.accounts.length === 0) {
+      throw new GatewayHttpError(
+        400,
+        "INVALID_REQUEST",
+        "An operator-signed gateway relays card instructions (instructionBase64 with accounts), not pre-signed transactions.",
+      );
+    }
+    if (params.serializedTxBytes.length === 0 || !VALID_CARD_RELAY_OPCODES.has(params.serializedTxBytes[0])) {
+      throw new GatewayHttpError(
+        400,
+        "INVALID_CARD_INSTRUCTION",
+        "Card relay only signs Audren Spending Card instructions (0x0F CardPay, 0x11 CardReclaim, 0x12 CardSwap).",
+      );
+    }
+    const cu = resolveComputeUnitLimit(params.computeUnitLimit, CU_LIMIT_CARD);
+    const op = this.signer.publicKey;
+    const accs = params.accounts.map((a) => ({ ...a }));
+    accs[0] = { pubkey: op, isSigner: true, isWritable: true };
+    // Exactly the token accounts the router priced for this tap are created, inside the tap's own
+    // transaction; nothing is looked up or added here.
+    const cardAccounts = new Set(accs.map((a) => a.pubkey));
+    const ataIxs: CompiledIx[] = [];
+    for (const spec of params.createAtas ?? []) {
+      const tokenProgram = spec.tokenProgram ?? SPL_TOKEN_PROGRAM_ID;
+      const ata = isSupportedTokenProgram(tokenProgram) ? deriveAssociatedTokenAddress(spec.owner, spec.mint, tokenProgram) : null;
+      if (!this.autoCreateAtas || (params.createAtas ?? []).length > 2 || !ata || !cardAccounts.has(ata)) {
+        throw new GatewayHttpError(400, "INVALID_REQUEST", "A card relay creates at most two token accounts of the card instruction, under SPL Token or Token-2022.");
+      }
+      ataIxs.push(buildCreateAtaIdempotentIx({ payer: op, ata, owner: spec.owner, mint: spec.mint, tokenProgram }));
+    }
+    const cardIxs: CompiledIx[] = [...ataIxs, { programId: this.programId, keys: accs, data: params.serializedTxBytes }];
+    this.assertFits("card", cardIxs);
     try {
-      const slot = await this.confirmSignature(sig);
-      return { status: slot !== undefined ? "confirmed" : "submitted", signatures: [sig], finalSignature: sig, slot };
+      const res = await this.sendAndConfirm(cardIxs, Math.min(MAX_COMPUTE_UNIT_LIMIT, cu + ataIxs.length * ATA_CREATE_COMPUTE_UNITS));
+      return {
+        status: res.slot !== undefined ? "confirmed" : "submitted",
+        signatures: [res.signature],
+        finalSignature: res.signature,
+        slot: res.slot,
+      };
     } catch (err) {
       if (err instanceof ConfirmationTimeoutError) {
-        return { status: "submitted", signatures: [sig], finalSignature: sig };
-      }
-      if (err && typeof err === "object") {
-        (err as { broadcastCount?: number }).broadcastCount = 1;
+        return { status: "submitted", signatures: [err.signature], finalSignature: err.signature };
       }
       throw err;
     }
   }
 
-  /** Build a `PreopenSubmitter` that idempotently pre-opens `LeafPage` (`0x0B`), `CompactMemoPage` (`0x08`), or `CiphertextPage` (`0x07`) at >= 85% fill! */
+  /** Build a `PreopenSubmitter` that idempotently pre-opens `LeafPage` (`0x0B`), `CompactMemoPage` (`0x08`), or `CiphertextPage` (`0x07`) at >= 85% fill. */
   createPreopenSubmitter(poolConfigPda: string): PreopenSubmitter | undefined {
     if (!this.signer || !this.programId) return undefined;
     const pid = this.programId;
@@ -2366,7 +2922,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     };
   }
 
-  /** Build a permissionless `0x16 PinCheckpoint` submitter to keep `CheckpointRing` fresh against deposit-burst DoS! */
+  /** Build a permissionless `0x16 PinCheckpoint` submitter that keeps `CheckpointRing` fresh. */
   createPinCheckpointSubmitter(): (() => Promise<string | null>) | undefined {
     if (!this.signer || !this.programId) return undefined;
     const pid = this.programId;
@@ -2380,9 +2936,8 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         );
         return signature;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        // Expected when interval hasn't elapsed (7146 / 0x1bea) or nothing changed yet
-        if (/7146|0x1bea|CheckpointTooSoon/i.test(msg)) return null;
+        // Expected while the minimum pin interval has not elapsed.
+        if (programErrorCodeOf(err) === ERR_CHECKPOINT_TOO_SOON) return null;
         throw err;
       }
     };

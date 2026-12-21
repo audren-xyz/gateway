@@ -1,6 +1,6 @@
 {
   "name": "@audren-xyz/gateway-conformance",
-  "version": "1.4.2",
+  "version": "1.5.0",
   "type": "module",
   "description": "Live HTTP conformance suite for any audren-gateway/v1 endpoint.",
   "publishConfig": {
@@ -26,7 +26,7 @@
   },
   "devDependencies": {
     "@audren-xyz/gateway-core": "workspace:*",
-    "@audren-xyz/sdk": "^1.20.3",
+    "@audren-xyz/sdk": "^1.21.0",
     "@types/node": "^22.0.0",
     "typescript": "7.0.2"
   },

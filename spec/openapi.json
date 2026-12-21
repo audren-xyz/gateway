@@ -3,7 +3,7 @@
   "info": {
     "title": "Audren Gateway API (audren-gateway/v1)",
     "version": "1.0.0",
-    "description": "Optional zero-database Solana relay & witness API for Audren private payments (Shielded Vault transfers, isolated DeFi swaps, withdrawals, and Spending Cards)."
+    "description": "Optional zero-database Solana relay & witness API for Audren private payments (Shielded Vault transfers, isolated DeFi swaps, withdrawals, and Spending Cards).\n\n**Trust boundary.** A gateway is an untrusted convenience. Every `status`, `signatures[]`, `finalSignature` and `slot` it returns is the gateway's own report of what its Solana RPC told it. A client MUST confirm settlement on Solana itself (the final signature's status and the spent nullifier or output commitment, read from an RPC the client chooses) before treating a payment as settled, showing it as paid, or discarding local note state.\n\n**Errors.** Every non-2xx response body is `{ \"error\": \"UPPER_SNAKE_CODE\", \"message\": string, \"details\"?: object }`, with one exception: `GET /v1/health` answers `503` with the same `HealthResponse` body as its `200` (`ok: false`, `ready: false`, `blockers` populated), so a monitor reads one shape in both cases. Failures that are not the client's fault carry a generic message and `details.errorId`; upstream RPC text is never returned, except the number of a known Audren program error in `details.programErrorCode`.\n\n**Limits.** Each client address (IPv6 addresses by /64) has a per-minute budget of rate-limit units: a relay costs 10, a quote 4, a witness 2, any other request 1. A request over budget gets `429 RATE_LIMITED` with `Retry-After`. Request bodies are capped at 512 KiB, every pubkey field must be a 32-byte base58 address, and instruction bytes are capped at the gateway's `maxTxSize`.\n\n**Error codes.** Each code is returned with one status: `400` `INVALID_REQUEST`, `INVALID_JSON`, `INVALID_PUBKEY`, `INVALID_BASE64`, `FIELD_TOO_LARGE`, `INVALID_OPERATION_ID`, `INVALID_SUITE`, `INVALID_SETTLEMENT_IX`, `INVALID_SETTLEMENT_ACCOUNTS`, `INVALID_TOKEN_PROGRAM`, `INVALID_CARD_INSTRUCTION`, `INVALID_CARD_ACCOUNTS`, `INVALID_CARD_ACCOUNT`, `INVALID_TRANSACTION`, `SETUP_INSTRUCTIONS_NOT_ALLOWED`; `402` `FEE_REQUIRED`, `INSUFFICIENT_FEE`, `CARD_ATA_SPONSORSHIP_DISABLED`; `403` `ORIGIN_NOT_ALLOWED`; `404` `NOT_FOUND`; `405` `METHOD_NOT_ALLOWED`; `409` `NULLIFIER_ALREADY_SPENT`, `NULLIFIER_IN_FLIGHT`, `STALE_LEDGER_ACCOUNTS`, `OPERATION_ID_CONFLICT`, `QUOTE_ALREADY_USED`, `SNAPSHOT_CHANGED`; `413` `PAYLOAD_TOO_LARGE`; `422` `INVALID_PROOF`, `PROOF_EXPIRED`, `PROOF_EXPIRES_TOO_SOON`, `QUOTE_EXPIRED`, `QUOTE_OPERATION_MISMATCH`, `QUOTE_MINT_MISMATCH`, `QUOTE_SCOPE_MISMATCH`, `INVALID_FEE_ACCOUNT`, `MINT_NOT_ALLOWED`, `UNSUPPORTED_MINT`, `UNPRICED_MINT`, `RECIPIENT_ACCOUNT_MISSING`, `ATA_REQUIRES_PRECREATION`, `TX_TOO_LARGE`, `TRANSACTION_NOT_ALLOWED`, `SETTLEMENT_REJECTED`, `SETTLEMENT_FAILED`; `429` `RATE_LIMITED`, `DAILY_BUDGET_REACHED`, `NULLIFIER_COOLDOWN`, `CLIENT_COOLDOWN`; `500` `INTERNAL_ERROR`; `503` `RPC_UNAVAILABLE`, `UPSTREAM_BUSY`, `SLOTS_BUSY`, `OPERATIONS_BUSY`, `RELAY_UNAVAILABLE`, `PROOF_VERIFIER_UNAVAILABLE`, `SOL_PRICE_UNAVAILABLE`, `SOL_PRICE_OUT_OF_BAND`, `TOKEN_PRICE_OUT_OF_BAND`, `FEE_ACCOUNT_MISSING`; `504` `CONFIRMATION_TIMEOUT`. `PAYLOAD_TOO_LARGE` is a request body over 512 KiB; a single field over its own cap is `FIELD_TOO_LARGE`. Every 5xx carries `details.errorId`, and so do `SETTLEMENT_REJECTED`, `SETTLEMENT_FAILED` and `CONFIRMATION_TIMEOUT`; the gateway logs the cause under that id.\n\n**Quotes.** A quote pays for one payment. Send its `quoteId` with the relay: an unknown or expired id is `422 QUOTE_EXPIRED`, a second spend on the same quote is `409 QUOTE_ALREADY_USED` (a retry of the same spend may reuse it until it expires), and a relay sent without a `quoteId` must carry at least the fee of a quote computed at relay time.\n\n**Freshness.** `GET /v1/info`, `GET /v1/health` and `POST /v1/quote` answer from the last verified ledger and say how old it is (`ledgerAgeMs`, at most `ledgerMaxAgeMs`); only a relay forces a fresh read."
   },
   "paths": {
     "/v1/info": {
@@ -26,7 +26,7 @@
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/HealthResponse" } } }
           },
           "503": {
-            "description": "Solana RPC unreachable during gMA sync (ok=false, ready=false, blockers populated)",
+            "description": "Solana RPC unreachable during gMA sync. The body is a HealthResponse (ok=false, ready=false, blockers populated, last verified roots and cursors), not the generic ErrorResponse.",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/HealthResponse" } } }
           }
         }
@@ -49,7 +49,7 @@
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/LedgerPagesResponse" } } }
           },
           "400": { "description": "Invalid pagination cursor, snapshotNextSeq, or limit outside 1..100" },
-          "409": { "description": "Requested snapshotNextSeq no longer matches current ledger snapshot (SNAPSHOT_CHANGED)" },
+          "409": { "description": "Requested snapshotNextSeq no longer matches current ledger snapshot (SNAPSHOT_CHANGED); the current value is in details.snapshotNextSeq" },
           "503": { "description": "Solana RPC unreachable during gMA sync" }
         }
       }
@@ -66,10 +66,11 @@
             "description": "Fee quote",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/QuoteResponse" } } }
           },
-          "400": { "description": "Invalid request parameters" },
+          "400": { "description": "Invalid request parameters (INVALID_REQUEST, INVALID_JSON, INVALID_PUBKEY). Token-account creation cannot be quoted for native SOL, nor on a gateway that does not create token accounts (info.autoCreateAtas=false): create the account first and quote without createRecipientAta / createEscrowAta / extraAtaCount." },
           "413": { "description": "Request body exceeds 512 KiB limit (Cloudflare Workers & Node server)" },
-          "422": { "description": "Unsupported mint (outside 7-extension Token-2022 allowlist: TransferFeeConfig, MetadataPointer, TokenMetadata, GroupPointer, TokenGroup, GroupMemberPointer, TokenGroupMember), allowlist rejection, or unpriced mint (UNPRICED_MINT)" },
-          "503": { "description": "Live SOL/USD price temporarily unavailable" }
+          "422": { "description": "Unsupported mint (outside 7-extension Token-2022 allowlist: TransferFeeConfig, MetadataPointer, TokenMetadata, GroupPointer, TokenGroup, GroupMemberPointer, TokenGroupMember), allowlist rejection (MINT_NOT_ALLOWED), or a mint this gateway does not collect fees in (UNPRICED_MINT: fees are accepted in SOL, verified USD stablecoins, operator-priced mints, and mints the operator opted into live pricing), or a spend whose settlement cannot fit this gateway's transaction size with the ledger as it is now (TX_TOO_LARGE, with details.wireBytes / details.uniqueAccounts / details.maxTxSize): the size check a relay applies before its first transaction is applied here, so a quoted spend is one the gateway can settle" },
+          "429": { "description": "Rate limit reached (RATE_LIMITED)" },
+          "503": { "description": "SOL/USD price unavailable (SOL_PRICE_UNAVAILABLE), a live SOL or token price outside the gateway's band (SOL_PRICE_OUT_OF_BAND, TOKEN_PRICE_OUT_OF_BAND), the gateway's RPC ceiling reached (UPSTREAM_BUSY) or its RPC failing (RPC_UNAVAILABLE), or the gateway's own fee token account for the mint missing on a gateway that does not create token accounts (FEE_ACCOUNT_MISSING)" }
         }
       }
     },
@@ -93,6 +94,7 @@
     "/v1/relay/vault": {
       "post": {
         "summary": "Verify proof locally in WASM before chunk 0, then relay a shielded Vault proof via adaptive chunk upload into settlement (0x04/0x05/0x0D/0x0E or 2-stage resumable 0x13/0x14)",
+        "description": "Operator-signed gateways only (a gateway without an operator key answers 503 RELAY_UNAVAILABLE). Before the first proof chunk is broadcast the gateway checks: input bounds, and that every instruction is exactly the length the program accepts; that every program-determined account equals the PDA it derives itself (written accounts writable, no extra signer); that the nullifier is unspent, that neither it nor the client address is cooling down after a paid-for failure, and that no relay of the same nullifier is already running; that validUntilSlot, when set, is at least 150 slots ahead; the mint allow-list and token program of every visible mint; that a token payout goes to an existing token account or to the associated token account of an owner named in ensureAtas, and a SOL payout below the rent-exempt minimum to an existing account; then, on a subsidized gateway, the proof and after it the budget hold, and on a cost-recovery gateway the fee, quote and budget hold and after them the proof (the hold is returned if the proof fails). The token accounts found missing are the ones the fee is priced for and exactly the ones created, inside the settlement transaction only. The settlement instruction must carry no inline proof bytes: the whole proof travels in proofBase64. settlementAccounts and startAccounts are the instructions' account references, at most 128 each, in which an account may appear more than once; the distinct keys of the compiled transaction must fit the account-lock limit (64 on a 4,096-byte gateway, 128 above), and the settlement must fit one transaction together with every token account it creates. The daily operator budget holds what the relay may front (a fee per upload of the actual proof, per settlement transaction and per spare transaction; token-account, DefiTicket and new-ImtShard rent; on a subsidized gateway amortized page rent) and keeps what the fee did not repay.",
         "requestBody": {
           "required": true,
           "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RelayVaultRequest" } } }
@@ -106,21 +108,23 @@
             "description": "Duplicate operationId still in progress",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RelayResponse" } } }
           },
-          "400": { "description": "Invalid payload, proof exceeds suite byte cap, unsupported suiteId, or mismatched settlement opcode" },
-          "402": { "description": "Missing or insufficient relay fee for cost-recovery gateway" },
+          "400": { "description": "Invalid payload (INVALID_REQUEST, INVALID_JSON, INVALID_PUBKEY, INVALID_BASE64, INVALID_OPERATION_ID), a proof or instruction over its byte cap (FIELD_TOO_LARGE), unsupported or mismatched suiteId (INVALID_SUITE), an instruction that is not the exact length and opcode its kind takes or that carries inline proof bytes (INVALID_SETTLEMENT_IX), an account that is not the PDA the program requires (INVALID_SETTLEMENT_ACCOUNTS, with details.index / details.role / details.expected), a token program that does not own the mint (INVALID_TOKEN_PROGRAM), or caller-supplied setup instructions (SETUP_INSTRUCTIONS_NOT_ALLOWED)" },
+          "402": { "description": "No relayer fee where one is required (FEE_REQUIRED: every relay on a cost-recovery gateway, a heavy swap on a subsidized one) or a fee below the quote (INSUFFICIENT_FEE)" },
           "403": { "description": "Origin not permitted by CORS_ORIGINS" },
-          "409": { "description": "Input nullifier already spent on-chain (NULLIFIER_ALREADY_SPENT)" },
+          "409": { "description": "Input nullifier already spent on-chain (NULLIFIER_ALREADY_SPENT), a relay of the same nullifier already running (NULLIFIER_IN_FLIGHT), a ledger page account that is not the active page (STALE_LEDGER_ACCOUNTS: refresh and rebuild), a quote already used for another spend (QUOTE_ALREADY_USED), or an operationId already used for a different request (OPERATION_ID_CONFLICT)" },
           "413": { "description": "Request body exceeds 512 KiB limit (Cloudflare Workers & Node server)" },
-          "422": { "description": "Invalid SmallWood+GKR proof rejected locally before upload (INVALID_PROOF), quote scope/mint mismatch, invalid operator fee destination, or expired user-set proof deadline (PROOF_EXPIRED)" },
-          "429": { "description": "Rate limit or daily subsidized sponsorship cap reached" },
-          "500": { "description": "Unexpected internal error" },
-          "503": { "description": "All concurrent proof slots busy or RPC unavailable" }
+          "422": { "description": "Invalid SmallWood+GKR proof rejected locally before upload (INVALID_PROOF); an unknown or expired quoteId (QUOTE_EXPIRED) or one issued for another operation, mint or scope (QUOTE_OPERATION_MISMATCH, QUOTE_MINT_MISMATCH, QUOTE_SCOPE_MISMATCH); a fee destination that is not the gateway's (INVALID_FEE_ACCOUNT); a mint outside the allow-list (MINT_NOT_ALLOWED) or unsupported (UNSUPPORTED_MINT); an expired proof deadline (PROOF_EXPIRED) or one less than 150 slots ahead (PROOF_EXPIRES_TOO_SOON); a payout to an account that does not exist and cannot be created (RECIPIENT_ACCOUNT_MISSING); a settlement that cannot fit the gateway's transaction size (TX_TOO_LARGE), or cannot fit together with the token accounts it needs created, or needs one on a gateway that creates none (ATA_REQUIRES_PRECREATION); Solana preflight refusing a transaction (SETTLEMENT_REJECTED, with details.programErrorCode when an Audren program error); or a relayed transaction that landed and failed (SETTLEMENT_FAILED, details.signature)" },
+          "429": { "description": "Rate limit reached (RATE_LIMITED, with a retry-after header), daily operator budget committed (DAILY_BUDGET_REACHED), or this note (NULLIFIER_COOLDOWN) or this client address (CLIENT_COOLDOWN) is waiting after a relay that failed after the operator paid: 60 s, doubling per failure up to an hour, in details.retryAfterMs" },
+          "500": { "description": "Unexpected internal error (INTERNAL_ERROR, details.errorId)" },
+          "503": { "description": "All concurrent proof slots busy (SLOTS_BUSY), pool state or RPC unavailable (RPC_UNAVAILABLE, UPSTREAM_BUSY), operation store full of unsettled operations (OPERATIONS_BUSY), no operator key (RELAY_UNAVAILABLE), or no proof verifier (PROOF_VERIFIER_UNAVAILABLE)" },
+          "504": { "description": "A transaction was broadcast but its confirmation was not observed in time (CONFIRMATION_TIMEOUT, details.signature); check the signature on Solana before retrying" }
         }
       }
     },
     "/v1/relay/card": {
       "post": {
         "summary": "Relay a single-transaction Spending Card instruction (0x0F CardPay, 0x11 CardReclaim, 0x12 CardSwap)",
+        "description": "On an operator-signed gateway send instructionBase64 with accounts: the gateway reads the on-chain CardAccount (accounts[1]) and takes the card's asset kind, mint and token program from it. It applies the mint allow-list to that mint, requires the exact 0x0F account layout, and may create two token accounts, both for the card's own mint, and nothing else: the recipient's associated token account in the recipient slot of a token-card 0x0F CardPay (named in ensureAtas) and, in a relay whose fee pays for that account, the operator's own fee token account for the mint when it does not exist yet. On a cost-recovery gateway the recipient's account is created only by a tap whose fee covers it (quote with createRecipientAta=true); a subsidized gateway creates it from its daily budget. No token account is ever created for a native-SOL card, for 0x11 or 0x12, or under a token program other than SPL Token / Token-2022; other ensureAtas entries are ignored. A gateway with info.autoCreateAtas=false creates none and answers 422 ATA_REQUIRES_PRECREATION when the named recipient account does not exist. On a gateway without an operator key send serializedTxBase64: a complete client-signed transaction (legacy, v0, 0x81 or 0x82) that invokes the Audren program and otherwise only Compute Budget instructions and Associated Token Account creation. The gateway forwards it and reports confirmed only if it observed the confirmation.",
         "requestBody": {
           "required": true,
           "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RelayCardRequest" } } }
@@ -134,13 +138,15 @@
             "description": "Duplicate operationId still in progress",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RelayResponse" } } }
           },
-          "400": { "description": "Invalid payload or disallowed opcode (only 0x0F, 0x11, 0x12 permitted)" },
-          "402": { "description": "Unpaid card ATA creation rejected on cost-recovery gateway" },
+          "400": { "description": "Invalid payload, a disallowed opcode or an instruction that is not the exact length the program accepts (INVALID_CARD_INSTRUCTION: 0x0F is 924 B; 0x11 is 2 B, or 578 B with a cold signature; 0x12 is 926 B plus its router data), a wrong account layout or CardAccount (INVALID_CARD_ACCOUNTS, INVALID_CARD_ACCOUNT), serializedTxBase64 sent to an operator-signed gateway, or a malformed transaction (INVALID_TRANSACTION)" },
+          "402": { "description": "A cost-recovery gateway asked to create the recipient's token account by a tap that carries no fee (CARD_ATA_SPONSORSHIP_DISABLED), or a fee below the quote (INSUFFICIENT_FEE)" },
           "403": { "description": "Origin not permitted by CORS_ORIGINS" },
+          "409": { "description": "operationId already used for a different request (OPERATION_ID_CONFLICT)" },
           "413": { "description": "Request body exceeds 512 KiB limit (Cloudflare Workers & Node server)" },
-          "429": { "description": "Rate limit or daily operator sponsorship cap reached" },
-          "500": { "description": "Unexpected internal error" },
-          "503": { "description": "Solana RPC temporarily unavailable" }
+          "422": { "description": "Card mint, or the mint a 0x12 swaps into, outside the allow-list (MINT_NOT_ALLOWED) or unsupported (UNSUPPORTED_MINT), an unknown or expired quoteId (QUOTE_EXPIRED), a recipient token account that is missing on a gateway that does not create token accounts (ATA_REQUIRES_PRECREATION), an instruction over the transaction size or account-lock limit (TX_TOO_LARGE), a passthrough transaction that invokes anything but the Audren program (TRANSACTION_NOT_ALLOWED), or a transaction rejected by preflight / failed on-chain (SETTLEMENT_REJECTED, SETTLEMENT_FAILED)" },
+          "429": { "description": "Rate limit reached (RATE_LIMITED, with a retry-after header) or daily operator budget committed (DAILY_BUDGET_REACHED): every tap holds its transaction fee, and the rent it fronts, in that budget" },
+          "500": { "description": "Unexpected internal error (INTERNAL_ERROR, details.errorId)" },
+          "503": { "description": "Concurrent card relay slots busy (SLOTS_BUSY), Solana RPC unavailable (RPC_UNAVAILABLE, UPSTREAM_BUSY), or instructionBase64 sent to a gateway without an operator key (RELAY_UNAVAILABLE)" }
         }
       }
     },
@@ -148,13 +154,14 @@
       "get": {
         "summary": "Look up an idempotent relay operation status and transaction signatures by client operationId",
         "parameters": [
-          { "name": "operationId", "in": "path", "required": true, "schema": { "type": "string" } }
+          { "name": "operationId", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[A-Za-z0-9_.:-]{4,96}$" } }
         ],
         "responses": {
           "200": {
             "description": "Recorded operation status and signatures",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OperationStatusResponse" } } }
           },
+          "400": { "description": "Malformed operationId (INVALID_OPERATION_ID)" },
           "404": { "description": "Unknown operationId" }
         }
       }
@@ -209,6 +216,8 @@
           "paused": { "type": "integer" },
           "zeroIndexerGma": { "type": "boolean", "const": true },
           "proofExpirySupported": { "type": "boolean" },
+          "ledgerAgeMs": { "type": ["integer", "null"], "description": "Age of the verified ledger the cursors come from; null before the first successful read." },
+          "ledgerMaxAgeMs": { "type": "integer" },
           "relayMode": { "type": "string", "enum": ["operator-signed", "passthrough"] }
         }
       },
@@ -240,7 +249,12 @@
           "ctPageFillPct": { "type": "number" },
           "checkpointSeqs": { "type": "array", "items": { "type": "integer" } },
           "paused": { "type": "integer" },
-          "preopenActionsPending": { "type": "integer" }
+          "preopenActionsPending": { "type": "integer" },
+          "activeLeafPage": { "type": "integer" },
+          "activeMemoPage": { "type": "integer" },
+          "activeCtPage": { "type": "integer" },
+          "ledgerAgeMs": { "type": ["integer", "null"], "description": "Age of the verified ledger this answer was built from; null before the first successful read." },
+          "ledgerMaxAgeMs": { "type": "integer", "description": "Most the ledger behind this answer may age before the gateway reads it again (30000)." }
         }
       },
       "QuoteRequest": {
@@ -274,13 +288,14 @@
           "amortizedKemRentLamports": { "type": "string" },
           "quotedLamportsTotal": { "type": "string" },
           "ataCreationRentLamports": { "type": "string" },
+          "escrowTicketRentLamports": { "type": "string", "description": "Rent of the DefiTicket a heavy_swap opens, charged in full: the program refunds it to whichever payer settles the ticket, not to the gateway that opened it. \"0\" for every other operation." },
           "feeDenomination": { "type": "string", "enum": ["lamports", "micro-usdc", "atomic"] },
           "totalFeeAtomic": { "type": "string" },
           "feeMint": { "type": "string" },
           "feeAta": { "type": "string" },
-          "feeAtaExists": { "type": "boolean" },
+          "feeAtaExists": { "type": "boolean", "description": "Whether the fee token account exists on-chain, as read from Solana (a positive answer is reused for up to 60 s). Absent when no token account was looked up: the quote collects no fee, or the fee is paid in native SOL to the operator's wallet. When false on a gateway that creates token accounts, ataCreationRentLamports includes the rent of the gateway's fee token account." },
           "feeDest": { "type": "string" },
-          "feeDestExists": { "type": "boolean" },
+          "feeDestExists": { "type": "boolean", "description": "Alias of feeAtaExists; present and absent together with it." },
           "mintDecimals": { "type": "integer" },
           "tokenProgram": { "type": "string" },
           "transferFeeBps": { "type": "integer" },
@@ -326,7 +341,7 @@
       },
       "RelayVaultRequest": {
         "type": "object",
-        "required": ["kind", "settlementIxBase64"],
+        "required": ["kind", "settlementIxBase64", "settlementAccounts"],
         "allOf": [
           {
             "if": { "properties": { "suiteId": { "const": 3 } }, "required": ["suiteId"] },
@@ -342,19 +357,16 @@
           }
         ],
         "properties": {
-          "operationId": { "type": "string" },
-          "quoteId": { "type": "string" },
+          "operationId": { "type": "string", "pattern": "^[A-Za-z0-9_.:-]{4,96}$", "description": "Client-chosen idempotency key. Use a fresh, unguessable id per request (for example 96 random bits): the stored outcome is returned to whoever repeats the same request under the same id, and a different request under a known id is refused with 409 OPERATION_ID_CONFLICT." },
+          "quoteId": { "type": "string", "maxLength": 64 },
           "kind": { "type": "string", "enum": ["spend", "resumable_spend", "transact", "escrow", "heavy_open", "heavy_settle", "exit"] },
           "suiteId": { "type": "integer", "enum": [1, 3], "description": "1 = SUITE_1IN_UNION (spend, transact, escrow, heavy_open, heavy_settle, exit, resumable_spend); 3 = SUITE_2IN_UNION (ONLY valid with kind=\"resumable_spend\")." },
-          "proofBase64": { "type": "string" },
-          "settlementIxBase64": { "type": "string" },
-          "settlementAccounts": { "type": "array", "items": { "$ref": "#/components/schemas/AccountMeta" } },
-          "startIxBase64": { "type": "string" },
-          "startAccounts": { "type": "array", "items": { "$ref": "#/components/schemas/AccountMeta" } },
-          "startProofBufAccountIndex": { "type": "integer" },
-          "startProofStateAccountIndex": { "type": "integer" },
-          "proofStateAccountIndex": { "type": "integer" },
-          "computeUnitLimit": { "type": "integer" },
+          "proofBase64": { "type": "string", "description": "Canonical base64 of the whole proof (1..16,384 B for suiteId 1, 1..20,480 B for suiteId 3)." },
+          "settlementIxBase64": { "type": "string", "description": "Canonical base64 of the settlement instruction data, at most maxTxSize bytes, with a zero-length inline proof. The gateway replaces the payer (account 0), the nullifier page(s) and the proof buffer account, and splices fresh IMT witnesses and the proof tail." },
+          "settlementAccounts": { "type": "array", "minItems": 1, "maxItems": 128, "items": { "$ref": "#/components/schemas/AccountMeta" } },
+          "startIxBase64": { "type": "string", "description": "0x13 StartResumableSpend instruction data. The gateway fills its own ProofBuf (account 4) and ProofState (account 5), and the ProofState (account 4) and ProofBuf (account 5) of the 0x14 instruction." },
+          "startAccounts": { "type": "array", "minItems": 7, "maxItems": 128, "description": "Account list of the 0x13 StartResumableSpend instruction, as the SDK builds it (7 accounts, 8 with the checkpoint ring).", "items": { "$ref": "#/components/schemas/AccountMeta" } },
+          "computeUnitLimit": { "type": "integer", "minimum": 1, "maximum": 1400000, "description": "Raises the compute-unit limit of the settlement transaction. The gateway sets the limit each instruction kind needs; a lower value is ignored." },
           "ensureAtas": {
             "type": "array",
             "maxItems": 4,
@@ -383,12 +395,12 @@
           }
         ],
         "properties": {
-          "operationId": { "type": "string" },
-          "quoteId": { "type": "string" },
-          "instructionBase64": { "type": "string", "description": "Raw 0x0F CardPay, 0x11 CardReclaim, or 0x12 CardSwap instruction bytes (requires non-empty accounts[])." },
-          "serializedTxBase64": { "type": "string" },
-          "accounts": { "type": "array", "minItems": 1, "items": { "$ref": "#/components/schemas/AccountMeta" } },
-          "computeUnitLimit": { "type": "integer" },
+          "operationId": { "type": "string", "pattern": "^[A-Za-z0-9_.:-]{4,96}$" },
+          "quoteId": { "type": "string", "maxLength": 64 },
+          "instructionBase64": { "type": "string", "description": "Operator-signed gateways: raw instruction bytes at the exact length the program accepts (0x0F CardPay: 924 B; 0x11 CardReclaim: 2 B, or 578 B with a cold signature; 0x12 CardSwap: 926 B plus its router data). Requires accounts[]." },
+          "serializedTxBase64": { "type": "string", "description": "Gateways without an operator key (relayMode \"passthrough\"): a complete client-signed transaction that invokes only the Audren program. Rejected by operator-signed gateways." },
+          "accounts": { "type": "array", "minItems": 3, "maxItems": 128, "items": { "$ref": "#/components/schemas/AccountMeta" } },
+          "computeUnitLimit": { "type": "integer", "minimum": 1, "maximum": 1400000, "description": "Raises the compute-unit limit of the settlement transaction. The gateway sets the limit each instruction kind needs; a lower value is ignored." },
           "ensureAtas": {
             "type": "array",
             "maxItems": 2,
@@ -404,15 +416,26 @@
           }
         }
       },
+      "ErrorResponse": {
+        "type": "object",
+        "required": ["error", "message"],
+        "description": "Body of every non-2xx response except the 503 of GET /v1/health, which is a HealthResponse.",
+        "properties": {
+          "error": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]*$" },
+          "message": { "type": "string" },
+          "details": { "type": "object" }
+        }
+      },
       "RelayResponse": {
         "type": "object",
         "required": ["ok", "status", "signatures"],
+        "description": "The gateway's own report of a relay. `confirmed` means only that the gateway's RPC reported the final transaction at `confirmed` commitment without error; `submitted` means it was broadcast and no confirmation was observed. A client MUST confirm the settlement on Solana itself (final signature status plus the spent nullifier or output commitment, via an RPC it chooses) before treating the payment as settled.",
         "properties": {
           "ok": { "type": "boolean", "const": true },
           "operationId": { "type": "string" },
           "idempotentReplay": { "type": "boolean" },
           "status": { "type": "string", "enum": ["confirmed", "submitted", "in_progress"] },
-          "signatures": { "type": "array", "items": { "type": "string" } },
+          "signatures": { "type": "array", "maxItems": 64, "description": "Base58 signatures of the transactions broadcast for this relay, computed by the gateway from the bytes it signed (64-byte Ed25519; 2,420-byte ML-DSA-44 when the gateway advertises signerScheme \"ml-dsa-44\").", "items": { "type": "string" } },
           "finalSignature": { "type": "string" },
           "slot": { "type": "integer" },
           "uploadTxCount": { "type": "integer" }
@@ -421,6 +444,7 @@
       "OperationStatusResponse": {
         "type": "object",
         "required": ["ok", "operationId", "kind", "status", "signatures", "createdAtMs", "updatedAtMs"],
+        "description": "The gateway's stored report for one operationId, held in memory per instance for up to one hour. It is not proof of settlement: a client MUST confirm the settlement on Solana itself before relying on it. `error` is a client-safe summary.",
         "properties": {
           "ok": { "type": "boolean", "const": true },
           "operationId": { "type": "string" },

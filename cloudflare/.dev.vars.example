@@ -15,5 +15,9 @@ MAX_CONCURRENT_PROOFS=4
 # FEE_OWNER=<cold-wallet-pubkey>
 # MARGIN_BPS=500
 # PRICE_ORACLE=jupiter
+# SOL_PRICE_USD=150            # with PRICE_ORACLE=jupiter: reference the live SOL/USD price is band-checked against
+# SOL_PRICE_BAND_BPS=2500
+# LIVE_PRICE_MINTS=<mint>,<mint>  # mints whose fee may be priced by the live oracle (none by default)
+# MAX_RPC_CALLS_PER_MINUTE=600
 # MINT_RATES_JSON={"<custom-mint>":{"usdPrice":1}}
 # CORS_ORIGINS=*

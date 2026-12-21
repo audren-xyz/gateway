@@ -21,8 +21,16 @@ import {
   SolanaRpcGmaProvider,
   SolanaRpcMintInspector,
   SolanaRpcRelayExecutor,
+  UpstreamBudget,
   WSOL_MINT,
   type CustomMintRate,
+  type GatewayRequestContext,
+  type OperatorSigner,
+  envChoice,
+  envFlag,
+  envMintPolicy,
+  envNumber,
+  envPositiveNumber,
   type GatewayMintPolicy,
   type GatewayPricingMode,
   type OperatorSignerScheme,
@@ -42,11 +50,11 @@ export interface Env {
   FEE_ATA_USDC?: string;
   /** Max concurrent in-flight chunked proof uploads (default `4`, `1..32`; zero pre-funded buffer rent!). */
   MAX_CONCURRENT_PROOFS?: string;
-  PRICING_MODE?: GatewayPricingMode;
-  MINT_POLICY?: GatewayMintPolicy;
+  PRICING_MODE?: string;
+  MINT_POLICY?: string;
   SUPPORTED_MINTS?: string;
   MINT_RATES_JSON?: string;
-  PRICE_ORACLE?: "jupiter" | "static";
+  PRICE_ORACLE?: string;
   SOL_PRICE_USD?: string;
   MARGIN_BPS?: string;
   MAX_DAILY_SPONSORED_SOL?: string;
@@ -54,6 +62,12 @@ export interface Env {
   MAX_TX_SIZE?: string;
   RELAYER_SIGNER_SCHEME?: string;
   CORS_ORIGINS?: string;
+  /** Comma-separated mints whose relay fee may be priced by the live oracle (none by default). */
+  LIVE_PRICE_MINTS?: string;
+  /** Largest accepted deviation (bps) of the live SOL/USD price from `SOL_PRICE_USD` (default `2500`). */
+  SOL_PRICE_BAND_BPS?: string;
+  /** Ceiling on Solana RPC calls per minute made for requests that have not committed operator funds (default `600`). */
+  MAX_RPC_CALLS_PER_MINUTE?: string;
 }
 
 const DEFAULT_MAINNET_RPC = "https://api.mainnet-beta.solana.com";
@@ -61,15 +75,27 @@ const DEFAULT_DEVNET_RPC = "https://api.devnet.solana.com";
 const DEFAULT_FEE_PAYER = "11111111111111111111111111111111";
 export const MAX_CF_BODY_BYTES = 512 * 1024;
 
+/** Price-oracle calls per minute across all quotes (prices are cached for 60 seconds per mint). */
+const PRICE_ORACLE_CALLS_PER_MINUTE = 30;
+
 export interface CachedRuntime {
   key: string;
   sync: GmaSyncEngine;
   executor: SolanaRpcRelayExecutor;
   poolConfigPda: string;
-  handler: (req: Request) => Promise<Response>;
+  handler: (req: Request, ctx?: GatewayRequestContext) => Promise<Response>;
 }
 
 let cached: CachedRuntime | null = null;
+let cachedSigner: { raw: string; scheme: OperatorSignerScheme; signer: OperatorSigner } | null = null;
+
+/** The operator key is derived once per isolate and reused by every request that presents the same secret. */
+export function operatorSignerFor(raw: string, scheme: OperatorSignerScheme): OperatorSigner {
+  if (cachedSigner && cachedSigner.raw === raw && cachedSigner.scheme === scheme) return cachedSigner.signer;
+  const signer = parseOperatorSecretKey(raw, scheme);
+  cachedSigner = { raw, scheme, signer };
+  return signer;
+}
 const proverByModule = new WeakMap<WebAssembly.Module, Promise<AudrenWasmProver>>();
 
 function getProverForModule(mod: WebAssembly.Module): Promise<AudrenWasmProver> {
@@ -89,33 +115,10 @@ function parseJsonRecord<T>(raw: string | undefined, varName: string, blockers: 
       return parsed as Record<string, T>;
     }
     blockers.push(`${varName} must be a JSON object (e.g. {"<mint>": ...}).`);
-  } catch (err) {
-    blockers.push(`${varName} contains invalid JSON: ${err instanceof Error ? err.message : String(err)}`);
+  } catch {
+    blockers.push(`${varName} contains invalid JSON.`);
   }
   return {};
-}
-
-function parseBoolEnv(raw: string | undefined, fallback: boolean): boolean {
-  if (raw === undefined || raw.trim() === "") return fallback;
-  const v = raw.trim().toLowerCase();
-  if (v === "false" || v === "0" || v === "no") return false;
-  if (v === "true" || v === "1" || v === "yes") return true;
-  return fallback;
-}
-
-function parseFiniteNumberEnv(
-  raw: string | undefined,
-  varName: string,
-  opts: { fallback: number; min: number; max: number; integer?: boolean },
-  blockers: string[],
-): number {
-  if (raw === undefined || raw.trim() === "") return opts.fallback;
-  const n = Number(raw.trim());
-  if (!Number.isFinite(n) || n < opts.min || n > opts.max) {
-    blockers.push(`${varName} must be a finite number between ${opts.min} and ${opts.max} (got "${raw.trim()}").`);
-    return opts.fallback;
-  }
-  return opts.integer ? Math.floor(n) : n;
 }
 
 export function createCloudflareGatewayRuntime(
@@ -130,7 +133,7 @@ export function createCloudflareGatewayRuntime(
     if (rawCluster === "mainnet-beta" || rawCluster === "devnet" || rawCluster === "localnet") {
       cluster = rawCluster;
     } else {
-      configBlockers.push(`Invalid CLUSTER "${rawCluster}". Expected "mainnet-beta", "devnet", or "localnet".`);
+      configBlockers.push(`Invalid CLUSTER. Expected "mainnet-beta", "devnet", or "localnet".`);
     }
   }
   const explicitRpc = env.SOLANA_RPC_URL?.trim();
@@ -147,64 +150,85 @@ export function createCloudflareGatewayRuntime(
         ? "http://127.0.0.1:8899"
         : DEFAULT_MAINNET_RPC);
   const programId = env.PROGRAM_ID?.trim() || DEFAULT_PROGRAM_ID;
-  const epoch = parseFiniteNumberEnv(env.EPOCH, "EPOCH", { fallback: 0, min: 0, max: 1_000_000, integer: true }, configBlockers);
+  const epoch = envNumber(env.EPOCH, "EPOCH", { fallback: 0, min: 0, max: 1_000_000, integer: true }, configBlockers);
 
   const rawScheme = env.RELAYER_SIGNER_SCHEME?.trim().toLowerCase();
   let signerScheme: OperatorSignerScheme = "ed25519";
   if (rawScheme) {
     if (rawScheme === "ed25519" || rawScheme === "ml-dsa-44") signerScheme = rawScheme;
-    else configBlockers.push(`Invalid RELAYER_SIGNER_SCHEME "${rawScheme}". Expected "ed25519" or "ml-dsa-44".`);
+    else configBlockers.push(`Invalid RELAYER_SIGNER_SCHEME. Expected "ed25519" or "ml-dsa-44".`);
   }
-  const maxTxSize = parseFiniteNumberEnv(
+  const configuredMaxTxSize = envNumber(
     env.MAX_TX_SIZE,
     "MAX_TX_SIZE",
     { fallback: 4_096, min: 4_096, max: 32_768, integer: true },
     configBlockers,
   );
-  if (signerScheme === "ml-dsa-44" && maxTxSize < 8_192) {
-    configBlockers.push(`RELAYER_SIGNER_SCHEME=ml-dsa-44 requires MAX_TX_SIZE >= 8192 (got ${maxTxSize}).`);
+  if (signerScheme === "ml-dsa-44" && configuredMaxTxSize < 8_192) {
+    configBlockers.push("RELAYER_SIGNER_SCHEME=ml-dsa-44 requires MAX_TX_SIZE >= 8192.");
   }
+  // An ML-DSA-44 signature does not fit a transaction under 8,192 bytes, so that is the least such a
+  // gateway signs; the same value is what `/v1/info` advertises and what quotes are sized against.
+  const maxTxSize = signerScheme === "ml-dsa-44" ? Math.max(8_192, configuredMaxTxSize) : configuredMaxTxSize;
   const txVersion: 1 | 2 = signerScheme === "ml-dsa-44" ? 2 : 1;
-  const operatorSigner = env.RELAYER_SECRET_KEY?.trim()
-    ? parseOperatorSecretKey(env.RELAYER_SECRET_KEY, signerScheme)
-    : undefined;
+  let operatorSigner: OperatorSigner | undefined;
+  if (env.RELAYER_SECRET_KEY?.trim()) {
+    try {
+      operatorSigner = operatorSignerFor(env.RELAYER_SECRET_KEY, signerScheme);
+    } catch {
+      // The parser's message is fixed and carries nothing derived from the secret.
+      configBlockers.push("RELAYER_SECRET_KEY is malformed (expected a 32- or 64-byte key as base58, hex, or a JSON byte array).");
+    }
+  }
   const feePayer = operatorSigner?.publicKey ?? (env.FEE_PAYER?.trim() || DEFAULT_FEE_PAYER);
   const feeOwner = env.FEE_OWNER?.trim() || feePayer;
   const usdcMint = defaultUsdcMintForCluster(cluster);
 
-  const pricingMode: GatewayPricingMode = env.PRICING_MODE === "subsidized" ? "subsidized" : "cost-recovery";
+  const pricingMode = envChoice<GatewayPricingMode>(
+    env.PRICING_MODE,
+    "PRICING_MODE",
+    ["cost-recovery", "subsidized"] as const,
+    { fallback: "cost-recovery", whenInvalid: "cost-recovery" },
+    configBlockers,
+  );
   const rawSupported = (env.SUPPORTED_MINTS ?? "")
     .split(",")
     .map((s) => s.trim())
     .filter((s) => s.length > 0 && s !== "*");
-  const mintPolicy: GatewayMintPolicy =
-    env.MINT_POLICY === "allowlist" || (env.MINT_POLICY === undefined && rawSupported.length > 0)
-      ? "allowlist"
-      : "any";
+  const mintPolicy = envMintPolicy(env.MINT_POLICY, rawSupported.length, configBlockers);
 
-  let solPriceUsd: number | undefined;
-  if (env.SOL_PRICE_USD?.trim()) {
-    const parsed = Number(env.SOL_PRICE_USD.trim());
-    if (Number.isFinite(parsed) && parsed > 0) solPriceUsd = parsed;
-    else configBlockers.push(`SOL_PRICE_USD must be a positive number (got "${env.SOL_PRICE_USD.trim()}").`);
-  }
-  const priceOracleMode = env.PRICE_ORACLE ?? (cluster === "mainnet-beta" ? "jupiter" : "static");
-  const marginBps = parseFiniteNumberEnv(env.MARGIN_BPS, "MARGIN_BPS", { fallback: 500, min: 0, max: 5000, integer: true }, configBlockers);
-  const maxConcurrentProofs = parseFiniteNumberEnv(
+  let solPriceUsd = envPositiveNumber(env.SOL_PRICE_USD, "SOL_PRICE_USD", configBlockers);
+  const defaultOracle = cluster === "mainnet-beta" ? "jupiter" : "static";
+  const priceOracleMode = envChoice(env.PRICE_ORACLE, "PRICE_ORACLE", ["jupiter", "static"] as const, { fallback: defaultOracle, whenInvalid: defaultOracle }, configBlockers);
+  const marginBps = envNumber(env.MARGIN_BPS, "MARGIN_BPS", { fallback: 500, min: 0, max: 5000, integer: true }, configBlockers);
+  const maxConcurrentProofs = envNumber(
     env.MAX_CONCURRENT_PROOFS,
     "MAX_CONCURRENT_PROOFS",
     { fallback: 4, min: 1, max: 32, integer: true },
     configBlockers,
   );
-  const maxDailySol = parseFiniteNumberEnv(
+  const maxDailySol = envNumber(
     env.MAX_DAILY_SPONSORED_SOL,
     "MAX_DAILY_SPONSORED_SOL",
     { fallback: 0.25, min: 0, max: 1000 },
     configBlockers,
   );
   const maxDailySponsoredLamports = BigInt(Math.max(0, Math.round(maxDailySol * 1e9)));
-  const autoCreateAtas = parseBoolEnv(env.AUTO_CREATE_ATAS, true);
+  const autoCreateAtas = envFlag(env.AUTO_CREATE_ATAS, "AUTO_CREATE_ATAS", { fallback: true, whenInvalid: false }, configBlockers);
   const corsOrigins = (env.CORS_ORIGINS ?? "*").split(",").map((s) => s.trim()).filter(Boolean);
+  const livePriceMints = (env.LIVE_PRICE_MINTS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  const solPriceBandBps = envNumber(
+    env.SOL_PRICE_BAND_BPS,
+    "SOL_PRICE_BAND_BPS",
+    { fallback: 2_500, min: 0, max: 10_000, integer: true },
+    configBlockers,
+  );
+  const maxRpcCallsPerMinute = envNumber(
+    env.MAX_RPC_CALLS_PER_MINUTE,
+    "MAX_RPC_CALLS_PER_MINUTE",
+    { fallback: 600, min: 10, max: 1_000_000, integer: true },
+    configBlockers,
+  );
 
   const cacheKey = JSON.stringify([
     rpcUrl, cluster, programId, epoch, env.POOL_PDA ?? "", feePayer, feeOwner,
@@ -213,11 +237,13 @@ export function createCloudflareGatewayRuntime(
     env.MINT_RATES_JSON ?? "", priceOracleMode, env.SOL_PRICE_USD ?? "",
     marginBps, maxDailySol, autoCreateAtas, maxTxSize, signerScheme,
     corsOrigins.join(","), operatorSigner ? "1" : "0", wasmModule ? "1" : "0",
+    livePriceMints.join(","), solPriceBandBps, maxRpcCallsPerMinute,
   ]);
   if (!fetchImpl && cached && cached.key === cacheKey) return cached;
 
   const addrs = createGmaAddressDeriver(programId, { epoch, poolPdaOverride: env.POOL_PDA?.trim() || undefined });
-  const provider = new SolanaRpcGmaProvider(rpcUrl, fetchImpl);
+  const rpcBudget = new UpstreamBudget({ name: "rpc", callsPerMinute: maxRpcCallsPerMinute });
+  const provider = new SolanaRpcGmaProvider(rpcUrl, fetchImpl, { budget: rpcBudget });
   const sync = new GmaSyncEngine(provider, addrs);
   const pool = new ProofBufSlotAllocator({ programId, feePayer, maxConcurrent: maxConcurrentProofs });
 
@@ -226,8 +252,14 @@ export function createCloudflareGatewayRuntime(
   if (env.FEE_ATA_USDC?.trim()) feeAtas[usdcMint] = env.FEE_ATA_USDC.trim();
 
   const mintRates = parseJsonRecord<CustomMintRate>(env.MINT_RATES_JSON, "MINT_RATES_JSON", configBlockers);
-  const inspector = new SolanaRpcMintInspector(rpcUrl, fetchImpl);
-  const priceOracle = priceOracleMode === "jupiter" ? new JupiterPriceOracle({ fetch: fetchImpl }) : undefined;
+  const inspector = new SolanaRpcMintInspector(rpcUrl, fetchImpl, { budget: rpcBudget });
+  const priceOracle =
+    priceOracleMode === "jupiter"
+      ? new JupiterPriceOracle({
+          fetch: fetchImpl,
+          budget: new UpstreamBudget({ name: "price-oracle", callsPerMinute: PRICE_ORACLE_CALLS_PER_MINUTE }),
+        })
+      : undefined;
 
   const policy = new GatewayPolicyEngine({
     cluster,
@@ -245,6 +277,8 @@ export function createCloudflareGatewayRuntime(
     solPriceUsd: solPriceUsd ?? (cluster !== "mainnet-beta" ? 150 : undefined),
     marginBps,
     maxDailySponsoredLamports,
+    livePriceMints,
+    solPriceBandBps,
     corsOrigins,
     autoCreateAtas,
     maxTxSize,
@@ -262,18 +296,11 @@ export function createCloudflareGatewayRuntime(
     operatorSigner,
     feeOwner,
     fetch: fetchImpl,
+    rpcBudget,
     autoCreateAtas,
-    maxTxSize: signerScheme === "ml-dsa-44" && maxTxSize < 8_192 ? 8_192 : maxTxSize,
+    maxTxSize,
     txVersion,
-    refreshWitness: async (nf1, nf2) => {
-      const snap = await sync.sync();
-      const imt = sync.getImt();
-      if (nf2) {
-        const [wit1, wit2] = sync.prepareWitnessPair(nf1, nf2);
-        return { wit1, wit2, nfCount: snap.nfCount };
-      }
-      return { wit1: imt.buildWitness(nf1), nfCount: snap.nfCount };
-    },
+    refreshWitness: (nf1, nf2) => sync.freshWitnesses(nf1, nf2),
   });
 
   const rawHandler = createGatewayHandler({
@@ -291,7 +318,10 @@ export function createCloudflareGatewayRuntime(
       : {}),
   });
 
-  const handler = async (request: Request): Promise<Response> => {
+  const handler = async (request: Request, ctx?: GatewayRequestContext): Promise<Response> => {
+    // Cloudflare sets `CF-Connecting-IP` on every request it delivers to a Worker, so here (and only
+    // here) it is the client address the rate limiter keys on.
+    const reqCtx: GatewayRequestContext = ctx ?? { clientAddress: request.headers.get("cf-connecting-ip") ?? undefined };
     if (request.method !== "GET" && request.method !== "HEAD" && request.method !== "OPTIONS") {
       const contentLenHeader = request.headers.get("content-length");
       if (contentLenHeader) {
@@ -335,10 +365,10 @@ export function createCloudflareGatewayRuntime(
           headers: request.headers,
           body: merged,
         });
-        return rawHandler(boundedReq);
+        return rawHandler(boundedReq, reqCtx);
       }
     }
-    return rawHandler(request);
+    return rawHandler(request, reqCtx);
   };
 
   const runtime: CachedRuntime = {
@@ -358,4 +388,20 @@ export function createCloudflareGatewayHandler(
   wasmModule?: WebAssembly.Module,
 ) {
   return createCloudflareGatewayRuntime(env, fetchImpl, wasmModule).handler;
+}
+
+/**
+ * Serves one request and registers its completion with the Workers runtime. A relay is several
+ * sequential transactions followed by `ProofBuf` / `ProofState` cleanup; `waitUntil` keeps that work
+ * running when the client disconnects mid-relay instead of cancelling it with the operator's rent
+ * still locked on-chain.
+ */
+export function serveAndKeepAlive(
+  handler: (req: Request) => Promise<Response>,
+  request: Request,
+  ctx: { waitUntil(promise: Promise<unknown>): void },
+): Promise<Response> {
+  const response = handler(request);
+  ctx.waitUntil(response.then(() => undefined, () => undefined));
+  return response;
 }

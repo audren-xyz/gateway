@@ -7,13 +7,20 @@
   //     and auto-closed transient ProofBuf PDAs are derived automatically from `RELAYER_SECRET_KEY`.
   //   - Attach `RELAYER_SECRET_KEY` (and an optional private `SOLANA_RPC_URL`) via `wrangler secret put`.
   //   - Generate custom policy configs at https://audren.xyz/gateways/
+  //   - The per-client rate limit and the daily operator budget are kept per isolate by default.
+  //     Put a zone rate-limiting rule in front of this Worker, and see "Limits, budgets, and shared
+  //     state" in the README before running a subsidized gateway or more than one replica.
+  //   - The cron below pre-opens ledger pages, pins checkpoints, and every 10 minutes closes stale
+  //     ProofBuf / ProofState accounts so their rent returns to the operator.
   "name": "audren-gateway",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
   "minify": true,
   "workers_dev": true,
+  // Worker Logs: every 5xx and every refused settlement is logged with the `errorId` its response
+  // carries, so the id a client reports can be looked up here.
   "observability": {
-    "enabled": false
+    "enabled": true
   },
   "triggers": {
     "crons": ["*/2 * * * *"]

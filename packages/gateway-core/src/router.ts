@@ -1,33 +1,60 @@
 /**
- * Runtime-Agnostic Fetch-API `audren-gateway/v1` HTTP Router (Cloudflare Workers + Node 22+).
+ * Runtime-agnostic Fetch-API `audren-gateway/v1` HTTP router (Cloudflare Workers + Node 22+).
  *
- * Features:
- * - Zero-indexer pure `gMA` sync (`MaspPool` + `LeafPage` + `NullifierPage` + `CompactMemoPage` + `CiphertextPage` + `ImtShard`)
- * - Zero permanent buffer capital lockup (`0x09 WriteProofChunk` auto-creates & auto-closes `ProofBuf` PDAs!)
- * - Real `CORS_ORIGINS` enforcement, rich `GET /v1/health` readiness checklist, dynamic SPL/Token-2022 quotes
- * - Pre-upload fee & fee-account policy enforcement BEFORE chunk 0
- * - Variable-length 256-shard Depth-30 IMT witness endpoint (`POST /v1/witness`, supports 1-in & 2-in)
- * - Idempotent `operationId` tracking (`GET /v1/operations/:operationId`)
+ * Every request passes, in order: CORS origin check, the per-client rate limiter, strict input
+ * bounds, and — for relays — account, policy, budget and proof checks that all complete before the
+ * operator's key signs or its RPC broadcasts anything.
  */
 
 import {
+  base58Encode,
   bytesToHex,
+  CARD_PROOF_LEN,
+  CARD_RECLAIM_SIG_LEN,
   hexToBytes,
   IX_TAG,
+  maspPoolPda,
+  poolConfigPda,
+  rootHistPda,
   SUITE_1IN_UNION,
   SUITE_2IN_UNION,
   type AssetIdKb,
   type DigestKb,
 } from "@audren-xyz/sdk";
-import type { GmaSyncEngine } from "./gma-sync.js";
-import { deriveAssociatedTokenAddress, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID } from "./pda.js";
 import {
+  decodeBase64Strict,
+  isPubkeyString,
+  LruMap,
+  optionalIntInRange,
+  rateLimitKeyForAddress,
+  requestFingerprint,
+  requirePubkey,
+} from "./bounds.js";
+import {
+  broadcastCountOf,
+  ConfirmationTimeoutError,
   GatewayHttpError,
-  type GatewayOperation,
-  type GatewayPolicyEngine,
-  type ProofBufSlotAllocator,
+  isAudrenProgramErrorCode,
+  OnChainFailureError,
+  UpstreamError,
+} from "./errors.js";
+import type { GmaSyncEngine, GmaSyncSnapshot } from "./gma-sync.js";
+import { deriveAssociatedTokenAddress, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID } from "./pda.js";
+import type {
+  GatewayOperation,
+  GatewayPolicyEngine,
+  ProofBufSlotAllocator,
+  RelayBudgetReservation,
 } from "./pool-and-policy.js";
-import { ConfirmationTimeoutError, parseSettlementPlan } from "./rpc-executor.js";
+import {
+  MAX_COMPUTE_UNIT_LIMIT,
+  MAX_IMT_WITNESS_BYTES,
+  measureSpendRelay,
+  parseSettlementPlan,
+  type ParsedSettlementPlan,
+} from "./rpc-executor.js";
+import { verifyFixedAccounts, verifySettlementAccounts } from "./settlement-accounts.js";
+import { assertAudrenOnlyTransaction } from "./tx-inspect.js";
 
 export interface RelayAccountMeta {
   pubkey: string;
@@ -41,8 +68,10 @@ export interface EnsureAtaSpec {
   tokenProgram?: string;
 }
 
+export type RelayVaultKind = "spend" | "resumable_spend" | "transact" | "escrow" | "heavy_open" | "heavy_settle" | "exit";
+
 export interface RelayVaultParams {
-  kind: "spend" | "resumable_spend" | "transact" | "escrow" | "heavy_open" | "heavy_settle" | "exit";
+  kind: RelayVaultKind;
   suiteId: number;
   bufNonce: bigint;
   bufferAddress: string;
@@ -53,16 +82,14 @@ export interface RelayVaultParams {
   settlementAccounts?: RelayAccountMeta[];
   startIxBytes?: Uint8Array;
   startAccounts?: RelayAccountMeta[];
-  startProofBufAccountIndex?: number;
-  startProofStateAccountIndex?: number;
-  proofStateAccountIndex?: number;
-  setupInstructions?: Array<{ programId: string; keys: RelayAccountMeta[]; data: Uint8Array }>;
   computeUnitLimit?: number;
-  ensureAtas?: EnsureAtaSpec[];
+  /** Exactly the token accounts the router found missing and priced; the executor creates these and no others. */
+  createAtas?: EnsureAtaSpec[];
   quoteId?: string;
 }
 
 export interface RelayResult {
+  /** `"confirmed"` only when the executor itself observed the final transaction confirmed on its RPC. */
   status: "confirmed" | "submitted";
   signatures: string[];
   finalSignature: string;
@@ -73,32 +100,60 @@ export interface RelayResult {
 export interface RelayExecutor {
   readonly isOperatorSigned?: boolean;
   getOperatorBalanceLamports?(): Promise<bigint | undefined>;
-  getSlot?(): Promise<bigint>;
-  getAccountInfo?(address: string): Promise<{ owner: string; lamports: bigint; data: Uint8Array } | null>;
-  findMissingAccounts?(addresses: string[]): Promise<string[]>;
+  getSlot?(priority?: "public" | "relay"): Promise<bigint>;
+  /** Reads at most `maxDataBytes` leading bytes of one account. */
+  getAccountInfo?(
+    address: string,
+    opts?: { maxDataBytes?: number; priority?: "public" | "relay" },
+  ): Promise<{ owner: string; lamports: bigint; data: Uint8Array } | null>;
+  /**
+   * Which of `addresses` do not exist. Without it the router cannot check that a recipient account
+   * exists, and treats every token account a relay may create as missing.
+   */
+  findMissingAccounts?(addresses: string[], priority?: "public" | "relay"): Promise<string[]>;
   checkSignatureStatus?(
     signature: string,
-  ): Promise<{ status: "confirmed" | "failed" | "submitted"; slot?: number; error?: string }>;
+  ): Promise<{ status: "confirmed" | "failed" | "submitted"; slot?: number; programErrorCode?: number }>;
   relayVault(params: RelayVaultParams): Promise<RelayResult>;
   relayCard(params: {
     serializedTxBytes: Uint8Array;
     accounts?: RelayAccountMeta[];
     computeUnitLimit?: number;
-    ensureAtas?: EnsureAtaSpec[];
+    /** Exactly the token accounts the router priced for this card instruction. */
+    createAtas?: EnsureAtaSpec[];
   }): Promise<RelayResult>;
 }
 
 export interface GatewayOperationRecord {
   operationId: string;
-  kind: "spend" | "resumable_spend" | "transact" | "escrow" | "heavy_open" | "heavy_settle" | "exit" | "card";
+  /** Fingerprint of the request that created the record; a different request under the same id is a conflict. */
+  requestHash: string;
+  kind: RelayVaultKind | "card";
   status: "in_progress" | "submitted" | "confirmed" | "failed";
   signatures: string[];
   finalSignature?: string;
   slot?: number;
   uploadTxCount?: number;
   error?: string;
+  /** The relay's hold on the daily operator budget; internal, never returned to clients. */
+  budget?: OperationBudgetHold;
   createdAtMs: number;
   updatedAtMs: number;
+}
+
+/**
+ * A relay's hold on the daily operator budget, kept with its operation record so that a relay
+ * reported as `submitted` is reconciled when its outcome becomes known. Amounts are decimal strings
+ * so a record survives any JSON store. The hold is reconciled exactly once: `state` moves from
+ * `"held"` to `"reconciled"` on the transition to `confirmed` or `failed`.
+ */
+export interface OperationBudgetHold {
+  id: string;
+  lamports: string;
+  releaseOnConfirm: string;
+  /** UTC date of the daily budget the hold was taken from. */
+  budgetDay: string;
+  state: "held" | "reconciled";
 }
 
 export interface GatewayOperationStore {
@@ -106,25 +161,33 @@ export interface GatewayOperationStore {
   set(record: GatewayOperationRecord): Promise<void> | void;
 }
 
+/**
+ * Operation records for one instance. Expired records are dropped first, then the oldest records in
+ * a terminal state (`confirmed` / `failed`). A record that is `in_progress` or `submitted` is never
+ * evicted: when the store holds only such records, new operations are refused instead.
+ */
 export class InMemoryOperationStore implements GatewayOperationStore {
   private readonly records = new Map<string, GatewayOperationRecord>();
   private readonly maxEntries: number;
   private readonly ttlMs: number;
 
   constructor(opts?: { maxEntries?: number; ttlMs?: number }) {
-    this.maxEntries = opts?.maxEntries ?? 512;
+    this.maxEntries = Math.max(1, Math.floor(opts?.maxEntries ?? 4_096));
     this.ttlMs = opts?.ttlMs ?? 3_600_000;
   }
 
-  private prune(nowMs: number): void {
+  private makeRoom(nowMs: number): boolean {
     for (const [k, v] of this.records) {
       if (nowMs - v.updatedAtMs > this.ttlMs) this.records.delete(k);
     }
-    while (this.records.size > this.maxEntries) {
-      const oldest = this.records.keys().next().value;
-      if (oldest === undefined) break;
-      this.records.delete(oldest);
+    if (this.records.size < this.maxEntries) return true;
+    for (const [k, v] of this.records) {
+      if (v.status === "confirmed" || v.status === "failed") {
+        this.records.delete(k);
+        if (this.records.size < this.maxEntries) return true;
+      }
     }
+    return this.records.size < this.maxEntries;
   }
 
   get(operationId: string): GatewayOperationRecord | null {
@@ -138,9 +201,14 @@ export class InMemoryOperationStore implements GatewayOperationStore {
   }
 
   set(record: GatewayOperationRecord): void {
-    const now = Date.now();
+    if (!this.records.has(record.operationId) && this.records.size >= this.maxEntries && !this.makeRoom(Date.now())) {
+      throw new GatewayHttpError(
+        503,
+        "OPERATIONS_BUSY",
+        "This gateway is tracking as many unsettled operations as it can hold; retry shortly or relay without an operationId.",
+      );
+    }
     this.records.set(record.operationId, record);
-    this.prune(now);
   }
 }
 
@@ -160,22 +228,68 @@ export interface GatewayProofVerifyInput {
   proofBytes: Uint8Array;
 }
 
+/** Bytes the verifier's static proof buffer holds (`MAX_PROOF_LEN` in `audren-prover/src/wasm.rs`). */
+export const VERIFIER_PROOF_BUFFER_BYTES = 32 * 1024;
+const FOREST_SLOTS = 256;
+
+/**
+ * Wraps a SmallWood+GKR verifier so that nothing is copied into its fixed-size buffers unless it
+ * fits: an empty or oversized proof, an oversized domain context, or a malformed forest snapshot
+ * is reported as an invalid proof without calling the verifier.
+ */
+export function createBoundedProofVerifier(
+  verify: (req: GatewayProofVerifyInput) => Promise<boolean> | boolean,
+): (req: GatewayProofVerifyInput) => Promise<boolean> {
+  return async (req) => {
+    if (req.proofBytes.length === 0 || req.proofBytes.length > VERIFIER_PROOF_BUFFER_BYTES) return false;
+    if (req.domainCtx.length === 0 || req.domainCtx.length > 64) return false;
+    if (req.forestRoots.length !== FOREST_SLOTS || req.forestBasePos.length !== FOREST_SLOTS) return false;
+    if (req.nf1.length !== 32 || (req.nf2 !== undefined && req.nf2.length !== 32)) return false;
+    if ((req.cmChg !== undefined && req.cmChg.length !== 32) || (req.cmBob !== undefined && req.cmBob.length !== 32)) return false;
+    return (await verify(req)) === true;
+  };
+}
+
+export interface GatewayRequestContext {
+  /**
+   * Address of the client this request is attributed to for rate limiting, resolved by the runtime
+   * adapter from a source it controls (transport peer, or a proxy header it was configured to trust).
+   * The router never reads client-identifying headers itself.
+   */
+  clientAddress?: string;
+}
+
+export interface GatewayLogEntry {
+  /** `"error"` for a failure of the gateway or its upstream, `"warn"` for a settlement Solana refused. */
+  level: "error" | "warn";
+  errorId: string;
+  route: string;
+  name: string;
+  message: string;
+  upstreamDetail?: string;
+  stack?: string;
+}
+
 export interface GatewayRouterDeps {
   sync: GmaSyncEngine;
   pool: ProofBufSlotAllocator;
   policy: GatewayPolicyEngine;
   executor: RelayExecutor;
   operations?: GatewayOperationStore;
-  trustProxy?: boolean;
-  /** Optional local SmallWood+GKR verifier (wired by default in Node & Cloudflare Workers) that rejects invalid proofs BEFORE chunk 0! */
+  /** Local SmallWood+GKR verifier. Operator-signed Vault relays are refused when it is absent. */
   verifyProof?: (req: GatewayProofVerifyInput) => Promise<boolean> | boolean;
+  /** Receives the server-side detail of every failure whose client response is generic. */
+  logger?: (entry: GatewayLogEntry) => void;
 }
 
+/** Headers on every gateway response: CORS for the configured origins, `nosniff`, and no caching. */
 export function buildCorsHeaders(req: Request, allowedOrigins: string[]): Record<string, string> {
   const base: Record<string, string> = {
     "access-control-allow-methods": "GET,POST,OPTIONS",
     "access-control-allow-headers": "content-type,x-api-key",
     "content-type": "application/json",
+    "x-content-type-options": "nosniff",
+    "cache-control": "no-store",
   };
   if (allowedOrigins.includes("*")) {
     base["access-control-allow-origin"] = "*";
@@ -190,17 +304,6 @@ export function buildCorsHeaders(req: Request, allowedOrigins: string[]): Record
     base["vary"] = "Origin";
   }
   return base;
-}
-
-function fromB64(s: string): Uint8Array {
-  if (typeof s !== "string") {
-    throw new GatewayHttpError(400, "INVALID_BASE64", "Expected base64 string payload.");
-  }
-  try {
-    return Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
-  } catch {
-    throw new GatewayHttpError(400, "INVALID_BASE64", "Malformed base64 payload.");
-  }
 }
 
 async function parseJsonBody<T extends Record<string, unknown>>(req: Request): Promise<T> {
@@ -222,27 +325,298 @@ function toB64(b: Uint8Array): string {
   return btoa(s);
 }
 
-const VALID_CARD_OPCODES = new Set<number>([IX_TAG.CardPay, IX_TAG.CardReclaim, IX_TAG.CardSwap]);
+function parseAccountMetas(v: unknown, field: string, maxAccounts: number): RelayAccountMeta[] {
+  if (!Array.isArray(v) || v.length === 0 || v.length > maxAccounts) {
+    throw new GatewayHttpError(400, "INVALID_REQUEST", `${field} must be an array of 1..${maxAccounts} account metas.`);
+  }
+  return v.map((m, i) => {
+    const meta = m as { pubkey?: unknown; isSigner?: unknown; isWritable?: unknown } | null;
+    if (!meta || typeof meta !== "object" || typeof meta.isSigner !== "boolean" || typeof meta.isWritable !== "boolean") {
+      throw new GatewayHttpError(400, "INVALID_REQUEST", `${field}[${i}] must be { pubkey, isSigner, isWritable }.`);
+    }
+    return { pubkey: requirePubkey(meta.pubkey, `${field}[${i}].pubkey`), isSigner: meta.isSigner, isWritable: meta.isWritable };
+  });
+}
 
-export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) => Promise<Response> {
+function parseEnsureAtas(v: unknown, maxItems: number): EnsureAtaSpec[] {
+  if (v === undefined || v === null) return [];
+  if (!Array.isArray(v) || v.length > maxItems) {
+    throw new GatewayHttpError(400, "INVALID_REQUEST", `ensureAtas must be an array of at most ${maxItems} entries.`);
+  }
+  return v.map((raw, i) => {
+    const spec = raw as { owner?: unknown; mint?: unknown; tokenProgram?: unknown } | null;
+    if (!spec || typeof spec !== "object") {
+      throw new GatewayHttpError(400, "INVALID_REQUEST", `ensureAtas[${i}] must be { owner, mint, tokenProgram? }.`);
+    }
+    const tokenProgram =
+      spec.tokenProgram === undefined || spec.tokenProgram === null
+        ? SPL_TOKEN_PROGRAM_ID
+        : requirePubkey(spec.tokenProgram, `ensureAtas[${i}].tokenProgram`);
+    return {
+      owner: requirePubkey(spec.owner, `ensureAtas[${i}].owner`),
+      mint: requirePubkey(spec.mint, `ensureAtas[${i}].mint`),
+      tokenProgram,
+    };
+  });
+}
+
+function isTokenProgram(pk: string | undefined): boolean {
+  return pk === SPL_TOKEN_PROGRAM_ID || pk === TOKEN_2022_PROGRAM_ID;
+}
+
+const VALID_VAULT_KINDS = new Set<string>(["spend", "resumable_spend", "transact", "escrow", "heavy_open", "heavy_settle", "exit"]);
+const VALID_CARD_OPCODES = new Set<number>([IX_TAG.CardPay, IX_TAG.CardReclaim, IX_TAG.CardSwap]);
+const CARD_ACCOUNT_SIZE = 288;
+const CARD_MAGIC = "AUDRCRD1";
+/** A proof whose `validUntilSlot` is closer than this (about one minute) cannot finish a multi-transaction relay. */
+export const VALID_UNTIL_SAFETY_MARGIN_SLOTS = 150n;
+/** After a relay fails with operator fees already spent, its nullifiers are refused for this long. */
+export const FAILED_RELAY_COOLDOWN_MS = 60_000;
+/** Longest wait after repeated paid-for failures of one note or one client. */
+export const MAX_FAILURE_COOLDOWN_MS = 3_600_000;
+/** A failure older than this no longer lengthens the next wait. */
+const FAILURE_MEMORY_MS = 6 * 3_600_000;
+
+interface FailureRecord {
+  failures: number;
+  lastFailureMs: number;
+  untilMs: number;
+}
+const LEDGER_MAX_AGE_MS = 2_000;
+/**
+ * `/v1/info`, `/v1/health` and `/v1/quote` answer from the last verified ledger while it is younger
+ * than this; only then do they ask for a new read, at public priority, so polling them causes at most
+ * one ledger read per interval and never touches the RPC calls reserved for relays.
+ */
+export const PUBLIC_LEDGER_MAX_AGE_MS = 30_000;
+const OPERATOR_BALANCE_TTL_MS = 10_000;
+const ROUTE_COST_RELAY = 10;
+const ROUTE_COST_QUOTE = 4;
+const ROUTE_COST_WITNESS = 2;
+
+function routeCost(method: string, path: string): number {
+  if (method === "POST" && (path === "/v1/relay/vault" || path === "/v1/relay/card")) return ROUTE_COST_RELAY;
+  if (method === "POST" && path === "/v1/quote") return ROUTE_COST_QUOTE;
+  if (method === "POST" && path === "/v1/witness") return ROUTE_COST_WITNESS;
+  return 1;
+}
+
+/** Exact length of `0x0F CardPay`, and the fixed part of `0x12 CardSwap` before its router data. */
+const CARD_PAY_IX_LEN = 28 + CARD_PROOF_LEN;
+const CARD_SWAP_HEADER_LEN = 30 + CARD_PROOF_LEN;
+/** Rent-exempt minimum of an account with no data: the least a native-SOL payout can leave in a new account. */
+const RENT_EXEMPT_MINIMUM_LAMPORTS = 890_880n;
+/** JSON-RPC error code of a `sendTransaction` whose preflight simulation failed. */
+const RPC_PREFLIGHT_FAILURE = -32002;
+
+function newErrorId(): string {
+  return bytesToHex(crypto.getRandomValues(new Uint8Array(8)));
+}
+
+function publicOperation(rec: GatewayOperationRecord): Omit<GatewayOperationRecord, "requestHash" | "budget"> {
+  const { requestHash: _requestHash, budget: _budget, ...rest } = rec;
+  return rest;
+}
+
+/**
+ * Most account references one instruction may carry. This bounds the instruction's own account
+ * list, where an account may legitimately appear more than once; the transaction's account-lock
+ * limit applies to the distinct keys of the compiled transaction and is checked separately.
+ */
+export const MAX_INSTRUCTION_ACCOUNT_REFERENCES = 128;
+
+/** Distinct account keys a relayed instruction locks: the operator fee payer, the program, and its accounts. */
+function assertAccountLocks(
+  label: string,
+  accounts: readonly RelayAccountMeta[],
+  feePayer: string,
+  programId: string,
+  maxAccountLocks: number,
+): void {
+  const unique = new Set<string>([feePayer, programId]);
+  for (let i = 1; i < accounts.length; i++) unique.add(accounts[i].pubkey);
+  if (unique.size > maxAccountLocks) {
+    throw new GatewayHttpError(
+      422,
+      "TX_TOO_LARGE",
+      `${label} locks ${unique.size} distinct accounts, above this gateway's limit of ${maxAccountLocks} per transaction.`,
+      { uniqueAccounts: unique.size, maxAccountLocks },
+    );
+  }
+}
+
+export function createGatewayHandler(
+  deps: GatewayRouterDeps,
+): (req: Request, ctx?: GatewayRequestContext) => Promise<Response> {
   const opStore: GatewayOperationStore = deps.operations ?? new InMemoryOperationStore();
-  const inFlightOps = new Set<string>();
+  const verifyProof = deps.verifyProof ? createBoundedProofVerifier(deps.verifyProof) : undefined;
+  const inFlightOps = new Map<string, string>();
+  /** Notes and clients whose relays failed after the operator paid, with when they may try again. */
+  const nullifierCooldown = new LruMap<string, FailureRecord>(4_096);
+  const clientCooldown = new LruMap<string, FailureRecord>(8_192);
+  /** Nullifiers of relays running in this instance: a second relay of the same note waits for the first. */
+  const nullifiersInFlight = new Set<string>();
+  /** Operation ids whose budget hold this instance has already reconciled. */
+  const reconciledHolds = new LruMap<string, true>(8_192);
+
+  const newHold = (r: RelayBudgetReservation): OperationBudgetHold => ({
+    id: newErrorId(),
+    lamports: r.lamports.toString(),
+    releaseOnConfirm: r.releaseOnConfirm.toString(),
+    budgetDay: r.budgetDay,
+    state: "held",
+  });
+
+  /**
+   * Reconciles a hold against the daily budget, once. `not_broadcast` returns all of it; `confirmed`
+   * returns the part the settlement repaid or never spent; `failed` returns nothing, because the
+   * fees were spent and not repaid.
+   */
+  const reconcileHold = async (
+    hold: OperationBudgetHold,
+    outcome: "confirmed" | "failed" | "not_broadcast",
+  ): Promise<OperationBudgetHold> => {
+    if (hold.state !== "held" || reconciledHolds.has(hold.id)) return { ...hold, state: "reconciled" };
+    reconciledHolds.set(hold.id, true);
+    if (outcome === "not_broadcast") {
+      await deps.policy.releaseSponsoredLamports(BigInt(hold.lamports), hold.budgetDay);
+    } else if (outcome === "confirmed") {
+      await deps.policy.releaseSponsoredLamports(BigInt(hold.releaseOnConfirm), hold.budgetDay);
+    }
+    return { ...hold, state: "reconciled" };
+  };
+
+  /** Records a relay that failed after the operator paid: the wait doubles with each failure, up to an hour. */
+  const recordPaidFailure = (table: LruMap<string, FailureRecord>, key: string, nowMs: number): void => {
+    const prev = table.get(key);
+    const failures = prev && nowMs - prev.lastFailureMs < FAILURE_MEMORY_MS ? prev.failures + 1 : 1;
+    const waitMs = Math.min(MAX_FAILURE_COOLDOWN_MS, FAILED_RELAY_COOLDOWN_MS * 2 ** Math.min(failures - 1, 10));
+    table.set(key, { failures, lastFailureMs: nowMs, untilMs: nowMs + waitMs });
+  };
+  const cooldownLeftMs = (table: LruMap<string, FailureRecord>, key: string, nowMs: number): number => {
+    const rec = table.get(key);
+    return rec && rec.untilMs > nowMs ? rec.untilMs - nowMs : 0;
+  };
+  const describedErrors = new WeakMap<object, { status: number; body: Record<string, unknown> }>();
+  let balanceCache: { atMs: number; value: bigint | undefined } | null = null;
+  const log = deps.logger ?? ((entry: GatewayLogEntry) => console.error(JSON.stringify(entry)));
+
   const validOpId = (id: unknown): string | undefined => {
-    if (typeof id !== "string" || id.length === 0) return undefined;
-    const trimmed = id.trim();
-    if (!/^[A-Za-z0-9_.:-]{4,96}$/.test(trimmed)) {
+    if (id === undefined || id === null || id === "") return undefined;
+    if (typeof id !== "string" || !/^[A-Za-z0-9_.:-]{4,96}$/.test(id)) {
       throw new GatewayHttpError(
         400,
         "INVALID_OPERATION_ID",
         "operationId must be 4..96 URL-safe ASCII characters ([A-Za-z0-9_.:-])",
       );
     }
-    return trimmed;
+    return id;
   };
 
-  return async (req: Request): Promise<Response> => {
+  /** Maps any thrown value to the client response; detail of non-client errors goes to the log only, once. */
+  const describeError = (err: unknown, route: string): { status: number; body: Record<string, unknown> } => {
+    if (err instanceof GatewayHttpError) {
+      return { status: err.status, body: { error: err.code, message: err.message, ...(err.details ? { details: err.details } : {}) } };
+    }
+    if (err && typeof err === "object") {
+      const seen = describedErrors.get(err);
+      if (seen) return seen;
+    }
+    let out: { status: number; body: Record<string, unknown> };
+    /** A settlement outcome Solana decided: reported to the client and logged under the same id. */
+    const settlementOutcome = (status: number, code: string, message: string, details: Record<string, unknown>) => {
+      const errorId = newErrorId();
+      log({
+        level: "warn",
+        errorId,
+        route,
+        name: code,
+        message: Object.entries(details).map(([k, v]) => `${k}=${String(v)}`).join(" ") || code,
+        ...(err instanceof UpstreamError && err.upstreamDetail ? { upstreamDetail: err.upstreamDetail } : {}),
+      });
+      return { status, body: { error: code, message, details: { ...details, errorId } } };
+    };
+    if (err instanceof ConfirmationTimeoutError) {
+      out = settlementOutcome(
+        504,
+        "CONFIRMATION_TIMEOUT",
+        "A transaction was broadcast but its confirmation was not observed in time. Check its signature on Solana before retrying.",
+        { signature: err.signature },
+      );
+    } else if (err instanceof OnChainFailureError) {
+      const code = isAudrenProgramErrorCode(err.programErrorCode) ? err.programErrorCode : undefined;
+      out = settlementOutcome(
+        422,
+        "SETTLEMENT_FAILED",
+        `A relayed transaction was included on Solana and failed${code !== undefined ? ` with Audren program error ${code}` : ""}. Refresh pool state and rebuild the request.`,
+        { signature: err.signature, ...(code !== undefined ? { programErrorCode: code } : {}) },
+      );
+    } else if (err instanceof UpstreamError && err.kind === "rpc" && err.method === "sendTransaction" && err.rpcCode === RPC_PREFLIGHT_FAILURE) {
+      // Solana simulated the transaction and refused to broadcast it: the request, not the RPC, is
+      // what failed, whichever program reported the error.
+      const code = isAudrenProgramErrorCode(err.programErrorCode) ? err.programErrorCode : undefined;
+      out = settlementOutcome(
+        422,
+        "SETTLEMENT_REJECTED",
+        code !== undefined
+          ? `Solana preflight simulation rejected the transaction with Audren program error ${code}. Refresh pool state and rebuild the request.`
+          : "Solana preflight simulation rejected the transaction (the failure was not an Audren program error: for example a missing or frozen token account, or a router program that failed). Check the accounts the settlement names and rebuild the request.",
+        code !== undefined ? { programErrorCode: code } : {},
+      );
+    } else if (err instanceof UpstreamError && isAudrenProgramErrorCode(err.programErrorCode)) {
+      out = settlementOutcome(
+        422,
+        "SETTLEMENT_REJECTED",
+        `Solana preflight simulation rejected the transaction with Audren program error ${err.programErrorCode}. Refresh pool state and rebuild the request.`,
+        { programErrorCode: err.programErrorCode },
+      );
+    } else {
+      const errorId = newErrorId();
+      const upstream = err instanceof UpstreamError;
+      log({
+        level: "error",
+        errorId,
+        route,
+        name: err instanceof Error ? err.name : typeof err,
+        message: err instanceof Error ? err.message : String(err),
+        ...(upstream && err.upstreamDetail ? { upstreamDetail: err.upstreamDetail } : {}),
+        ...(err instanceof Error && err.stack ? { stack: err.stack } : {}),
+      });
+      out = upstream
+        ? {
+            status: 503,
+            body: {
+              error: "RPC_UNAVAILABLE",
+              message: `The gateway's upstream Solana RPC request failed (ref ${errorId}). Retry shortly or submit directly on Solana.`,
+              details: { errorId },
+            },
+          }
+        : {
+            status: 500,
+            body: { error: "INTERNAL_ERROR", message: `Internal gateway error (ref ${errorId}).`, details: { errorId } },
+          };
+    }
+    if (err && typeof err === "object") describedErrors.set(err, out);
+    return out;
+  };
+
+  return async (req: Request, ctx?: GatewayRequestContext): Promise<Response> => {
     const cors = buildCorsHeaders(req, deps.policy.config.corsOrigins);
-    const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: cors });
+    let route = req.method;
+    /**
+     * Every response goes out through here. A 5xx error body that has no `details.errorId` yet gets
+     * one, logged with the error code, so every server-side failure a client sees can be found.
+     */
+    const json = (body: unknown, status = 200, extraHeaders?: Record<string, string>) => {
+      let out = body;
+      const b = body as { error?: unknown; message?: unknown; details?: Record<string, unknown> } | null;
+      if (status >= 500 && b && typeof b === "object" && typeof b.error === "string" && typeof b.details?.errorId !== "string") {
+        const errorId = newErrorId();
+        log({ level: "error", errorId, route, name: b.error, message: typeof b.message === "string" ? b.message : b.error });
+        out = { ...b, details: { ...(b.details ?? {}), errorId } };
+      }
+      return new Response(JSON.stringify(out), { status, headers: extraHeaders ? { ...cors, ...extraHeaders } : cors });
+    };
 
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
 
@@ -253,35 +627,76 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
       !deps.policy.config.corsOrigins.includes(reqOrigin)
     ) {
       return json(
-        {
-          error: "ORIGIN_NOT_ALLOWED",
-          message: `Origin ${reqOrigin} is not in this gateway's CORS_ORIGINS allowlist.`,
-        },
+        { error: "ORIGIN_NOT_ALLOWED", message: "This Origin is not in the gateway's CORS_ORIGINS allowlist." },
         403,
       );
     }
 
-    const forwarded = deps.trustProxy
-      ? req.headers.get("x-forwarded-for")?.split(",")[0]?.trim()
-      : undefined;
-    const clientKey =
-      req.headers.get("cf-connecting-ip") ??
-      forwarded ??
-      req.headers.get("x-audren-remote-addr") ??
-      "local";
-    if (!deps.policy.checkRateLimit(clientKey)) {
-      return json({ error: "RATE_LIMITED", message: "Too many requests; retry shortly." }, 429);
+    let path: string;
+    let url: URL;
+    try {
+      url = new URL(req.url);
+      path = url.pathname;
+    } catch {
+      return json({ error: "INVALID_REQUEST", message: "Malformed request URL." }, 400);
+    }
+    route = `${req.method} ${path.startsWith("/v1/operations/") ? "/v1/operations/:id" : path}`;
+
+    const clientKey = ctx?.clientAddress === undefined ? "local" : rateLimitKeyForAddress(ctx.clientAddress);
+    if (!(await deps.policy.checkRateLimit(clientKey, routeCost(req.method, path)))) {
+      // The limiter counts per clock minute; the bucket is fresh when the next one starts.
+      const secondsLeft = Math.max(1, Math.ceil((60_000 - (Date.now() % 60_000)) / 1_000));
+      return json({ error: "RATE_LIMITED", message: "Too many requests; retry shortly." }, 429, { "retry-after": String(secondsLeft) });
     }
 
-    const url = new URL(req.url);
-    const path = url.pathname;
+    /** The verified ledger, at most `LEDGER_MAX_AGE_MS` old; a ledger that cannot be synced is a 503, never an empty one. */
+    const requireFreshLedger = async (priority: "public" | "relay" = "public"): Promise<GmaSyncSnapshot> => {
+      try {
+        return await deps.sync.syncWithTtl(LEDGER_MAX_AGE_MS, { priority });
+      } catch (err) {
+        if (err instanceof GatewayHttpError) throw err;
+        const described = describeError(err, route);
+        const errorId = (described.body.details as { errorId?: string } | undefined)?.errorId;
+        throw new GatewayHttpError(
+          503,
+          "RPC_UNAVAILABLE",
+          `Unable to sync pool state from Solana RPC${errorId ? ` (ref ${errorId})` : ""}; retry shortly.`,
+          errorId ? { errorId } : undefined,
+        );
+      }
+    };
+
+    /** Runs an RPC-backed check; any failure that is not already a client error becomes `503 RPC_UNAVAILABLE`. */
+    const viaRpc = async <T>(what: string, fn: () => Promise<T>): Promise<T> => {
+      try {
+        return await fn();
+      } catch (err) {
+        if (err instanceof GatewayHttpError) throw err;
+        const described = describeError(err, route);
+        const errorId = (described.body.details as { errorId?: string } | undefined)?.errorId;
+        // A settlement Solana refused is the caller's answer, not an RPC outage.
+        if (described.status === 422 || described.status === 504) {
+          throw new GatewayHttpError(described.status, String(described.body.error), String(described.body.message), described.body.details as Record<string, unknown>);
+        }
+        throw new GatewayHttpError(
+          503,
+          "RPC_UNAVAILABLE",
+          `Unable to ${what} on Solana RPC${errorId ? ` (ref ${errorId})` : ""}; retry shortly.`,
+          errorId ? { errorId } : undefined,
+        );
+      }
+    };
+
+    /** How old the ledger behind this answer is (`null` before the first verified read), and the most it may be. */
+    const ledgerAge = (): { ledgerAgeMs: number | null; ledgerMaxAgeMs: number } => {
+      const age = deps.sync.ledgerAgeMs();
+      return { ledgerAgeMs: Number.isFinite(age) ? Math.max(0, Math.round(age)) : null, ledgerMaxAgeMs: PUBLIC_LEDGER_MAX_AGE_MS };
+    };
 
     try {
       if (req.method === "GET" && path === "/v1/info") {
-        if (!deps.sync.getLedger()) {
-          await deps.sync.sync().catch(() => {});
-        }
-        const snap = deps.sync.snapshot();
+        // Pool cursors are advisory here; an unreachable RPC still returns the gateway's static metadata.
+        const snap = await deps.sync.syncWithTtl(PUBLIC_LEDGER_MAX_AGE_MS, { priority: "public" }).catch(() => deps.sync.snapshot());
         return json({
           protocol: "audren-gateway/v1",
           protocolVersion: 1,
@@ -315,6 +730,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
           activeCtPage: snap.ctPageSeq,
           checkpointSeqs: snap.checkpointSeqs,
           paused: snap.paused,
+          ...ledgerAge(),
           zeroIndexerGma: true,
           proofExpirySupported: true,
           relayMode: deps.executor.isOperatorSigned ? "operator-signed" : "passthrough",
@@ -323,29 +739,35 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
 
       if (req.method === "GET" && path === "/v1/health") {
         const blockers: string[] = [...deps.policy.config.configBlockers];
-        let snap: ReturnType<GmaSyncEngine["snapshot"]>;
+        let snap: GmaSyncSnapshot;
         let syncFailed = false;
         try {
-          snap = await deps.sync.syncWithTtl(2_000);
+          snap = await deps.sync.syncWithTtl(PUBLIC_LEDGER_MAX_AGE_MS, { priority: "public" });
         } catch (err) {
           syncFailed = true;
           snap = deps.sync.snapshot();
-          blockers.push(
-            `Unable to sync pool state from Solana RPC: ${err instanceof Error ? err.message : String(err)}`,
-          );
+          const errorId = (describeError(err, route).body.details as { errorId?: string } | undefined)?.errorId;
+          blockers.push(`Unable to sync pool state from Solana RPC${errorId ? ` (ref ${errorId})` : ""}.`);
         }
         let opBalance: bigint | undefined;
         if (deps.executor.getOperatorBalanceLamports) {
-          try {
-            opBalance = await deps.executor.getOperatorBalanceLamports();
-          } catch (err) {
-            blockers.push(
-              `Unable to verify operator SOL balance from RPC: ${err instanceof Error ? err.message : String(err)}`,
-            );
+          // One balance read serves every health check for 10 seconds.
+          if (balanceCache && Date.now() - balanceCache.atMs < OPERATOR_BALANCE_TTL_MS) {
+            opBalance = balanceCache.value;
+          } else {
+            try {
+              opBalance = await deps.executor.getOperatorBalanceLamports();
+              balanceCache = { atMs: Date.now(), value: opBalance };
+            } catch (err) {
+              const errorId = (describeError(err, route).body.details as { errorId?: string } | undefined)?.errorId;
+              blockers.push(`Unable to read the operator SOL balance from Solana RPC${errorId ? ` (ref ${errorId})` : ""}.`);
+            }
           }
         }
         if (!deps.executor.isOperatorSigned) {
           blockers.push("RELAYER_SECRET_KEY is not configured (gateway is running in passthrough/read-only mode).");
+        } else if (!verifyProof) {
+          blockers.push("No SmallWood+GKR proof verifier is wired, so Vault relays are refused.");
         }
         // Transient ProofBuf rent (~0.043 SOL, auto-refunded) + lazy ImtShard (~0.009) + lazy NullifierPage (~0.022) + gas = 0.10 SOL minimum working balance!
         const minWorkingLamports = 100_000_000n;
@@ -385,6 +807,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
             checkpointSeqs: snap.checkpointSeqs,
             paused: snap.paused,
             preopenActionsPending: snap.preopenActions.length,
+            ...ledgerAge(),
           },
           syncFailed ? 503 : 200,
         );
@@ -425,27 +848,13 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
           );
         }
         const limit = limitRaw;
-        let snap: ReturnType<GmaSyncEngine["snapshot"]>;
-        try {
-          const syncFn = deps.sync as GmaSyncEngine & {
-            syncWithTtl?: (maxAgeMs?: number) => Promise<ReturnType<GmaSyncEngine["snapshot"]>>;
-          };
-          snap = await (typeof syncFn.syncWithTtl === "function" ? syncFn.syncWithTtl(2_000) : deps.sync.sync());
-        } catch (err) {
-          return json(
-            {
-              error: "RPC_UNAVAILABLE",
-              message: `Unable to sync ledger pages from Solana RPC: ${err instanceof Error ? err.message : String(err)}`,
-            },
-            503,
-          );
-        }
+        const snap = await requireFreshLedger();
         if (requestedSnapSeq !== undefined && snap.nextSeq !== requestedSnapSeq) {
           return json(
             {
               error: "SNAPSHOT_CHANGED",
               message: `Ledger snapshot advanced from nextSeq=${requestedSnapSeq} to nextSeq=${snap.nextSeq}; restart pagination from page 0.`,
-              snapshotNextSeq: snap.nextSeq,
+              details: { snapshotNextSeq: snap.nextSeq },
             },
             409,
           );
@@ -517,7 +926,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
             status: 200,
             headers: {
               ...cors,
-              "content-type": "application/json",
+              // Public on-chain bytes that clients verify themselves: the one response a shared cache may hold.
               "cache-control": "public, max-age=2",
             },
           },
@@ -538,12 +947,13 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
           createEscrowAta?: boolean;
           extraAtaCount?: number;
         }>(req);
-        if (!body.operation || !body.mint) {
+        if (typeof body.operation !== "string" || body.operation.length > 32) {
           return json({ error: "INVALID_REQUEST", message: "operation and mint are required" }, 400);
         }
+        requirePubkey(body.mint, "mint");
         const quote = await deps.policy.quoteAsync({
-          operation: body.operation,
-          mint: body.mint,
+          operation: body.operation as GatewayOperation,
+          mint: body.mint as string,
           isNativeSol: body.isNativeSol,
           isResumable: body.isResumable,
           suiteId: body.suiteId,
@@ -554,20 +964,63 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
           createEscrowAta: body.createEscrowAta,
           extraAtaCount: body.extraAtaCount,
         });
+        // A spend whose settlement cannot fit this gateway's transaction size is refused here, at
+        // quote time, with the same measurement the relay applies before chunk 0: no client is quoted
+        // (and left to prove) for a relay that would then be refused.
+        if (quote.operation === "spend" || quote.operation === "transact" || quote.operation === "exit") {
+          // Sized against the ledger as last verified (at most 30 s old when Solana RPC answers).
+          const snap = await deps.sync.syncWithTtl(PUBLIC_LEDGER_MAX_AGE_MS, { priority: "public" }).catch(() => deps.sync.snapshot());
+          const isExit = quote.operation === "exit";
+          const nOut = typeof body.nOut === "number" ? body.nOut : isExit ? 0 : 2;
+          const kem = typeof body.kemCount === "number" ? body.kemCount : body.hasXwing ? 1 : 0;
+          const twoInputs = quote.suiteId === SUITE_2IN_UNION;
+          const hasRecipientNote = !isExit && (nOut >= 2 || kem > 0);
+          const tokenAsset = body.mint !== SYSTEM_PROGRAM_ID && body.isNativeSol !== true;
+          const requestedAtas =
+            (body.createRecipientAta ? 1 : 0) + (body.createEscrowAta ? 1 : 0) + (typeof body.extraAtaCount === "number" ? body.extraAtaCount : 0);
+          const fit = measureSpendRelay({
+            programId: deps.policy.config.programId,
+            epoch: deps.policy.config.epoch,
+            feePayer: deps.policy.config.feePayer,
+            maxTxSize: deps.policy.config.maxTxSize,
+            txVersion: deps.policy.config.txVersion,
+            signerScheme: deps.policy.config.signerScheme,
+            resumable: twoInputs || body.isResumable === true,
+            twoInputs,
+            hasChange: nOut >= 1,
+            hasRecipientNote,
+            recipientMemo: kem > 0 ? "xwing" : hasRecipientNote ? "compact" : "none",
+            publicAmount: isExit,
+            relayerFee: quote.pricingMode === "cost-recovery",
+            tokenAsset,
+            witnessBytes: Math.min(MAX_IMT_WITNESS_BYTES, deps.sync.maxImtWitnessBytes() + 32),
+            liveNextSeq: snap.nextSeq,
+            liveNfCount: snap.nfCount,
+            ataCreations: requestedAtas + (tokenAsset && quote.feeAtaExists === false ? 1 : 0),
+          });
+          if (!fit.fits) {
+            throw new GatewayHttpError(
+              422,
+              "TX_TOO_LARGE",
+              `This gateway (maxTxSize ${fit.maxTxSize} B, ${fit.maxAccountLocks} accounts) cannot settle this combination: it needs ${fit.wireLength} B / ${fit.accountCount} accounts in one transaction. Use fewer outputs or token-account creations, a compact Contact Channel memo instead of first-contact X-Wing mail, or submit directly on Solana (Direct Self-Pay).`,
+              { wireBytes: fit.wireLength, uniqueAccounts: fit.accountCount, maxTxSize: fit.maxTxSize },
+            );
+          }
+        }
         return json(quote);
       }
 
       if (req.method === "POST" && path === "/v1/witness") {
-        const body = await parseJsonBody<{ nf0Hex?: string; nf1Hex?: string; nf2Hex?: string }>(req);
-        const firstHex = body.nf0Hex ?? body.nf1Hex;
-        const secondHex = body.nf0Hex !== undefined ? body.nf1Hex : body.nf2Hex;
-        if (!firstHex || !/^[0-9a-fA-F]{64}$/.test(firstHex)) {
+        const body = await parseJsonBody<{ nf0Hex?: unknown; nf1Hex?: unknown }>(req);
+        const firstHex = body.nf0Hex;
+        const secondHex = body.nf1Hex === null ? undefined : body.nf1Hex;
+        if (typeof firstHex !== "string" || !/^[0-9a-fA-F]{64}$/.test(firstHex)) {
           return json({ error: "INVALID_REQUEST", message: "nf0Hex (64 hex chars) required" }, 400);
         }
-        if (secondHex !== undefined && !/^[0-9a-fA-F]{64}$/.test(secondHex)) {
+        if (secondHex !== undefined && (typeof secondHex !== "string" || !/^[0-9a-fA-F]{64}$/.test(secondHex))) {
           return json({ error: "INVALID_REQUEST", message: "nf1Hex must be 64 hex chars when provided" }, 400);
         }
-        const snap = await deps.sync.syncWithTtl(2_000);
+        const snap = await requireFreshLedger();
         const imt = deps.sync.getImt();
         const nf0 = hexToBytes(firstHex);
         const s0 = nf0[0];
@@ -581,7 +1034,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
             if (/already present|already spent|duplicate/i.test(msg)) {
-              throw new GatewayHttpError(400, "NULLIFIER_ALREADY_SPENT", msg);
+              throw new GatewayHttpError(409, "NULLIFIER_ALREADY_SPENT", msg);
             }
             throw err;
           }
@@ -615,7 +1068,7 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           if (/already present|already spent/i.test(msg)) {
-            throw new GatewayHttpError(400, "NULLIFIER_ALREADY_SPENT", msg);
+            throw new GatewayHttpError(409, "NULLIFIER_ALREADY_SPENT", msg);
           }
           throw err;
         }
@@ -642,322 +1095,572 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
       }
 
       if (req.method === "GET" && path.startsWith("/v1/operations/")) {
-        const opId = validOpId(decodeURIComponent(path.slice("/v1/operations/".length)));
+        let rawId: string;
+        try {
+          rawId = decodeURIComponent(path.slice("/v1/operations/".length));
+        } catch {
+          throw new GatewayHttpError(400, "INVALID_OPERATION_ID", "operationId is not valid percent-encoding.");
+        }
+        const opId = validOpId(rawId);
         if (!opId) return json({ error: "INVALID_REQUEST", message: "operationId required" }, 400);
         const rec = await opStore.get(opId);
-        if (!rec) return json({ error: "NOT_FOUND", message: `Unknown operationId ${opId}` }, 404);
+        if (!rec) return json({ error: "NOT_FOUND", message: "Unknown operationId." }, 404);
         if (rec.status === "submitted" && rec.finalSignature && deps.executor.checkSignatureStatus) {
           try {
             const live = await deps.executor.checkSignatureStatus(rec.finalSignature);
             if (live.status === "confirmed" || live.status === "failed") {
+              const code = isAudrenProgramErrorCode(live.programErrorCode) ? live.programErrorCode : undefined;
+              // A relay first reported as `submitted` settles its budget hold here, once, when its
+              // outcome is finally observed.
+              const budget = rec.budget ? await reconcileHold(rec.budget, live.status) : undefined;
               const updated: GatewayOperationRecord = {
                 ...rec,
+                ...(budget ? { budget } : {}),
                 status: live.status,
                 slot: live.slot ?? rec.slot,
-                error: live.error ?? rec.error,
+                ...(live.status === "failed"
+                  ? { error: `The final transaction was included on Solana and failed${code !== undefined ? ` with Audren program error ${code}` : ""}.` }
+                  : {}),
                 updatedAtMs: Date.now(),
               };
               await opStore.set(updated);
-              return json({ ok: true, ...updated });
-            }
-          } catch {
-            // Keep stored submitted state on transient RPC error
-          }
-        }
-        return json({ ok: true, ...rec });
-      }
-
-      if (req.method === "POST" && path === "/v1/relay/vault") {
-        const body = await parseJsonBody<{
-          operationId?: string;
-          quoteId?: string;
-          kind?: "spend" | "resumable_spend" | "transact" | "escrow" | "heavy_open" | "heavy_settle" | "exit";
-          suiteId?: number;
-          proofBase64?: string;
-          settlementIxBase64?: string;
-          settlementAccounts?: RelayAccountMeta[];
-          startIxBase64?: string;
-          startAccounts?: RelayAccountMeta[];
-          startProofBufAccountIndex?: number;
-          startProofStateAccountIndex?: number;
-          proofStateAccountIndex?: number;
-          setupInstructions?: Array<{ programId: string; keys: RelayAccountMeta[]; dataBase64: string }>;
-          computeUnitLimit?: number;
-          ensureAtas?: EnsureAtaSpec[];
-        }>(req);
-        if (
-          !body.kind ||
-          !body.settlementIxBase64 ||
-          (body.kind !== "heavy_settle" && !body.proofBase64) ||
-          (body.kind === "resumable_spend" && (!body.startIxBase64 || !body.startAccounts?.length))
-        ) {
-          return json(
-            {
-              error: "INVALID_REQUEST",
-              message:
-                "Missing required vault relay fields (kind, proofBase64, settlementIxBase64; plus startIxBase64/startAccounts for resumable_spend)",
-            },
-            400,
-          );
-        }
-        const suiteId = body.suiteId ?? SUITE_1IN_UNION;
-        if (body.kind !== "heavy_settle" && suiteId !== SUITE_1IN_UNION && suiteId !== SUITE_2IN_UNION) {
-          return json(
-            {
-              error: "INVALID_REQUEST",
-              message: `Unsupported suiteId ${String(suiteId)}. Expected 1 (SUITE_1IN_UNION) or 3 (SUITE_2IN_UNION).`,
-            },
-            400,
-          );
-        }
-
-        const opId = validOpId(body.operationId);
-        let reservedOpId = false;
-        if (opId) {
-          if (inFlightOps.has(opId)) {
-            return json({ ok: true, operationId: opId, status: "in_progress", signatures: [] }, 202);
-          }
-          inFlightOps.add(opId);
-          reservedOpId = true;
-          try {
-            const existing = await opStore.get(opId);
-            if (existing) {
-              if (existing.status === "confirmed" || existing.status === "submitted") {
-                inFlightOps.delete(opId);
-                reservedOpId = false;
-                return json({
-                  ok: true,
-                  operationId: opId,
-                  idempotentReplay: true,
-                  status: existing.status,
-                  signatures: existing.signatures,
-                  finalSignature: existing.finalSignature ?? "",
-                  slot: existing.slot,
-                  uploadTxCount: existing.uploadTxCount,
-                });
-              }
-              if (existing.status === "in_progress") {
-                inFlightOps.delete(opId);
-                reservedOpId = false;
-                return json({ ok: true, operationId: opId, status: "in_progress", signatures: existing.signatures }, 202);
-              }
+              return json({ ok: true, ...publicOperation(updated) });
             }
           } catch (err) {
-            inFlightOps.delete(opId);
-            reservedOpId = false;
-            throw err;
+            // The stored `submitted` state stands when the status lookup itself fails.
+            describeError(err, route);
           }
         }
+        return json({ ok: true, ...publicOperation(rec) });
+      }
+
+      /**
+       * Idempotency gate. Returns a response when the operation id is already known (replay, still
+       * running, or reused for a different request); otherwise marks the id as running in this instance.
+       */
+      const beginOperation = async (opId: string | undefined, requestHash: string): Promise<Response | null> => {
+        if (!opId) return null;
+        const conflict = () =>
+          json(
+            {
+              error: "OPERATION_ID_CONFLICT",
+              message: "This operationId was already used for a different request. Use a fresh operationId per request.",
+            },
+            409,
+          );
+        const running = inFlightOps.get(opId);
+        if (running !== undefined) {
+          if (running !== requestHash) return conflict();
+          return json({ ok: true, operationId: opId, status: "in_progress", signatures: [] }, 202);
+        }
+        // The id is claimed before the stored record is read, so two requests that arrive together
+        // cannot both find it free.
+        inFlightOps.set(opId, requestHash);
+        let existing: GatewayOperationRecord | null;
+        try {
+          existing = await opStore.get(opId);
+        } catch (err) {
+          inFlightOps.delete(opId);
+          throw err;
+        }
+        if (existing) {
+          const answer = ((): Response | null => {
+            if (existing.requestHash !== requestHash) return conflict();
+            if (existing.status === "confirmed" || existing.status === "submitted") {
+              return json({
+                ok: true,
+                operationId: opId,
+                idempotentReplay: true,
+                status: existing.status,
+                signatures: existing.signatures,
+                ...(existing.finalSignature ? { finalSignature: existing.finalSignature } : {}),
+                ...(existing.slot !== undefined ? { slot: existing.slot } : {}),
+                ...(existing.uploadTxCount !== undefined ? { uploadTxCount: existing.uploadTxCount } : {}),
+              });
+            }
+            if (existing.status === "in_progress") {
+              return json({ ok: true, operationId: opId, status: "in_progress", signatures: existing.signatures }, 202);
+            }
+            return null;
+          })();
+          if (answer) {
+            inFlightOps.delete(opId);
+            return answer;
+          }
+        }
+        return null;
+      };
+
+      /**
+       * Runs one relay under its operation record and its hold on the daily budget. The hold is
+       * reconciled when the outcome is known: at once for a relay that never broadcast, confirmed or
+       * failed; later, through `GET /v1/operations/:id`, for one reported as `submitted`.
+       */
+      const runRelay = async (p: {
+        opId: string | undefined;
+        requestHash: string;
+        kind: GatewayOperationRecord["kind"];
+        hold: OperationBudgetHold;
+        cooldownNullifiers?: Uint8Array[];
+        run: () => Promise<RelayResult>;
+      }): Promise<Response> => {
+        const startedAt = Date.now();
+        let hold = p.hold;
+        try {
+          if (p.opId) {
+            await opStore.set({
+              operationId: p.opId,
+              requestHash: p.requestHash,
+              kind: p.kind,
+              status: "in_progress",
+              signatures: [],
+              budget: hold,
+              createdAtMs: startedAt,
+              updatedAtMs: startedAt,
+            });
+          }
+        } catch (err) {
+          await reconcileHold(hold, "not_broadcast");
+          throw err;
+        }
+        let res: RelayResult;
+        try {
+          res = await p.run();
+        } catch (err) {
+          const spentFees = broadcastCountOf(err) > 0 || err instanceof ConfirmationTimeoutError || err instanceof OnChainFailureError;
+          hold = await reconcileHold(hold, spentFees ? "failed" : "not_broadcast");
+          if (spentFees) {
+            // The operator paid and was not repaid: the note and the client both wait, longer each time.
+            const failedAt = Date.now();
+            for (const nf of p.cooldownNullifiers ?? []) recordPaidFailure(nullifierCooldown, bytesToHex(nf), failedAt);
+            if (ctx?.clientAddress !== undefined) recordPaidFailure(clientCooldown, clientKey, failedAt);
+          }
+          if (p.opId) {
+            const failure = describeError(err, route);
+            const signature =
+              err instanceof ConfirmationTimeoutError || err instanceof OnChainFailureError ? err.signature : undefined;
+            await opStore.set({
+              operationId: p.opId,
+              requestHash: p.requestHash,
+              kind: p.kind,
+              status: "failed",
+              signatures: signature ? [signature] : [],
+              ...(signature ? { finalSignature: signature } : {}),
+              error: String(failure.body.message),
+              budget: hold,
+              createdAtMs: startedAt,
+              updatedAtMs: Date.now(),
+            });
+          }
+          throw err;
+        }
+        // `submitted` leaves the hold in place: the outcome is not known yet.
+        if (res.status === "confirmed") hold = await reconcileHold(hold, "confirmed");
+        if (p.opId) {
+          await opStore.set({
+            operationId: p.opId,
+            requestHash: p.requestHash,
+            kind: p.kind,
+            status: res.status,
+            signatures: res.signatures,
+            finalSignature: res.finalSignature,
+            slot: res.slot,
+            uploadTxCount: res.uploadTxCount,
+            budget: hold,
+            createdAtMs: startedAt,
+            updatedAtMs: Date.now(),
+          });
+        }
+        return json({ ok: true, ...(p.opId ? { operationId: p.opId } : {}), ...res });
+      };
+
+      const maxTxSize = deps.policy.config.maxTxSize;
+      const maxAccountLocks = maxTxSize > 4_096 ? 128 : 64;
+      const maxAccounts = MAX_INSTRUCTION_ACCOUNT_REFERENCES;
+
+      if (req.method === "POST" && path === "/v1/relay/vault") {
+        const body = await parseJsonBody<Record<string, unknown>>(req);
+        if (typeof body.kind !== "string" || !VALID_VAULT_KINDS.has(body.kind)) {
+          return json(
+            { error: "INVALID_REQUEST", message: "kind must be one of spend, resumable_spend, transact, escrow, heavy_open, heavy_settle, exit." },
+            400,
+          );
+        }
+        if (!deps.executor.isOperatorSigned) {
+          throw new GatewayHttpError(
+            503,
+            "RELAY_UNAVAILABLE",
+            "This gateway holds no operator key and cannot relay Vault proofs. Submit directly on Solana (Direct Self-Pay) or use an operator-signed gateway.",
+          );
+        }
+        const kind = body.kind as RelayVaultKind;
+        if (body.setupInstructions !== undefined && !(Array.isArray(body.setupInstructions) && body.setupInstructions.length === 0)) {
+          throw new GatewayHttpError(
+            400,
+            "SETUP_INSTRUCTIONS_NOT_ALLOWED",
+            "Caller-supplied setup instructions are never signed by the operator. Gateways pre-open ledger pages themselves and create allow-listed token accounts via ensureAtas.",
+          );
+        }
+        const suiteId = body.suiteId === undefined ? SUITE_1IN_UNION : body.suiteId;
+        if (suiteId !== SUITE_1IN_UNION && suiteId !== SUITE_2IN_UNION) {
+          return json(
+            { error: "INVALID_REQUEST", message: "Unsupported suiteId. Expected 1 (SUITE_1IN_UNION) or 3 (SUITE_2IN_UNION)." },
+            400,
+          );
+        }
+        if (body.quoteId !== undefined && (typeof body.quoteId !== "string" || body.quoteId.length > 64)) {
+          return json({ error: "INVALID_REQUEST", message: "quoteId must be a string of at most 64 characters." }, 400);
+        }
+        const quoteId = body.quoteId as string | undefined;
+        const computeUnitLimit =
+          body.computeUnitLimit === undefined || body.computeUnitLimit === null
+            ? undefined
+            : optionalIntInRange(body.computeUnitLimit, "computeUnitLimit", 1, MAX_COMPUTE_UNIT_LIMIT, MAX_COMPUTE_UNIT_LIMIT);
+        const settlementAccounts = parseAccountMetas(body.settlementAccounts, "settlementAccounts", maxAccounts);
+        const startAccounts =
+          kind === "resumable_spend" ? parseAccountMetas(body.startAccounts, "startAccounts", maxAccounts) : undefined;
+        const ensureAtas = parseEnsureAtas(body.ensureAtas, 4);
+        const opId = validOpId(body.operationId);
+
+        const settlementIxBytes = decodeBase64Strict(body.settlementIxBase64, "settlementIxBase64", maxTxSize);
+        const startIxBytes =
+          kind === "resumable_spend" ? decodeBase64Strict(body.startIxBase64, "startIxBase64", maxTxSize) : undefined;
+        const maxProofForSuite = suiteId === SUITE_2IN_UNION ? 20_480 : 16_384;
+        const proofBytes =
+          kind === "heavy_settle" ? new Uint8Array(0) : decodeBase64Strict(body.proofBase64, "proofBase64", maxProofForSuite);
+        if (settlementIxBytes.length === 0 || (startIxBytes !== undefined && startIxBytes.length === 0)) {
+          return json({ error: "INVALID_REQUEST", message: "settlementIxBase64 (and startIxBase64 for resumable_spend) must not be empty." }, 400);
+        }
+        if (kind !== "heavy_settle" && proofBytes.length === 0) {
+          return json({ error: "INVALID_REQUEST", message: "proofBase64 must decode to a non-empty proof." }, 400);
+        }
+
+        const requestHash = requestFingerprint(body);
+        const early = await beginOperation(opId, requestHash);
+        if (early) return early;
+        const lockedNullifiers: string[] = [];
 
         try {
-          const proofBytes = body.proofBase64 ? fromB64(body.proofBase64) : new Uint8Array(0);
-          const settlementIxBytes = fromB64(body.settlementIxBase64);
-          const startIxBytes = body.startIxBase64 ? fromB64(body.startIxBase64) : undefined;
-          if (body.setupInstructions && body.setupInstructions.length > 0) {
-            throw new GatewayHttpError(
-              400,
-              "SETUP_INSTRUCTIONS_NOT_ALLOWED",
-              "Arbitrary caller setupInstructions are rejected for operator key safety. Gateways pre-open ledger pages automatically and create allowlisted token accounts via ensureAtas.",
-            );
-          }
+          const programId = deps.policy.config.programId;
+          const epoch = deps.policy.config.epoch;
+          const snap = await requireFreshLedger("relay");
 
-          const maxProofForSuite = suiteId === SUITE_2IN_UNION ? 20_480 : 16_384;
-          if (body.kind !== "heavy_settle" && proofBytes.length > maxProofForSuite) {
-            throw new GatewayHttpError(
-              400,
-              "PAYLOAD_TOO_LARGE",
-              `Proof (${proofBytes.length} B) exceeds ${maxProofForSuite} B limit for suiteId=${suiteId}.`,
-            );
-          }
-
-          let reservedVaultLamports = 0n;
-          if (deps.executor.isOperatorSigned && body.kind === "heavy_settle") {
-            if (settlementIxBytes.length < 2 || settlementIxBytes[0] !== IX_TAG.SettleDefiEscrow) {
+          if (kind === "heavy_settle") {
+            // `[0x0E, 1]` refunds an expired ticket; `[0x0E, 0, hasMemoPage2, ...router data]` executes the swap.
+            const settleMode = settlementIxBytes[1];
+            const wellFormed =
+              settlementIxBytes[0] === IX_TAG.SettleDefiEscrow &&
+              ((settleMode === 1 && settlementIxBytes.length === 2) ||
+                (settleMode === 0 && settlementIxBytes.length >= 3 && settlementIxBytes[2] <= 1));
+            if (!wellFormed || settlementAccounts.length < 18) {
               throw new GatewayHttpError(
                 400,
                 "INVALID_SETTLEMENT_IX",
-                "heavy_settle requires a valid 0x0E SettleDefiEscrow instruction.",
+                "heavy_settle requires a 0x0E SettleDefiEscrow instruction of the exact length its mode takes, with its 18 fixed accounts.",
               );
             }
-            reservedVaultLamports = 10_000n;
-            deps.policy.reserveSponsoredLamports(reservedVaultLamports);
-          }
-
-          if (
-            deps.executor.isOperatorSigned &&
-            body.kind !== "heavy_settle" &&
-            body.settlementAccounts &&
-            body.settlementAccounts.length > 0
-          ) {
-            const plan = parseSettlementPlan({
-              kind: body.kind,
-              settlementIxBytes,
-              settlementAccounts: body.settlementAccounts,
-              startIxBytes,
-              startAccounts: body.startAccounts,
-              feeOwner: deps.policy.config.feeOwner,
-              programId: deps.policy.config.programId,
-              epoch: deps.policy.config.epoch,
+            verifyFixedAccounts(
+              "0x0E SettleDefiEscrow",
+              {
+                fixed: [
+                  { index: 1, role: "MaspPool", pubkey: maspPoolPda(programId, epoch).address, writable: true },
+                  { index: 2, role: "RootHistory", pubkey: rootHistPda(programId, epoch).address, writable: true },
+                  { index: 3, role: "PoolConfig", pubkey: poolConfigPda(programId, epoch).address, writable: true },
+                ],
+                caller: [],
+                pagesStart: settlementAccounts.length,
+                pagesEnd: settlementAccounts.length,
+                leafPagesMax: 0,
+                memoPages: 0,
+                ctPages: 0,
+                nfPagesMin: 0,
+                nfPagesMax: 0,
+              },
+              settlementAccounts,
+            );
+            await viaRpc("inspect the escrow mints", async () => {
+              await deps.policy.assertRelayableMint(settlementAccounts[7].pubkey, settlementAccounts[8].pubkey);
+              await deps.policy.assertRelayableMint(settlementAccounts[14].pubkey, settlementAccounts[15].pubkey);
             });
-            if (!deps.sync.getLedger()) {
-              await deps.sync.sync().catch(() => {});
+            assertAccountLocks("0x0E SettleDefiEscrow", settlementAccounts, deps.policy.config.feePayer, programId, maxAccountLocks);
+            // The settle is one transaction, and this is the only place its fee is held. The hold is
+            // released when it confirms: the open's fee already paid for it, and the program refunds
+            // the ticket and escrow rent to this payer.
+            const settleFee = deps.policy.config.baseTxFeeLamports;
+            const budgetDay = await deps.policy.reserveSponsoredLamports(settleFee);
+            const hold = newHold({ lamports: settleFee, releaseOnConfirm: settleFee, budgetDay, createsFeeAccount: false });
+            const lease = deps.pool.acquire();
+            if (!lease) {
+              await reconcileHold(hold, "not_broadcast");
+              return json({ error: "SLOTS_BUSY", message: "All concurrent relay slots are busy; retry in a few seconds." }, 503);
             }
-            if (deps.sync.isNullifierSpent(plan.nf1) || (plan.nf2 && deps.sync.isNullifierSpent(plan.nf2))) {
-              throw new GatewayHttpError(
-                409,
-                "NULLIFIER_ALREADY_SPENT",
-                "One or more input nullifiers are already spent on-chain; refusing to upload or stage proof.",
-              );
-            }
-            if (plan.validUntilSlot !== undefined && deps.executor.getSlot) {
-              let curSlot: bigint;
-              try {
-                curSlot = await deps.executor.getSlot();
-              } catch (err) {
-                throw new GatewayHttpError(
-                  503,
-                  "RPC_UNAVAILABLE",
-                  `Unable to verify current Solana slot for proof expiry check: ${err instanceof Error ? err.message : String(err)}`,
-                );
-              }
-              if (curSlot > plan.validUntilSlot) {
-                throw new GatewayHttpError(
-                  422,
-                  "PROOF_EXPIRED",
-                  `Proof validUntilSlot (${plan.validUntilSlot}) is already behind current Solana slot (${curSlot}); regenerate with a fresh deadline.`,
-                );
-              }
-            }
-            const nonFeeAtas = new Set<string>();
-            for (const a of plan.autoAtas) {
-              if (a.role !== "fee_ata") nonFeeAtas.add(a.ata);
-            }
-            for (const spec of (body.ensureAtas ?? []).slice(0, 4)) {
-              if (!spec?.owner || !spec?.mint) continue;
-              try {
-                const ata = deriveAssociatedTokenAddress(spec.owner, spec.mint, spec.tokenProgram ?? SPL_TOKEN_PROGRAM_ID);
-                if (ata !== plan.feeDest && plan.allowedRecipientOrTokenAccounts.has(ata)) {
-                  nonFeeAtas.add(ata);
-                }
-              } catch {
-                // Ignored
-              }
-            }
-            let missingAtaCount = nonFeeAtas.size;
-            const vaultProbeAtas = [
-              ...nonFeeAtas,
-              ...(plan.feeDest && plan.feeMint && plan.feeMint !== SYSTEM_PROGRAM_ID && !nonFeeAtas.has(plan.feeDest)
-                ? [plan.feeDest]
-                : []),
-            ];
-            if (vaultProbeAtas.length > 0 && deps.executor.findMissingAccounts) {
-              try {
-                const missingVaultSet = new Set(await deps.executor.findMissingAccounts(vaultProbeAtas));
-                missingAtaCount = [...nonFeeAtas].filter((a) => missingVaultSet.has(a)).length;
-              } catch (err) {
-                throw new GatewayHttpError(
-                  503,
-                  "RPC_UNAVAILABLE",
-                  `Unable to inspect token account existence on Solana RPC: ${err instanceof Error ? err.message : String(err)}`,
-                );
-              }
-            }
-            const runProofVerify = async (): Promise<void> => {
-              if (!deps.verifyProof) return;
-              if (!plan.proofVerify) {
-                throw new GatewayHttpError(
-                  400,
-                  "INVALID_SETTLEMENT_IX",
-                  "Settlement instruction is missing a verifiable proof context; refusing to upload.",
-                );
-              }
-              const pv = plan.proofVerify;
-              const fullProof =
-                proofBytes.length > 0
-                  ? proofBytes
-                  : settlementIxBytes.subarray(
-                      plan.offsets.proofInlineStart,
-                      plan.offsets.proofInlineStart + plan.offsets.proofInlineLen,
-                    );
-              if (fullProof.length === 0) {
-                throw new GatewayHttpError(422, "INVALID_PROOF", "Empty proof payload; refusing to upload.");
-              }
-              let forestSnap = deps.sync.getForestSnapshotAt(pv.targetSeq);
-              if (!forestSnap) {
-                await deps.sync.sync().catch(() => {});
-                forestSnap = deps.sync.getForestSnapshotAt(pv.targetSeq);
-              }
-              if (!forestSnap) {
-                throw new GatewayHttpError(
-                  422,
-                  "INVALID_PROOF",
-                  `Target forest snapshot (targetSeq=${pv.targetSeq}) is not available on-chain; refresh pool state and re-prove.`,
-                );
-              }
-              const verified = await deps.verifyProof({
-                suiteId: pv.suiteId,
-                forestRoots: forestSnap.forestRoots,
-                forestBasePos: forestSnap.forestBasePos,
-                domainCtx: pv.domainCtx,
-                nf1: pv.nf1,
-                nf2: pv.nf2,
-                cmChg: pv.cmChg,
-                hasChg: pv.hasChg,
-                cmBob: pv.cmBob,
-                hasBob: pv.hasBob,
-                pubTotal: pv.pubTotal,
-                pubAsset: pv.pubAsset,
-                proofBytes: fullProof,
+            try {
+              return await runRelay({
+                opId,
+                requestHash,
+                kind,
+                hold,
+                run: () =>
+                  deps.executor.relayVault({
+                    kind,
+                    suiteId: SUITE_1IN_UNION,
+                    bufNonce: lease.bufNonce,
+                    bufferAddress: lease.bufferAddress,
+                    bufferBump: lease.bufferBump,
+                    sessionId: lease.sessionId,
+                    proofBytes,
+                    settlementIxBytes,
+                    settlementAccounts,
+                    computeUnitLimit,
+                  }),
               });
-              if (!verified) {
-                throw new GatewayHttpError(
-                  422,
-                  "INVALID_PROOF",
-                  "SmallWood+GKR proof failed local verification against on-chain forest roots; refusing to upload or spend operator SOL.",
-                );
-              }
-            };
-
-            // In subsidized mode, verify proof BEFORE charging daily sponsorship budget (so junk proofs spend 0 budget & 0 RPC!).
-            // In cost-recovery mode, check fee policy first (rejecting underpaid requests with 402 without WASM CPU) then verify proof before chunk 0.
-            if (deps.policy.config.pricingMode === "subsidized") {
-              await runProofVerify();
-              reservedVaultLamports = await deps.policy.enforceVaultRelayPolicy({
-                operation: plan.operation,
-                suiteId: plan.suiteId,
-                isResumable: body.kind === "resumable_spend",
-                quoteId: body.quoteId,
-                feeMint: plan.feeMint,
-                feeDest: plan.feeDest,
-                feeTokenProgram: plan.feeTokenProgram,
-                feeAmount: plan.feeAmount,
-                nOut: plan.nOut,
-                kemCount: plan.kemCount,
-                missingAtaCount,
-              });
-            } else {
-              reservedVaultLamports = await deps.policy.enforceVaultRelayPolicy({
-                operation: plan.operation,
-                suiteId: plan.suiteId,
-                isResumable: body.kind === "resumable_spend",
-                quoteId: body.quoteId,
-                feeMint: plan.feeMint,
-                feeDest: plan.feeDest,
-                feeTokenProgram: plan.feeTokenProgram,
-                feeAmount: plan.feeAmount,
-                nOut: plan.nOut,
-                kemCount: plan.kemCount,
-                missingAtaCount,
-              });
-              await runProofVerify();
+            } finally {
+              deps.pool.release(lease.slotId, lease.sessionId);
             }
           }
+
+          const plan: ParsedSettlementPlan = parseSettlementPlan({
+            kind,
+            settlementIxBytes,
+            settlementAccounts,
+            startIxBytes,
+            startAccounts,
+            feeOwner: deps.policy.config.feeOwner,
+            programId,
+            epoch,
+          });
+          if (plan.suiteId !== suiteId) {
+            throw new GatewayHttpError(400, "INVALID_SUITE", `suiteId=${String(suiteId)} does not match the settlement instruction's suite ${plan.suiteId}.`);
+          }
+          if (plan.offsets.proofInlineLen !== 0) {
+            throw new GatewayHttpError(
+              400,
+              "INVALID_SETTLEMENT_IX",
+              "Send the whole proof in proofBase64; the settlement instruction must carry no inline proof bytes (the gateway splices them).",
+            );
+          }
+
+          // Every program-determined account is compared with the address the gateway derives itself,
+          // before a single proof chunk is paid for.
+          const cursor = { nextSeq: snap.nextSeq, memoPageSeq: snap.memoPageSeq, ctPageSeq: snap.ctPageSeq };
+          verifySettlementAccounts({
+            label: `${kind} settlement`,
+            layout: plan.layout,
+            accounts: settlementAccounts,
+            programId,
+            epoch,
+            cursor,
+          });
+          if (plan.startLayout && startAccounts) {
+            verifyFixedAccounts("0x13 StartResumableSpend", plan.startLayout, startAccounts);
+          }
+
+          const nullifiers = plan.nf2 ? [plan.nf1, plan.nf2] : [plan.nf1];
+          const nullifierKeys = nullifiers.map((nf) => bytesToHex(nf));
+          if (nullifiers.some((nf) => deps.sync.isNullifierSpent(nf))) {
+            throw new GatewayHttpError(
+              409,
+              "NULLIFIER_ALREADY_SPENT",
+              "One or more input nullifiers are already spent on-chain; refusing to upload or stage proof.",
+            );
+          }
+          const nowMs = Date.now();
+          const noteWaitMs = Math.max(...nullifierKeys.map((k) => cooldownLeftMs(nullifierCooldown, k, nowMs)));
+          if (noteWaitMs > 0) {
+            throw new GatewayHttpError(
+              429,
+              "NULLIFIER_COOLDOWN",
+              "A relay of this note just failed after the operator paid for it; retry after the cooldown or submit directly on Solana.",
+              { retryAfterMs: noteWaitMs },
+            );
+          }
+          const clientWaitMs = ctx?.clientAddress !== undefined ? cooldownLeftMs(clientCooldown, clientKey, nowMs) : 0;
+          if (clientWaitMs > 0) {
+            throw new GatewayHttpError(
+              429,
+              "CLIENT_COOLDOWN",
+              "Relays from this address have failed after the operator paid for them; retry after the cooldown or submit directly on Solana.",
+              { retryAfterMs: clientWaitMs },
+            );
+          }
+          // One relay per note at a time: copies of the same proof would each be paid for and all but
+          // one would fail at settlement.
+          if (nullifierKeys.some((k) => nullifiersInFlight.has(k))) {
+            throw new GatewayHttpError(
+              409,
+              "NULLIFIER_IN_FLIGHT",
+              "A relay of this note is already running on this gateway. Wait for it to finish (GET /v1/operations/:operationId) instead of sending it again.",
+            );
+          }
+          for (const k of nullifierKeys) {
+            nullifiersInFlight.add(k);
+            lockedNullifiers.push(k);
+          }
+
+          if (plan.validUntilSlot !== undefined) {
+            const getSlot = deps.executor.getSlot?.bind(deps.executor);
+            if (!getSlot) {
+              throw new GatewayHttpError(503, "RPC_UNAVAILABLE", "This gateway cannot read the current Solana slot to check the proof deadline.");
+            }
+            const curSlot = await viaRpc("read the current slot", () => getSlot("relay"));
+            if (curSlot > plan.validUntilSlot) {
+              throw new GatewayHttpError(
+                422,
+                "PROOF_EXPIRED",
+                `Proof validUntilSlot (${plan.validUntilSlot}) is already behind current Solana slot (${curSlot}); regenerate with a fresh deadline.`,
+              );
+            }
+            if (plan.validUntilSlot < curSlot + VALID_UNTIL_SAFETY_MARGIN_SLOTS) {
+              throw new GatewayHttpError(
+                422,
+                "PROOF_EXPIRES_TOO_SOON",
+                `Proof validUntilSlot (${plan.validUntilSlot}) is less than ${VALID_UNTIL_SAFETY_MARGIN_SLOTS} slots ahead of current slot ${curSlot}; a multi-transaction relay cannot finish in time. Regenerate with a later deadline.`,
+                { currentSlot: curSlot.toString(), minValidUntilSlot: (curSlot + VALID_UNTIL_SAFETY_MARGIN_SLOTS).toString() },
+              );
+            }
+          }
+
+          await viaRpc("inspect the relay's mints", async () => {
+            for (const m of plan.visibleMints) await deps.policy.assertRelayableMint(m.mint, m.tokenProgram);
+          });
+
+          // Token accounts the settlement may need created: the escrow accounts the program derives,
+          // and any account of the instruction that is the associated token account of an owner the
+          // caller names in `ensureAtas`. The gateway's own fee account is handled by the fee quote.
+          const creatable = new Map<string, EnsureAtaSpec>();
+          for (const a of plan.autoAtas) {
+            if (a.role !== "fee_ata" && isTokenProgram(a.tokenProgram)) creatable.set(a.ata, { owner: a.owner, mint: a.mint, tokenProgram: a.tokenProgram });
+          }
+          for (const spec of ensureAtas) {
+            if (!isTokenProgram(spec.tokenProgram)) continue;
+            const ata = deriveAssociatedTokenAddress(spec.owner, spec.mint, spec.tokenProgram!);
+            if (ata !== plan.feeDest && plan.allowedRecipientOrTokenAccounts.has(ata)) creatable.set(ata, spec);
+          }
+          // Everything the settlement cannot succeed without is looked up once, here, and the answer
+          // is the one the fee is priced from and the one the executor acts on.
+          const probe = deps.executor.findMissingAccounts?.bind(deps.executor);
+          const recipient = plan.pubAmount > 0n ? plan.recipient : undefined;
+          const mustExist: string[] = [];
+          if (recipient && recipient.isTokenAccount && !creatable.has(recipient.address)) mustExist.push(recipient.address);
+          const nativeDust = Boolean(recipient && !recipient.isTokenAccount && plan.pubAmount < RENT_EXEMPT_MINIMUM_LAMPORTS);
+          if (recipient && nativeDust) mustExist.push(recipient.address);
+          const toProbe = [...creatable.keys(), ...mustExist];
+          // An executor that cannot look accounts up gets none of these checks: every creatable
+          // account is then priced and created (idempotently) as if it were missing.
+          const missing = new Set(
+            !probe ? creatable.keys() : toProbe.length > 0 ? await viaRpc("inspect the settlement's accounts", () => probe(toProbe, "relay")) : [],
+          );
+          if (recipient && mustExist.includes(recipient.address) && missing.has(recipient.address)) {
+            throw new GatewayHttpError(
+              422,
+              "RECIPIENT_ACCOUNT_MISSING",
+              recipient.isTokenAccount
+                ? "The recipient token account does not exist and is not the associated token account of an owner named in ensureAtas, so the settlement cannot pay it. Create it first, or name its owner in ensureAtas."
+                : `The recipient account does not exist and the amount is below Solana's rent-exempt minimum (${RENT_EXEMPT_MINIMUM_LAMPORTS} lamports), so the settlement cannot pay it. Send at least that much or pay an existing account.`,
+              { recipient: recipient.address },
+            );
+          }
+          const createAtas = [...creatable.entries()].filter(([ata]) => missing.has(ata)).map(([, spec]) => spec);
+          const missingAtaCount = createAtas.length;
+          if (missingAtaCount > 0 && !deps.policy.config.autoCreateAtas) {
+            throw new GatewayHttpError(
+              422,
+              "ATA_REQUIRES_PRECREATION",
+              "This settlement needs a token account that does not exist, and this gateway does not create token accounts (AUTO_CREATE_ATAS=false). Create it first or submit via Direct Self-Pay.",
+            );
+          }
+          // An `ImtShard` no nullifier has been written to yet is created, and its rent paid, by the settlement.
+          const shardsUsed = new Set(nullifiers.map((nf) => nf[0]));
+          const imtShards = deps.sync.getImt().shards;
+          const newShards = [...shardsUsed].filter((shard) => imtShards[shard].nextIdx() <= 1).length;
+
+          const runProofVerify = async (): Promise<void> => {
+            if (!verifyProof) {
+              throw new GatewayHttpError(503, "PROOF_VERIFIER_UNAVAILABLE", "This gateway has no proof verifier wired and refuses Vault relays.");
+            }
+            const pv = plan.proofVerify;
+            if (!pv) {
+              throw new GatewayHttpError(
+                400,
+                "INVALID_SETTLEMENT_IX",
+                "Settlement instruction is missing a verifiable proof context; refusing to upload.",
+              );
+            }
+            const forestSnap = deps.sync.getForestSnapshotAt(pv.targetSeq);
+            if (!forestSnap) {
+              throw new GatewayHttpError(
+                422,
+                "INVALID_PROOF",
+                `Target forest snapshot (targetSeq=${pv.targetSeq}) is not available on-chain; refresh pool state and re-prove.`,
+              );
+            }
+            const verified = await verifyProof({
+              suiteId: pv.suiteId,
+              forestRoots: forestSnap.forestRoots,
+              forestBasePos: forestSnap.forestBasePos,
+              domainCtx: pv.domainCtx,
+              nf1: pv.nf1,
+              nf2: pv.nf2,
+              cmChg: pv.cmChg,
+              hasChg: pv.hasChg,
+              cmBob: pv.cmBob,
+              hasBob: pv.hasBob,
+              pubTotal: pv.pubTotal,
+              pubAsset: pv.pubAsset,
+              proofBytes,
+            });
+            if (!verified) {
+              throw new GatewayHttpError(
+                422,
+                "INVALID_PROOF",
+                "SmallWood+GKR proof failed local verification against on-chain forest roots; refusing to upload or spend operator SOL.",
+              );
+            }
+          };
+
+          const enforcePolicy = () =>
+            deps.policy.enforceVaultRelayPolicy({
+              operation: plan.operation,
+              suiteId: plan.suiteId,
+              isResumable: kind === "resumable_spend",
+              quoteId,
+              quoteUse: `nf:${nullifierKeys.join("+")}`,
+              feeMint: plan.feeMint,
+              feeDest: plan.feeDest,
+              feeTokenProgram: plan.feeTokenProgram,
+              feeAmount: plan.feeAmount,
+              nOut: plan.nOut,
+              kemCount: plan.kemCount,
+              missingAtaCount,
+              assetMints: plan.visibleMints.map((m) => m.mint),
+              proofBytes: proofBytes.length,
+              newShards,
+            });
+
+          // Subsidized: the proof is verified before any budget is reserved, so a junk proof costs the
+          // operator nothing. Cost-recovery: the fee carried by the instruction is checked first, so an
+          // underpaying request is refused without spending verifier CPU.
+          let reservation: RelayBudgetReservation;
+          if (deps.policy.config.pricingMode === "subsidized") {
+            await runProofVerify();
+            reservation = await enforcePolicy();
+          } else {
+            reservation = await enforcePolicy();
+            try {
+              await runProofVerify();
+            } catch (err) {
+              await deps.policy.releaseSponsoredLamports(reservation.lamports, reservation.budgetDay);
+              throw err;
+            }
+          }
+          const hold = newHold(reservation);
+          // The fee was priced to include the gateway's own fee token account when that was missing.
+          const feeAccount = reservation.createsFeeAccount ? plan.autoAtas.find((a) => a.role === "fee_ata") : undefined;
+          if (feeAccount) createAtas.push({ owner: feeAccount.owner, mint: feeAccount.mint, tokenProgram: feeAccount.tokenProgram });
 
           const lease = deps.pool.acquire();
           if (!lease) {
-            if (reservedVaultLamports > 0n) {
-              deps.policy.releaseSponsoredLamports(reservedVaultLamports);
-            }
+            await reconcileHold(hold, "not_broadcast");
             return json(
               {
                 error: "SLOTS_BUSY",
@@ -966,302 +1669,297 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
               503,
             );
           }
-          const startedAt = Date.now();
-          if (opId) {
-            await opStore.set({
-              operationId: opId,
-              kind: body.kind,
-              status: "in_progress",
-              signatures: [],
-              createdAtMs: startedAt,
-              updatedAtMs: startedAt,
-            });
-          }
           try {
-            const res = await deps.executor.relayVault({
-              kind: body.kind,
-              suiteId,
-              bufNonce: lease.bufNonce,
-              bufferAddress: lease.bufferAddress,
-              bufferBump: lease.bufferBump,
-              sessionId: lease.sessionId,
-              proofBytes,
-              settlementIxBytes,
-              settlementAccounts: body.settlementAccounts,
-              startIxBytes,
-              startAccounts: body.startAccounts,
-              startProofBufAccountIndex: body.startProofBufAccountIndex,
-              startProofStateAccountIndex: body.startProofStateAccountIndex,
-              proofStateAccountIndex: body.proofStateAccountIndex,
-              computeUnitLimit: body.computeUnitLimit,
-              ensureAtas: body.ensureAtas,
-              quoteId: body.quoteId,
+            return await runRelay({
+              opId,
+              requestHash,
+              kind,
+              hold,
+              cooldownNullifiers: nullifiers,
+              run: () =>
+                deps.executor.relayVault({
+                  kind,
+                  suiteId: plan.suiteId,
+                  bufNonce: lease.bufNonce,
+                  bufferAddress: lease.bufferAddress,
+                  bufferBump: lease.bufferBump,
+                  sessionId: lease.sessionId,
+                  proofBytes,
+                  settlementIxBytes,
+                  settlementAccounts,
+                  startIxBytes,
+                  startAccounts,
+                  computeUnitLimit,
+                  createAtas,
+                  quoteId,
+                }),
             });
-            if (opId) {
-              await opStore.set({
-                operationId: opId,
-                kind: body.kind,
-                status: res.status,
-                signatures: res.signatures,
-                finalSignature: res.finalSignature,
-                slot: res.slot,
-                uploadTxCount: res.uploadTxCount,
-                createdAtMs: startedAt,
-                updatedAtMs: Date.now(),
-              });
-            }
-            return json({ ok: true, ...(opId ? { operationId: opId } : {}), ...res });
-          } catch (err) {
-            const broadcastCount = (err as { broadcastCount?: number })?.broadcastCount ?? 0;
-            if (reservedVaultLamports > 0n && !(err instanceof ConfirmationTimeoutError) && broadcastCount === 0) {
-              deps.policy.releaseSponsoredLamports(reservedVaultLamports);
-            }
-            if (opId) {
-              const cur = await opStore.get(opId);
-              if (cur?.status !== "confirmed") {
-                await opStore.set({
-                  operationId: opId,
-                  kind: body.kind,
-                  status: "failed",
-                  signatures: cur?.signatures ?? [],
-                  finalSignature: cur?.finalSignature,
-                  error: err instanceof Error ? err.message : String(err),
-                  createdAtMs: startedAt,
-                  updatedAtMs: Date.now(),
-                });
-              }
-            }
-            throw err;
           } finally {
             deps.pool.release(lease.slotId, lease.sessionId);
           }
         } finally {
-          if (reservedOpId && opId) inFlightOps.delete(opId);
+          for (const k of lockedNullifiers) nullifiersInFlight.delete(k);
+          if (opId) inFlightOps.delete(opId);
         }
       }
 
       if (req.method === "POST" && path === "/v1/relay/card") {
-        const body = await parseJsonBody<{
-          operationId?: string;
-          instructionBase64?: string;
-          serializedTxBase64?: string;
-          accounts?: RelayAccountMeta[];
-          computeUnitLimit?: number;
-          ensureAtas?: EnsureAtaSpec[];
-          quoteId?: string;
-        }>(req);
-        const hasIx = typeof body.instructionBase64 === "string" && body.instructionBase64.length > 0;
-        const hasSer = typeof body.serializedTxBase64 === "string" && body.serializedTxBase64.length > 0;
-        if (hasIx && hasSer) {
+        const body = await parseJsonBody<Record<string, unknown>>(req);
+        const hasIx = body.instructionBase64 !== undefined && body.instructionBase64 !== null && body.instructionBase64 !== "";
+        const hasSer = body.serializedTxBase64 !== undefined && body.serializedTxBase64 !== null && body.serializedTxBase64 !== "";
+        if (hasIx === hasSer) {
           return json(
             {
               error: "INVALID_REQUEST",
-              message: "Provide either instructionBase64 (with non-empty accounts) or serializedTxBase64, not both.",
+              message: "Provide exactly one of instructionBase64 (with accounts, for an operator-signed gateway) or serializedTxBase64 (a signed transaction, for a passthrough gateway).",
             },
             400,
           );
-        }
-        if (hasIx && (!Array.isArray(body.accounts) || body.accounts.length === 0)) {
-          return json(
-            {
-              error: "INVALID_REQUEST",
-              message: "instructionBase64 requires a non-empty accounts array (or provide a complete serializedTxBase64).",
-            },
-            400,
-          );
-        }
-        const rawB64 = hasIx ? body.instructionBase64 : hasSer ? body.serializedTxBase64 : undefined;
-        if (!rawB64) {
-          return json({ error: "INVALID_REQUEST", message: "instructionBase64 or serializedTxBase64 required" }, 400);
         }
         const opId = validOpId(body.operationId);
-        let reservedOpId = false;
-        if (opId) {
-          if (inFlightOps.has(opId)) {
-            return json({ ok: true, operationId: opId, status: "in_progress", signatures: [] }, 202);
+        const computeUnitLimit =
+          body.computeUnitLimit === undefined || body.computeUnitLimit === null
+            ? undefined
+            : optionalIntInRange(body.computeUnitLimit, "computeUnitLimit", 1, MAX_COMPUTE_UNIT_LIMIT, MAX_COMPUTE_UNIT_LIMIT);
+        if (body.quoteId !== undefined && (typeof body.quoteId !== "string" || body.quoteId.length > 64)) {
+          return json({ error: "INVALID_REQUEST", message: "quoteId must be a string of at most 64 characters." }, 400);
+        }
+        const quoteId = body.quoteId as string | undefined;
+
+        // Passthrough gateway: forward a client-signed transaction that invokes only the Audren program.
+        if (hasSer) {
+          if (deps.executor.isOperatorSigned) {
+            throw new GatewayHttpError(
+              400,
+              "INVALID_REQUEST",
+              "This operator-signed gateway relays card instructions (instructionBase64 with accounts); it does not forward pre-signed transactions.",
+            );
           }
-          inFlightOps.add(opId);
-          reservedOpId = true;
+          if (body.accounts !== undefined && !(Array.isArray(body.accounts) && body.accounts.length === 0)) {
+            return json({ error: "INVALID_REQUEST", message: "serializedTxBase64 is a complete transaction and takes no accounts." }, 400);
+          }
+          const txBytes = decodeBase64Strict(body.serializedTxBase64, "serializedTxBase64", maxTxSize);
+          assertAudrenOnlyTransaction(txBytes, deps.policy.config.programId);
+          const requestHash = requestFingerprint(body);
+          const early = await beginOperation(opId, requestHash);
+          if (early) return early;
           try {
-            const existing = await opStore.get(opId);
-            if (existing) {
-              if (existing.status === "confirmed" || existing.status === "submitted") {
-                inFlightOps.delete(opId);
-                reservedOpId = false;
-                return json({
-                  ok: true,
-                  operationId: opId,
-                  idempotentReplay: true,
-                  status: existing.status,
-                  signatures: existing.signatures,
-                  finalSignature: existing.finalSignature ?? "",
-                  slot: existing.slot,
-                });
-              }
-              if (existing.status === "in_progress") {
-                inFlightOps.delete(opId);
-                reservedOpId = false;
-                return json({ ok: true, operationId: opId, status: "in_progress", signatures: existing.signatures }, 202);
-              }
+            if (!deps.pool.acquireCard()) {
+              return json({ error: "SLOTS_BUSY", message: "All concurrent relay slots are busy; retry in a few seconds." }, 503);
             }
-          } catch (err) {
-            inFlightOps.delete(opId);
-            reservedOpId = false;
-            throw err;
+            try {
+              return await runRelay({
+                opId,
+                requestHash,
+                kind: "card",
+                hold: newHold({ lamports: 0n, releaseOnConfirm: 0n, budgetDay: deps.policy.budgetDay(), createsFeeAccount: false }),
+                run: () => deps.executor.relayCard({ serializedTxBytes: txBytes }),
+              });
+            } finally {
+              deps.pool.releaseCard();
+            }
+          } finally {
+            if (opId) inFlightOps.delete(opId);
           }
         }
 
-        try {
-          const cardBytes = fromB64(rawB64);
-          if (deps.executor.isOperatorSigned && body.accounts && body.accounts.length > 0) {
-            if (cardBytes.length === 0 || !VALID_CARD_OPCODES.has(cardBytes[0])) {
-              throw new GatewayHttpError(
-                400,
-                "INVALID_CARD_INSTRUCTION",
-                "Card relay only signs Audren Spending Card instructions (0x0F CardPay, 0x11 CardReclaim, 0x12 CardSwap).",
-              );
-            }
+        if (!deps.executor.isOperatorSigned) {
+          throw new GatewayHttpError(
+            503,
+            "RELAY_UNAVAILABLE",
+            "This gateway holds no operator key; send a complete signed transaction as serializedTxBase64, or use an operator-signed gateway.",
+          );
+        }
+        const accounts = parseAccountMetas(body.accounts, "accounts", maxAccounts);
+        const ensureAtaHints = parseEnsureAtas(body.ensureAtas, 2);
+        const cardBytes = decodeBase64Strict(body.instructionBase64, "instructionBase64", maxTxSize);
+        if (cardBytes.length === 0 || !VALID_CARD_OPCODES.has(cardBytes[0])) {
+          throw new GatewayHttpError(
+            400,
+            "INVALID_CARD_INSTRUCTION",
+            "Card relay only signs Audren Spending Card instructions (0x0F CardPay, 0x11 CardReclaim, 0x12 CardSwap).",
+          );
+        }
+        // The program accepts each card instruction at one exact length; anything else would be paid
+        // for by the operator and then fail.
+        const cardOpcode = cardBytes[0];
+        const cardLengthOk =
+          cardOpcode === IX_TAG.CardPay
+            ? cardBytes.length === CARD_PAY_IX_LEN
+            : cardOpcode === IX_TAG.CardReclaim
+              ? (cardBytes[1] === 0 && cardBytes.length === 2 + CARD_RECLAIM_SIG_LEN) || (cardBytes[1] === 1 && cardBytes.length === 2)
+              : cardBytes.length >= CARD_SWAP_HEADER_LEN &&
+                cardBytes.length === CARD_SWAP_HEADER_LEN + (cardBytes[28] | (cardBytes[29] << 8));
+        if (!cardLengthOk) {
+          throw new GatewayHttpError(
+            400,
+            "INVALID_CARD_INSTRUCTION",
+            `The card instruction is not the exact length the program accepts (0x0F: ${CARD_PAY_IX_LEN} B; 0x11: 2 B, or ${2 + CARD_RECLAIM_SIG_LEN} B with a cold signature; 0x12: ${CARD_SWAP_HEADER_LEN} B plus its router data).`,
+          );
+        }
+        for (let i = 1; i < accounts.length; i++) {
+          if (accounts[i].isSigner) {
+            throw new GatewayHttpError(400, "INVALID_CARD_ACCOUNTS", "The operator fee payer is the only signer of a relayed card instruction.");
           }
-          // For 0x0F CardPay, read the on-chain CardAccount (accounts[1]) to verify its real asset_kind
-          // (byte 72: 0 = Native SOL, 1/2 = SPL/Token-2022) and enforce exact account count & fee index
-          // matching program/src/card.rs:274-316 (prevents both trailing-account & native-vs-token layout spoofing).
+        }
+        if (accounts.length < 3) {
+          throw new GatewayHttpError(400, "INVALID_CARD_ACCOUNTS", "A card instruction needs the payer, the CardAccount and at least one more account.");
+        }
+
+        const requestHash = requestFingerprint(body);
+        const early = await beginOperation(opId, requestHash);
+        if (early) return early;
+
+        try {
+          // The on-chain CardAccount (accounts[1]) is the source of truth for the card's asset: its kind
+          // (byte 72), mint (80..112) and token program (112..144) drive the allow-list, the exact
+          // 0x0F account layout, and which single token account the operator may fund.
+          const readAccount = deps.executor.getAccountInfo?.bind(deps.executor);
+          if (!readAccount) {
+            throw new GatewayHttpError(503, "RPC_UNAVAILABLE", "This gateway cannot read the CardAccount and refuses card relays.");
+          }
+          const cardInfo = await viaRpc("inspect the CardAccount", () =>
+            readAccount(accounts[1].pubkey, { maxDataBytes: CARD_ACCOUNT_SIZE + 1, priority: "relay" }),
+          );
+          if (
+            !cardInfo ||
+            cardInfo.owner !== deps.policy.config.programId ||
+            cardInfo.data.length !== CARD_ACCOUNT_SIZE ||
+            new TextDecoder().decode(cardInfo.data.subarray(0, 8)) !== CARD_MAGIC
+          ) {
+            throw new GatewayHttpError(
+              400,
+              "INVALID_CARD_ACCOUNT",
+              "CardAccount at index 1 is missing, closed, or not a valid active 288-byte Audren CardAccount.",
+            );
+          }
+          const cardAssetKind = cardInfo.data[72];
+          if (cardAssetKind !== 0 && cardAssetKind !== 1 && cardAssetKind !== 2) {
+            throw new GatewayHttpError(400, "INVALID_CARD_ACCOUNT", `Unsupported CardAccount asset_kind ${cardAssetKind}.`);
+          }
+          const isNativeCard = cardAssetKind === 0;
+          const cardMint = isNativeCard ? SYSTEM_PROGRAM_ID : base58Encode(cardInfo.data.subarray(80, 112));
+          const cardTokenProgram = isNativeCard ? SYSTEM_PROGRAM_ID : base58Encode(cardInfo.data.subarray(112, 144));
+          if (!isNativeCard && !isTokenProgram(cardTokenProgram)) {
+            throw new GatewayHttpError(400, "INVALID_CARD_ACCOUNT", "CardAccount names a token program other than SPL Token or Token-2022.");
+          }
+          await viaRpc("inspect the card mint", () =>
+            deps.policy.assertRelayableMint(cardMint, isNativeCard ? undefined : cardTokenProgram),
+          );
+
           let cardFeeFromIx = 0n;
           let cardFeeMint: string | undefined;
           let cardFeeDest: string | undefined;
+          let recipientAtaSpec: EnsureAtaSpec | null = null;
           let opFeeAtaSpec: EnsureAtaSpec | null = null;
-          const allowedCardAccountSet = new Set((body.accounts ?? []).map((a) => a.pubkey));
-          if (
-            deps.executor.isOperatorSigned &&
-            body.accounts &&
-            body.accounts.length > 0 &&
-            cardBytes[0] === IX_TAG.CardPay &&
-            cardBytes.length >= 20
-          ) {
-            const dv = new DataView(cardBytes.buffer, cardBytes.byteOffset, cardBytes.byteLength);
-            cardFeeFromIx = dv.getBigUint64(12, true);
-            const accLen = body.accounts.length;
-            const cardPdaKey = body.accounts[1]?.pubkey;
-            if (!cardPdaKey) {
-              throw new GatewayHttpError(400, "INVALID_CARD_ACCOUNTS", "0x0F CardPay requires CardAccount at index 1.");
+          const isCardPay = cardBytes[0] === IX_TAG.CardPay;
+          if (isCardPay) {
+            if (cardBytes.length < 28) {
+              throw new GatewayHttpError(400, "INVALID_CARD_INSTRUCTION", "0x0F CardPay instruction is truncated.");
             }
-            let rawCardInfo: { owner: string; data: Uint8Array } | null | undefined;
-            if (deps.executor.getAccountInfo) {
-              try {
-                rawCardInfo = await deps.executor.getAccountInfo(cardPdaKey);
-              } catch (err) {
-                throw new GatewayHttpError(
-                  503,
-                  "RPC_UNAVAILABLE",
-                  `Unable to inspect CardAccount on Solana RPC: ${err instanceof Error ? err.message : String(err)}`,
-                );
-              }
-            }
-            let cardAssetKind: number;
-            if (rawCardInfo !== undefined) {
-              if (!rawCardInfo) {
-                throw new GatewayHttpError(
-                  400,
-                  "INVALID_CARD_ACCOUNT",
-                  "CardAccount at index 1 does not exist on-chain.",
-                );
-              }
-              const magic = new TextDecoder().decode(rawCardInfo.data.subarray(0, 8));
-              if (
-                rawCardInfo.owner !== deps.policy.config.programId ||
-                rawCardInfo.data.length !== 288 ||
-                magic !== "AUDRCRD1"
-              ) {
-                throw new GatewayHttpError(
-                  400,
-                  "INVALID_CARD_ACCOUNT",
-                  "CardAccount at index 1 is missing, closed, or not a valid active 288-byte Audren CardAccount.",
-                );
-              }
-              cardAssetKind = rawCardInfo.data[72];
-              if (cardAssetKind !== 0 && cardAssetKind !== 1 && cardAssetKind !== 2) {
-                throw new GatewayHttpError(400, "INVALID_CARD_ACCOUNT", `Unsupported CardAccount asset_kind ${cardAssetKind}.`);
-              }
-            } else {
-              // Offline unit mock without account reader: infer strictly from exact count
-              cardAssetKind = accLen === 3 || accLen === 4 ? 0 : 1;
-            }
-            const isNativeCard = cardAssetKind === 0;
+            cardFeeFromIx = new DataView(cardBytes.buffer, cardBytes.byteOffset, cardBytes.byteLength).getBigUint64(12, true);
             const expectedLen = isNativeCard ? (cardFeeFromIx > 0n ? 4 : 3) : (cardFeeFromIx > 0n ? 7 : 6);
-            if (accLen !== expectedLen) {
+            if (accounts.length !== expectedLen) {
               throw new GatewayHttpError(
                 400,
                 "INVALID_CARD_ACCOUNTS",
-                `0x0F CardPay (${isNativeCard ? "Native SOL" : "SPL/Token-2022"}) requires exactly ${expectedLen} accounts; received ${accLen}.`,
+                `0x0F CardPay (${isNativeCard ? "Native SOL" : "SPL/Token-2022"}) requires exactly ${expectedLen} accounts; received ${accounts.length}.`,
               );
             }
-            if (cardFeeFromIx > 0n) {
-              if (!isNativeCard) {
-                cardFeeMint = body.accounts[3]?.pubkey;
-                const tokProgAcc = body.accounts[4]?.pubkey;
-                cardFeeDest = body.accounts[6]?.pubkey;
-                if (cardFeeMint && cardFeeDest && deps.policy.config.autoCreateAtas !== false) {
-                  const opOwner = deps.policy.config.feeOwner;
-                  const expectedFeeAta = deriveAssociatedTokenAddress(opOwner, cardFeeMint, tokProgAcc ?? SPL_TOKEN_PROGRAM_ID);
-                  if (expectedFeeAta === cardFeeDest) {
-                    opFeeAtaSpec = { owner: opOwner, mint: cardFeeMint, tokenProgram: tokProgAcc ?? SPL_TOKEN_PROGRAM_ID };
-                  }
-                }
-              } else {
+            if (isNativeCard) {
+              if (cardFeeFromIx > 0n) {
                 cardFeeMint = SYSTEM_PROGRAM_ID;
-                cardFeeDest = body.accounts[3]?.pubkey;
+                cardFeeDest = accounts[3].pubkey;
+              }
+            } else {
+              if (accounts[3].pubkey !== cardMint || accounts[4].pubkey !== cardTokenProgram) {
+                throw new GatewayHttpError(
+                  400,
+                  "INVALID_CARD_ACCOUNTS",
+                  "0x0F CardPay accounts #3 and #4 must be the card's own mint and token program.",
+                );
+              }
+              const recipientAccount = accounts[5].pubkey;
+              if (cardFeeFromIx > 0n) {
+                cardFeeMint = cardMint;
+                cardFeeDest = accounts[6].pubkey;
+                const opOwner = deps.policy.config.feeOwner;
+                if (
+                  deps.policy.config.autoCreateAtas &&
+                  deriveAssociatedTokenAddress(opOwner, cardMint, cardTokenProgram) === cardFeeDest
+                ) {
+                  opFeeAtaSpec = { owner: opOwner, mint: cardMint, tokenProgram: cardTokenProgram };
+                }
+              }
+              // Token accounts a card relay may create, both for the card's own mint and nothing else:
+              // the recipient's associated token account in the recipient slot of this instruction,
+              // and, in a relay whose fee pays for that account, the operator's own fee token account
+              // for the mint when it does not exist yet.
+              for (const spec of ensureAtaHints) {
+                if (spec.mint !== cardMint || spec.tokenProgram !== cardTokenProgram) continue;
+                const ata = deriveAssociatedTokenAddress(spec.owner, spec.mint, spec.tokenProgram);
+                if (ata === recipientAccount && ata !== cardFeeDest) {
+                  recipientAtaSpec = spec;
+                  break;
+                }
               }
             }
           }
-          // Validate caller-supplied ensureAtas strictly against body.accounts (excluding operator feeAta, max 1 non-fee ATA)
-          const nonFeeCardAtaMap = new Map<string, EnsureAtaSpec>();
-          for (const spec of (body.ensureAtas ?? []).slice(0, 2)) {
-            if (!spec?.owner || !spec?.mint) continue;
-            try {
-              const ata = deriveAssociatedTokenAddress(spec.owner, spec.mint, spec.tokenProgram ?? SPL_TOKEN_PROGRAM_ID);
-              if (ata === cardFeeDest) continue;
-              if (allowedCardAccountSet.size > 0 && !allowedCardAccountSet.has(ata)) continue;
-              if (!nonFeeCardAtaMap.has(ata) && nonFeeCardAtaMap.size < 1) {
-                nonFeeCardAtaMap.set(ata, spec);
-              }
-            } catch {
-              // Ignored
+
+          if (cardOpcode === IX_TAG.CardSwap) {
+            // 0x12 accounts: payer, card, card token account, destination token account, source mint,
+            // source token program, destination mint, destination token program, router program, ...
+            if (isNativeCard || accounts.length < 10) {
+              throw new GatewayHttpError(400, "INVALID_CARD_ACCOUNTS", "0x12 CardSwap needs a token card and at least its 10 fixed accounts.");
             }
-          }
-          let missingNonFeeAtaCount = nonFeeCardAtaMap.size;
-          let missingOpFeeAta = Boolean(opFeeAtaSpec);
-          const toProbe = [
-            ...nonFeeCardAtaMap.keys(),
-            ...(opFeeAtaSpec && cardFeeDest ? [cardFeeDest] : []),
-          ];
-          if (toProbe.length > 0 && deps.executor.findMissingAccounts) {
-            try {
-              const missingSet = new Set(await deps.executor.findMissingAccounts(toProbe));
-              missingNonFeeAtaCount = [...nonFeeCardAtaMap.keys()].filter((a) => missingSet.has(a)).length;
-              missingOpFeeAta = Boolean(opFeeAtaSpec && cardFeeDest && missingSet.has(cardFeeDest));
-            } catch (err) {
-              throw new GatewayHttpError(
-                503,
-                "RPC_UNAVAILABLE",
-                `Unable to inspect card token accounts on Solana RPC: ${err instanceof Error ? err.message : String(err)}`,
-              );
+            if (accounts[4].pubkey !== cardMint || accounts[5].pubkey !== cardTokenProgram) {
+              throw new GatewayHttpError(400, "INVALID_CARD_ACCOUNTS", "0x12 CardSwap accounts #4 and #5 must be the card's own mint and token program.");
             }
+            if (!isTokenProgram(accounts[7].pubkey)) {
+              throw new GatewayHttpError(400, "INVALID_CARD_ACCOUNTS", "0x12 CardSwap account #7 must be SPL Token or Token-2022.");
+            }
+            // The mint the card swaps into is relayed under the same mint policy as the one it holds.
+            await viaRpc("inspect the destination mint", () => deps.policy.assertRelayableMint(accounts[6].pubkey, accounts[7].pubkey));
           }
-          // Only enforce cost-recovery CardPay token fee & auto-create operator fee ATA when at least 1 missing non-fee ATA is being sponsored.
-          // For 0-ATA CardPay taps, NEVER auto-create an unsolicited operator fee ATA and ALWAYS deduct gas from MAX_DAILY_SPONSORED_SOL!
+
+          // The recipient's account is looked up once, here; the gateway's own fee account is looked
+          // up by the fee quote, and created exactly when the quote priced it.
+          let recipientAtaMissing = recipientAtaSpec !== null;
+          if (recipientAtaSpec && deps.executor.findMissingAccounts) {
+            const probe = deps.executor.findMissingAccounts.bind(deps.executor);
+            const recipientAta = accounts[5].pubkey;
+            const missing = new Set(await viaRpc("inspect card token accounts", () => probe([recipientAta], "relay")));
+            recipientAtaMissing = missing.has(recipientAta);
+          }
+          if (recipientAtaMissing && !deps.policy.config.autoCreateAtas) {
+            throw new GatewayHttpError(
+              422,
+              "ATA_REQUIRES_PRECREATION",
+              "The recipient's token account does not exist, and this gateway does not create token accounts (AUTO_CREATE_ATAS=false). Create it first, then tap again.",
+            );
+          }
+
+          // On a cost-recovery gateway a missing recipient token account is only created when the tap
+          // itself carries a fee that covers it; the operator's fee token account is created in that
+          // same case, when missing, and never otherwise.
           const isCostRecovery = deps.policy.config.pricingMode !== "subsidized";
+          let reservation: RelayBudgetReservation;
           let paidForAta = false;
-          if (deps.executor.isOperatorSigned && body.accounts && body.accounts.length > 0 && isCostRecovery && missingNonFeeAtaCount > 0) {
-            if (cardBytes[0] === IX_TAG.CardPay && cardBytes.length >= 20 && cardFeeFromIx > 0n && cardFeeDest && cardFeeMint) {
-              await deps.policy.enforceVaultRelayPolicy({
+          assertAccountLocks("The card instruction", accounts, deps.policy.config.feePayer, deps.policy.config.programId, maxAccountLocks);
+          if (isCostRecovery && recipientAtaMissing) {
+            if (cardFeeFromIx > 0n && cardFeeDest && cardFeeMint) {
+              reservation = await deps.policy.enforceVaultRelayPolicy({
                 operation: "card_pay",
-                suiteId: 1,
-                quoteId: body.quoteId,
+                suiteId: SUITE_1IN_UNION,
+                quoteId,
+                quoteUse: `card:${accounts[1].pubkey}:${cardBytes[2] | (cardBytes[3] << 8)}`,
                 feeMint: cardFeeMint,
                 feeDest: cardFeeDest,
+                feeTokenProgram: cardTokenProgram,
                 feeAmount: cardFeeFromIx,
                 kemCount: 0,
                 nOut: 0,
-                missingAtaCount: missingNonFeeAtaCount,
+                missingAtaCount: 1,
               });
               paidForAta = true;
             } else {
@@ -1271,85 +1969,50 @@ export function createGatewayHandler(deps: GatewayRouterDeps): (req: Request) =>
                 "This cost-recovery gateway requires a quoted card_pay fee to cover missing ATA creation. Call POST /v1/quote with createRecipientAta=true and include its fee in 0x0F CardPay, or create the missing ATA directly.",
               );
             }
+          } else {
+            // The tap's transaction fee (and, on a subsidized gateway, the recipient token account's
+            // rent) is fronted by the operator and not repaid, so it is held and stays held.
+            const ataRent = recipientAtaMissing ? BigInt(187 + 128) * BigInt(deps.policy.config.lamportsPerByte) : 0n;
+            const lamports = deps.policy.config.baseTxFeeLamports + ataRent;
+            reservation = { lamports, releaseOnConfirm: 0n, budgetDay: await deps.policy.reserveSponsoredLamports(lamports), createsFeeAccount: false };
           }
-          // Pass validated non-fee ATA + (ONLY when paid in cost-recovery mode AND missing) operator fee ATA separately so fee ATA is never sliced off
+          const hold = newHold(reservation);
           const finalCardAtaSpecs: EnsureAtaSpec[] = [
-            ...nonFeeCardAtaMap.values(),
-            ...(paidForAta && opFeeAtaSpec && missingOpFeeAta ? [opFeeAtaSpec] : []),
+            ...(recipientAtaSpec && recipientAtaMissing ? [recipientAtaSpec] : []),
+            // The gateway's own fee account is created exactly when the fee was priced to include it.
+            ...(paidForAta && opFeeAtaSpec && reservation.createsFeeAccount ? [opFeeAtaSpec] : []),
           ];
-          let reservedCardLamports = 0n;
-          if (deps.executor.isOperatorSigned && !paidForAta && body.accounts && body.accounts.length > 0) {
-            const perAtaRent = BigInt(165 + 128) * BigInt(deps.policy.config.lamportsPerByte);
-            reservedCardLamports = 10_000n + BigInt(missingNonFeeAtaCount) * perAtaRent;
-            deps.policy.reserveSponsoredLamports(reservedCardLamports);
-          }
-          const startedAt = Date.now();
-          if (opId) {
-            await opStore.set({
-              operationId: opId,
-              kind: "card",
-              status: "in_progress",
-              signatures: [],
-              createdAtMs: startedAt,
-              updatedAtMs: startedAt,
-            });
+
+          if (!deps.pool.acquireCard()) {
+            await reconcileHold(hold, "not_broadcast");
+            return json({ error: "SLOTS_BUSY", message: "All concurrent relay slots are busy; retry in a few seconds." }, 503);
           }
           try {
-            const res = await deps.executor.relayCard({
-              serializedTxBytes: cardBytes,
-              accounts: body.accounts,
-              computeUnitLimit: body.computeUnitLimit,
-              ensureAtas: finalCardAtaSpecs,
+            return await runRelay({
+              opId,
+              requestHash,
+              kind: "card",
+              hold,
+              run: () =>
+                deps.executor.relayCard({
+                  serializedTxBytes: cardBytes,
+                  accounts,
+                  computeUnitLimit,
+                  createAtas: finalCardAtaSpecs,
+                }),
             });
-            if (opId) {
-              await opStore.set({
-                operationId: opId,
-                kind: "card",
-                status: res.status,
-                signatures: res.signatures,
-                finalSignature: res.finalSignature,
-                slot: res.slot,
-                createdAtMs: startedAt,
-                updatedAtMs: Date.now(),
-              });
-            }
-            return json({ ok: true, ...(opId ? { operationId: opId } : {}), ...res });
-          } catch (err) {
-            const broadcastCount = (err as { broadcastCount?: number })?.broadcastCount ?? 0;
-            if (reservedCardLamports > 0n && !(err instanceof ConfirmationTimeoutError) && broadcastCount === 0) {
-              deps.policy.releaseSponsoredLamports(reservedCardLamports);
-            }
-            if (opId) {
-              const cur = await opStore.get(opId);
-              if (cur?.status !== "confirmed") {
-                await opStore.set({
-                  operationId: opId,
-                  kind: "card",
-                  status: "failed",
-                  signatures: cur?.signatures ?? [],
-                  finalSignature: cur?.finalSignature,
-                  error: err instanceof Error ? err.message : String(err),
-                  createdAtMs: startedAt,
-                  updatedAtMs: Date.now(),
-                });
-              }
-            }
-            throw err;
+          } finally {
+            deps.pool.releaseCard();
           }
         } finally {
-          if (reservedOpId && opId) inFlightOps.delete(opId);
+          if (opId) inFlightOps.delete(opId);
         }
       }
 
-      return json({ error: "NOT_FOUND", message: `Unknown route ${req.method} ${path}` }, 404);
+      return json({ error: "NOT_FOUND", message: "Unknown route." }, 404);
     } catch (err) {
-      if (err instanceof GatewayHttpError) {
-        return json({ error: err.code, message: err.message, ...(err.details ? { details: err.details } : {}) }, err.status);
-      }
-      if (err instanceof ConfirmationTimeoutError) {
-        return json({ error: "CONFIRMATION_TIMEOUT", message: err.message, signature: err.signature }, 504);
-      }
-      return json({ error: "INTERNAL_ERROR", message: err instanceof Error ? err.message : String(err) }, 500);
+      const { status, body } = describeError(err, route);
+      return json(body, status);
     }
   };
 }

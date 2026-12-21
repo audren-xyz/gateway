@@ -2,7 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createNodeGatewayDepsFromEnv, startNodeGatewayServer } from "../dist/server.js";
 
-test("Node Gateway server: CLUSTER=localnet never targets Mainnet, HTTP 413 returns CORS without EPIPE, and spoofed X-Forwarded-For is ignored", async () => {
+const rpcDown = async () =>
+  new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: "mock rpc down" } }), {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  });
+
+test("Node Gateway server: CLUSTER=localnet never targets Mainnet, HTTP 413 returns CORS without EPIPE, client address resolution, sweep interval", async () => {
   const seenUrls = [];
   const deps = createNodeGatewayDepsFromEnv(
     {
@@ -55,22 +61,201 @@ test("Node Gateway server: CLUSTER=localnet never targets Mainnet, HTTP 413 retu
     stop();
   }
 
-  // Claude M3 REGRESSION: TRUST_PROXY=true MUST honor distinct X-Forwarded-For client IPs for rate limiting!
-  const proxyDeps = createNodeGatewayDepsFromEnv({
-    CLUSTER: "devnet",
-    TRUST_PROXY: "true",
-    SOLANA_RPC_URL: "http://127.0.0.1:8899",
-  });
+  // By default the limiter keys on the TCP peer: forwarding headers a client sends are ignored.
+  const directDeps = createNodeGatewayDepsFromEnv({ CLUSTER: "devnet", SOLANA_RPC_URL: "http://127.0.0.1:8899" }, rpcDown);
+  directDeps.policy.config.maxRequestsPerMinute = 1;
+  const { url: directUrl, stop: stopDirect } = await startNodeGatewayServer(directDeps, 0, { host: "127.0.0.1" });
+  try {
+    assert.equal((await fetch(`${directUrl}/v1/info`, { headers: { "x-forwarded-for": "203.0.113.10", "cf-connecting-ip": "203.0.113.10" } })).status, 200);
+    const second = await fetch(`${directUrl}/v1/info`, { headers: { "x-forwarded-for": "203.0.113.11", "cf-connecting-ip": "203.0.113.11" } });
+    assert.equal(second.status, 429, "a spoofed forwarding header must not mint a fresh rate-limit bucket");
+    assert.equal(second.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(second.headers.get("cache-control"), "no-store");
+  } finally {
+    stopDirect();
+  }
+
+  // CLIENT_IP_SOURCE=x-forwarded-for: the client is the right-most entry the trusted proxy did not append.
+  const proxyDeps = createNodeGatewayDepsFromEnv(
+    { CLUSTER: "devnet", CLIENT_IP_SOURCE: "x-forwarded-for", TRUSTED_PROXY_HOPS: "1", SOLANA_RPC_URL: "http://127.0.0.1:8899" },
+    rpcDown,
+  );
   proxyDeps.policy.config.maxRequestsPerMinute = 1;
   const { url: proxyUrl, stop: stopProxy } = await startNodeGatewayServer(proxyDeps, 0, { host: "127.0.0.1" });
   try {
-    const r1 = await fetch(`${proxyUrl}/v1/info`, { headers: { "x-forwarded-for": "203.0.113.10" } });
+    const r1 = await fetch(`${proxyUrl}/v1/info`, { headers: { "x-forwarded-for": "198.51.100.1, 203.0.113.10" } });
     assert.equal(r1.status, 200);
-    const r2 = await fetch(`${proxyUrl}/v1/info`, { headers: { "x-forwarded-for": "203.0.113.10" } });
-    assert.equal(r2.status, 429, "Second request from same forwarded IP must be rate-limited");
-    const r3 = await fetch(`${proxyUrl}/v1/info`, { headers: { "x-forwarded-for": "203.0.113.11" } });
-    assert.equal(r3.status, 200, "Distinct X-Forwarded-For IP must NOT share rate limit when TRUST_PROXY=true");
+    // The left-most entry is whatever the client typed; rotating it does not change the bucket.
+    const r2 = await fetch(`${proxyUrl}/v1/info`, { headers: { "x-forwarded-for": "198.51.100.2, 203.0.113.10" } });
+    assert.equal(r2.status, 429, "rotating the client-supplied left-most X-Forwarded-For entry must not bypass the limiter");
+    const r3 = await fetch(`${proxyUrl}/v1/info`, { headers: { "x-forwarded-for": "198.51.100.1, 203.0.113.11" } });
+    assert.equal(r3.status, 200, "a distinct proxy-appended client address has its own bucket");
   } finally {
     stopProxy();
   }
+
+  const badSource = createNodeGatewayDepsFromEnv({ CLUSTER: "devnet", CLIENT_IP_SOURCE: "trust-everything" }, rpcDown);
+  assert.ok(badSource.policy.config.configBlockers.some((b) => /Invalid CLIENT_IP_SOURCE/.test(b)));
+
+  // A malformed operator key is a readiness blocker with a fixed message.
+  const badKey = createNodeGatewayDepsFromEnv({ CLUSTER: "devnet", RELAYER_SECRET_KEY: '[1,2,"LEAKED-FRAGMENT"' }, rpcDown);
+  assert.ok(badKey.policy.config.configBlockers.some((b) => /RELAYER_SECRET_KEY is malformed/.test(b)));
+  assert.doesNotMatch(JSON.stringify(badKey.policy.config.configBlockers), /LEAKED/);
+
+  // The stale proof-account sweep runs on an interval for as long as the server is up.
+  let sweeps = 0;
+  const { stop: stopSweep } = await startNodeGatewayServer(directDeps, 0, {
+    host: "127.0.0.1",
+    sweepIntervalMs: 15,
+    sweepStaleProofAccounts: async () => { sweeps += 1; return { closed: [], kept: 0 }; },
+  });
+  await new Promise((r) => setTimeout(r, 120));
+  stopSweep();
+  assert.ok(sweeps >= 2, `expected the sweep to run repeatedly, ran ${sweeps} time(s)`);
+  const settled = sweeps;
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(sweeps, settled, "stopping the server stops the sweep");
+});
+
+const rawRequest = async (url, { method = "GET", headers = {}, body } = {}) => {
+  const http = await import("node:http");
+  return new Promise((resolve, reject) => {
+    const req = http.request(url, { method, headers }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        const text = Buffer.concat(chunks).toString("utf8");
+        let json = null;
+        try { json = JSON.parse(text); } catch { /* not JSON */ }
+        resolve({ status: res.statusCode, headers: res.headers, json, text });
+      });
+    });
+    req.on("error", reject);
+    req.end(body);
+  });
+};
+
+test("Node Gateway server: methods it does not route and a malformed Host are refused by the adapter with a JSON error", async () => {
+  const deps = createNodeGatewayDepsFromEnv({ CLUSTER: "devnet", SOLANA_RPC_URL: "http://127.0.0.1:8899" }, rpcDown);
+  const { url, stop } = await startNodeGatewayServer(deps, 0, { host: "127.0.0.1" });
+  try {
+    for (const method of ["TRACE", "PUT", "DELETE", "PATCH"]) {
+      const res = await rawRequest(`${url}/v1/info`, { method });
+      assert.equal(res.status, 405, method);
+      assert.equal(res.json.error, "METHOD_NOT_ALLOWED");
+      assert.equal(res.headers.allow, "GET, HEAD, POST, OPTIONS");
+      assert.equal(res.headers["x-content-type-options"], "nosniff");
+      assert.equal(res.headers["cache-control"], "no-store");
+    }
+    const badHost = await rawRequest(`${url}/v1/info`, { headers: { host: "bad host name" } });
+    assert.equal(badHost.status, 400);
+    assert.equal(badHost.json.error, "INVALID_REQUEST");
+    assert.equal((await rawRequest(`${url}/v1/info`)).status, 200, "ordinary requests are unaffected");
+  } finally {
+    stop();
+  }
+});
+
+test("Node Gateway server: an oversized body that keeps coming is cut off instead of being read to the end", async () => {
+  const net = await import("node:net");
+  const deps = createNodeGatewayDepsFromEnv({ CLUSTER: "devnet", SOLANA_RPC_URL: "http://127.0.0.1:8899" }, rpcDown);
+  const { url, stop } = await startNodeGatewayServer(deps, 0, { host: "127.0.0.1" });
+  const { port } = new URL(url);
+  try {
+    // Chunked upload with no declared length that never ends.
+    const outcome = await new Promise((resolve) => {
+      const socket = net.connect(Number(port), "127.0.0.1");
+      let received = "";
+      let sent = 0;
+      const chunk = Buffer.alloc(64 * 1024, 0x20);
+      const frame = Buffer.concat([Buffer.from(`${chunk.length.toString(16)}\r\n`), chunk, Buffer.from("\r\n")]);
+      socket.on("data", (d) => { received += d.toString("utf8"); });
+      socket.on("error", () => {});
+      socket.on("close", () => resolve({ received, sent }));
+      socket.write("POST /v1/quote HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n");
+      const pump = () => {
+        while (!socket.destroyed && sent < 64 * 1024 * 1024) {
+          sent += chunk.length;
+          if (!socket.write(frame)) { socket.once("drain", pump); return; }
+        }
+        if (!socket.destroyed) socket.end();
+      };
+      pump();
+    });
+    assert.match(outcome.received, /^HTTP\/1\.1 413 /, "the sender is told the body is too large");
+    assert.match(outcome.received, /PAYLOAD_TOO_LARGE/);
+    assert.ok(outcome.sent < 32 * 1024 * 1024, `the connection is cut long before the 64 MiB the client meant to send (sent ${outcome.sent} bytes)`);
+  } finally {
+    stop();
+  }
+});
+
+test("Node Gateway server: a failure outside the router answers 500 INTERNAL_ERROR with details.errorId and logs the cause under that id", async () => {
+  const deps = createNodeGatewayDepsFromEnv({ CLUSTER: "devnet", SOLANA_RPC_URL: "http://127.0.0.1:8899" }, rpcDown);
+  const { url, stop } = await startNodeGatewayServer(deps, 0, { host: "127.0.0.1" });
+  const logged = [];
+  const originalError = console.error;
+  console.error = (...args) => { logged.push(args.map(String).join(" ")); };
+  try {
+    // A configuration object the router cannot read makes it throw before its own error handling.
+    deps.policy.config.corsOrigins = null;
+    const { status, headers, json: body } = await rawRequest(`${url}/v1/info`);
+    assert.equal(status, 500);
+    assert.equal(headers["x-content-type-options"], "nosniff");
+    assert.equal(headers["cache-control"], "no-store");
+    assert.equal(body.error, "INTERNAL_ERROR");
+    assert.match(body.details.errorId, /^[0-9a-f]{16}$/);
+    assert.equal(body.message, `Internal gateway error (ref ${body.details.errorId}).`);
+    const entry = logged.map((line) => { try { return JSON.parse(line); } catch { return null; } }).find((e) => e?.errorId === body.details.errorId);
+    assert.ok(entry, "the cause is logged under the returned errorId");
+    assert.equal(entry.route, "node-adapter");
+    assert.ok(!JSON.stringify(body).includes(entry.message), "the cause itself is not returned to the client");
+  } finally {
+    console.error = originalError;
+    stop();
+  }
+});
+
+test("Node Gateway configuration: a value that cannot be understood is a readiness blocker, falls back to the restrictive meaning, and is never echoed", async () => {
+  const SECRET = "4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi-pasted-secret";
+  const deps = createNodeGatewayDepsFromEnv(
+    {
+      CLUSTER: "devnet",
+      SOLANA_RPC_URL: "http://127.0.0.1:8899",
+      MINT_POLICY: "alowlist",
+      AUTO_CREATE_ATAS: "ture",
+      PRICING_MODE: "subsidised",
+      SOL_PRICE_USD: SECRET,
+      MARGIN_BPS: SECRET,
+      MAX_TX_SIZE: "4096.5",
+      RELAYER_SIGNER_SCHEME: SECRET,
+      MINT_RATES_JSON: JSON.stringify({ So11111111111111111111111111111111111111112: { flatFeeAtomic: "-1" } }),
+    },
+    rpcDown,
+  );
+  const { config } = deps.policy;
+  assert.equal(config.mintPolicy, "allowlist", "a misspelt MINT_POLICY does not open the gateway to every mint");
+  assert.equal(config.autoCreateAtas, false, "a misspelt AUTO_CREATE_ATAS does not turn account creation on");
+  assert.equal(config.pricingMode, "cost-recovery", "a misspelt PRICING_MODE does not make relays free");
+  assert.deepEqual(config.mintRates, {}, "a negative flat fee is not a price");
+  for (const name of ["MINT_POLICY", "AUTO_CREATE_ATAS", "PRICING_MODE", "SOL_PRICE_USD", "MARGIN_BPS", "MAX_TX_SIZE", "RELAYER_SIGNER_SCHEME"]) {
+    assert.ok(config.configBlockers.some((b) => b.includes(name)), `${name} is reported`);
+  }
+  assert.ok(config.configBlockers.some((b) => /Mint rate for So1111/.test(b)));
+  const { url, stop } = await startNodeGatewayServer(deps, 0, { host: "127.0.0.1" });
+  try {
+    const health = await fetch(`${url}/v1/health`);
+    const text = await health.text();
+    assert.equal(JSON.parse(text).ready, false);
+    assert.doesNotMatch(text, /pasted-secret|alowlist|ture|subsidised|4096\.5/, "health names the variable, not what was typed");
+  } finally {
+    stop();
+  }
+
+  // The same variables, spelt correctly or left out, produce no blocker of their own.
+  const good = createNodeGatewayDepsFromEnv({ CLUSTER: "devnet", SOLANA_RPC_URL: "http://127.0.0.1:8899", MINT_POLICY: "any", AUTO_CREATE_ATAS: "no", PRICING_MODE: "subsidized" }, rpcDown);
+  assert.equal(good.policy.config.mintPolicy, "any");
+  assert.equal(good.policy.config.autoCreateAtas, false);
+  assert.equal(good.policy.config.pricingMode, "subsidized");
+  assert.equal(good.policy.config.configBlockers.filter((b) => /MINT_POLICY|AUTO_CREATE_ATAS|PRICING_MODE/.test(b)).length, 0);
 });

@@ -1,4 +1,4 @@
-# `@audren-xyz/gateway-conformance` (`v1.4.2`)
+# `@audren-xyz/gateway-conformance` (`v1.5.0`)
 
 Black-box HTTP conformance runner for any live `audren-gateway/v1` deployment.
 
@@ -6,4 +6,18 @@ Black-box HTTP conformance runner for any live `audren-gateway/v1` deployment.
 npx --yes @audren-xyz/gateway-conformance --require-ready https://gateway.audren.xyz
 ```
 
-Validates `/v1/info`, `/v1/health` (including `--require-ready`), `/v1/quote` (`card_pay` zero ledger rent, `spend` amortized KEM rent, per-mint fee ATAs), `/v1/witness` (Depth-30 IMT witness sizing), `/v1/relay/vault` and `/v1/relay/card` input validation (`400`), CORS preflight (`204`), and `404` JSON handling on unknown routes and operation IDs.
+Nine checks, about 95 rate-limit units against the default budget of 120 a minute (a `429` is waited out for its `retry-after`, at most twice per request):
+
+1. `/v1/info`: protocol, mint policy, pricing mode.
+2. `/v1/health`: 64-hex `forestRootHex`, `cmRootHex` and `nfRootHex`; with `--require-ready`, `ready: true` and no blockers.
+3. `/v1/quote`: the first two relayable mints in `supportedMints` each quote `card_pay` with zero ledger rent; every fee asset among them (any relayable mint on a subsidized gateway, and on a cost-recovery gateway the relayable mints it publishes a fee account for in `feeAtas`) quotes `spend` with amortized KEM rent and its own fee ATA; a relayable mint that is not a fee asset may answer `422 UNPRICED_MINT`.
+4. `/v1/witness`: a two-input and a one-input request each return Depth-30 IMT witnesses of a valid length.
+5. `/v1/relay/vault` and `/v1/relay/card` reject an empty body with `400`.
+6. CORS preflight answers `204`.
+7. An unknown route and an unknown `operationId` answer `404` with the JSON error envelope.
+8. Error bodies are `{ error: UPPER_SNAKE_CODE, message, details? }`, and the info and error responses probed carry `nosniff` and `no-store` (`/v1/ledger/pages` is public and cacheable for 2 s; it is not part of this check).
+9. Relay routes bound their inputs (oversized pubkeys, relays without accounts, malformed `operationId` escapes) before doing any work. A gateway that reports `relayMode: "operator-signed"` must answer these with `400`; one without an operator key may answer `503`.
+
+The runner does not send a valid proof, so it does not show that a gateway can settle: use the SDK's end-to-end script against a funded gateway for that.
+
+The suite checks the HTTP contract only. A passing gateway is still an untrusted relay: clients confirm every settlement on Solana themselves.

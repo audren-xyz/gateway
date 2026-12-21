@@ -2,11 +2,28 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   AudrenLedgerState,
+  base58Decode,
+  base58Encode,
   bytesToHex,
   compileAndSignV1Tx,
   computeToken2022TransferFee,
+  createBoundedProofVerifier,
   createGatewayHandler,
   createGmaAddressDeriver,
+  fetchJsonBounded,
+  InMemoryCounterStore,
+  InMemoryOperationStore,
+  inspectSerializedTransaction,
+  JsonRpcClient,
+  JupiterPriceOracle,
+  LruMap,
+  MAX_INSPECTED_MINT_BYTES,
+  rateLimitKeyForAddress,
+  resolveClientAddress,
+  SolanaRpcMintInspector,
+  UpstreamBudget,
+  UpstreamError,
+  VERIFIER_PROOF_BUFFER_BYTES,
   DEFAULT_PROGRAM_ID,
   deriveAssociatedTokenAddress,
   GatewayPolicyEngine,
@@ -37,6 +54,11 @@ import {
   WSOL_MINT,
 } from "../dist/index.js";
 import {
+  buildAndSignLegacyTransaction,
+  buildAndSignV1Transaction,
+  buildAndSignV2Transaction,
+  buildSetComputeUnitLimitIx,
+  buildSystemTransferIx,
   CHECKPOINT_RING_SIZE,
   COMPACT_MEMO_HDR,
   COMPACT_MEMO_PAGE_SIZE,
@@ -66,6 +88,20 @@ import {
   SPEND_FLAGS,
   STEALTH_XWING_MAIL_LEN,
 } from "@audren-xyz/sdk";
+
+import {
+  b64,
+  cardAccountData,
+  cardPayIx,
+  ledgerSync,
+  nativeSpendIx,
+  post,
+  relayExecutorMock,
+  rentInspector,
+  rpcFetch,
+  usedLedger,
+  vaultBody,
+} from "./fixtures.mjs";
 
 const TE = new TextEncoder();
 
@@ -150,6 +186,48 @@ function buildMockEpochAccounts({ leafCount = 225, spentNfs = [], memoCount = 0 
 
   return { pool, cfg, ckpt, leafPage, nfPage, memo0, ct0, shardAccounts, forest, imt };
 }
+
+test("A fresh witness is refused with 409 for a nullifier that has been spent, and built for one that has not", async () => {
+  const addrs = createGmaAddressDeriver(DEFAULT_PROGRAM_ID, { epoch: 0 });
+  const spent = new Uint8Array(32).fill(0x11);
+  const mock = buildMockEpochAccounts({ leafCount: 4, spentNfs: [spent] });
+  const priorities = [];
+  const engine = new GmaSyncEngine(
+    {
+      async getMultipleAccounts(list, opts) {
+        priorities.push(opts?.priority);
+        return list.map((k) => {
+          if (k === addrs.maspPoolPda) return mock.pool;
+          if (k === addrs.poolConfigPda) return mock.cfg;
+          if (k === addrs.checkpointRingPda) return mock.ckpt;
+          if (k === addrs.leafPagePda(0).address) return mock.leafPage;
+          if (k === addrs.nfPagePda(0).address) return mock.nfPage;
+          if (k === addrs.memoPagePda(0).address) return mock.memo0;
+          if (k === addrs.ctPagePda(0).address) return mock.ct0;
+          for (const [shard, data] of mock.shardAccounts) {
+            if (k === addrs.imtShardPda(shard).address) return data;
+          }
+          return null;
+        });
+      },
+    },
+    addrs,
+  );
+  let outcome;
+  try {
+    outcome = await engine.freshWitnesses(spent);
+  } catch (e) {
+    outcome = e;
+  }
+  if (outcome instanceof Error && outcome.code !== "NULLIFIER_ALREADY_SPENT") throw outcome;
+  assert.equal(outcome.status, 409);
+  assert.equal(outcome.code, "NULLIFIER_ALREADY_SPENT");
+  const unspent = new Uint8Array(32).fill(0x33);
+  const fresh = await engine.freshWitnesses(unspent, new Uint8Array(32).fill(0x34));
+  assert.equal((fresh.wit1.length - 72) % 32, 0);
+  assert.equal((fresh.wit2.length - 72) % 32, 0);
+  assert.ok(priorities.every((p) => p === "relay"), "a settlement's ledger read uses the calls reserved for relays");
+});
 
 test("GmaSyncEngine verifies O(1) Forest + 256-Shard IMT via NullifierPage, triggers >=85% pre-opener, and relays adaptive 4/8/12 kB & ML-DSA-44", async () => {
   const pid = DEFAULT_PROGRAM_ID;
@@ -378,7 +456,7 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
   new DataView(pdData.buffer).setUint16(166, 12, true);
   new DataView(pdData.buffer).setUint16(168, 32, true);
   pdData[170] = 9;
-  const pdMint = "PermDelMint11111111111111111111111111111111";
+  const pdMint = generateEd25519Signer().signer.publicKey;
   const pdInfo = parseOnChainMintData(pdMint, TOKEN_2022_PROGRAM_ID, pdData);
 
   const inspector = {
@@ -388,9 +466,7 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
       if (m === WSOL_MINT) return parseOnChainMintData(WSOL_MINT, SPL_TOKEN_PROGRAM_ID, Object.assign(new Uint8Array(82), { 44: 9, 45: 1 }));
       return parseOnChainMintData(m, SPL_TOKEN_PROGRAM_ID, Object.assign(new Uint8Array(82), { 44: 6, 45: 1 }));
     },
-    async getAccountInfo() { return null; },
-    async getMultipleAccountInfos(xs) { return xs.map(() => null); },
-    async getBalanceLamports() { return 500_000_000n; },
+    async accountExists() { return false; },
     async getMinimumBalanceForRentExemption(space) { return BigInt(space + 128) * 2575n; },
   };
 
@@ -413,6 +489,7 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
     sync,
     pool,
     policy,
+    verifyProof: () => true,
     executor: {
       isOperatorSigned: true,
       async getOperatorBalanceLamports() { return 500_000_000n; },
@@ -442,7 +519,7 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
   const qT22Card = await handler(new Request("https://gw.test/v1/quote", { method: "POST", body: JSON.stringify({ operation: "card_pay", mint: t22Mint }) }));
   assert.equal(qT22Card.status, 200, "Spending Card MUST support allowlisted Token-2022 mints!");
 
-  // Regression: `spliceFreshSettlementIx` on `0x04 SpendMasp` MUST set `SPEND_FLAGS.AUTO_CLOSE_PROOF` (0x40),
+  // `spliceFreshSettlementIx` on `0x04 SpendMasp` MUST set `SPEND_FLAGS.AUTO_CLOSE_PROOF` (0x40),
   // NEVER `0x10` (`SPEND_FLAGS.HAS_BOB_CH55`), and preserve `USE_CHECKPOINT` account cleanly!
   const xwingSpendIx = ixSpendMasp({
     programId: pid,
@@ -546,7 +623,12 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
     computeUnitLimit: 1_400_000,
     heapSize: SOLANA_TX_V1_ZK_HEAP_SIZE,
   });
-  const cfgMask = new DataView(v1WithHeap.buffer, v1WithHeap.byteOffset + 4, 4).getUint32(0, true);
+  const cfgMask = new DataView(v1WithHeap.wire.buffer, v1WithHeap.wire.byteOffset + 4, 4).getUint32(0, true);
+  assert.equal(
+    v1WithHeap.signature,
+    base58Encode(v1WithHeap.wire.subarray(v1WithHeap.wire.length - 64)),
+    "the transaction signature is computed from the signed bytes",
+  );
   assert.notEqual(cfgMask & 0b10000, 0, "V1 tx with heapSize MUST set CONFIG_MASK_HEAP_SIZE (0b10000)");
 
   // Zero-conjecture 2-Stage Resumable Spend (`0x09` full upload -> `0x13` TX A -> live IMT refresh -> `0x14` TX B at nfCount=255!)
@@ -604,7 +686,7 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
   assert.equal(resPlan.feeAmount, 50_000n);
   assert.equal(resPlan.feeDest, op.publicKey);
 
-  let refreshCalled = 0;
+  const sentAtRefresh = [];
   const sentResumable = [];
   const execResumable = new SolanaRpcRelayExecutor({
     rpcUrl: "https://mock.local",
@@ -612,7 +694,7 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
     operatorSigner: op,
     maxTxSize: SOLANA_TX_V1_MAX_SIZE,
     refreshWitness: async () => {
-      refreshCalled += 1;
+      sentAtRefresh.push(sentResumable.length);
       return { wit1: new Uint8Array(72), wit2: new Uint8Array(72), nfCount: 255 };
     },
     async fetch(_u, init) {
@@ -642,11 +724,15 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
     settlementAccounts: finIx.keys,
   });
   assert.equal(res2In.status, "confirmed");
-  assert.equal(refreshCalled, 1, "resumable_spend MUST refresh IMT witnesses AFTER TX A confirms!");
+  assert.deepEqual(
+    sentAtRefresh,
+    [0, 6],
+    "witnesses are read once to size TX A / TX B before chunk 0, and once more after TX A (5 uploads + 0x13) confirms",
+  );
   assert.equal(res2In.uploadTxCount, 5, "18,293 B SUITE_2IN_UNION uploads in 5 chunks at 4 kB");
   assert.equal(res2In.signatures.length, 7, "5 upload + TX A (0x13) + TX B (0x14) = 7 TX at 4 kB!");
 
-  // Regression: 0x05 ExecViaEscrowMasp & 0x0D OpenDefiEscrow with USE_CHECKPOINT preserve exact feeDest & nfPage
+  // 0x05 ExecViaEscrowMasp & 0x0D OpenDefiEscrow with USE_CHECKPOINT preserve exact feeDest & nfPage
   const escCkpt = ixExecViaEscrowMasp({
     programId: pid,
     payer: op.publicKey,
@@ -740,7 +826,7 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
   assert.equal(splicedOpen.accounts.length, openCkpt.keys.length);
   assert.equal(splicedOpen.accounts.at(-1).pubkey, nfPagePda(pid, 0, 1).address);
 
-  // Regression M4: cost-recovery card_pay with createRecipientAta=true MUST quote non-zero fee
+  // cost-recovery card_pay with createRecipientAta=true MUST quote non-zero fee
   const qCardAta = await (
     await handler(
       new Request("https://gw.test/v1/quote", {
@@ -749,9 +835,9 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
       }),
     )
   ).json();
-  assert.ok(BigInt(qCardAta.totalFeeAtomic) > 0n, "M4: cost-recovery card_pay with createRecipientAta must quote >0 fee");
+  assert.ok(BigInt(qCardAta.totalFeeAtomic) > 0n, "cost-recovery card_pay with createRecipientAta must quote >0 fee");
 
-  // Regression H6: cost-recovery card_pay with createRecipientAta=true under live oracle (no static SOL_PRICE_USD) MUST fetch oracle price instead of returning 503
+  // cost-recovery card_pay with createRecipientAta=true under live oracle (no static SOL_PRICE_USD) MUST fetch oracle price instead of returning 503
   let oracleLookupCount = 0;
   const oraclePolicy = new GatewayPolicyEngine({
     cluster: "mainnet-beta",
@@ -777,12 +863,12 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
     mint: USDC_MINT_MAINNET,
     createRecipientAta: true,
   });
-  assert.equal(oracleLookupCount, 1, "H6: card_pay with createRecipientAta=true must consult live oracle");
-  assert.ok(BigInt(qCardLiveOracle.totalFeeAtomic) > 0n, "H6: live-oracle card_pay with ATA creation must quote >0 USDC fee");
+  assert.equal(oracleLookupCount, 1, "card_pay with createRecipientAta=true must consult live oracle");
+  assert.ok(BigInt(qCardLiveOracle.totalFeeAtomic) > 0n, "live-oracle card_pay with ATA creation must quote >0 USDC fee");
   assert.equal(qCardLiveOracle.pricingSource, "stablecoin");
 });
 
-test("Security regressions: G-1 setupInstructions blocked, G-2 intermediate timeout cleans up & throws, A-3 Native SOL vs SPL WSOL feeDest, G-4 spent NF 409, suiteId mismatch 422", async () => {
+test("Setup instructions are refused, an intermediate timeout cleans up and throws, native SOL and SPL WSOL fee destinations are told apart, a spent nullifier is 409 and a suite mismatch is refused", async () => {
   const pid = DEFAULT_PROGRAM_ID;
   const addrs = createGmaAddressDeriver(pid, { epoch: 0 });
   const op = parseOperatorSecretKey("44".repeat(32));
@@ -821,9 +907,7 @@ test("Security regressions: G-1 setupInstructions blocked, G-2 intermediate time
       }
       return parseOnChainMintData(m, SPL_TOKEN_PROGRAM_ID, Object.assign(new Uint8Array(82), { 44: m === WSOL_MINT ? 9 : 6, 45: 1 }));
     },
-    async getAccountInfo() { return null; },
-    async getMultipleAccountInfos(xs) { return xs.map(() => null); },
-    async getBalanceLamports() { return 500_000_000n; },
+    async accountExists() { return false; },
     async getMinimumBalanceForRentExemption(space) { return BigInt(space + 128) * 2575n; },
   };
 
@@ -844,6 +928,8 @@ test("Security regressions: G-1 setupInstructions blocked, G-2 intermediate time
     sync,
     pool,
     policy,
+    // With a verifier wired the executor is reachable, so `execCalls === 0` below shows a refusal.
+    verifyProof: () => true,
     executor: {
       isOperatorSigned: true,
       async getOperatorBalanceLamports() { return 500_000_000n; },
@@ -931,8 +1017,9 @@ test("Security regressions: G-1 setupInstructions blocked, G-2 intermediate time
       ],
     }),
   }));
-  assert.equal(rEvil.status, 400, "G-1: setupInstructions MUST be rejected with 400");
-  assert.equal(execCalls, 0, "G-1: executor MUST never be invoked for setupInstructions");
+  assert.equal(rEvil.status, 400, "setupInstructions are rejected");
+  assert.equal((await rEvil.json()).error, "SETUP_INSTRUCTIONS_NOT_ALLOWED");
+  assert.equal(execCalls, 0, "and the executor is never invoked for them");
 
   // Suite-1 quote used on Suite-3 relay MUST be rejected 422!
   const rWrongSuite = await handler(new Request("https://gw.test/v1/relay/vault", {
@@ -985,6 +1072,7 @@ test("Security regressions: G-1 setupInstructions blocked, G-2 intermediate time
 
   // G-2: Intermediate TX A (0x13) confirmation timeout MUST run 0x15/0x0A cleanup and throw (NEVER return status="submitted")!
   let sendCount = 0;
+  let txASignature = null;
   const cleanupOpcodes = [];
   const execTimeout = new SolanaRpcRelayExecutor({
     rpcUrl: "https://mock.local",
@@ -1000,12 +1088,14 @@ test("Security regressions: G-1 setupInstructions blocked, G-2 intermediate time
         const raw = Uint8Array.from(atob(body.params[0]), (c) => c.charCodeAt(0));
         // Cleanup txs (0x15 CloseProofState / 0x0A CloseProofBuf) have 1-byte ix data right before the 64-byte Ed25519 sig
         if (sendCount > 6) cleanupOpcodes.push(raw[raw.length - 65]);
+        // TX A is the 6th broadcast; the executor polls the signature it computed from these bytes.
+        if (sendCount === 6) txASignature = base58Encode(raw.subarray(raw.length - 64));
         return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: `sig_to_${sendCount}` }));
       }
       if (body.method === "getSignatureStatuses") {
         const sig = body.params[0][0];
-        // Time out specifically on TX A (sig_to_6); confirm chunks 1..5 and cleanup txs >6
-        if (sig === "sig_to_6") {
+        // Time out specifically on TX A; confirm chunks 1..5 and cleanup txs >6
+        if (sig === txASignature) {
           return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: [null] } }));
         }
         return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: [{ slot: 800, err: null, confirmationStatus: "confirmed" }] } }));
@@ -1046,24 +1136,27 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
   const opFeeAta = deriveAssociatedTokenAddress(op.publicKey, usdcMint, SPL_TOKEN_PROGRAM_ID);
   const merchantAta = deriveAssociatedTokenAddress(merchant.publicKey, usdcMint, SPL_TOKEN_PROGRAM_ID);
 
-  const mkCardAccount = (assetKind) => {
+  // On-chain CardAccount layout: asset_kind at 72, mint at 80..112, token program at 112..144.
+  const mkCardAccount = (assetKind, mint = usdcMint) => {
     const buf = new Uint8Array(288);
     buf.set(TE.encode("AUDRCRD1"), 0);
     buf[72] = assetKind;
+    if (assetKind !== 0) {
+      buf.set(base58Decode(mint), 80);
+      buf.set(base58Decode(SPL_TOKEN_PROGRAM_ID), 112);
+    }
     return { owner: pid, lamports: 3_000_000n, data: buf };
   };
+  const cardAccounts = new Map([
+    [splCardPda.publicKey, mkCardAccount(1)],
+    [solCardPda.publicKey, mkCardAccount(0)],
+  ]);
 
   const inspector = {
     async inspectMint(m) {
       return parseOnChainMintData(m, SPL_TOKEN_PROGRAM_ID, Object.assign(new Uint8Array(82), { 44: 6, 45: 1 }));
     },
-    async getAccountInfo(addr) {
-      if (addr === splCardPda.publicKey) return mkCardAccount(1);
-      if (addr === solCardPda.publicKey) return mkCardAccount(0);
-      return null;
-    },
-    async getMultipleAccountInfos(xs) { return xs.map(() => null); },
-    async getBalanceLamports() { return 500_000_000n; },
+    async accountExists() { return false; },
     async getMinimumBalanceForRentExemption(space) { return BigInt(space + 128) * 2575n; },
   };
   const policy = new GatewayPolicyEngine({
@@ -1074,7 +1167,7 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
     pricingMode: "cost-recovery",
     autoCreateAtas: true,
     solPriceUsd: 150,
-    maxDailySponsoredLamports: 0n, // Verify cost-recovery paid CardPay NEVER trips sponsorship cap!
+    maxDailySponsoredLamports: 50_000_000n,
     inspector,
   });
 
@@ -1087,7 +1180,7 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
     pricingMode: "cost-recovery",
     autoCreateAtas: true,
     solPriceUsd: 150,
-    maxDailySponsoredLamports: 0n,
+    maxDailySponsoredLamports: 50_000_000n,
     inspector,
   });
 
@@ -1105,6 +1198,8 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
           checkpointSeqs: [],
         }),
         isNullifierSpent: () => false,
+        getImt: () => new ImtClient(),
+        ledgerAgeMs: () => 0,
       },
       policy: pol,
       pool: new ProofBufSlotAllocator({ programId: pid, feePayer: op.publicKey, maxConcurrent: 2 }),
@@ -1112,14 +1207,10 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
         isOperatorSigned: true,
         relayMode: "operator-signed",
         async getOperatorBalanceLamports() { return 500_000_000n; },
-        async getAccountInfo(addr) {
-          if (addr === splCardPda.publicKey) return mkCardAccount(1);
-          if (addr === solCardPda.publicKey) return mkCardAccount(0);
-          return null;
-        },
+        async getAccountInfo(addr) { return cardAccounts.get(addr) ?? null; },
         async findMissingAccounts(addrs) { return addrs; },
         async relayCard(p) {
-          capturedEnsureAtas = p.ensureAtas;
+          capturedEnsureAtas = p.createAtas;
           return { status: "confirmed", signatures: ["sig_card_ok"], finalSignature: "sig_card_ok", slot: 900 };
         },
         async relayVault() { throw new Error("not used"); },
@@ -1128,14 +1219,14 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
   const handler = makeHandler(policy);
   const statelessHandler = makeHandler(statelessPolicy);
 
-  // Astra H15: swap & heavy_swap MUST reject SUITE_2IN_UNION (3) with 422
+  // swap & heavy_swap MUST reject SUITE_2IN_UNION (3) with 422
   const badSwapQ = await handler(new Request("https://gw.test/v1/quote", {
     method: "POST",
     body: JSON.stringify({ operation: "swap", mint: usdcMint, suiteId: SUITE_2IN_UNION }),
   }));
-  assert.equal(badSwapQ.status, 422, "swap with suiteId=3 MUST be rejected 422");
+  assert.equal(badSwapQ.status, 400, "a swap quoted for suite 3 is a malformed request");
 
-  // Astra M4: card_pay quote respects custom baseTxFeeLamports
+  // A card_pay quote uses the configured baseTxFeeLamports
   const highFeePol = new GatewayPolicyEngine({
     programId: pid, cluster: "mainnet-beta", feePayer: op.publicKey,
     mintPolicy: "any", pricingMode: "cost-recovery", solPriceUsd: 150,
@@ -1144,7 +1235,7 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
   const qHigh = await highFeePol.quoteAsync({ operation: "card_pay", mint: usdcMint });
   assert.equal(qHigh.baseFeeLamports, "11000");
 
-  // Neon H-1a: Vault quote without createRecipientAta MUST NOT allow smuggling a missing recipient ATA when fee_ata is missing!
+  // Vault quote without createRecipientAta MUST NOT allow smuggling a missing recipient ATA when fee_ata is missing!
   const qNoRecip = await policy.quoteAsync({ operation: "exit", mint: usdcMint, createRecipientAta: false });
   assert.equal(qNoRecip.feeDestExists, false);
   await assert.rejects(
@@ -1168,7 +1259,7 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
     body: JSON.stringify({ operation: "card_pay", mint: usdcMint, createRecipientAta: true }),
   }))).json();
   assert.equal(q.feeDestExists, false);
-  const cardData = new Uint8Array(24);
+  const cardData = new Uint8Array(924); // exact 0x0F CardPay length
   cardData[0] = 0x0f; // IX_TAG.CardPay
   new DataView(cardData.buffer).setBigUint64(12, BigInt(q.totalFeeAtomic), true);
 
@@ -1187,7 +1278,7 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
     method: "POST",
     body: JSON.stringify({
       quoteId: q.quoteId,
-      serializedTxBase64: Buffer.from(cardData).toString("base64"),
+      instructionBase64: Buffer.from(cardData).toString("base64"),
       accounts: spoofAccounts,
       ensureAtas: [{ owner: merchant.publicKey, mint: usdcMint, tokenProgram: SPL_TOKEN_PROGRAM_ID }],
     }),
@@ -1195,7 +1286,7 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
   assert.equal(rSpoof.status, 400);
   assert.equal(capturedEnsureAtas, null);
 
-  // 2. Claude H1: Native SOL card dressed in 7-account token layout (puts mint at [3] and opFeeAta at [6]) -> rejected 400!
+  // 2. Native SOL card dressed in 7-account token layout (puts mint at [3] and opFeeAta at [6]) -> rejected 400!
   const nativeAsTokenAccounts = [
     { pubkey: op.publicKey, isSigner: true, isWritable: true },
     { pubkey: solCardPda.publicKey, isSigner: false, isWritable: true }, // Native SOL CardAccount (asset_kind=0)!
@@ -1209,7 +1300,7 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
     method: "POST",
     body: JSON.stringify({
       quoteId: q.quoteId,
-      serializedTxBase64: Buffer.from(cardData).toString("base64"),
+      instructionBase64: Buffer.from(cardData).toString("base64"),
       accounts: nativeAsTokenAccounts,
       ensureAtas: [{ owner: merchant.publicKey, mint: usdcMint, tokenProgram: SPL_TOKEN_PROGRAM_ID }],
     }),
@@ -1229,7 +1320,7 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
   const rStateless = await statelessHandler(new Request("https://gw.test/v1/relay/card", {
     method: "POST",
     body: JSON.stringify({
-      serializedTxBase64: Buffer.from(cardData).toString("base64"),
+      instructionBase64: Buffer.from(cardData).toString("base64"),
       accounts: validAccounts,
       ensureAtas: [
         { owner: merchant.publicKey, mint: usdcMint, tokenProgram: SPL_TOKEN_PROGRAM_ID },
@@ -1237,37 +1328,47 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
       ],
     }),
   }));
-  assert.equal(rStateless.status, 200, "Stateless cross-isolate 7-account 0x0F CardPay with 2 missing ATAs MUST succeed even with 0 daily sponsorship cap");
-  assert.equal(capturedEnsureAtas?.length, 2, "Gateway MUST auto-include merchant ATA + operator fee ATA and drop unrelated attacker ATA");
-  assert.ok(capturedEnsureAtas.some((s) => s.owner === merchant.publicKey));
-  assert.ok(capturedEnsureAtas.some((s) => s.owner === op.publicKey));
-  assert.ok(!capturedEnsureAtas.some((s) => s.owner === attacker.publicKey));
+  assert.equal(rStateless.status, 200, "a 7-account 0x0F CardPay whose fee pays for both missing token accounts relays on an instance that never issued the quote");
+  assert.deepEqual(
+    capturedEnsureAtas.map((s) => s.owner),
+    [merchant.publicKey, op.publicKey],
+    "a fee-paying tap creates the recipient's token account and the operator's missing fee token account for the card's mint, and nothing else",
+  );
 
-  // 4. Pass-3 Neon H-1: Cost-recovery 0-ATA CardPay with fee=1 of unpriced mint MUST NOT create opFeeAta and MUST respect maxDailySponsoredLamports!
+  // 4. Cost-recovery 0-ATA CardPay with fee=1 of unpriced mint MUST NOT create opFeeAta and MUST respect maxDailySponsoredLamports!
   const { signer: junkMint } = generateEd25519Signer();
   const junkOpFeeAta = deriveAssociatedTokenAddress(op.publicKey, junkMint.publicKey, SPL_TOKEN_PROGRAM_ID);
   const junkMerchantAta = deriveAssociatedTokenAddress(merchant.publicKey, junkMint.publicKey, SPL_TOKEN_PROGRAM_ID);
-  const oneUnitCardData = new Uint8Array(24);
+  const { signer: junkCardPda } = generateEd25519Signer();
+  cardAccounts.set(junkCardPda.publicKey, mkCardAccount(1, junkMint.publicKey));
+  const oneUnitCardData = new Uint8Array(924);
   oneUnitCardData[0] = 0x0f;
   new DataView(oneUnitCardData.buffer).setBigUint64(12, 1n, true);
   capturedEnsureAtas = null;
-  const rZeroAtaDrain = await handler(new Request("https://gw.test/v1/relay/card", {
+  // On a gateway whose daily budget is zero, a tap that carries a fee but creates nothing is held like
+  // any other transaction the operator fronts, and refused.
+  const zeroBudgetHandler = makeHandler(new GatewayPolicyEngine({
+    programId: pid, cluster: "mainnet-beta", feePayer: op.publicKey, mintPolicy: "any", pricingMode: "cost-recovery",
+    autoCreateAtas: true, solPriceUsd: 150, maxDailySponsoredLamports: 0n, inspector,
+  }));
+  const rZeroAtaDrain = await zeroBudgetHandler(new Request("https://gw.test/v1/relay/card", {
     method: "POST",
     body: JSON.stringify({
-      serializedTxBase64: Buffer.from(oneUnitCardData).toString("base64"),
+      instructionBase64: Buffer.from(oneUnitCardData).toString("base64"),
       accounts: [
         { pubkey: op.publicKey, isSigner: true, isWritable: true },
-        { pubkey: splCardPda.publicKey, isSigner: false, isWritable: true },
+        { pubkey: junkCardPda.publicKey, isSigner: false, isWritable: true },
         { pubkey: cardAta.publicKey, isSigner: false, isWritable: true },
         { pubkey: junkMint.publicKey, isSigner: false, isWritable: false },
         { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
         { pubkey: junkMerchantAta, isSigner: false, isWritable: true },
         { pubkey: junkOpFeeAta, isSigner: false, isWritable: true },
       ],
-      ensureAtas: [], // 0 missing non-fee ATAs -> MUST charge daily sponsorship cap (which is 0n -> 429!) and NEVER create opFeeAta
+      ensureAtas: [],
     }),
   }));
-  assert.equal(rZeroAtaDrain.status, 429, "Pass-3 Neon H-1: 0-ATA CardPay with fee=1 MUST hit daily sponsorship cap instead of bypassing with paidForAta=true");
+  assert.equal(rZeroAtaDrain.status, 429, "a tap with a 1-unit fee and no account to create is not waved through as fee-paid");
+  assert.equal((await rZeroAtaDrain.json()).error, "DAILY_BUDGET_REACHED");
   assert.equal(capturedEnsureAtas, null);
 
   // Even when daily sponsorship cap > 0, 0-ATA CardPay MUST NEVER create an unsolicited operator fee ATA for junkMint!
@@ -1281,10 +1382,10 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
   const rZeroAtaCapped = await cappedHandler(new Request("https://gw.test/v1/relay/card", {
     method: "POST",
     body: JSON.stringify({
-      serializedTxBase64: Buffer.from(oneUnitCardData).toString("base64"),
+      instructionBase64: Buffer.from(oneUnitCardData).toString("base64"),
       accounts: [
         { pubkey: op.publicKey, isSigner: true, isWritable: true },
-        { pubkey: splCardPda.publicKey, isSigner: false, isWritable: true },
+        { pubkey: junkCardPda.publicKey, isSigner: false, isWritable: true },
         { pubkey: cardAta.publicKey, isSigner: false, isWritable: true },
         { pubkey: junkMint.publicKey, isSigner: false, isWritable: false },
         { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
@@ -1295,14 +1396,20 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
     }),
   }));
   assert.equal(rZeroAtaCapped.status, 200);
-  assert.equal(capturedEnsureAtas?.length, 0, "Pass-3 Neon H-1: 0-ATA CardPay MUST NOT auto-create operator fee ATA");
-  assert.ok(cappedPolicy.getDailySponsoredLamports() >= 10_000n, "Pass-3 Neon H-1: 0-ATA CardPay MUST deduct gas from dailySponsoredLamports");
+  assert.equal(capturedEnsureAtas?.length, 0, "0-ATA CardPay MUST NOT auto-create operator fee ATA");
+  assert.equal(
+    await cappedPolicy.getDailySponsoredLamports(),
+    cappedPolicy.config.baseTxFeeLamports,
+    "an unpaid tap's transaction fee is fronted and never reimbursed, so it stays in the daily budget",
+  );
 
-  // 5. Pass-3 Claude L4: CardAccount RPC failure returns 503 RPC_UNAVAILABLE (not 500)
+  // 5. CardAccount RPC failure returns 503 RPC_UNAVAILABLE (not 500)
   const rpcErrHandler = createGatewayHandler({
     sync: {
       snapshot: () => ({ epoch: 0, nextSeq: 8, nfCount: 0, cmRootHex: "11".repeat(32), nfRootHex: "22".repeat(32), forestRootsHex: [], checkpointSeqs: [] }),
       isNullifierSpent: () => false,
+      getImt: () => new ImtClient(),
+      ledgerAgeMs: () => 0,
     },
     policy: cappedPolicy,
     pool: new ProofBufSlotAllocator({ programId: pid, feePayer: op.publicKey, maxConcurrent: 2 }),
@@ -1318,11 +1425,11 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
   });
   const rRpcErr = await rpcErrHandler(new Request("https://gw.test/v1/relay/card", {
     method: "POST",
-    body: JSON.stringify({ serializedTxBase64: Buffer.from(cardData).toString("base64"), accounts: validAccounts }),
+    body: JSON.stringify({ instructionBase64: Buffer.from(cardData).toString("base64"), accounts: validAccounts }),
   }));
-  assert.equal(rRpcErr.status, 503, "Pass-3 Claude L4: RPC error fetching CardAccount MUST return 503 RPC_UNAVAILABLE");
+  assert.equal(rRpcErr.status, 503, "RPC error fetching CardAccount MUST return 503 RPC_UNAVAILABLE");
 
-  // 6. Pass-3 Astra M: Warm SolanaRpcRelayExecutor evicts closed ATAs from existingAtasCache when findMissingAccounts sees null
+  // 6. The executor keeps no memory of which token accounts exist: it creates exactly the ones it is given, every time
   let ataExists = false;
   let cardTxCount = 0;
   let lastCardTxIxLen = 0;
@@ -1369,7 +1476,7 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
     accounts: validAccounts,
     ensureAtas: [{ owner: merchant.publicKey, mint: usdcMint, tokenProgram: SPL_TOKEN_PROGRAM_ID }],
   });
-  assert.equal(lastCardTxIxLen, lenWithCreate, "Pass-3 Astra M: warm executor MUST recreate closed ATA after findMissingAccounts eviction");
+  assert.equal(lastCardTxIxLen, lenWithCreate, "an account that was closed since the last relay is created again when the router prices it");
 });
 
 test("parseSettlementPlan validUntilSlot (0x04/0x05/0x13), strict wire guards, fail-fast 422 PROOF_EXPIRED, and Token-2022 Group extensions (20..23)", async () => {
@@ -1480,17 +1587,35 @@ test("parseSettlementPlan validUntilSlot (0x04/0x05/0x13), strict wire guards, f
     mintPolicy: "any", pricingMode: "subsidized", solPriceUsd: 150,
   });
   let uploaded = false;
+  let currentSlot = 482_501n;
+  // The relayed instruction carries no inline proof bytes: the whole proof travels in proofBase64.
+  const ix04Relay = ixSpendMasp({
+    programId: pid, payer: op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION,
+    targetSeq: 7, liveNextSeq: 7, liveNfCount: 0, nf1, imtWit1: new Uint8Array(72),
+    pubAmount: 500_000n, relayerFee: 10_000n, assetKind: ASSET_KIND.NATIVE_SOL, assetId: solAsset,
+    recipient: op.publicKey, feeDest: op.publicKey, proofInline: new Uint8Array(0),
+    validUntilSlot: 482_500n,
+  });
+  const ledgerSnap = { epoch: 0, nextSeq: 7, nfCount: 0, memoPageSeq: 0, ctPageSeq: 0, checkpointSeqs: [] };
   const gwHandler = createGatewayHandler({
     sync: {
       getLedger: () => ({}),
-      snapshot: () => ({ epoch: 0, nextSeq: 7, nfCount: 0, checkpointSeqs: [] }),
+      snapshot: () => ledgerSnap,
+      async syncWithTtl() { return ledgerSnap; },
+      getForestSnapshotAt: () => {
+        const f = new RedundantForestClient();
+        return { forestRoots: f.forestRoots(), forestBasePos: f.forestBasePos() };
+      },
       isNullifierSpent: () => false,
+      getImt: () => new ImtClient(),
+      ledgerAgeMs: () => 0,
     },
     policy: pol,
+    verifyProof: () => true,
     pool: new ProofBufSlotAllocator({ programId: pid, feePayer: op.publicKey, maxConcurrent: 2 }),
     executor: {
       isOperatorSigned: true,
-      async getSlot() { return 482_501n; },
+      async getSlot() { return currentSlot; },
       async relayVault() { uploaded = true; return { status: "confirmed", signatures: ["s"], finalSignature: "s" }; },
       async relayCard() { throw new Error("unused"); },
     },
@@ -1501,14 +1626,44 @@ test("parseSettlementPlan validUntilSlot (0x04/0x05/0x13), strict wire guards, f
       kind: "spend",
       suiteId: SUITE_1IN_UNION,
       proofBase64: Buffer.from(new Uint8Array(64)).toString("base64"),
-      settlementIxBase64: Buffer.from(ix04.data).toString("base64"),
-      settlementAccounts: ix04.keys,
+      settlementIxBase64: Buffer.from(ix04Relay.data).toString("base64"),
+      settlementAccounts: ix04Relay.keys,
     }),
   }));
   assert.equal(expResp.status, 422);
   const expJson = await expResp.json();
   assert.equal(expJson.error, "PROOF_EXPIRED");
   assert.equal(uploaded, false, "Expired proof MUST be rejected before chunk upload");
+
+  // 4b. A deadline that is still ahead, but by less than the relay safety margin, is refused before any upload:
+  // the settlement would land after the chunk uploads, past the deadline, with the operator's fees already spent.
+  currentSlot = 482_400n;
+  const soonResp = await gwHandler(new Request("https://gw.test/v1/relay/vault", {
+    method: "POST",
+    body: JSON.stringify({
+      kind: "spend",
+      suiteId: SUITE_1IN_UNION,
+      proofBase64: Buffer.from(new Uint8Array(64)).toString("base64"),
+      settlementIxBase64: Buffer.from(ix04Relay.data).toString("base64"),
+      settlementAccounts: ix04Relay.keys,
+    }),
+  }));
+  assert.equal(soonResp.status, 422);
+  assert.equal((await soonResp.json()).error, "PROOF_EXPIRES_TOO_SOON");
+  assert.equal(uploaded, false);
+  currentSlot = 482_000n;
+  const okResp = await gwHandler(new Request("https://gw.test/v1/relay/vault", {
+    method: "POST",
+    body: JSON.stringify({
+      kind: "spend",
+      suiteId: SUITE_1IN_UNION,
+      proofBase64: Buffer.from(new Uint8Array(64)).toString("base64"),
+      settlementIxBase64: Buffer.from(ix04Relay.data).toString("base64"),
+      settlementAccounts: ix04Relay.keys,
+    }),
+  }));
+  assert.equal(okResp.status, 200, "A deadline comfortably ahead of the current slot relays");
+  assert.equal(uploaded, true);
 
   // 5. Mint inspector allows Token-2022 Group/Member extensions (20..23) and blocks Pausable (26)!
   const mkT22 = (exts) => {
@@ -1567,6 +1722,8 @@ test("GET /v1/ledger/pages serves paginated public raw pages verified locally wi
       getLedger: () => ({}),
       snapshot: () => ({ epoch: 0, nextSeq: 7, nfCount: 0, checkpointSeqs: [] }),
       isNullifierSpent: () => false,
+      getImt: () => new ImtClient(),
+      ledgerAgeMs: () => 0,
     },
     policy: new GatewayPolicyEngine({
       programId: pid,
@@ -1619,7 +1776,7 @@ test("GET /v1/ledger/pages serves paginated public raw pages verified locally wi
   assert.equal(rConflict.status, 409);
   const jConflict = await rConflict.json();
   assert.equal(jConflict.error, "SNAPSHOT_CHANGED");
-  assert.equal(jConflict.snapshotNextSeq, 7);
+  assert.equal(jConflict.details.snapshotNextSeq, 7);
 
   // Invalid limit=0 and limit=101 MUST BOTH be rejected strictly with 400!
   assert.equal((await handler(new Request("https://gw.test/v1/ledger/pages?limit=0"))).status, 400);
@@ -1657,7 +1814,7 @@ test("GET /v1/ledger/pages serves paginated public raw pages verified locally wi
   assert.equal(rpcBatchCalls, callsAfterFirst, "syncWithTtl within 2s MUST serve cached raw pages without extra RPC calls");
 });
 
-test("Red/Blue Audit Regressions (gateway-core 1.10.1): pre-upload WASM proof verify (0 SOL drain), CardPay budget refund, heavy_settle guard, and 12 KiB chunk-0 <= 10,192 B", async () => {
+test("A proof is verified before any upload, a card relay that never broadcast returns its hold, heavy_settle accepts only 0x0E, and a 12 KiB chunk 0 stays within 10,192 B", async () => {
   const { readFileSync } = await import("node:fs");
   const { createRequire } = await import("node:module");
   const { AudrenWasmProver } = await import("@audren-xyz/sdk/prover");
@@ -1750,6 +1907,9 @@ test("Red/Blue Audit Regressions (gateway-core 1.10.1): pre-upload WASM proof ve
 
   let relayVaultCalls = 0;
   let cardFail = true;
+  const nativeCard = generateEd25519Signer().signer.publicKey;
+  const nativeCardData = new Uint8Array(288);
+  nativeCardData.set(new TextEncoder().encode("AUDRCRD1"), 0);
   const mockSync = {
     addrs: createGmaAddressDeriver(pid, 0),
     getLedger: () => ({ leaves: [dep.cm], spentNullifiers: [] }),
@@ -1758,7 +1918,9 @@ test("Red/Blue Audit Regressions (gateway-core 1.10.1): pre-upload WASM proof ve
         ? { forestRoots: forest.forestRoots(), forestBasePos: forest.forestBasePos() }
         : null,
     isNullifierSpent: () => false,
-    snapshot: () => ({ epoch: 0, nextSeq: 1, nfCount: 0, checkpointSeqs: [] }),
+    getImt: () => new ImtClient(),
+    ledgerAgeMs: () => 0,
+    snapshot: () => ({ epoch: 0, nextSeq: 1, nfCount: 0, memoPageSeq: 0, ctPageSeq: 0, checkpointSeqs: [] }),
     async sync() {
       return this.snapshot();
     },
@@ -1773,6 +1935,9 @@ test("Red/Blue Audit Regressions (gateway-core 1.10.1): pre-upload WASM proof ve
     verifyProof: (vreq) => prover.verifySpend(vreq),
     executor: {
       isOperatorSigned: true,
+      async getAccountInfo(addr) {
+        return addr === nativeCard ? { owner: pid, lamports: 3_000_000n, data: nativeCardData } : null;
+      },
       async relayVault() {
         relayVaultCalls += 1;
         return { status: "confirmed", signatures: ["okSig"], finalSignature: "okSig" };
@@ -1784,7 +1949,7 @@ test("Red/Blue Audit Regressions (gateway-core 1.10.1): pre-upload WASM proof ve
     },
   });
 
-  // 1. Claude H1: Junk 15 KB proof MUST fail locally with 422 INVALID_PROOF and 0 relayVault calls (0 SOL spent)!
+  // 1. Junk 15 KB proof MUST fail locally with 422 INVALID_PROOF and 0 relayVault calls (0 SOL spent)!
   const junkProof = new Uint8Array(15_100).fill(0xab);
   const badRes = await handler(
     new Request("https://gw.test/v1/relay/vault", {
@@ -1802,7 +1967,7 @@ test("Red/Blue Audit Regressions (gateway-core 1.10.1): pre-upload WASM proof ve
   assert.equal((await badRes.json()).error, "INVALID_PROOF");
   assert.equal(relayVaultCalls, 0, "Junk proof MUST NEVER reach relayVault / upload chunks!");
 
-  // 2. Oversized 17 KB proof for SUITE_1IN_UNION rejected with 400 PAYLOAD_TOO_LARGE before WASM!
+  // 2. An oversized 17 KB proof for SUITE_1IN_UNION is rejected with 400 FIELD_TOO_LARGE before the verifier runs.
   const tooBigRes = await handler(
     new Request("https://gw.test/v1/relay/vault", {
       method: "POST",
@@ -1816,7 +1981,7 @@ test("Red/Blue Audit Regressions (gateway-core 1.10.1): pre-upload WASM proof ve
     }),
   );
   assert.equal(tooBigRes.status, 400);
-  assert.equal((await tooBigRes.json()).error, "PAYLOAD_TOO_LARGE");
+  assert.equal((await tooBigRes.json()).error, "FIELD_TOO_LARGE");
 
   // 3. Valid SmallWood+GKR proof PASSES local verification and relays cleanly!
   const goodRes = await handler(
@@ -1834,10 +1999,10 @@ test("Red/Blue Audit Regressions (gateway-core 1.10.1): pre-upload WASM proof ve
   assert.equal(goodRes.status, 200);
   assert.equal(relayVaultCalls, 1);
 
-  // 4. Claude M1: Failed CardPay relay MUST refund daily sponsorship reservation so repeated failures cannot drain budget!
+  // 4. Failed CardPay relay MUST refund daily sponsorship reservation so repeated failures cannot drain budget!
   const dummyCardIx = new Uint8Array(924);
   dummyCardIx[0] = 0x0f; // CardPay
-  const beforeSpent = policy.getDailySponsoredLamports();
+  const beforeSpent = await policy.getDailySponsoredLamports();
   const failCardRes = await handler(
     new Request("https://gw.test/v1/relay/card", {
       method: "POST",
@@ -1845,7 +2010,7 @@ test("Red/Blue Audit Regressions (gateway-core 1.10.1): pre-upload WASM proof ve
         instructionBase64: Buffer.from(dummyCardIx).toString("base64"),
         accounts: [
           { pubkey: op.publicKey, isSigner: true, isWritable: true },
-          { pubkey: op.publicKey, isSigner: false, isWritable: true },
+          { pubkey: nativeCard, isSigner: false, isWritable: true },
           { pubkey: op.publicKey, isSigner: false, isWritable: true },
         ],
       }),
@@ -1853,25 +2018,27 @@ test("Red/Blue Audit Regressions (gateway-core 1.10.1): pre-upload WASM proof ve
   );
   assert.equal(failCardRes.status, 500);
   assert.equal(
-    policy.getDailySponsoredLamports(),
+    await policy.getDailySponsoredLamports(),
     beforeSpent,
     "Failed pre-broadcast CardPay MUST refund daily sponsorship budget",
   );
 
-  // 5. heavy_settle rejects non-0x0E opcode with 400!
+  // 5. heavy_settle accepts only a 0x0E instruction: any other opcode over a full account list is refused by the opcode check.
+  const eighteenAccounts = Array.from({ length: 18 }, (_, i) => ({ pubkey: i === 0 ? op.publicKey : generateEd25519Signer().signer.publicKey, isSigner: i === 0, isWritable: true }));
   const badHeavy = await handler(
     new Request("https://gw.test/v1/relay/vault", {
       method: "POST",
       body: JSON.stringify({
         kind: "heavy_settle",
-        settlementIxBase64: Buffer.from(new Uint8Array([0x04, 0x00])).toString("base64"),
-        settlementAccounts: [],
+        settlementIxBase64: Buffer.from(new Uint8Array([0x04, 0x01])).toString("base64"),
+        settlementAccounts: eighteenAccounts,
       }),
     }),
   );
   assert.equal(badHeavy.status, 400);
+  assert.equal((await badHeavy.json()).error, "INVALID_SETTLEMENT_IX");
 
-  // 6. Codex M11: 12 KiB (MAX_TX_SIZE = 12_288) chunking caps every 0x09 WriteProofChunk payload at <= 10,192 B!
+  // 6. 12 KiB (MAX_TX_SIZE = 12_288) chunking caps every 0x09 WriteProofChunk payload at <= 10,192 B!
   const sentChunkLens = [];
   const exec12k = new SolanaRpcRelayExecutor({
     rpcUrl: "https://mock-12k.rpc",
@@ -1954,7 +2121,7 @@ test("Red/Blue Audit Regressions (gateway-core 1.10.1): pre-upload WASM proof ve
   prover.clearSecrets();
 });
 
-test("Pass 1 Convergence Regressions (gateway-core 1.10.2): 0x05 fail-closed verify, heavy_settle timeout -> submitted, post-broadcast budget retention, malformed JSON/base64 400, spent witness 400, card instructionBase64 accounts required, and historical targetSeq DoS cap", async () => {
+test("0x05 fail-closed verify, heavy_settle timeout -> submitted, post-broadcast budget retention, malformed JSON/base64 400, spent witness 400, card instructionBase64 accounts required, and historical targetSeq DoS cap", async () => {
   const pid = DEFAULT_PROGRAM_ID;
   const op = generateEd25519Signer().signer;
   const imt = new ImtClient();
@@ -2048,7 +2215,7 @@ test("Pass 1 Convergence Regressions (gateway-core 1.10.2): 0x05 fail-closed ver
   assert.equal(badJsonRes.status, 400);
   assert.equal((await badJsonRes.json()).error, "INVALID_JSON");
 
-  // 2. Codex M13: already-spent nullifier on /v1/witness returns 400 NULLIFIER_ALREADY_SPENT (never 500)
+  // 2. An already-spent nullifier on /v1/witness answers 409 NULLIFIER_ALREADY_SPENT, the same status a relay of it gets.
   const spentWitRes = await handler(
     new Request("https://gw.test/v1/witness", {
       method: "POST",
@@ -2056,10 +2223,10 @@ test("Pass 1 Convergence Regressions (gateway-core 1.10.2): 0x05 fail-closed ver
       body: JSON.stringify({ nf0Hex: "99".repeat(32) }),
     }),
   );
-  assert.equal(spentWitRes.status, 400);
+  assert.equal(spentWitRes.status, 409);
   assert.equal((await spentWitRes.json()).error, "NULLIFIER_ALREADY_SPENT");
 
-  // 3. Codex M14: /v1/relay/card with instructionBase64 and missing accounts[] returns 400 INVALID_REQUEST
+  // 3. /v1/relay/card with instructionBase64 and missing accounts[] returns 400 INVALID_REQUEST
   const noAccCardRes = await handler(
     new Request("https://gw.test/v1/relay/card", {
       method: "POST",
@@ -2070,7 +2237,7 @@ test("Pass 1 Convergence Regressions (gateway-core 1.10.2): 0x05 fail-closed ver
   assert.equal(noAccCardRes.status, 400);
   assert.equal((await noAccCardRes.json()).error, "INVALID_REQUEST");
 
-  // 4. Claude H1: 0x05 ExecViaEscrowMasp crafted with nRouter=5 & 22 accounts (omitting dstVault) MUST fail closed with 400 and 0 uploads!
+  // 4. 0x05 ExecViaEscrowMasp crafted with nRouter=5 & 22 accounts (omitting dstVault) MUST fail closed with 400 and 0 uploads!
   const crafted05 = new Uint8Array(260);
   crafted05[0] = 0x05; // ExecViaEscrowMasp
   crafted05[1] = SUITE_1IN_UNION;
@@ -2099,7 +2266,7 @@ test("Pass 1 Convergence Regressions (gateway-core 1.10.2): 0x05 fail-closed ver
   assert.equal(relayVaultCalls, 0);
   assert.equal(verifyCalls, 0);
 
-  // 5. Claude M1: Post-broadcast error (broadcastCount > 0) MUST NOT refund daily sponsorship budget!
+  // 5. Post-broadcast error (broadcastCount > 0) MUST NOT refund daily sponsorship budget!
   const validSpendIx = ixSpendMasp({
     programId: pid,
     payer: op.publicKey,
@@ -2119,7 +2286,7 @@ test("Pass 1 Convergence Regressions (gateway-core 1.10.2): 0x05 fail-closed ver
     proofInline: new Uint8Array(0),
   });
   failPostBroadcast = true;
-  const spentBefore = policy.getDailySponsoredLamports();
+  const spentBefore = await policy.getDailySponsoredLamports();
   const postBcRes = await handler(
     new Request("https://gw.test/v1/relay/vault", {
       method: "POST",
@@ -2135,14 +2302,16 @@ test("Pass 1 Convergence Regressions (gateway-core 1.10.2): 0x05 fail-closed ver
   );
   assert.equal(postBcRes.status, 500);
   assert.ok(
-    policy.getDailySponsoredLamports() > spentBefore,
+    (await policy.getDailySponsoredLamports()) > spentBefore,
     "Post-broadcast failure must retain sponsorship budget charge!",
   );
 
-  // 6. Codex H1: heavy_settle ConfirmationTimeoutError returns status="submitted" with preserved signature (never failed!)
+  // 6. heavy_settle ConfirmationTimeoutError returns status="submitted" with preserved signature (never failed!)
+  const heavyOp = parseOperatorSecretKey("5a".repeat(32));
+  let heavyWire = null;
   const timeoutExec = new SolanaRpcRelayExecutor({
     rpcUrl: "https://rpc.mock",
-    signer: op,
+    operatorSigner: heavyOp,
     programId: pid,
     epoch: 0,
     confirmTimeoutMs: 1,
@@ -2155,6 +2324,7 @@ test("Pass 1 Convergence Regressions (gateway-core 1.10.2): 0x05 fail-closed ver
         );
       }
       if (req.method === "sendTransaction") {
+        heavyWire = Buffer.from(req.params[0], "base64");
         return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "heavyTimeoutSig123" }), { status: 200 });
       }
       if (req.method === "getSignatureStatuses") {
@@ -2173,13 +2343,15 @@ test("Pass 1 Convergence Regressions (gateway-core 1.10.2): 0x05 fail-closed ver
     sessionId: 1,
     proofBytes: new Uint8Array(0),
     settlementIxBytes: heavySettleIx,
-    settlementAccounts: [{ pubkey: op.publicKey, isSigner: true, isWritable: true }],
+    settlementAccounts: [{ pubkey: heavyOp.publicKey, isSigner: true, isWritable: true }],
   });
   assert.equal(heavyOut.status, "submitted");
-  assert.deepEqual(heavyOut.signatures, ["heavyTimeoutSig123"]);
-  assert.equal(heavyOut.finalSignature, "heavyTimeoutSig123");
+  // The reported signature is the one in the bytes the gateway signed, never the string the RPC returned.
+  const heavyLocalSig = base58Encode(heavyWire.subarray(heavyWire.length - 64));
+  assert.deepEqual(heavyOut.signatures, [heavyLocalSig]);
+  assert.equal(heavyOut.finalSignature, heavyLocalSig);
 
-  // 7. Claude M2: GmaSyncEngine.getForestSnapshotAt rejects targetSeq > 256 behind nextSeq unless pinned in checkpointSeqs
+  // 7. GmaSyncEngine.getForestSnapshotAt rejects targetSeq > 256 behind nextSeq unless pinned in checkpointSeqs
   const dummySync = new GmaSyncEngine(
     { getMultipleAccounts: async () => [] },
     {
@@ -2199,7 +2371,7 @@ test("Pass 1 Convergence Regressions (gateway-core 1.10.2): 0x05 fail-closed ver
   assert.equal(dummySync.getForestSnapshotAt(10), null, "Unpinned targetSeq > 256 behind nextSeq must return null immediately");
   assert.ok(dummySync.getForestSnapshotAt(50) !== null, "Pinned checkpointSeq must still be allowed");
 
-  // 8. Pass 3 L1: /v1/relay/card MUST reject simultaneous instructionBase64 + serializedTxBase64 with 400 INVALID_REQUEST
+  // 8. /v1/relay/card MUST reject simultaneous instructionBase64 + serializedTxBase64 with 400 INVALID_REQUEST
   const bothCardResp = await handler(
     new Request("https://gw.test/v1/relay/card", {
       method: "POST",
@@ -2210,4 +2382,982 @@ test("Pass 1 Convergence Regressions (gateway-core 1.10.2): 0x05 fail-closed ver
   assert.equal(bothCardResp.status, 400);
   const bothCardJson = await bothCardResp.json();
   assert.equal(bothCardJson.error, "INVALID_REQUEST");
+});
+
+test("Pubkeys, byte lengths, proofs and compute limits are bounded before any decode, derivation or verifier call", async () => {
+  const op = parseOperatorSecretKey("61".repeat(32));
+  let verifyCalls = 0;
+  const { executor, calls } = relayExecutorMock({
+    async getAccountInfo() { throw new Error("no account may be read for a malformed request"); },
+  });
+  const policy = new GatewayPolicyEngine({
+    programId: DEFAULT_PROGRAM_ID, cluster: "devnet", feePayer: op.publicKey, pricingMode: "subsidized", mintPolicy: "any",
+    maxRequestsPerMinute: 10_000,
+  });
+  const handler = createGatewayHandler({
+    sync: ledgerSync(),
+    pool: new ProofBufSlotAllocator({ programId: DEFAULT_PROGRAM_ID, feePayer: op.publicKey }),
+    policy,
+    verifyProof: () => { verifyCalls += 1; return true; },
+    executor,
+    logger: () => {},
+  });
+
+  // A 200,000-character "pubkey" is refused by pattern; decoding it with the SDK's BigInt base58 loop costs seconds.
+  const huge = "2".repeat(200_000);
+  const t0 = performance.now();
+  const hugeOwner = await handler(post("/v1/relay/card", {
+    instructionBase64: "EQ==",
+    accounts: [{ pubkey: op.publicKey, isSigner: true, isWritable: true }, { pubkey: op.publicKey, isSigner: false, isWritable: true }, { pubkey: op.publicKey, isSigner: false, isWritable: true }],
+    ensureAtas: [{ owner: huge, mint: WSOL_MINT }],
+  }));
+  assert.equal(hugeOwner.status, 400);
+  assert.equal((await hugeOwner.json()).error, "INVALID_PUBKEY");
+  assert.ok(performance.now() - t0 < 1_000, "an oversized pubkey string must be rejected without decoding it");
+
+  const ix = nativeSpendIx(op, 0x21);
+  const badAccounts = ix.keys.map((k, i) => (i === 3 ? { ...k, pubkey: huge } : k));
+  const hugeAccount = await handler(post("/v1/relay/vault", vaultBody({ data: ix.data, keys: badAccounts })));
+  assert.equal(hugeAccount.status, 400);
+  assert.equal((await hugeAccount.json()).error, "INVALID_PUBKEY");
+  const notBool = await handler(post("/v1/relay/vault", vaultBody({ data: ix.data, keys: ix.keys.map((k, i) => (i === 2 ? { ...k, isWritable: "yes" } : k)) })));
+  assert.equal(notBool.status, 400);
+  const badQuoteMint = await handler(post("/v1/quote", { operation: "spend", mint: "not-a-pubkey-but-forty-characters-long-xx" }));
+  assert.equal(badQuoteMint.status, 400);
+  assert.equal((await badQuoteMint.json()).error, "INVALID_PUBKEY");
+
+  // Whitespace base64 decodes to an empty proof under forgiving decoders; here it is not base64 at all.
+  const wsProof = await handler(post("/v1/relay/vault", vaultBody(ix, { proofBase64: " " })));
+  assert.equal(wsProof.status, 400);
+  assert.equal((await wsProof.json()).error, "INVALID_BASE64");
+  const emptyProof = await handler(post("/v1/relay/vault", vaultBody(ix, { proofBase64: "" })));
+  assert.equal(emptyProof.status, 400);
+
+  // Inline proof bytes inside the instruction never reach the verifier's fixed buffer.
+  const inlineIx = nativeSpendIx(op, 0x22, { proofBuf: undefined, proofInline: new Uint8Array(3_000).fill(1) });
+  const inline = await handler(post("/v1/relay/vault", vaultBody(inlineIx)));
+  assert.equal(inline.status, 400);
+  assert.equal((await inline.json()).error, "INVALID_SETTLEMENT_IX");
+
+  // Instruction bytes are capped at the maximum transaction size, proofs at their suite cap.
+  const bigIx = await handler(post("/v1/relay/vault", vaultBody(ix, { settlementIxBase64: b64(new Uint8Array(4_097)) })));
+  assert.equal(bigIx.status, 400);
+  assert.equal((await bigIx.json()).error, "FIELD_TOO_LARGE");
+  const bigProof = await handler(post("/v1/relay/vault", vaultBody(ix, { proofBase64: b64(new Uint8Array(16_385)) })));
+  assert.equal((await bigProof.json()).error, "FIELD_TOO_LARGE");
+
+  for (const cu of ["1400000", 1.5, 0, 1_400_001, -1]) {
+    const r = await handler(post("/v1/relay/vault", vaultBody(ix, { computeUnitLimit: cu })));
+    assert.equal(r.status, 400, `computeUnitLimit=${JSON.stringify(cu)} must be rejected`);
+    const rc = await handler(post("/v1/relay/card", { instructionBase64: b64(cardPayIx()), accounts: ix.keys.slice(0, 3), computeUnitLimit: cu }));
+    assert.equal(rc.status, 400, `card computeUnitLimit=${JSON.stringify(cu)} must be rejected`);
+  }
+  assert.throws(() => compileAndSignV1Tx({
+    signer: op, recentBlockhash: WSOL_MINT, computeUnitLimit: 2_000_000,
+    instructions: [{ programId: DEFAULT_PROGRAM_ID, keys: [{ pubkey: op.publicKey, isSigner: true, isWritable: true }], data: new Uint8Array([1]) }],
+  }), /computeUnitLimit/);
+  assert.equal(verifyCalls, 0, "no malformed request reaches the proof verifier");
+  assert.equal(calls.vault + calls.card, 0, "no malformed request reaches the executor");
+
+  // The verifier wrapper itself refuses anything its buffers cannot hold.
+  let rawVerifierCalls = 0;
+  const bounded = createBoundedProofVerifier(() => { rawVerifierCalls += 1; return true; });
+  const f = new RedundantForestClient();
+  const base = {
+    suiteId: 1, forestRoots: f.forestRoots(), forestBasePos: f.forestBasePos(), domainCtx: new Uint8Array(32),
+    nf1: new Uint8Array(32), hasChg: false, hasBob: false, pubTotal: 0n, pubAsset: [0, 0],
+  };
+  assert.equal(await bounded({ ...base, proofBytes: new Uint8Array(VERIFIER_PROOF_BUFFER_BYTES + 1) }), false);
+  assert.equal(await bounded({ ...base, proofBytes: new Uint8Array(0) }), false);
+  assert.equal(await bounded({ ...base, proofBytes: new Uint8Array(100), domainCtx: new Uint8Array(5_000) }), false);
+  assert.equal(await bounded({ ...base, proofBytes: new Uint8Array(100), forestRoots: [] }), false);
+  assert.equal(rawVerifierCalls, 0);
+  assert.equal(await bounded({ ...base, proofBytes: new Uint8Array(100) }), true);
+  assert.equal(rawVerifierCalls, 1);
+
+  // Forest snapshots are memoised per ledger state, and spent nullifiers are an O(1) lookup.
+  const addrs = createGmaAddressDeriver(DEFAULT_PROGRAM_ID, { epoch: 0 });
+  const spent = new Uint8Array(32).fill(0x77);
+  const mock = buildMockEpochAccounts({ leafCount: 12, spentNfs: [spent] });
+  const engine = new GmaSyncEngine({
+    async getMultipleAccounts(list) {
+      return list.map((k) => {
+        if (k === addrs.maspPoolPda) return mock.pool;
+        if (k === addrs.poolConfigPda) return mock.cfg;
+        if (k === addrs.leafPagePda(0).address) return mock.leafPage;
+        if (k === addrs.nfPagePda(0).address) return mock.nfPage;
+        if (k === addrs.memoPagePda(0).address) return mock.memo0;
+        if (k === addrs.ctPagePda(0).address) return mock.ct0;
+        for (const [sh, d] of mock.shardAccounts) if (k === addrs.imtShardPda(sh).address) return d;
+        return null;
+      });
+    },
+  }, addrs);
+  await engine.sync();
+  const snapA = engine.getForestSnapshotAt(10);
+  assert.ok(snapA);
+  assert.equal(engine.getForestSnapshotAt(10), snapA, "a repeated historical snapshot is served from the memo, not replayed");
+  assert.equal(engine.isNullifierSpent(spent), true);
+  assert.equal(engine.isNullifierSpent(new Uint8Array(32).fill(0x78)), false);
+});
+
+test("Every upstream call has a deadline and a byte cap, account reads use dataSlice, and a mint is validated before any RPC call", async () => {
+  // Deadline covers a fetch that never answers.
+  await assert.rejects(
+    () => fetchJsonBounded(() => new Promise(() => {}), "https://rpc.test", {}, { upstream: "rpc", timeoutMs: 40 }),
+    (e) => e instanceof UpstreamError && e.kind === "timeout",
+  );
+  // Deadline also covers a body that stalls after the headers arrived.
+  const stalled = () => Promise.resolve(new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode("{")); } })));
+  await assert.rejects(
+    () => fetchJsonBounded(stalled, "https://rpc.test", {}, { upstream: "rpc", timeoutMs: 40 }),
+    (e) => e instanceof UpstreamError && e.kind === "timeout",
+  );
+  // Streamed byte cap, with and without a content-length.
+  const bigBody = () => Promise.resolve(new Response(new ReadableStream({
+    start(c) { for (let i = 0; i < 64; i++) c.enqueue(new Uint8Array(32 * 1024).fill(0x20)); c.close(); },
+  })));
+  await assert.rejects(
+    () => fetchJsonBounded(bigBody, "https://rpc.test", {}, { upstream: "rpc", maxBytes: 100_000 }),
+    (e) => e instanceof UpstreamError && e.kind === "too_large",
+  );
+  await assert.rejects(
+    () => fetchJsonBounded(() => Promise.resolve(new Response("{}", { headers: { "content-length": "999999999" } })), "https://rpc.test", {}, { upstream: "rpc", maxBytes: 1_000 }),
+    (e) => e instanceof UpstreamError && e.kind === "too_large",
+  );
+  await assert.rejects(
+    () => fetchJsonBounded(() => Promise.resolve(new Response(null, { status: 302, headers: { location: "https://elsewhere.test" } })), "https://rpc.test", {}, { upstream: "rpc" }),
+    (e) => e instanceof UpstreamError && e.kind === "redirect",
+  );
+  let seenInit = null;
+  await fetchJsonBounded((_u, init) => { seenInit = init; return Promise.resolve(new Response("{}")); }, "https://rpc.test", {}, { upstream: "rpc" });
+  assert.equal(seenInit.redirect, "manual");
+  assert.ok(seenInit.signal instanceof AbortSignal);
+
+  // The mint inspector asks the RPC for a bounded slice of whatever account a caller names.
+  const log = [];
+  let mintBytes = Object.assign(new Uint8Array(82), { 44: 6, 45: 1 });
+  const inspector = new SolanaRpcMintInspector("https://rpc.test", rpcFetch({
+    getMultipleAccounts: (params) => ({
+      value: params[0].map(() => ({ owner: SPL_TOKEN_PROGRAM_ID, lamports: 1, data: [b64(mintBytes.subarray(0, params[1].dataSlice.length)), "base64"] })),
+    }),
+  }, log));
+  const info = await inspector.inspectMint(USDC_MINT_MAINNET);
+  assert.equal(info.decimals, 6);
+  assert.deepEqual(log[0].params[1].dataSlice, { offset: 0, length: MAX_INSPECTED_MINT_BYTES + 1 });
+  assert.equal(await inspector.accountExists(WSOL_MINT), true);
+  assert.deepEqual(log[1].params[1].dataSlice, { offset: 0, length: 0 }, "an existence probe requests zero data bytes");
+
+  // An account too large to be a mint is never treated as a supported one.
+  mintBytes = new Uint8Array(5_000_000);
+  const giant = await inspector.inspectMint(generateEd25519Signer().signer.publicKey);
+  assert.match(giant.unsupportedReason ?? "", /larger than any mint/);
+
+  // A malformed mint never reaches the RPC.
+  const before = log.length;
+  await assert.rejects(() => inspector.inspectMint("0OIl-not-base58-0OIl-not-base58-0OIl"), (e) => e.code === "INVALID_PUBKEY");
+  assert.equal(log.length, before);
+
+  // The executor's probes and account reads are sliced too.
+  const execLog = [];
+  const exec = new SolanaRpcRelayExecutor({
+    rpcUrl: "https://rpc.test",
+    programId: DEFAULT_PROGRAM_ID,
+    operatorSigner: parseOperatorSecretKey("62".repeat(32)),
+    fetch: rpcFetch({ getMultipleAccounts: (params) => ({ value: params[0].map(() => null) }) }, execLog),
+  });
+  await exec.findMissingAccounts([WSOL_MINT]);
+  await exec.getAccountInfo(WSOL_MINT, { maxDataBytes: 289 });
+  assert.deepEqual(execLog[0].params[1].dataSlice, { offset: 0, length: 0 });
+  assert.deepEqual(execLog[1].params[1].dataSlice, { offset: 0, length: 289 });
+
+  // The price oracle remembers "no price" too, so an unpriced mint costs no repeated upstream calls.
+  let oracleCalls = 0;
+  const oracle = new JupiterPriceOracle({ fetch: async () => { oracleCalls += 1; return new Response("{}"); } });
+  const unpriced = generateEd25519Signer().signer.publicKey;
+  assert.deepEqual(await oracle.getUsdPrices([unpriced]), {});
+  const afterFirst = oracleCalls;
+  assert.deepEqual(await oracle.getUsdPrices([unpriced]), {});
+  assert.equal(oracleCalls, afterFirst);
+});
+
+test("IPv6 clients are limited per /64, live buckets are never evicted, a quote costs 4 units, upstream calls have ceilings, proxies are handled, the balance is cached, card relays have a concurrency limit, and the store is injectable", async () => {
+  assert.equal(rateLimitKeyForAddress("2001:db8:1:2::1"), rateLimitKeyForAddress("2001:db8:1:2:ffff:ffff:ffff:ffff"));
+  assert.notEqual(rateLimitKeyForAddress("2001:db8:1:2::1"), rateLimitKeyForAddress("2001:db8:1:3::1"));
+  assert.equal(rateLimitKeyForAddress("::ffff:203.0.113.9"), rateLimitKeyForAddress("203.0.113.9"));
+  assert.equal(rateLimitKeyForAddress("[2001:db8::1%eth0]"), "v6:2001:db8:0:0");
+  assert.equal(rateLimitKeyForAddress("definitely not an ip"), "unknown");
+  assert.equal(rateLimitKeyForAddress("x".repeat(5_000)), "unknown");
+
+  // A full limiter refuses new keys; it never drops a live bucket to admit one.
+  const tiny = new InMemoryCounterStore({ maxKeys: 2 });
+  assert.equal(tiny.add("a", 5, 5, 60_000), true);
+  assert.equal(tiny.add("b", 1, 5, 60_000), true);
+  assert.equal(tiny.add("c", 1, 5, 60_000), false, "a third live key is refused");
+  assert.equal(tiny.add("a", 1, 5, 60_000), false, "the exhausted bucket is still exhausted");
+  assert.equal(tiny.get("a"), 5);
+
+  const op = parseOperatorSecretKey("63".repeat(32));
+  const seenKeys = [];
+  const backing = new InMemoryCounterStore();
+  const recordingStore = {
+    add(key, amount, limit, ttlMs) { seenKeys.push(key); return backing.add(key, amount, limit, ttlMs); },
+    subtract(key, amount) { return backing.subtract(key, amount); },
+    get(key) { return backing.get(key); },
+  };
+  let balanceReads = 0;
+  let releaseCard;
+  const cardGate = new Promise((res) => { releaseCard = res; });
+  const nativeCard = generateEd25519Signer().signer.publicKey;
+  const { executor } = relayExecutorMock({
+    async getOperatorBalanceLamports() { balanceReads += 1; return 500_000_000n; },
+    async getAccountInfo(addr) { return addr === nativeCard ? cardAccountData({ assetKind: 0 }) : null; },
+    async relayCard() { await cardGate; return { status: "confirmed", signatures: ["c"], finalSignature: "c" }; },
+  });
+  const policy = new GatewayPolicyEngine({
+    programId: DEFAULT_PROGRAM_ID, cluster: "devnet", feePayer: op.publicKey, pricingMode: "subsidized", mintPolicy: "any",
+    maxRequestsPerMinute: 25, counterStore: recordingStore, inspector: rentInspector(),
+  });
+  const handler = createGatewayHandler({
+    sync: ledgerSync(),
+    pool: new ProofBufSlotAllocator({ programId: DEFAULT_PROGRAM_ID, feePayer: op.publicKey, maxConcurrentCard: 1 }),
+    policy,
+    verifyProof: () => true,
+    executor,
+    logger: () => {},
+  });
+  const quoteReq = () => post("/v1/quote", { operation: "spend", mint: SYSTEM_PROGRAM_ID });
+
+  // A quote costs 4 units: six fit in 25, the seventh does not, for the whole /64.
+  for (let i = 0; i < 6; i++) {
+    assert.equal((await handler(quoteReq(), { clientAddress: `2001:db8:aa:bb::${i + 1}` })).status, 200);
+  }
+  const limited = await handler(quoteReq(), { clientAddress: "2001:db8:aa:bb:1234::9" });
+  assert.equal(limited.status, 429);
+  assert.match(limited.headers.get("retry-after"), /^([1-9]|[1-5][0-9]|60)$/, "retry-after is the seconds left in the limiter's minute");
+  assert.equal((await handler(quoteReq(), { clientAddress: "2001:db8:aa:cc::1" })).status, 200, "another /64 has its own bucket");
+
+  // The router takes the client address from its adapter only: forwarding headers sent by a client change nothing.
+  const spoofPolicy = new GatewayPolicyEngine({
+    programId: DEFAULT_PROGRAM_ID, cluster: "devnet", feePayer: op.publicKey, pricingMode: "subsidized", maxRequestsPerMinute: 2,
+  });
+  const spoofHandler = createGatewayHandler({ sync: ledgerSync(), pool: new ProofBufSlotAllocator({ programId: DEFAULT_PROGRAM_ID, feePayer: op.publicKey }), policy: spoofPolicy, executor, logger: () => {} });
+  const spoofed = (ip) => new Request("https://gw.test/v1/info", { headers: { "cf-connecting-ip": ip, "x-forwarded-for": ip, "x-audren-remote-addr": ip } });
+  assert.equal((await spoofHandler(spoofed("198.51.100.1"))).status, 200);
+  assert.equal((await spoofHandler(spoofed("198.51.100.2"))).status, 200);
+  assert.equal((await spoofHandler(spoofed("198.51.100.3"))).status, 429);
+
+  // Behind proxies, the client is the right-most entry the trusted proxies did not append.
+  const hdr = (h) => ({ get: (n) => h[n] ?? null });
+  assert.equal(resolveClientAddress(hdr({ "x-forwarded-for": "6.6.6.6, 198.51.100.7" }), "10.0.0.1", { kind: "x-forwarded-for", trustedHops: 1 }), "198.51.100.7");
+  assert.equal(resolveClientAddress(hdr({ "x-forwarded-for": "6.6.6.6, 198.51.100.7, 10.0.0.2" }), "10.0.0.1", { kind: "x-forwarded-for", trustedHops: 2 }), "198.51.100.7");
+  assert.equal(resolveClientAddress(hdr({}), "10.0.0.1", { kind: "x-forwarded-for", trustedHops: 1 }), "10.0.0.1");
+  assert.equal(resolveClientAddress(hdr({ "cf-connecting-ip": "203.0.113.5", "x-forwarded-for": "6.6.6.6" }), "10.0.0.1", { kind: "socket" }), "10.0.0.1");
+  assert.equal(resolveClientAddress(hdr({ "cf-connecting-ip": "203.0.113.5" }), "10.0.0.1", { kind: "cf-connecting-ip" }), "203.0.113.5");
+
+  // One operator balance read serves repeated health checks.
+  const healthPolicy = new GatewayPolicyEngine({ programId: DEFAULT_PROGRAM_ID, cluster: "devnet", feePayer: op.publicKey, pricingMode: "subsidized", maxRequestsPerMinute: 1_000 });
+  const healthHandler = createGatewayHandler({ sync: ledgerSync(), pool: new ProofBufSlotAllocator({ programId: DEFAULT_PROGRAM_ID, feePayer: op.publicKey }), policy: healthPolicy, executor, verifyProof: () => true, logger: () => {} });
+  for (let i = 0; i < 5; i++) assert.equal((await healthHandler(new Request("https://gw.test/v1/health"))).status, 200);
+  assert.equal(balanceReads, 1);
+
+  // Card relays have their own concurrency ceiling.
+  const cardBody = { instructionBase64: b64(cardPayIx()), accounts: [
+    { pubkey: op.publicKey, isSigner: true, isWritable: true },
+    { pubkey: nativeCard, isSigner: false, isWritable: true },
+    { pubkey: op.publicKey, isSigner: false, isWritable: true },
+  ] };
+  const cardPolicy = new GatewayPolicyEngine({ programId: DEFAULT_PROGRAM_ID, cluster: "devnet", feePayer: op.publicKey, pricingMode: "subsidized", maxRequestsPerMinute: 1_000 });
+  const cardHandler = createGatewayHandler({
+    sync: ledgerSync(),
+    pool: new ProofBufSlotAllocator({ programId: DEFAULT_PROGRAM_ID, feePayer: op.publicKey, maxConcurrentCard: 1 }),
+    policy: cardPolicy, executor, logger: () => {},
+  });
+  const first = cardHandler(post("/v1/relay/card", cardBody));
+  await new Promise((r) => setTimeout(r, 20));
+  const second = await cardHandler(post("/v1/relay/card", cardBody));
+  assert.equal(second.status, 503);
+  assert.equal((await second.json()).error, "SLOTS_BUSY");
+  releaseCard();
+  assert.equal((await first).status, 200);
+
+  // The limiter and the daily budget both live in the injected store.
+  assert.ok(seenKeys.some((k) => k.startsWith("rate|v6:2001:db8:aa:bb|")));
+  const budgetPolicy = new GatewayPolicyEngine({ programId: DEFAULT_PROGRAM_ID, cluster: "devnet", feePayer: op.publicKey, counterStore: recordingStore });
+  await budgetPolicy.reserveSponsoredLamports(5_000n);
+  assert.ok(seenKeys.some((k) => k.startsWith("budget|")));
+  assert.equal(await budgetPolicy.getDailySponsoredLamports(), 5_000n);
+
+  // A per-upstream ceiling refuses calls made for uncommitted requests, and still sends a running relay's calls.
+  let rpcCalls = 0;
+  const rpc = new JsonRpcClient({
+    url: "https://rpc.test",
+    fetch: async () => { rpcCalls += 1; return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 1 })); },
+    budget: new UpstreamBudget({ name: "rpc", callsPerMinute: 2 }),
+  });
+  await rpc.call("getSlot", []);
+  await rpc.call("getSlot", []);
+  await assert.rejects(() => rpc.call("getSlot", []), (e) => e.status === 503 && e.code === "UPSTREAM_BUSY");
+  assert.equal(rpcCalls, 2);
+  await rpc.call("getSlot", [], { priority: "relay" });
+  assert.equal(rpcCalls, 3);
+});
+
+test("The mint allow-list applies on every relay path, 503 when the ledger cannot be synced, no relay without accounts, passthrough forwards only Audren transactions", async () => {
+  const op = parseOperatorSecretKey("64".repeat(32));
+  const usdc = USDC_MINT_MAINNET;
+  const splCard = generateEd25519Signer().signer.publicKey;
+  const { executor, calls } = relayExecutorMock({
+    async getAccountInfo(addr) { return addr === splCard ? cardAccountData({ assetKind: 1, mint: usdc }) : null; },
+  });
+  const allowlistPolicy = new GatewayPolicyEngine({
+    programId: DEFAULT_PROGRAM_ID, cluster: "mainnet-beta", feePayer: op.publicKey, pricingMode: "subsidized",
+    mintPolicy: "allowlist", supportedMints: [WSOL_MINT], inspector: rentInspector(), maxRequestsPerMinute: 10_000,
+  });
+  const mk = (policy, sync = ledgerSync(), exec = executor) => createGatewayHandler({
+    sync, pool: new ProofBufSlotAllocator({ programId: DEFAULT_PROGRAM_ID, feePayer: op.publicKey }), policy, verifyProof: () => true, executor: exec, logger: () => {},
+  });
+  const handler = mk(allowlistPolicy);
+
+  // Subsidized Vault relay of a mint outside the allow-list.
+  const usdcAsset = deriveAssetId(usdc);
+  const recipientAta = deriveAssociatedTokenAddress(op.publicKey, usdc, SPL_TOKEN_PROGRAM_ID);
+  const usdcIx = nativeSpendIx(op, 0x31, { assetKind: ASSET_KIND.SPL_TOKEN, assetId: usdcAsset, mint: usdc, tokenProg: SPL_TOKEN_PROGRAM_ID, recipient: recipientAta });
+  const blocked = await handler(post("/v1/relay/vault", vaultBody(usdcIx)));
+  assert.equal(blocked.status, 422);
+  assert.equal((await blocked.json()).error, "MINT_NOT_ALLOWED");
+  // The same relay names a token program that does not own the mint.
+  const anyPolicy = new GatewayPolicyEngine({ programId: DEFAULT_PROGRAM_ID, cluster: "mainnet-beta", feePayer: op.publicKey, pricingMode: "subsidized", mintPolicy: "any", inspector: rentInspector(), maxRequestsPerMinute: 10_000 });
+  const wrongProgIx = nativeSpendIx(op, 0x32, { assetKind: ASSET_KIND.TOKEN_2022, assetId: usdcAsset, mint: usdc, tokenProg: TOKEN_2022_PROGRAM_ID, recipient: recipientAta });
+  const wrongProg = await mk(anyPolicy)(post("/v1/relay/vault", vaultBody(wrongProgIx)));
+  assert.equal(wrongProg.status, 400);
+  assert.equal((await wrongProg.json()).error, "INVALID_TOKEN_PROGRAM");
+
+  // A card whose mint is outside the allow-list is refused even when the tap carries no fee and needs no token account.
+  const cardBlocked = await handler(post("/v1/relay/card", {
+    instructionBase64: b64(cardPayIx()),
+    accounts: [
+      { pubkey: op.publicKey, isSigner: true, isWritable: true },
+      { pubkey: splCard, isSigner: false, isWritable: true },
+      { pubkey: op.publicKey, isSigner: false, isWritable: true },
+      { pubkey: usdc, isSigner: false, isWritable: false },
+      { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: recipientAta, isSigner: false, isWritable: true },
+    ],
+  }));
+  assert.equal(cardBlocked.status, 422);
+  assert.equal((await cardBlocked.json()).error, "MINT_NOT_ALLOWED");
+  assert.equal(calls.vault + calls.card, 0);
+
+  // A ledger that cannot be synced is a 503, never "nothing is spent".
+  const downSync = { ...ledgerSync(), async syncWithTtl() { throw new Error("rpc down: https://secret-rpc.example/key"); } };
+  const down = await mk(anyPolicy, downSync)(post("/v1/relay/vault", vaultBody(nativeSpendIx(op, 0x33))));
+  assert.equal(down.status, 503);
+  const downBody = await down.json();
+  assert.equal(downBody.error, "RPC_UNAVAILABLE");
+  assert.doesNotMatch(JSON.stringify(downBody), /secret-rpc/);
+  assert.equal(calls.vault, 0);
+
+  // An operator-signed gateway never relays a request that carries no accounts.
+  const noAccounts = await mk(anyPolicy)(post("/v1/relay/vault", { kind: "spend", proofBase64: "AA==", settlementIxBase64: b64(new Uint8Array(200).fill(5)) }));
+  assert.equal(noAccounts.status, 400);
+  const emptyAccounts = await mk(anyPolicy)(post("/v1/relay/vault", { kind: "spend", proofBase64: "AA==", settlementIxBase64: b64(new Uint8Array(200).fill(5)), settlementAccounts: [] }));
+  assert.equal(emptyAccounts.status, 400);
+  assert.equal((await emptyAccounts.json()).error, "INVALID_REQUEST");
+  const signedTxOnOperator = await mk(anyPolicy)(post("/v1/relay/card", { serializedTxBase64: b64(new Uint8Array(200).fill(5)) }));
+  assert.equal(signedTxOnOperator.status, 400);
+  assert.match((await signedTxOnOperator.json()).message, /does not forward pre-signed transactions/);
+  assert.equal(calls.vault + calls.card, 0);
+
+  // Passthrough gateway (no operator key): only well-formed transactions that invoke the Audren program are forwarded.
+  const passthrough = relayExecutorMock({ isOperatorSigned: false });
+  const pHandler = mk(anyPolicy, ledgerSync(), passthrough.executor);
+  const vaultOnPassthrough = await pHandler(post("/v1/relay/vault", vaultBody(nativeSpendIx(op, 0x34))));
+  assert.equal(vaultOnPassthrough.status, 503);
+  assert.equal((await vaultOnPassthrough.json()).error, "RELAY_UNAVAILABLE");
+
+  const client = generateEd25519Signer().signer;
+  const audrenIx = { programId: DEFAULT_PROGRAM_ID, keys: [{ pubkey: client.publicKey, isSigner: true, isWritable: true }], data: new Uint8Array(120).fill(3) };
+  const systemTransfer = buildSystemTransferIx({ from: client.publicKey, to: op.publicKey, lamports: 5n });
+  const cfg = { computeUnitLimit: 200_000 };
+  const v1Audren = buildAndSignV1Transaction({ feePayer: client, recentBlockhash: WSOL_MINT, instructions: [audrenIx], config: cfg });
+  const v1System = buildAndSignV1Transaction({ feePayer: client, recentBlockhash: WSOL_MINT, instructions: [systemTransfer], config: cfg });
+  const v1Mixed = buildAndSignV1Transaction({ feePayer: client, recentBlockhash: WSOL_MINT, instructions: [audrenIx, systemTransfer], config: cfg });
+  const legacyAudren = buildAndSignLegacyTransaction({ feePayer: client, recentBlockhash: WSOL_MINT, instructions: [buildSetComputeUnitLimitIx(200_000), audrenIx] });
+  const v2Audren = buildAndSignV2Transaction({ feePayer: client, recentBlockhash: WSOL_MINT, instructions: [audrenIx], config: cfg });
+
+  assert.equal(inspectSerializedTransaction(v1Audren.wireBytes).signature, v1Audren.signature);
+  assert.equal(inspectSerializedTransaction(legacyAudren.wireBytes).signature, legacyAudren.signature);
+  assert.equal(inspectSerializedTransaction(v2Audren.wireBytes).signature, v2Audren.signature);
+  assert.equal(inspectSerializedTransaction(legacyAudren.wireBytes).instructions.length, 2);
+
+  for (const ok of [v1Audren, legacyAudren, v2Audren]) {
+    const r = await pHandler(post("/v1/relay/card", { serializedTxBase64: b64(ok.wireBytes) }));
+    assert.equal(r.status, 200);
+  }
+  assert.equal(passthrough.calls.card, 3);
+  for (const [bad, code, status] of [
+    [v1System.wireBytes, "TRANSACTION_NOT_ALLOWED", 422],
+    [v1Mixed.wireBytes, "TRANSACTION_NOT_ALLOWED", 422],
+    [new Uint8Array(128).fill(5), "INVALID_TRANSACTION", 400],
+    [v1Audren.wireBytes.subarray(0, v1Audren.wireBytes.length - 1), "INVALID_TRANSACTION", 400],
+  ]) {
+    const r = await pHandler(post("/v1/relay/card", { serializedTxBase64: b64(bad) }));
+    assert.equal(r.status, status);
+    assert.equal((await r.json()).error, code);
+  }
+  assert.equal(passthrough.calls.card, 3, "nothing but an Audren transaction reaches the RPC");
+  const withAccounts = await pHandler(post("/v1/relay/card", { instructionBase64: b64(cardPayIx()), accounts: [{ pubkey: op.publicKey, isSigner: true, isWritable: true }] }));
+  assert.equal(withAccounts.status, 503);
+
+  // The executor enforces the same rule on its own, tracks the signature in the signed bytes, and
+  // reports "confirmed" only when it observed the confirmation.
+  let confirmNow = false;
+  const sent = [];
+  const polled = [];
+  const realPassthrough = new SolanaRpcRelayExecutor({
+    rpcUrl: "https://rpc.test", programId: DEFAULT_PROGRAM_ID, confirmTimeoutMs: 30,
+    fetch: rpcFetch({
+      sendTransaction: (params) => { sent.push(params[0]); return "SignatureInventedByTheRpc"; },
+      getSignatureStatuses: (params) => { polled.push(params[0][0]); return { value: [confirmNow ? { slot: 5, err: null, confirmationStatus: "confirmed" } : null] }; },
+    }),
+  });
+  await assert.rejects(() => realPassthrough.relayCard({ serializedTxBytes: v1System.wireBytes }), (e) => e.code === "TRANSACTION_NOT_ALLOWED");
+  assert.equal(sent.length, 0);
+  const unconfirmed = await realPassthrough.relayCard({ serializedTxBytes: v1Audren.wireBytes });
+  assert.equal(unconfirmed.status, "submitted", "no observed confirmation, no confirmed status");
+  assert.deepEqual(unconfirmed.signatures, [v1Audren.signature]);
+  assert.ok(polled.every((sig) => sig === v1Audren.signature));
+  confirmNow = true;
+  const confirmed = await realPassthrough.relayCard({ serializedTxBytes: v1Audren.wireBytes });
+  assert.equal(confirmed.status, "confirmed");
+  assert.equal(confirmed.finalSignature, v1Audren.signature);
+});
+
+test("A card relay creates no token account for a native-SOL card, for another mint, or under a foreign token program, and an unpaid cost-recovery tap gets none", async () => {
+  const op = parseOperatorSecretKey("65".repeat(32));
+  const usdc = USDC_MINT_MAINNET;
+  const otherMint = generateEd25519Signer().signer.publicKey;
+  const attacker = generateEd25519Signer().signer.publicKey;
+  const nativeCard = generateEd25519Signer().signer.publicKey;
+  const splCard = generateEd25519Signer().signer.publicKey;
+  const cardAta = generateEd25519Signer().signer.publicKey;
+  const { executor, calls } = relayExecutorMock({
+    async getAccountInfo(addr) {
+      if (addr === nativeCard) return cardAccountData({ assetKind: 0 });
+      if (addr === splCard) return cardAccountData({ assetKind: 1, mint: usdc });
+      return null;
+    },
+  });
+  const policy = new GatewayPolicyEngine({
+    programId: DEFAULT_PROGRAM_ID, cluster: "mainnet-beta", feePayer: op.publicKey, pricingMode: "cost-recovery", mintPolicy: "any",
+    solPriceUsd: 150, inspector: rentInspector({ async accountExists() { return false; } }), maxRequestsPerMinute: 10_000,
+  });
+  const handler = createGatewayHandler({
+    sync: ledgerSync(), pool: new ProofBufSlotAllocator({ programId: DEFAULT_PROGRAM_ID, feePayer: op.publicKey }), policy, executor, logger: () => {},
+  });
+
+  // Token-account rent is never quoted for an asset that has no token accounts.
+  const nativeAtaQuote = await handler(post("/v1/quote", { operation: "card_pay", mint: SYSTEM_PROGRAM_ID, createRecipientAta: true }));
+  assert.equal(nativeAtaQuote.status, 400);
+  await assert.rejects(
+    () => policy.quoteAsync({ operation: "spend", mint: WSOL_MINT, isNativeSol: true, extraAtaCount: 1 }),
+    (e) => e.status === 400,
+  );
+
+  // Native-SOL card whose "recipient" is the address of a token account the attacker would own and later close:
+  // the tap is relayed (lamports can be credited anywhere) but the operator creates nothing.
+  const attackerAta = deriveAssociatedTokenAddress(attacker, usdc, SPL_TOKEN_PROGRAM_ID);
+  const fee = BigInt((await policy.quoteAsync({ operation: "card_pay", mint: SYSTEM_PROGRAM_ID })).quotedLamportsTotal);
+  const budgetBefore = await policy.getDailySponsoredLamports();
+  const nativeTap = await handler(post("/v1/relay/card", {
+    instructionBase64: b64(cardPayIx(fee)),
+    accounts: [
+      { pubkey: op.publicKey, isSigner: true, isWritable: true },
+      { pubkey: nativeCard, isSigner: false, isWritable: true },
+      { pubkey: attackerAta, isSigner: false, isWritable: true },
+      { pubkey: op.publicKey, isSigner: false, isWritable: true },
+    ],
+    ensureAtas: [{ owner: attacker, mint: usdc, tokenProgram: SPL_TOKEN_PROGRAM_ID }],
+  }));
+  assert.equal(nativeTap.status, 200);
+  assert.deepEqual(calls.cardParams.at(-1).createAtas, [], "no token account is ever created for a native-SOL card");
+  assert.ok((await policy.getDailySponsoredLamports()) > budgetBefore, "the tap's gas is charged to the daily budget, not waved through as fee-paid");
+
+  // Token card: a hint for another mint, even when it derives the recipient slot's address, is not created.
+  const foreignAta = deriveAssociatedTokenAddress(attacker, otherMint, SPL_TOKEN_PROGRAM_ID);
+  const tokenAccounts = (recipient) => [
+    { pubkey: op.publicKey, isSigner: true, isWritable: true },
+    { pubkey: splCard, isSigner: false, isWritable: true },
+    { pubkey: cardAta, isSigner: false, isWritable: true },
+    { pubkey: usdc, isSigner: false, isWritable: false },
+    { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+    { pubkey: recipient, isSigner: false, isWritable: true },
+  ];
+  const foreignHint = await handler(post("/v1/relay/card", {
+    instructionBase64: b64(cardPayIx()),
+    accounts: tokenAccounts(foreignAta),
+    ensureAtas: [{ owner: attacker, mint: otherMint, tokenProgram: SPL_TOKEN_PROGRAM_ID }],
+  }));
+  assert.equal(foreignHint.status, 200);
+  assert.deepEqual(calls.cardParams.at(-1).createAtas, []);
+
+  // Accounts #3/#4 must be the card's own mint and token program.
+  const wrongMint = tokenAccounts(foreignAta);
+  wrongMint[3] = { pubkey: otherMint, isSigner: false, isWritable: false };
+  const wrongMintRes = await handler(post("/v1/relay/card", { instructionBase64: b64(cardPayIx()), accounts: wrongMint }));
+  assert.equal(wrongMintRes.status, 400);
+  assert.equal((await wrongMintRes.json()).error, "INVALID_CARD_ACCOUNTS");
+
+  // The recipient's own-mint token account in the recipient slot may be created, and on a cost-recovery
+  // gateway only by a tap whose fee pays for it (that tap also creates the operator's own fee token
+  // account for the mint when it is missing; the paid case is in sdk-built-relays.test.mjs).
+  const merchantAta = deriveAssociatedTokenAddress(attacker, usdc, SPL_TOKEN_PROGRAM_ID);
+  const unpaid = await handler(post("/v1/relay/card", {
+    instructionBase64: b64(cardPayIx()),
+    accounts: tokenAccounts(merchantAta),
+    ensureAtas: [{ owner: attacker, mint: usdc, tokenProgram: SPL_TOKEN_PROGRAM_ID }],
+  }));
+  assert.equal(unpaid.status, 402);
+
+  // The executor itself never builds an ATA instruction under a program that is not SPL Token / Token-2022.
+  const fakeTokenProgram = generateEd25519Signer().signer.publicKey;
+  const fakeAta = deriveAssociatedTokenAddress(attacker, usdc, fakeTokenProgram);
+  const sent = [];
+  const exec = new SolanaRpcRelayExecutor({
+    rpcUrl: "https://rpc.test", programId: DEFAULT_PROGRAM_ID, operatorSigner: op,
+    fetch: rpcFetch({
+      getMultipleAccounts: (params) => ({ value: params[0].map(() => null) }),
+      getLatestBlockhash: () => ({ value: { blockhash: WSOL_MINT } }),
+      sendTransaction: (params) => { sent.push(Buffer.from(params[0], "base64")); return "x"; },
+      getSignatureStatuses: () => ({ value: [{ slot: 5, err: null, confirmationStatus: "confirmed" }] }),
+    }),
+  });
+  const cardAccs = [
+    { pubkey: op.publicKey, isSigner: true, isWritable: true },
+    { pubkey: nativeCard, isSigner: false, isWritable: true },
+    { pubkey: fakeAta, isSigner: false, isWritable: true },
+  ];
+  await assert.rejects(
+    () => exec.relayCard({ serializedTxBytes: cardPayIx(), accounts: cardAccs, createAtas: [{ owner: attacker, mint: usdc, tokenProgram: fakeTokenProgram }] }),
+    (e) => e.status === 400,
+    "an account under a foreign token program is refused, not created",
+  );
+  assert.equal(sent.length, 0, "and nothing is sent");
+  // Control: the same request under SPL Token does bundle the account creation.
+  const realAta = deriveAssociatedTokenAddress(attacker, usdc, SPL_TOKEN_PROGRAM_ID);
+  await exec.relayCard({
+    serializedTxBytes: cardPayIx(),
+    accounts: [cardAccs[0], cardAccs[1], { pubkey: realAta, isSigner: false, isWritable: true }],
+    createAtas: [{ owner: attacker, mint: usdc, tokenProgram: SPL_TOKEN_PROGRAM_ID }],
+  });
+  assert.equal(inspectSerializedTransaction(sent[0]).instructions.length, 2);
+});
+
+test("Settlement accounts are checked before chunk 0, fronted fees are reserved in cost-recovery mode, and a failed note cools down", async () => {
+  const op = parseOperatorSecretKey("67".repeat(32));
+  let midRelayBudget = null;
+  let failAfterBroadcast = false;
+  const policy = new GatewayPolicyEngine({
+    programId: DEFAULT_PROGRAM_ID, cluster: "mainnet-beta", feePayer: op.publicKey, pricingMode: "cost-recovery", mintPolicy: "any",
+    solPriceUsd: 150, inspector: rentInspector(), maxRequestsPerMinute: 10_000,
+  });
+  const { executor, calls } = relayExecutorMock({
+    async relayVault() {
+      calls.vault += 1;
+      midRelayBudget = await policy.getDailySponsoredLamports();
+      if (failAfterBroadcast) {
+        const e = new Error("settlement reverted after the chunks were paid for");
+        e.broadcastCount = 4;
+        throw e;
+      }
+      return { status: "confirmed", signatures: ["a", "b"], finalSignature: "b", slot: 3 };
+    },
+  });
+  const handler = createGatewayHandler({
+    sync: usedLedger(), pool: new ProofBufSlotAllocator({ programId: DEFAULT_PROGRAM_ID, feePayer: op.publicKey }),
+    policy, verifyProof: () => true, executor, logger: () => {},
+  });
+  const fee = BigInt((await policy.quoteAsync({ operation: "exit", mint: SYSTEM_PROGRAM_ID, nOut: 0 })).totalFeeAtomic);
+  const paid = (nfByte, overrides = {}) => nativeSpendIx(op, nfByte, { relayerFee: fee, feeDest: op.publicKey, ...overrides });
+
+  // Every program-determined account must be the PDA the gateway derives.
+  const good = paid(0x41);
+  for (const idx of [1, 2, 3, 4, 5, 6, 7]) {
+    const keys = good.keys.map((k, i) => (i === idx ? { ...k, pubkey: generateEd25519Signer().signer.publicKey } : k));
+    const r = await handler(post("/v1/relay/vault", vaultBody({ data: good.data, keys })));
+    assert.equal(r.status, 400, `a foreign account at index ${idx} must be refused`);
+    const j = await r.json();
+    assert.equal(j.error, "INVALID_SETTLEMENT_ACCOUNTS");
+    assert.equal(j.details.index, idx);
+  }
+  const readonlyPool = good.keys.map((k, i) => (i === 1 ? { ...k, isWritable: false } : k));
+  assert.equal((await handler(post("/v1/relay/vault", vaultBody({ data: good.data, keys: readonlyPool })))).status, 400);
+  const extraSigner = good.keys.map((k, i) => (i === 8 ? { ...k, isSigner: true } : k));
+  assert.equal((await handler(post("/v1/relay/vault", vaultBody({ data: good.data, keys: extraSigner })))).status, 400);
+  const extraAccount = [...good.keys.slice(0, -1), { pubkey: op.publicKey, isSigner: false, isWritable: true }, good.keys.at(-1)];
+  assert.equal((await handler(post("/v1/relay/vault", vaultBody({ data: good.data, keys: extraAccount })))).status, 400);
+
+  // A ledger page that is not the active page of the gateway's verified cursor is a stale request.
+  const stalePage = paid(0x42, { liveNextSeq: 600, cmChg: [1, 2, 3, 4, 5, 6, 7, 8] });
+  const staleRes = await handler(post("/v1/relay/vault", vaultBody(stalePage, { kind: "spend" })));
+  assert.equal(staleRes.status, 409);
+  assert.equal((await staleRes.json()).error, "STALE_LEDGER_ACCOUNTS");
+  assert.equal(calls.vault, 0, "nothing was uploaded for any of the malformed account lists");
+
+  // A valid relay holds the fees it fronts in the daily budget while it runs and returns them when it settles.
+  assert.equal(await policy.getDailySponsoredLamports(), 0n);
+  const okRes = await handler(post("/v1/relay/vault", vaultBody(good)));
+  assert.equal(okRes.status, 200);
+  assert.ok(midRelayBudget > 0n, "fronted transaction fees are reserved before the first chunk in cost-recovery mode");
+  assert.equal(await policy.getDailySponsoredLamports(), 0n, "a confirmed settlement repays the operator and frees the reservation");
+
+  // A relay that fails after the operator paid keeps its reservation, and the note cools down.
+  failAfterBroadcast = true;
+  const failing = paid(0x43);
+  const failRes = await handler(post("/v1/relay/vault", vaultBody(failing)));
+  assert.equal(failRes.status, 500);
+  assert.equal(await policy.getDailySponsoredLamports(), midRelayBudget, "fees burned by a failed relay stay charged to the daily budget");
+  const callsAfterFailure = calls.vault;
+  const retry = await handler(post("/v1/relay/vault", vaultBody(failing)));
+  assert.equal(retry.status, 429);
+  const retryBody = await retry.json();
+  assert.equal(retryBody.error, "NULLIFIER_COOLDOWN");
+  assert.ok(retryBody.details.retryAfterMs > 0);
+  assert.equal(calls.vault, callsAfterFailure, "the cooling note is not relayed again");
+
+  // With the budget exhausted, cost-recovery relays stop instead of burning fees without bound.
+  const broke = new GatewayPolicyEngine({
+    programId: DEFAULT_PROGRAM_ID, cluster: "mainnet-beta", feePayer: op.publicKey, pricingMode: "cost-recovery", mintPolicy: "any",
+    solPriceUsd: 150, inspector: rentInspector(), maxDailySponsoredLamports: 1_000n,
+  });
+  const brokeHandler = createGatewayHandler({
+    sync: ledgerSync(), pool: new ProofBufSlotAllocator({ programId: DEFAULT_PROGRAM_ID, feePayer: op.publicKey }),
+    policy: broke, verifyProof: () => true, executor: relayExecutorMock().executor, logger: () => {},
+  });
+  const brokeRes = await brokeHandler(post("/v1/relay/vault", vaultBody(paid(0x44))));
+  assert.equal(brokeRes.status, 429);
+  assert.equal((await brokeRes.json()).error, "DAILY_BUDGET_REACHED");
+});
+
+test("Fees are only collected in SOL, verified stablecoins, operator-listed rates or opted-in live-priced mints, and the live SOL price is band-checked", async () => {
+  const op = parseOperatorSecretKey("68".repeat(32));
+  const market = generateEd25519Signer().signer.publicKey;
+  let solUsd = 150;
+  let lookups = [];
+  const priceOracle = {
+    async getUsdPrices(mints) {
+      lookups.push(mints);
+      const out = {};
+      for (const m of mints) out[m] = { priceUsd: m === WSOL_MINT ? solUsd : 0.5, timestampMs: Date.now() };
+      return out;
+    },
+  };
+  const mk = (extra = {}) => new GatewayPolicyEngine({
+    programId: DEFAULT_PROGRAM_ID, cluster: "mainnet-beta", feePayer: op.publicKey, pricingMode: "cost-recovery", mintPolicy: "any",
+    inspector: rentInspector(), priceOracle, ...extra,
+  });
+
+  // The oracle has a price for the mint, but the operator never opted in: no fee is collected in it.
+  await assert.rejects(() => mk().quoteAsync({ operation: "spend", mint: market }), (e) => e.status === 422 && e.code === "UNPRICED_MINT");
+  assert.equal(lookups.length, 0, "the oracle is not even asked about a mint that is not opted in");
+  const optedIn = await mk({ livePriceMints: [market] }).quoteAsync({ operation: "spend", mint: market });
+  assert.equal(optedIn.pricingSource, "jupiter-price");
+  const listed = await mk({ mintRates: { [market]: { tokensPerSol: 300 } } }).quoteAsync({ operation: "spend", mint: market });
+  assert.equal(listed.pricingSource, "operator-rate");
+  assert.equal((await mk().quoteAsync({ operation: "spend", mint: USDC_MINT_MAINNET })).pricingSource, "stablecoin");
+  assert.equal((await mk().quoteAsync({ operation: "spend", mint: SYSTEM_PROGRAM_ID })).pricingSource, "native-sol");
+
+  // A live SOL/USD price outside the operator's reference band is refused, in either direction.
+  const banded = mk({ solPriceUsd: 150, solPriceBandBps: 2_000 });
+  solUsd = 160;
+  const inBand = await banded.quoteAsync({ operation: "spend", mint: USDC_MINT_MAINNET });
+  solUsd = 20; // a crashed (or manipulated) feed would let the fee be underpaid 7.5x
+  await assert.rejects(() => banded.quoteAsync({ operation: "spend", mint: USDC_MINT_MAINNET }), (e) => e.status === 503 && e.code === "SOL_PRICE_OUT_OF_BAND");
+  solUsd = 400;
+  await assert.rejects(() => banded.quoteAsync({ operation: "spend", mint: USDC_MINT_MAINNET }), (e) => e.code === "SOL_PRICE_OUT_OF_BAND");
+  // Within the band the live price is the one used.
+  solUsd = 160;
+  const refOnly = await new GatewayPolicyEngine({
+    programId: DEFAULT_PROGRAM_ID, cluster: "mainnet-beta", feePayer: op.publicKey, pricingMode: "cost-recovery", mintPolicy: "any",
+    inspector: rentInspector(), solPriceUsd: 150,
+  }).quoteAsync({ operation: "spend", mint: USDC_MINT_MAINNET });
+  assert.ok(BigInt(inBand.totalFeeAtomic) > BigInt(refOnly.totalFeeAtomic), "an in-band live price (160) is used instead of the reference (150)");
+  // The oracle having no answer falls back to the operator's reference, never to an unpriced fee.
+  const silent = new GatewayPolicyEngine({
+    programId: DEFAULT_PROGRAM_ID, cluster: "mainnet-beta", feePayer: op.publicKey, pricingMode: "cost-recovery", mintPolicy: "any",
+    inspector: rentInspector(), solPriceUsd: 150, priceOracle: { async getUsdPrices() { return {}; } },
+  });
+  assert.equal((await silent.quoteAsync({ operation: "spend", mint: USDC_MINT_MAINNET })).totalFeeAtomic, refOnly.totalFeeAtomic);
+});
+
+test("The sweep closes stale operator ProofBuf / ProofState accounts and leaves recent or in-flight ones alone", async () => {
+  const op = parseOperatorSecretKey("69".repeat(32));
+  const key = () => generateEd25519Signer().signer.publicKey;
+  const staleBuf = key();
+  const freshBuf = key();
+  const unknownAgeBuf = key();
+  const staleState = key();
+  const lastSlot = { [staleBuf]: 1_000, [freshBuf]: 9_900, [staleState]: 2_000 };
+  const closes = [];
+  const gpaFilters = [];
+  const exec = new SolanaRpcRelayExecutor({
+    rpcUrl: "https://rpc.test", programId: DEFAULT_PROGRAM_ID, operatorSigner: op,
+    fetch: rpcFetch({
+      getProgramAccounts: (params) => {
+        assert.equal(params[0], DEFAULT_PROGRAM_ID);
+        assert.deepEqual(params[1].dataSlice, { offset: 0, length: 0 });
+        gpaFilters.push(params[1].filters);
+        const isState = params[1].filters.some((f) => f.dataSize === 4288);
+        return (isState ? [staleState] : [staleBuf, freshBuf, unknownAgeBuf]).map((pubkey) => ({ pubkey, account: { data: ["", "base64"] } }));
+      },
+      getSlot: () => 10_000,
+      getSignaturesForAddress: (params) => (lastSlot[params[0]] !== undefined ? [{ signature: "s", slot: lastSlot[params[0]] }] : []),
+      getLatestBlockhash: () => ({ value: { blockhash: WSOL_MINT } }),
+      sendTransaction: (params) => {
+        const raw = Buffer.from(params[0], "base64");
+        const tx = inspectSerializedTransaction(raw);
+        closes.push({ opcode: tx.instructions[0].data[0], accountCount: tx.instructions[0].accountCount, raw });
+        return "x";
+      },
+      getSignatureStatuses: () => ({ value: [{ slot: 10_001, err: null, confirmationStatus: "confirmed" }] }),
+    }),
+  });
+  const res = await exec.sweepStaleProofAccounts();
+  assert.equal(res.closed.length, 2);
+  assert.equal(res.kept, 2, "the recently used buffer and the one with unknown age are kept");
+  assert.deepEqual(closes.map((c) => c.opcode).sort(), [0x0a, 0x15], "one 0x0A CloseProofBuf and one 0x15 CloseProofState");
+  for (const c of closes) assert.equal(c.accountCount, 2);
+  // Both listings are filtered on the account magic and on this operator's key.
+  const flat = JSON.stringify(gpaFilters);
+  assert.ok(flat.includes(op.publicKey));
+  assert.ok(flat.includes(base58Encode(TE.encode("AUDRPBF1"))) && flat.includes(base58Encode(TE.encode("AUDRPST1"))));
+  // A gateway without an operator key has nothing to sweep and makes no RPC call.
+  const keyless = new SolanaRpcRelayExecutor({ rpcUrl: "https://rpc.test", programId: DEFAULT_PROGRAM_ID, fetch: async () => { throw new Error("no RPC call expected"); } });
+  assert.deepEqual(await keyless.sweepStaleProofAccounts(), { closed: [], kept: 0 });
+});
+
+test("Operation records are bound to their request, signatures come from the signed bytes, and the contract tells clients to verify on-chain", async () => {
+  const op = parseOperatorSecretKey("6a".repeat(32));
+  const nativeCard = generateEd25519Signer().signer.publicKey;
+  let gate;
+  let gated = false;
+  const { executor, calls } = relayExecutorMock({
+    async getAccountInfo(addr) { return addr === nativeCard ? cardAccountData({ assetKind: 0 }) : null; },
+    async relayCard() {
+      calls.card += 1;
+      if (gated) await new Promise((res) => { gate = res; });
+      return { status: "confirmed", signatures: ["cardSig"], finalSignature: "cardSig", slot: 4 };
+    },
+  });
+  const policy = new GatewayPolicyEngine({ programId: DEFAULT_PROGRAM_ID, cluster: "devnet", feePayer: op.publicKey, pricingMode: "subsidized", maxRequestsPerMinute: 10_000 });
+  const handler = createGatewayHandler({ sync: ledgerSync(), pool: new ProofBufSlotAllocator({ programId: DEFAULT_PROGRAM_ID, feePayer: op.publicKey }), policy, executor, logger: () => {} });
+  const cardBody = (recipient, operationId) => ({
+    operationId,
+    instructionBase64: b64(cardPayIx()),
+    accounts: [
+      { pubkey: op.publicKey, isSigner: true, isWritable: true },
+      { pubkey: nativeCard, isSigner: false, isWritable: true },
+      { pubkey: recipient, isSigner: false, isWritable: true },
+    ],
+  });
+  const alice = generateEd25519Signer().signer.publicKey;
+  const mallory = generateEd25519Signer().signer.publicKey;
+
+  const first = await handler(post("/v1/relay/card", cardBody(alice, "op_shared_0001")));
+  assert.equal(first.status, 200);
+  // Same id, same request: an idempotent replay of the stored outcome, with no second relay.
+  const replay = await handler(post("/v1/relay/card", cardBody(alice, "op_shared_0001")));
+  const replayBody = await replay.json();
+  assert.equal(replayBody.idempotentReplay, true);
+  assert.equal(replayBody.status, "confirmed");
+  assert.equal(calls.card, 1);
+  // Same id, different request: a conflict, never someone else's "confirmed".
+  const conflict = await handler(post("/v1/relay/card", cardBody(mallory, "op_shared_0001")));
+  assert.equal(conflict.status, 409);
+  assert.equal((await conflict.json()).error, "OPERATION_ID_CONFLICT");
+  assert.equal(calls.card, 1);
+  // The stored record never exposes its fingerprint.
+  const status = await (await handler(new Request("https://gw.test/v1/operations/op_shared_0001"))).json();
+  assert.equal(status.status, "confirmed");
+  assert.equal("requestHash" in status, false);
+
+  // While a relay is running, the same request is "in progress" and a different one conflicts.
+  gated = true;
+  const running = handler(post("/v1/relay/card", cardBody(alice, "op_running_0001")));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal((await handler(post("/v1/relay/card", cardBody(alice, "op_running_0001")))).status, 202);
+  assert.equal((await handler(post("/v1/relay/card", cardBody(mallory, "op_running_0001")))).status, 409);
+  gate();
+  assert.equal((await running).status, 200);
+
+  // The published contract states who is responsible for settlement truth.
+  const { readFileSync } = await import("node:fs");
+  const spec = JSON.parse(readFileSync(new URL("../../../spec/openapi.json", import.meta.url), "utf8"));
+  for (const schema of ["RelayResponse", "OperationStatusResponse"]) {
+    assert.match(spec.components.schemas[schema].description, /MUST confirm .* on Solana/i, `${schema} carries the normative verification text`);
+  }
+  assert.match(readFileSync(new URL("../../../README.md", import.meta.url), "utf8"), /MUST confirm .* on Solana/i);
+  assert.equal(spec.components.schemas.RelayVaultRequest.properties.proofStateAccountIndex, undefined);
+});
+
+test("Errors are generic with an error id, only Audren program error codes are passed on, key parsing errors are redacted, and JSON responses carry nosniff with no-store on everything but the public ledger pages", async () => {
+  const op = parseOperatorSecretKey("6b".repeat(32));
+  const SECRET = "https://private-rpc.example/v1/SUPERSECRETKEY";
+  const nativeCard = generateEd25519Signer().signer.publicKey;
+  let cardError = new Error(`connect ECONNREFUSED ${SECRET}`);
+  const logged = [];
+  const { executor } = relayExecutorMock({
+    async getAccountInfo(addr) { return addr === nativeCard ? cardAccountData({ assetKind: 0 }) : null; },
+    async relayCard() { throw cardError; },
+    async getOperatorBalanceLamports() { throw new UpstreamError({ upstream: "rpc", method: "getBalance", kind: "rpc", upstreamDetail: `denied for ${SECRET}` }); },
+  });
+  const policy = new GatewayPolicyEngine({ programId: DEFAULT_PROGRAM_ID, cluster: "devnet", feePayer: op.publicKey, pricingMode: "subsidized", maxRequestsPerMinute: 10_000 });
+  const handler = createGatewayHandler({
+    sync: ledgerSync(), pool: new ProofBufSlotAllocator({ programId: DEFAULT_PROGRAM_ID, feePayer: op.publicKey }), policy, executor,
+    verifyProof: () => true, logger: (entry) => logged.push(entry),
+  });
+  const card = () => post("/v1/relay/card", {
+    operationId: `op_${Math.random().toString(36).slice(2, 12)}`,
+    instructionBase64: b64(cardPayIx()),
+    accounts: [
+      { pubkey: op.publicKey, isSigner: true, isWritable: true },
+      { pubkey: nativeCard, isSigner: false, isWritable: true },
+      { pubkey: op.publicKey, isSigner: false, isWritable: true },
+    ],
+  });
+
+  // An unexpected exception: generic body + error id; the detail is in the server log only.
+  const internal = await handler(card());
+  assert.equal(internal.status, 500);
+  const internalBody = await internal.json();
+  assert.equal(internalBody.error, "INTERNAL_ERROR");
+  assert.match(internalBody.details.errorId, /^[0-9a-f]{16}$/);
+  assert.doesNotMatch(JSON.stringify(internalBody), /SUPERSECRET|ECONNREFUSED/);
+  const entry = logged.find((l) => l.errorId === internalBody.details.errorId);
+  assert.ok(entry && entry.message.includes("ECONNREFUSED"), "the detail is logged under the same id");
+
+  // Upstream RPC text never reaches the client...
+  cardError = new UpstreamError({ upstream: "rpc", method: "sendTransaction", kind: "rpc", rpcCode: -32002, upstreamDetail: `Transaction simulation failed at ${SECRET}` });
+  // A preflight refusal is the request's failure, not an RPC outage: 422, whichever program refused.
+  const upstream = await handler(card());
+  assert.equal(upstream.status, 422);
+  const upstreamBody = await upstream.json();
+  assert.equal(upstreamBody.error, "SETTLEMENT_REJECTED");
+  assert.equal(upstreamBody.details.programErrorCode, undefined);
+  assert.doesNotMatch(JSON.stringify(upstreamBody), /SUPERSECRET|simulation failed/);
+  const refusal = logged.find((l) => l.errorId === upstreamBody.details.errorId);
+  assert.ok(refusal && refusal.level === "warn" && refusal.upstreamDetail.includes("SUPERSECRET"), "the refusal is logged, with the RPC's detail, under the id the client got");
+  // An RPC error that is not a preflight refusal is an upstream failure.
+  cardError = new UpstreamError({ upstream: "rpc", method: "sendTransaction", kind: "rpc", rpcCode: -32005, upstreamDetail: `node is behind ${SECRET}` });
+  const outage = await handler(card());
+  assert.equal(outage.status, 503);
+  const outageBody = await outage.json();
+  assert.equal(outageBody.error, "RPC_UNAVAILABLE");
+  assert.match(outageBody.details.errorId, /^[0-9a-f]{16}$/);
+  assert.doesNotMatch(JSON.stringify(outageBody), /SUPERSECRET/);
+  // ...except as a known Audren program error number.
+  cardError = new UpstreamError({ upstream: "rpc", method: "sendTransaction", kind: "rpc", programErrorCode: 7141, upstreamDetail: `log line ${SECRET}` });
+  const known = await handler(card());
+  assert.equal(known.status, 422);
+  const knownBody = await known.json();
+  assert.equal(knownBody.error, "SETTLEMENT_REJECTED");
+  assert.equal(knownBody.details.programErrorCode, 7141);
+  assert.doesNotMatch(JSON.stringify(knownBody), /SUPERSECRET/);
+  assert.ok(logged.some((l) => l.errorId === knownBody.details.errorId && l.name === "SETTLEMENT_REJECTED"), "a refused settlement leaves a log line");
+  // A custom code outside the Audren range (another program's error) is not echoed.
+  cardError = new UpstreamError({ upstream: "rpc", method: "sendTransaction", kind: "rpc", programErrorCode: 6001 });
+  const foreign = await (await handler(card())).json();
+  assert.equal(foreign.error, "RPC_UNAVAILABLE");
+  assert.doesNotMatch(JSON.stringify(foreign), /6001/);
+
+  // The real RPC client keeps the RPC's message and logs out of Error.message and extracts only the code.
+  const rpc = new JsonRpcClient({
+    url: "https://rpc.test",
+    fetch: async () => new Response(JSON.stringify({
+      jsonrpc: "2.0", id: 1,
+      error: { code: -32002, message: `Transaction simulation failed: ${SECRET}: custom program error: 0x1be5`, data: { err: { InstructionError: [0, { Custom: 7141 }] }, logs: ["Program log: secret state"] } },
+    })),
+  });
+  await assert.rejects(() => rpc.call("sendTransaction", ["AA=="]), (e) => {
+    assert.ok(e instanceof UpstreamError);
+    assert.equal(e.programErrorCode, 7141);
+    assert.doesNotMatch(e.message, /SUPERSECRET|simulation|secret state/);
+    return true;
+  });
+
+  // Health blockers describe the failure without the upstream's words.
+  const health = await (await handler(new Request("https://gw.test/v1/health"))).json();
+  assert.ok(health.blockers.some((b) => /operator SOL balance/.test(b)));
+  assert.doesNotMatch(JSON.stringify(health), /SUPERSECRET|denied for/);
+
+  // A malformed operator key raises one fixed message: no fragment of the secret, no parser error built from it.
+  for (const bad of ['[12,34,"LEAKED-FRAGMENT"', "zz".repeat(32) + "LEAKEDFRAGMENT0OIl", "[1,2,3]", "5".repeat(200)]) {
+    assert.throws(() => parseOperatorSecretKey(bad), (e) => {
+      assert.equal(e.message, "RELAYER_SECRET_KEY is malformed (expected a 32- or 64-byte key as base58, hex, or a JSON byte array).");
+      return true;
+    });
+  }
+
+  // Every JSON response, success or error, forbids sniffing and caching.
+  const responses = [
+    await handler(new Request("https://gw.test/v1/info")),
+    await handler(new Request("https://gw.test/v1/nope")),
+    await handler(post("/v1/quote", "{bad")),
+    await handler(post("/v1/quote", { operation: "spend", mint: SYSTEM_PROGRAM_ID })),
+    await handler(new Request("https://gw.test/v1/info", { method: "OPTIONS" })),
+    await handler(card()),
+  ];
+  for (const r of responses) {
+    assert.equal(r.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(r.headers.get("cache-control"), "no-store");
+  }
+  // The raw ledger pages are public data and the one response a cache may keep, for two seconds.
+  const pages = await handler(new Request("https://gw.test/v1/ledger/pages"));
+  assert.equal(pages.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(pages.headers.get("cache-control"), pages.status === 200 ? "public, max-age=2" : "no-store");
+});
+
+test("Caller-keyed maps are bounded, in-flight operation records survive eviction, a malformed percent-escape is a 400", async () => {
+  const op = parseOperatorSecretKey("6c".repeat(32));
+
+  const lru = new LruMap(3);
+  for (const k of ["a", "b", "c"]) lru.set(k, k);
+  lru.get("a");
+  lru.set("d", "d");
+  assert.equal(lru.size, 3);
+  assert.equal(lru.has("b"), false, "the least recently used entry is the one dropped");
+  assert.equal(lru.has("a"), true);
+
+  // Quoting many mints does not grow what /v1/info advertises (or any per-mint table without bound).
+  const policy = new GatewayPolicyEngine({
+    programId: DEFAULT_PROGRAM_ID, cluster: "mainnet-beta", feePayer: op.publicKey, pricingMode: "subsidized", mintPolicy: "any",
+    inspector: rentInspector(), maxRequestsPerMinute: 100_000,
+  });
+  const { executor } = relayExecutorMock();
+  const handler = createGatewayHandler({ sync: ledgerSync(), pool: new ProofBufSlotAllocator({ programId: DEFAULT_PROGRAM_ID, feePayer: op.publicKey }), policy, executor, logger: () => {} });
+  const feeAtasBefore = Object.keys((await (await handler(new Request("https://gw.test/v1/info"))).json()).feeAtas).length;
+  for (let i = 0; i < 40; i++) {
+    assert.equal((await handler(post("/v1/quote", { operation: "spend", mint: generateEd25519Signer().signer.publicKey }))).status, 200);
+  }
+  const info = await (await handler(new Request("https://gw.test/v1/info"))).json();
+  assert.equal(Object.keys(info.feeAtas).length, feeAtasBefore);
+
+  // Operation store: terminal records are evicted first; unsettled ones never are.
+  const store = new InMemoryOperationStore({ maxEntries: 3 });
+  const rec = (operationId, status) => ({ operationId, requestHash: "h", kind: "card", status, signatures: [], createdAtMs: Date.now(), updatedAtMs: Date.now() });
+  store.set(rec("live-1", "in_progress"));
+  store.set(rec("done-1", "confirmed"));
+  store.set(rec("live-2", "submitted"));
+  store.set(rec("new-1", "in_progress"));
+  assert.equal(store.get("done-1"), null, "the settled record made room");
+  assert.ok(store.get("live-1") && store.get("live-2") && store.get("new-1"));
+  assert.throws(() => store.set(rec("new-2", "in_progress")), (e) => e.status === 503 && e.code === "OPERATIONS_BUSY");
+  assert.ok(store.get("live-1") && store.get("live-2"), "another client's in-flight record is never dropped to admit a new one");
+  store.set(rec("live-1", "confirmed"));
+  assert.equal(store.get("live-1").status, "confirmed", "an existing record can always be updated");
+
+  const badEscape = await handler(new Request("https://gw.test/v1/operations/%E0%A4%A"));
+  assert.equal(badEscape.status, 400);
+  assert.equal((await badEscape.json()).error, "INVALID_OPERATION_ID");
 });

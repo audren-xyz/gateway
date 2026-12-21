@@ -13,6 +13,18 @@ import {
   USDT_MINT_MAINNET,
   WSOL_MINT,
 } from "./pda.js";
+import { fetchJsonBounded, JsonRpcClient, readAccountHeads } from "./bounded-fetch.js";
+import { isPubkeyString, LruMap } from "./bounds.js";
+import type { UpstreamBudget } from "./counter-store.js";
+import { GatewayHttpError, UpstreamError } from "./errors.js";
+
+/**
+ * Largest mint account the inspector reads. A mint whose data does not fit is reported unsupported:
+ * its Token-2022 extension list cannot be walked to the end, so it is never treated as safe.
+ */
+export const MAX_INSPECTED_MINT_BYTES = 16_384;
+const MINT_CACHE_ENTRIES = 1_024;
+const PRICE_CACHE_ENTRIES = 256;
 
 const T22_EXT_TRANSFER_FEE_CONFIG = 1;
 const T22_EXT_DEFAULT_ACCOUNT_STATE = 6;
@@ -41,12 +53,6 @@ export interface OnChainMintInfo {
   unsupportedReason?: string;
 }
 
-export interface RawAccountInfo {
-  owner: string;
-  lamports: bigint;
-  data: Uint8Array;
-}
-
 export interface MintPriceQuote {
   /** Atomic units of `mint` equivalent to `1.0 SOL` (`1_000_000_000` lamports), scaled by `10^decimals`. */
   usdPrice?: number;
@@ -55,10 +61,6 @@ export interface MintPriceQuote {
   flatFeeAtomic?: bigint;
   source: "native-sol" | "stablecoin" | "operator-rate" | "jupiter-price" | "subsidized";
   priceTimestampMs: number;
-}
-
-function fromB64(s: string): Uint8Array {
-  return Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 }
 
 function isNonZero32(slice: Uint8Array): boolean {
@@ -349,117 +351,98 @@ export function offlineFallbackMintInfo(mint: string): OnChainMintInfo {
 
 export interface MintAndAccountInspector {
   inspectMint(mint: string): Promise<OnChainMintInfo>;
-  getAccountInfo(address: string): Promise<RawAccountInfo | null>;
-  getMultipleAccountInfos(addresses: string[]): Promise<Array<RawAccountInfo | null>>;
-  getBalanceLamports(address: string): Promise<bigint>;
+  /** Whether an account exists at `address` (lamports > 0) on the cluster. */
+  accountExists(address: string): Promise<boolean>;
   getMinimumBalanceForRentExemption(space: number): Promise<bigint>;
 }
 
+function unsupportedMint(mint: string, reason: string): OnChainMintInfo {
+  return {
+    mint,
+    tokenProgram: SPL_TOKEN_PROGRAM_ID,
+    isToken2022: false,
+    decimals: 0,
+    initialized: false,
+    hasPermanentDelegate: false,
+    isNonTransferable: false,
+    defaultFrozen: false,
+    hasTransferFee: false,
+    transferFeeBps: 0,
+    transferFeeMax: 0n,
+    transferFeeEpochUnknown: false,
+    hasTransferHook: false,
+    ataSpace: 165,
+    unsupportedReason: reason,
+  };
+}
+
+const ABSENT_MINT_TTL_MS = 60_000;
+
 export class SolanaRpcMintInspector implements MintAndAccountInspector {
-  private readonly rpcUrl: string;
-  private readonly fetchImpl: typeof fetch;
-  private readonly mintCache = new Map<string, { info: OnChainMintInfo; fetchedAtMs: number }>();
-  private readonly rentCache = new Map<number, bigint>();
+  private readonly rpc: JsonRpcClient;
+  private readonly mintCache = new LruMap<string, { info: OnChainMintInfo; fetchedAtMs: number }>(MINT_CACHE_ENTRIES);
+  private readonly rentCache = new LruMap<number, bigint>(64);
+  /** Addresses recently found not to exist, with when they were looked up. */
+  private readonly absentMints = new LruMap<string, number>(MINT_CACHE_ENTRIES);
 
-  constructor(rpcUrl: string, fetchImpl?: typeof fetch) {
-    this.rpcUrl = rpcUrl;
-    this.fetchImpl = fetchImpl ?? globalThis.fetch.bind(globalThis);
+  constructor(rpcUrl: string, fetchImpl?: typeof fetch, opts?: { budget?: UpstreamBudget }) {
+    this.rpc = new JsonRpcClient({ url: rpcUrl, fetch: fetchImpl, budget: opts?.budget });
   }
 
-  private async rpcCall<T>(method: string, params: unknown[]): Promise<T> {
-    const resp = await this.fetchImpl(this.rpcUrl, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-    });
-    if (!resp.ok) throw new Error(`RPC ${method} HTTP ${resp.status}`);
-    const j = (await resp.json()) as { result?: T; error?: { message?: string } };
-    if (j.error) throw new Error(j.error.message ?? `RPC ${method} error`);
-    return j.result as T;
-  }
-
-  private async requireCurrentEpoch(mint: string): Promise<number> {
-    const r = await this.rpcCall<{ epoch: number }>("getEpochInfo", [{ commitment: "confirmed" }]);
+  private async requireCurrentEpoch(): Promise<number> {
+    const r = await this.rpc.call<{ epoch?: unknown }>("getEpochInfo", [{ commitment: "confirmed" }]);
     if (typeof r?.epoch === "number" && Number.isInteger(r.epoch) && r.epoch >= 0) {
       return r.epoch;
     }
-    throw new Error(`Unable to determine current Solana epoch for Token-2022 mint ${mint} with a scheduled transfer-fee change.`);
+    throw new UpstreamError({ upstream: "rpc", method: "getEpochInfo", kind: "malformed" });
   }
 
-  async getAccountInfo(address: string): Promise<RawAccountInfo | null> {
-    const r = await this.rpcCall<{ value: { owner: string; lamports: number; data: [string, string] } | null }>(
-      "getAccountInfo",
-      [address, { encoding: "base64", commitment: "confirmed" }],
-    );
-    if (!r?.value) return null;
-    return {
-      owner: r.value.owner,
-      lamports: BigInt(r.value.lamports),
-      data: fromB64(r.value.data[0]),
-    };
-  }
-
-  async getMultipleAccountInfos(addresses: string[]): Promise<Array<RawAccountInfo | null>> {
-    if (addresses.length === 0) return [];
-    const out: Array<RawAccountInfo | null> = [];
-    for (let i = 0; i < addresses.length; i += 100) {
-      const slice = addresses.slice(i, i + 100);
-      const r = await this.rpcCall<{
-        value: Array<{ owner: string; lamports: number; data: [string, string] } | null>;
-      }>("getMultipleAccounts", [slice, { encoding: "base64", commitment: "confirmed" }]);
-      const vals = r?.value ?? [];
-      if (vals.length !== slice.length) {
-        throw new Error(`RPC getMultipleAccounts returned ${vals.length} entries for ${slice.length} keys`);
-      }
-      for (const v of vals) {
-        if (!v) out.push(null);
-        else out.push({ owner: v.owner, lamports: BigInt(v.lamports), data: fromB64(v.data[0]) });
-      }
-    }
-    return out;
+  async accountExists(address: string): Promise<boolean> {
+    const [head] = await readAccountHeads(this.rpc, [address], 0);
+    return head !== null;
   }
 
   async inspectMint(mint: string): Promise<OnChainMintInfo> {
     if (mint === SYSTEM_PROGRAM_ID) {
       return offlineFallbackMintInfo(SYSTEM_PROGRAM_ID);
     }
+    if (!isPubkeyString(mint)) {
+      throw new GatewayHttpError(400, "INVALID_PUBKEY", "mint must be a base58 Solana address (32 bytes).");
+    }
     const now = Date.now();
     const hit = this.mintCache.get(mint);
-    // Cache mints without Token-2022 TransferFeeConfig (immutable decimals/extensions) for 5 minutes.
-    // Transfer-fee mints are ALWAYS read live with a live epoch lookup so epoch rollovers and on-chain
-    // `set_transfer_fee` updates take effect immediately with 0 ms staleness.
+    // Mints without Token-2022 TransferFeeConfig have immutable decimals and extensions and are cached
+    // for 5 minutes. Transfer-fee mints are always read live, with a live epoch lookup when a fee
+    // change is scheduled, so epoch rollovers and `set_transfer_fee` updates apply immediately.
     if (hit && !hit.info.hasTransferFee && now - hit.fetchedAtMs < 300_000) return hit.info;
 
-    const raw = await this.getAccountInfo(mint);
-    if (!raw) {
-      return {
-        mint,
-        tokenProgram: SPL_TOKEN_PROGRAM_ID,
-        isToken2022: false,
-        decimals: 0,
-        initialized: false,
-        hasPermanentDelegate: false,
-        isNonTransferable: false,
-        defaultFrozen: false,
-        hasTransferFee: false,
-        transferFeeBps: 0,
-        transferFeeMax: 0n,
-        transferFeeEpochUnknown: false,
-        hasTransferHook: false,
-        ataSpace: 165,
-        unsupportedReason: `Mint ${mint} does not exist on this cluster.`,
-      };
+    // An address that is not a mint is remembered as such for a minute, so asking about nonexistent
+    // mints costs one RPC call per address per minute, not one per request.
+    const absentAt = this.absentMints.get(mint);
+    if (absentAt !== undefined && now - absentAt < ABSENT_MINT_TTL_MS) {
+      return unsupportedMint(mint, `Mint ${mint} does not exist on this cluster.`);
     }
-    let info = parseOnChainMintData(mint, raw.owner, raw.data, undefined);
-    if (info.transferFeeEpochUnknown) {
-      let liveEpoch: number;
-      try {
-        liveEpoch = await this.requireCurrentEpoch(mint);
-      } catch {
-        // Retry once on transient RPC error before failing closed
-        liveEpoch = await this.requireCurrentEpoch(mint);
+    const [raw] = await readAccountHeads(this.rpc, [mint], MAX_INSPECTED_MINT_BYTES + 1);
+    if (!raw) {
+      this.absentMints.set(mint, now);
+      return unsupportedMint(mint, `Mint ${mint} does not exist on this cluster.`);
+    }
+    this.absentMints.delete(mint);
+    let info: OnChainMintInfo;
+    if (raw.data.length > MAX_INSPECTED_MINT_BYTES) {
+      info = unsupportedMint(mint, `Account ${mint} is larger than any mint this gateway inspects (${MAX_INSPECTED_MINT_BYTES} bytes).`);
+    } else {
+      info = parseOnChainMintData(mint, raw.owner, raw.data, undefined);
+      if (info.transferFeeEpochUnknown) {
+        let liveEpoch: number;
+        try {
+          liveEpoch = await this.requireCurrentEpoch();
+        } catch (err) {
+          if (!(err instanceof UpstreamError)) throw err;
+          liveEpoch = await this.requireCurrentEpoch();
+        }
+        info = parseOnChainMintData(mint, raw.owner, raw.data, liveEpoch);
       }
-      info = parseOnChainMintData(mint, raw.owner, raw.data, liveEpoch);
     }
     if (!info.hasTransferFee && !info.transferFeeEpochUnknown) {
       this.mintCache.set(mint, { info, fetchedAtMs: now });
@@ -467,15 +450,16 @@ export class SolanaRpcMintInspector implements MintAndAccountInspector {
     return info;
   }
 
-  async getBalanceLamports(address: string): Promise<bigint> {
-    const r = await this.rpcCall<{ value: number }>("getBalance", [address, { commitment: "confirmed" }]);
-    return BigInt(r?.value ?? 0);
-  }
-
   async getMinimumBalanceForRentExemption(space: number): Promise<bigint> {
+    if (!Number.isInteger(space) || space < 0 || space > 10 * 1024 * 1024) {
+      throw new RangeError(`Invalid account space ${space}`);
+    }
     const hit = this.rentCache.get(space);
     if (hit !== undefined) return hit;
-    const r = await this.rpcCall<number>("getMinimumBalanceForRentExemption", [space]);
+    const r = await this.rpc.call<unknown>("getMinimumBalanceForRentExemption", [space]);
+    if (typeof r !== "number" || !Number.isSafeInteger(r) || r < 0) {
+      throw new UpstreamError({ upstream: "rpc", method: "getMinimumBalanceForRentExemption", kind: "malformed" });
+    }
     const val = BigInt(r);
     this.rentCache.set(space, val);
     return val;
@@ -489,15 +473,18 @@ export interface PriceOracle {
 
 /**
  * Live Jupiter Price API v3 oracle (`lite-api.jup.ag/price/v3` with `api.jup.ag/price/v3` fallback)
- * with 60-second TTL cache and strict sanity bounds. Also accepts v2-shaped custom oracle payloads.
+ * with a 60-second cache and strict sanity bounds. Also accepts v2-shaped custom oracle payloads.
+ * A mint the oracle does not price is remembered for the same 60 seconds, so repeated quotes for it
+ * cost no further upstream calls.
  */
 export class JupiterPriceOracle implements PriceOracle {
   private readonly fetchImpl: typeof fetch;
   private readonly endpoints: string[];
   private readonly ttlMs: number;
-  private readonly cache = new Map<string, { priceUsd: number; timestampMs: number }>();
+  private readonly budget?: UpstreamBudget;
+  private readonly cache = new LruMap<string, { priceUsd: number | null; timestampMs: number }>(PRICE_CACHE_ENTRIES);
 
-  constructor(opts?: { fetch?: typeof fetch; endpoint?: string; endpoints?: string[]; ttlMs?: number }) {
+  constructor(opts?: { fetch?: typeof fetch; endpoint?: string; endpoints?: string[]; ttlMs?: number; budget?: UpstreamBudget }) {
     this.fetchImpl = opts?.fetch ?? globalThis.fetch.bind(globalThis);
     this.endpoints = opts?.endpoints?.length
       ? [...opts.endpoints]
@@ -505,6 +492,7 @@ export class JupiterPriceOracle implements PriceOracle {
         ? [opts.endpoint]
         : ["https://lite-api.jup.ag/price/v3", "https://api.jup.ag/price/v3"];
     this.ttlMs = opts?.ttlMs ?? 60_000;
+    this.budget = opts?.budget;
   }
 
   async getUsdPrices(mints: string[]): Promise<Record<string, { priceUsd: number; timestampMs: number }>> {
@@ -512,39 +500,51 @@ export class JupiterPriceOracle implements PriceOracle {
     const out: Record<string, { priceUsd: number; timestampMs: number }> = {};
     const missing: string[] = [];
     for (const m of new Set(mints)) {
+      if (!isPubkeyString(m)) continue;
       const hit = this.cache.get(m);
-      if (hit && now - hit.timestampMs < this.ttlMs) out[m] = hit;
-      else missing.push(m);
+      if (hit && now - hit.timestampMs < this.ttlMs) {
+        if (hit.priceUsd !== null) out[m] = { priceUsd: hit.priceUsd, timestampMs: hit.timestampMs };
+      } else {
+        missing.push(m);
+      }
     }
     if (missing.length === 0) return out;
     let remaining = [...missing];
+    let answered = false;
     for (const endpoint of this.endpoints) {
       if (remaining.length === 0) break;
+      if (this.budget && !(await this.budget.tryConsume())) break;
+      let body: unknown;
       try {
-        const url = `${endpoint}?ids=${encodeURIComponent(remaining.join(","))}`;
-        const resp = await this.fetchImpl(url, { headers: { accept: "application/json" } });
-        if (!resp.ok) continue;
-        const body = (await resp.json()) as Record<string, unknown> | null;
-        if (!body || typeof body !== "object") continue;
-        const nested =
-          "data" in body && body.data && typeof body.data === "object"
-            ? (body.data as Record<string, Record<string, unknown> | null>)
-            : null;
-        for (const m of remaining) {
-          const v3Entry = (body as Record<string, Record<string, unknown> | null>)[m];
-          const v2Entry = nested?.[m];
-          const rawPrice = v3Entry?.usdPrice ?? v3Entry?.price ?? v2Entry?.usdPrice ?? v2Entry?.price;
-          const p = rawPrice !== undefined ? Number(rawPrice) : NaN;
-          if (Number.isFinite(p) && p > 0 && p < 10_000_000) {
-            const rec = { priceUsd: p, timestampMs: now };
-            this.cache.set(m, rec);
-            out[m] = rec;
-          }
-        }
-        remaining = remaining.filter((m) => !(m in out));
-      } catch {
-        // Try next endpoint; fail safely without mispricing
+        body = await fetchJsonBounded(
+          this.fetchImpl,
+          `${endpoint}?ids=${encodeURIComponent(remaining.join(","))}`,
+          { headers: { accept: "application/json" } },
+          { upstream: "price-oracle", timeoutMs: 5_000, maxBytes: 64 * 1024 },
+        );
+      } catch (err) {
+        if (!(err instanceof UpstreamError)) throw err;
+        continue;
       }
+      if (!body || typeof body !== "object" || Array.isArray(body)) continue;
+      answered = true;
+      const top = body as Record<string, unknown>;
+      const nested =
+        top.data && typeof top.data === "object" && !Array.isArray(top.data) ? (top.data as Record<string, unknown>) : null;
+      for (const m of remaining) {
+        const v3Entry = Object.hasOwn(top, m) ? (top[m] as Record<string, unknown> | null) : null;
+        const v2Entry = nested && Object.hasOwn(nested, m) ? (nested[m] as Record<string, unknown> | null) : null;
+        const rawPrice = v3Entry?.usdPrice ?? v3Entry?.price ?? v2Entry?.usdPrice ?? v2Entry?.price;
+        const p = typeof rawPrice === "number" || typeof rawPrice === "string" ? Number(rawPrice) : Number.NaN;
+        if (Number.isFinite(p) && p > 0 && p < 10_000_000) {
+          this.cache.set(m, { priceUsd: p, timestampMs: now });
+          out[m] = { priceUsd: p, timestampMs: now };
+        }
+      }
+      remaining = remaining.filter((m) => !(m in out));
+    }
+    if (answered) {
+      for (const m of remaining) this.cache.set(m, { priceUsd: null, timestampMs: now });
     }
     return out;
   }

@@ -1,13 +1,13 @@
 # Audren Cloudflare Workers Gateway (`audren-gateway/v1`)
 
-Optional zero-database Cloudflare Worker (`868.34 KiB` raw / `281.48 KiB` gzipped, including the statically bundled `audren_prover.wasm` verifier) implementing `audren-gateway/v1` for Audren private payments on Solana—handling pre-upload WASM proof verification, direct RPC state sync, dynamic SPL & Token-2022 quoting, adaptive transaction chunking, auto-closed proof buffers, automatic fee-ATA creation, and idempotent operation tracking.
+Optional zero-database Cloudflare Worker (`929.11 KiB` raw / `300.61 KiB` gzipped, including the statically bundled `audren_prover.wasm` verifier) implementing `audren-gateway/v1` for Audren private payments on Solana—handling pre-upload WASM proof verification, direct RPC state sync, dynamic SPL & Token-2022 quoting, adaptive transaction chunking, auto-closed proof buffers, automatic fee-ATA creation, and idempotent operation tracking.
 
 ## Local Development & Verification
 
 ```bash
 cp .dev.vars.example .dev.vars
 pnpm dev
-pnpm test            # Boots live wrangler dev Miniflare worker & runs full conformance + relay checks
+pnpm test            # Boots the Worker under wrangler dev against a mock RPC: read routes, quotes, witness, input and proof rejection (no operator key)
 pnpm deploy:dry-run  # Verifies production Cloudflare bundle size & bindings
 ```
 

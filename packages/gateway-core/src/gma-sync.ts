@@ -18,6 +18,7 @@ import {
   CT_PAGE_SIZE,
   CT_REC_HDR,
   ImtClient,
+  imtActiveDepth,
   ImtShardClient,
   IX_TAG,
   LEAF_PAGE_CAP,
@@ -32,14 +33,30 @@ import {
   type DigestKb,
   type PdaResult,
 } from "@audren-xyz/sdk";
+import { base64ToBytes, JsonRpcClient, LEDGER_BATCH_MAX_BYTES } from "./bounded-fetch.js";
+import { LruMap } from "./bounds.js";
+import type { UpstreamBudget } from "./counter-store.js";
+import { GatewayHttpError, UpstreamError } from "./errors.js";
 
 export const PREOPEN_PROACTIVE_THRESHOLD_PCT = 85;
+/** Forest snapshots memoised per verified ledger state (each one costs a full replay of the leaf log). */
+const FOREST_SNAPSHOT_CACHE_SIZE = 8;
+const SYNC_FAILURE_BACKOFF_MS = 1_000;
 const CT_REC_TOTAL = CT_REC_HDR + STEALTH_XWING_MAIL_LEN;
 const CT_PAGE_CAP_EST = Math.floor((CT_PAGE_SIZE - CT_PAGE_HDR) / CT_REC_TOTAL); // 8 X-Wing mails/page
 
+/** Who a ledger read is for: a relay the operator will pay for, or a public read route. */
+export type LedgerReadPriority = "public" | "relay";
+
 export interface GmaAccountProvider {
-  getMultipleAccounts(addresses: string[]): Promise<Array<Uint8Array | null>>;
+  getMultipleAccounts(addresses: string[], opts?: { priority?: LedgerReadPriority }): Promise<Array<Uint8Array | null>>;
 }
+
+/**
+ * Most ledger pages (leaf + nullifier + memo + ciphertext) one sync reads. The page counts come from
+ * accounts an RPC supplies, so they are bounded before any key array is built from them.
+ */
+export const MAX_SYNCED_LEDGER_PAGES = 8_192;
 
 export interface GmaAddressDeriver {
   programId: string;
@@ -143,6 +160,12 @@ export class GmaSyncEngine {
   private lastCheckpointSlot = 0n;
   private minCkptIntervalSlots = 0n;
   private lastSyncedAtMs = 0;
+  private lastFailure: { atMs: number; error: unknown; priority: LedgerReadPriority } | null = null;
+  private inflightPriority: LedgerReadPriority = "relay";
+  private spentNullifierHex = new Set<string>();
+  private readonly forestSnapshots = new LruMap<number, { forestRoots: DigestKb[]; forestBasePos: Uint32Array }>(
+    FOREST_SNAPSHOT_CACHE_SIZE,
+  );
   private inflightSync: Promise<GmaSyncSnapshot> | null = null;
 
   constructor(provider: GmaAccountProvider, addrs: GmaAddressDeriver) {
@@ -190,24 +213,59 @@ export class GmaSyncEngine {
     if (!withinHistoryWindow && !isPinnedCheckpoint) {
       return null;
     }
+    const cached = this.forestSnapshots.get(targetSeq);
+    if (cached) return cached;
     const f = new RedundantForestClient();
     for (let i = 0; i < targetSeq; i++) {
       f.append(this.ledger.leaves[i]);
     }
-    return {
+    const snap = {
       forestRoots: f.forestRoots(),
       forestBasePos: f.forestBasePos(),
     };
+    this.forestSnapshots.set(targetSeq, snap);
+    return snap;
   }
 
-  /** Fast O(N_spent) check whether a 32-byte nullifier is already recorded on-chain (prevents wasting operator SOL on spent nullifiers). */
+  /** O(1) check whether a 32-byte nullifier is recorded in the last verified ledger snapshot. */
   isNullifierSpent(nf: Uint8Array): boolean {
-    const spent = this.ledger?.spentNullifiers;
-    if (!spent || spent.length === 0) return false;
-    for (let i = 0; i < spent.length; i++) {
-      if (bytesEqual(spent[i], nf)) return true;
+    return this.spentNullifierHex.has(bytesToHex(nf));
+  }
+
+  /**
+   * Length in bytes of the longest IMT non-membership witness any shard of the last verified ledger
+   * produces (`72 + 32 x` the deepest shard's active depth).
+   */
+  maxImtWitnessBytes(): number {
+    let depth = 0;
+    for (const shard of this.imt.shards) depth = Math.max(depth, imtActiveDepth(shard.nextIdx()));
+    return 72 + depth * 32;
+  }
+
+  /** Milliseconds since the last verified sync, or `Infinity` before the first one. */
+  ledgerAgeMs(nowMs = Date.now()): number {
+    return this.ledger && this.lastSyncedAtMs > 0 ? nowMs - this.lastSyncedAtMs : Number.POSITIVE_INFINITY;
+  }
+
+  /**
+   * Reads the ledger afresh and returns the non-membership witness(es) a settlement of `nf1` (and
+   * `nf2`) needs now. A nullifier that turns out to be spent, because another spend of the same note
+   * landed since the request was checked, is `409 NULLIFIER_ALREADY_SPENT`: no witness exists for it.
+   */
+  async freshWitnesses(nf1: Uint8Array, nf2?: Uint8Array): Promise<{ wit1: Uint8Array; wit2?: Uint8Array; nfCount: number }> {
+    const snap = await this.sync({ priority: "relay" });
+    if (this.isNullifierSpent(nf1) || (nf2 !== undefined && this.isNullifierSpent(nf2))) {
+      throw new GatewayHttpError(
+        409,
+        "NULLIFIER_ALREADY_SPENT",
+        "One or more input nullifiers were spent on-chain while this relay was being prepared.",
+      );
     }
-    return false;
+    if (nf2) {
+      const [wit1, wit2] = this.prepareWitnessPair(nf1, nf2);
+      return { wit1, wit2, nfCount: snap.nfCount };
+    }
+    return { wit1: this.imt.buildWitness(nf1), nfCount: snap.nfCount };
   }
 
   /** Non-mutating Depth-30 IMT witness pair builder (handles both distinct-shard AND same-shard 2-in spends cleanly!). */
@@ -317,12 +375,12 @@ export class GmaSyncEngine {
     return sigs;
   }
 
-  private async fetchBatched(keys: string[]): Promise<Array<Uint8Array | null>> {
+  private async fetchBatched(keys: string[], priority: LedgerReadPriority): Promise<Array<Uint8Array | null>> {
     if (keys.length === 0) return [];
     const out: Array<Uint8Array | null> = [];
     for (let i = 0; i < keys.length; i += 100) {
       const batch = keys.slice(i, i + 100);
-      const res = await this.provider.getMultipleAccounts(batch);
+      const res = await this.provider.getMultipleAccounts(batch, { priority });
       if (res.length !== batch.length) {
         throw new Error(`Truncated RPC getMultipleAccounts response (expected ${batch.length}, got ${res.length})`);
       }
@@ -331,29 +389,60 @@ export class GmaSyncEngine {
     return out;
   }
 
-  /** Full verified `gMA` sync (single-flight coalesced) verifying `MaspPool` + every touched `ImtShard` root! */
-  async sync(): Promise<GmaSyncSnapshot> {
-    if (this.inflightSync) return this.inflightSync;
-    const p = this.runSync().finally(() => {
+  /**
+   * Full verified `gMA` sync, verifying `MaspPool` and every touched `ImtShard` root. Concurrent
+   * callers share one read. A read started for a public route goes through the RPC ceiling and can be
+   * refused by it; a relay that finds such a read failed starts its own, which is always sent.
+   */
+  async sync(opts?: { priority?: LedgerReadPriority }): Promise<GmaSyncSnapshot> {
+    const priority = opts?.priority ?? "relay";
+    if (this.inflightSync) {
+      if (priority !== "relay" || this.inflightPriority === "relay") return this.inflightSync;
+      try {
+        return await this.inflightSync;
+      } catch {
+        if (this.inflightSync) return this.inflightSync;
+      }
+    }
+    const p = this.runSync(priority).finally(() => {
       if (this.inflightSync === p) this.inflightSync = null;
     });
     this.inflightSync = p;
+    this.inflightPriority = priority;
     return p;
   }
 
-  /** Serve cached verified snapshot & raw pages when younger than `maxAgeMs` (prevents O(P^2) RPC resync storms during paginated `/v1/ledger/pages` downloads). */
-  async syncWithTtl(maxAgeMs = 2_000): Promise<GmaSyncSnapshot> {
-    if (this.rawPages && this.lastSyncedAtMs > 0 && Date.now() - this.lastSyncedAtMs < maxAgeMs) {
+  /**
+   * Serves the cached verified snapshot and raw pages while they are younger than `maxAgeMs`, so a
+   * route costs at most one full ledger read per `maxAgeMs`. A sync that just failed is not retried
+   * for `SYNC_FAILURE_BACKOFF_MS`: requests in that window get the same failure without another round
+   * of RPC calls (a relay does not inherit the failure of a read made for a public route).
+   */
+  async syncWithTtl(maxAgeMs = 2_000, opts?: { priority?: LedgerReadPriority }): Promise<GmaSyncSnapshot> {
+    const priority = opts?.priority ?? "relay";
+    const now = Date.now();
+    if (this.rawPages && this.lastSyncedAtMs > 0 && now - this.lastSyncedAtMs < maxAgeMs) {
       return this.snapshot();
     }
-    return this.sync();
+    const failed = this.lastFailure;
+    if (failed && now - failed.atMs < SYNC_FAILURE_BACKOFF_MS && !(priority === "relay" && failed.priority === "public")) {
+      throw failed.error;
+    }
+    try {
+      const snap = await this.sync({ priority });
+      this.lastFailure = null;
+      return snap;
+    } catch (error) {
+      this.lastFailure = { atMs: Date.now(), error, priority };
+      throw error;
+    }
   }
 
-  private async runSync(): Promise<GmaSyncSnapshot> {
+  private async runSync(priority: LedgerReadPriority): Promise<GmaSyncSnapshot> {
     const headerKeys = this.addrs.checkpointRingPda
       ? [this.addrs.maspPoolPda, this.addrs.poolConfigPda, this.addrs.checkpointRingPda]
       : [this.addrs.maspPoolPda, this.addrs.poolConfigPda];
-    const [poolRaw, cfgRaw, ckptRaw] = await this.fetchBatched(headerKeys);
+    const [poolRaw, cfgRaw, ckptRaw] = await this.fetchBatched(headerKeys, priority);
     if (!poolRaw) throw new Error(`MaspPool (${this.addrs.maspPoolPda}) missing on RPC`);
     if (!cfgRaw) throw new Error(`PoolConfig (${this.addrs.poolConfigPda}) missing on RPC`);
 
@@ -363,12 +452,16 @@ export class GmaSyncEngine {
       throw new Error(`Epoch mismatch on RPC: pool=${pool.epoch}, cfg=${config.epoch}, expected=${this.addrs.epoch}`);
     }
 
+    const pageCounts = [pool.leafPageCount, pool.nfPageCount, config.activeMemoPage + 1, config.activeCtPage + 1];
+    if (pageCounts.some((n) => !Number.isSafeInteger(n) || n < 0) || pageCounts.reduce((a, n) => a + n, 0) > MAX_SYNCED_LEDGER_PAGES) {
+      throw new Error(`Ledger page counts reported on RPC exceed this gateway's sync limit of ${MAX_SYNCED_LEDGER_PAGES} pages`);
+    }
     const leafKeys = Array.from({ length: pool.leafPageCount }, (_, i) => this.addrs.leafPagePda(i).address);
     const nfKeys = Array.from({ length: pool.nfPageCount }, (_, i) => this.addrs.nfPagePda(i).address);
     const memoKeys = Array.from({ length: config.activeMemoPage + 1 }, (_, i) => this.addrs.memoPagePda(i).address);
     const ctKeys = Array.from({ length: config.activeCtPage + 1 }, (_, i) => this.addrs.ctPagePda(i).address);
 
-    const allData = await this.fetchBatched([...leafKeys, ...nfKeys, ...memoKeys, ...ctKeys]);
+    const allData = await this.fetchBatched([...leafKeys, ...nfKeys, ...memoKeys, ...ctKeys], priority);
     let off = 0;
     const leafPagesRaw = allData.slice(off, off + leafKeys.length);
     off += leafKeys.length;
@@ -396,7 +489,7 @@ export class GmaSyncEngine {
     // Verify EVERY touched `ImtShard` root directly against on-chain `ImtShard` accounts via `gMA`!
     if (ledger.spentNullifiers.length > 0) {
       const touched = Array.from(new Set(ledger.spentNullifiers.map((nf) => nf[0])));
-      const shardAccs = await this.fetchBatched(touched.map((s) => this.addrs.imtShardPda(s).address));
+      const shardAccs = await this.fetchBatched(touched.map((s) => this.addrs.imtShardPda(s).address), priority);
       for (let i = 0; i < touched.length; i++) {
         const s = touched[i];
         const raw = shardAccs[i];
@@ -415,6 +508,9 @@ export class GmaSyncEngine {
       }
     }
 
+    const nextForestRootHex = bytesToHex(ledger.forestSnapshotHash());
+    if (nextForestRootHex !== this.forestRootHex) this.forestSnapshots.clear();
+    this.spentNullifierHex = new Set(ledger.spentNullifiers.map((nf) => bytesToHex(nf)));
     this.ledger = ledger;
     this.rawPages = {
       epoch: this.addrs.epoch,
@@ -428,7 +524,7 @@ export class GmaSyncEngine {
     };
     this.forest = ledger.forest;
     this.imt = ledger.imt;
-    this.forestRootHex = bytesToHex(ledger.forestSnapshotHash());
+    this.forestRootHex = nextForestRootHex;
     this.nfRootHex = bytesToHex(hashAllImtRoots(ledger.imt));
     this.nextSeq = pool.nextSeq;
     this.nfCount = pool.nfCount;
@@ -482,37 +578,33 @@ export class GmaSyncEngine {
   }
 }
 
-/** Standard Solana JSON-RPC `getMultipleAccounts` provider (zero indexer required!). */
+/**
+ * Standard Solana JSON-RPC `getMultipleAccounts` provider. Every address it is asked for is a PDA
+ * the gateway derived itself, and each batch is read through the bounded RPC client.
+ */
 export class SolanaRpcGmaProvider implements GmaAccountProvider {
-  private readonly rpcUrl: string;
-  private readonly fetchImpl: typeof fetch;
+  private readonly rpc: JsonRpcClient;
 
-  constructor(rpcUrl: string, fetchImpl?: typeof fetch) {
-    this.rpcUrl = rpcUrl;
-    this.fetchImpl = fetchImpl ?? globalThis.fetch.bind(globalThis);
+  constructor(rpcUrl: string, fetchImpl?: typeof fetch, opts?: { budget?: UpstreamBudget }) {
+    this.rpc = new JsonRpcClient({ url: rpcUrl, fetch: fetchImpl, budget: opts?.budget });
   }
 
-  async getMultipleAccounts(addresses: string[]): Promise<Array<Uint8Array | null>> {
+  async getMultipleAccounts(addresses: string[], opts?: { priority?: LedgerReadPriority }): Promise<Array<Uint8Array | null>> {
     if (addresses.length === 0) return [];
-    const resp = await this.fetchImpl(this.rpcUrl, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "getMultipleAccounts",
-        params: [addresses, { encoding: "base64", commitment: "confirmed" }],
-      }),
-    });
-    if (!resp.ok) throw new Error(`RPC getMultipleAccounts HTTP ${resp.status}`);
-    const j = (await resp.json()) as {
-      result?: { value: Array<{ data: [string, string] } | null> };
-      error?: { message: string };
-    };
-    if (j.error || !j.result) throw new Error(j.error?.message ?? "RPC error");
-    return j.result.value.map((acc) => {
-      if (!acc?.data?.[0]) return null;
-      return Uint8Array.from(atob(acc.data[0]), (c) => c.charCodeAt(0));
+    const r = await this.rpc.call<{ value?: unknown }>(
+      "getMultipleAccounts",
+      [addresses, { encoding: "base64", commitment: "confirmed" }],
+      { maxBytes: LEDGER_BATCH_MAX_BYTES, timeoutMs: 20_000, priority: opts?.priority ?? "relay" },
+    );
+    const vals = r?.value;
+    if (!Array.isArray(vals)) {
+      throw new UpstreamError({ upstream: "rpc", method: "getMultipleAccounts", kind: "malformed" });
+    }
+    return vals.map((acc) => {
+      const b64 = (acc as { data?: unknown } | null)?.data;
+      const first = Array.isArray(b64) ? b64[0] : undefined;
+      if (typeof first !== "string" || first.length === 0) return null;
+      return base64ToBytes(first);
     });
   }
 }

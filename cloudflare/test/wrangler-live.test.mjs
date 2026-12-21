@@ -97,7 +97,7 @@ async function waitForReady(url, timeoutMs = 25000) {
   throw new Error(`wrangler dev did not become ready at ${url} within ${timeoutMs}ms`);
 }
 
-test("LIVE Cloudflare Worker (wrangler dev) boots Rung-0 zero-config & passes full conformance", async () => {
+test("The Worker boots under wrangler dev with no operator key, serves the read routes against a mock RPC and refuses malformed relays", async () => {
   const { map } = buildMockSolanaAccounts();
   let rpcSendCount = 0;
 
@@ -108,11 +108,15 @@ test("LIVE Cloudflare Worker (wrangler dev) boots Rung-0 zero-config & passes fu
     let result = null;
     if (body.method === "getMultipleAccounts") {
       const pubkeys = body.params?.[0] ?? [];
+      // Like a real RPC, honour the dataSlice the gateway asks for.
+      const slice = body.params?.[1]?.dataSlice;
       result = {
         context: { slot: 123456 },
         value: pubkeys.map((k) => {
           const hit = map.get(k);
-          return hit ? { data: [hit.b64, "base64"], executable: false, lamports: 1000000, owner: hit.owner } : null;
+          if (!hit) return null;
+          const b64 = slice ? toB64(Buffer.from(hit.b64, "base64").subarray(slice.offset, slice.offset + slice.length)) : hit.b64;
+          return { data: [b64, "base64"], executable: false, lamports: 1000000, owner: hit.owner };
         }),
       };
     } else if (body.method === "getAccountInfo") {
@@ -201,7 +205,7 @@ test("LIVE Cloudflare Worker (wrangler dev) boots Rung-0 zero-config & passes fu
     ).json();
     assert.equal(Buffer.from(wit.witness0Base64, "base64").length, 72);
 
-    // Claude M4 REGRESSION: Cloudflare Worker MUST reject > 512 KiB POST with HTTP 413 + CORS headers!
+    // A POST over 512 KiB is refused with 413 and the CORS headers.
     const hugeRes = await fetch(`${baseUrl}/v1/quote`, {
       method: "POST",
       headers: { "content-type": "application/json", origin: "https://wallet.example" },
@@ -211,7 +215,7 @@ test("LIVE Cloudflare Worker (wrangler dev) boots Rung-0 zero-config & passes fu
     assert.equal(hugeRes.headers.get("access-control-allow-origin"), "*");
     assert.equal((await hugeRes.json()).error, "PAYLOAD_TOO_LARGE");
 
-    // Claude H1 REGRESSION: Live workerd statically bundled audren_prover.wasm MUST reject a 15 KB junk proof with 422 INVALID_PROOF & 0 RPC sends!
+    // The verifier bundled into the Worker rejects a 15 KB junk proof with 422 INVALID_PROOF, and nothing is sent to the RPC.
     const sendCountBeforeJunk = rpcSendCount;
     const junkSpendIx = ixSpendMasp({
       programId: PROGRAM_ID,
@@ -223,7 +227,7 @@ test("LIVE Cloudflare Worker (wrangler dev) boots Rung-0 zero-config & passes fu
       liveNfCount: 0,
       nf1: new Uint8Array(32).fill(0x77),
       imtWit1: new Uint8Array(72),
-      pubAmount: 100_000n,
+      pubAmount: 1_000_000n,
       relayerFee: 10_000_000n,
       assetKind: ASSET_KIND.NATIVE_SOL,
       assetId: deriveAssetId(SYSTEM_PROGRAM_ID),
@@ -274,15 +278,27 @@ test("LIVE Cloudflare Worker (wrangler dev) boots Rung-0 zero-config & passes fu
     assert.equal(badJson.status, 400);
     assert.equal((await badJson.json()).error, "INVALID_JSON");
 
-    const rc = await (
-      await fetch(`${baseUrl}/v1/relay/card`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ serializedTxBase64: toB64(new Uint8Array(128).fill(5)) }),
-      })
-    ).json();
-    assert.equal(rc.ok, true);
-    assert.ok(rpcSendCount >= 1);
+    // An operator-signed gateway never forwards caller-supplied transaction bytes to its RPC.
+    const sendsBeforePassthrough = rpcSendCount;
+    const rc = await fetch(`${baseUrl}/v1/relay/card`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ serializedTxBase64: toB64(new Uint8Array(128).fill(5)) }),
+    });
+    assert.equal(rc.status, 400);
+    assert.equal((await rc.json()).error, "INVALID_REQUEST");
+    const noAccountsVault = await fetch(`${baseUrl}/v1/relay/vault`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ kind: "spend", proofBase64: "AA==", settlementIxBase64: toB64(new Uint8Array(128).fill(5)) }),
+    });
+    assert.equal(noAccountsVault.status, 400);
+    assert.equal(rpcSendCount, sendsBeforePassthrough, "no caller-supplied bytes reach sendTransaction");
+
+    // Gateway JSON carries nosniff + no-store in live workerd too.
+    const infoRes = await fetch(`${baseUrl}/v1/info`);
+    assert.equal(infoRes.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(infoRes.headers.get("cache-control"), "no-store");
   } catch (err) {
     console.error("wrangler dev logs:\n", logs);
     throw err;
@@ -308,4 +324,49 @@ test("Cloudflare Worker buildRuntime blocks CLUSTER=localnet without SOLANA_RPC_
   assert.equal(body.ready, false);
   assert.ok(body.blockers.some((b) => /SOLANA_RPC_URL must be explicitly set when CLUSTER=localnet/i.test(b)));
   for (const u of seenUrls) assert.equal(u, "http://127.0.0.1:8899");
+});
+
+test("Cloudflare runtime: relay work is registered with waitUntil, the operator key is derived once, and the limiter keys on CF-Connecting-IP", async () => {
+  const { createCloudflareGatewayRuntime, operatorSignerFor, serveAndKeepAlive } = await import("../dist/runtime.js");
+
+  // A relay outlives a client disconnect because its promise is handed to waitUntil.
+  let release;
+  let finished = false;
+  const slowHandler = () => new Promise((resolve) => { release = () => { finished = true; resolve(new Response("{}")); }; });
+  const kept = [];
+  const pending = serveAndKeepAlive(slowHandler, new Request("https://gw.test/v1/relay/vault", { method: "POST" }), { waitUntil: (p) => kept.push(p) });
+  assert.equal(kept.length, 1, "the in-flight request is registered with waitUntil before it completes");
+  assert.equal(finished, false);
+  release();
+  await kept[0];
+  assert.equal(finished, true);
+  assert.equal((await pending).status, 200);
+  // A failing handler must not turn into an unhandled rejection inside waitUntil.
+  const failing = serveAndKeepAlive(() => Promise.reject(new Error("boom")), new Request("https://gw.test/"), { waitUntil: (p) => kept.push(p) });
+  await kept[1];
+  await assert.rejects(failing);
+
+  // Other 6: one key derivation per isolate for a given secret.
+  const a = operatorSignerFor(TEST_RELAYER_SECRET_KEY, "ed25519");
+  assert.equal(operatorSignerFor(TEST_RELAYER_SECRET_KEY, "ed25519"), a, "the derived signer is reused, not recomputed per request");
+  assert.notEqual(operatorSignerFor("45".repeat(32), "ed25519"), a);
+
+  // A malformed key becomes a readiness blocker that carries nothing derived from the secret.
+  const rpcError = async () => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: "mock rpc down" } }));
+  const badKeyRt = createCloudflareGatewayRuntime(
+    { CLUSTER: "devnet", SOLANA_RPC_URL: "https://rpc.test", RELAYER_SECRET_KEY: '[1,2,"LEAKED-FRAGMENT"' },
+    rpcError,
+  );
+  const badKeyHealth = await (await badKeyRt.handler(new Request("https://gw.test/v1/health"))).json();
+  assert.ok(badKeyHealth.blockers.some((b) => /RELAYER_SECRET_KEY is malformed/.test(b)));
+  assert.doesNotMatch(JSON.stringify(badKeyHealth), /LEAKED|mock rpc down/);
+  assert.equal(badKeyHealth.relayMode, "passthrough");
+
+  // The Worker attributes requests to CF-Connecting-IP (set by Cloudflare), per IPv4 address and per IPv6 /64.
+  const rt = createCloudflareGatewayRuntime({ CLUSTER: "devnet", SOLANA_RPC_URL: "https://rpc.test" }, rpcError);
+  const from = (ip) => new Request("https://gw.test/v1/info", { headers: { "cf-connecting-ip": ip } });
+  for (let i = 0; i < 120; i++) assert.equal((await rt.handler(from(`2001:db8:5:6::${(i + 1).toString(16)}`))).status, 200);
+  assert.equal((await rt.handler(from("2001:db8:5:6:ffff::1"))).status, 429, "the whole /64 shares one bucket");
+  assert.equal((await rt.handler(from("2001:db8:5:7::1"))).status, 200);
+  assert.equal((await rt.handler(from("203.0.113.77"))).status, 200);
 });
