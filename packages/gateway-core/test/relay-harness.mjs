@@ -2,6 +2,7 @@
 // broadcast transaction, and gateways wired over the real executor or a recording stand-in.
 import assert from "node:assert/strict";
 import {
+  base58Decode,
   createGatewayHandler,
   DEFAULT_PROGRAM_ID,
   deriveAssociatedTokenAddress,
@@ -30,6 +31,7 @@ import {
   ASSET_KIND,
   CARD_PROOF_LEN,
   CARD_RECLAIM_SIG_LEN,
+  DEFI_TICKET_SIZE,
   defiTicketPda,
   deriveAssetId,
   deriveNativeSolAssetId,
@@ -46,9 +48,10 @@ import {
   ixSettleDefiEscrow,
   ixSpendMasp,
   ixStartResumableSpend,
+  MAGIC,
   STEALTH_XWING_MAIL_LEN,
 } from "@audren-xyz/sdk";
-import { b64, cardAccountData, ledgerSync, post, relayExecutorMock, rentInspector, rpcFetch, usedLedger } from "./fixtures.mjs";
+import { b64, cardAccountData, CHAIN_ACCOUNTS, ledgerSync, post, relayExecutorMock, rentInspector, rpcFetch, signCardIx, usedLedger } from "./fixtures.mjs";
 
 export const PID = DEFAULT_PROGRAM_ID;
 export const USDC = USDC_MINT_MAINNET;
@@ -95,7 +98,7 @@ export function mockChain({ missing = new Set(), accounts = new Map() } = {}) {
     getMultipleAccounts: (params) => ({
       value: params[0].map((address) => {
         if (missing.has(address)) return null;
-        const acc = accounts.get(address) ?? { owner: SPL_TOKEN_PROGRAM_ID, lamports: 2_039_280n, data: new Uint8Array(165) };
+        const acc = accounts.get(address) ?? CHAIN_ACCOUNTS.get(address) ?? { owner: SPL_TOKEN_PROGRAM_ID, lamports: 2_039_280n, data: new Uint8Array(165) };
         const slice = params[1]?.dataSlice ?? { offset: 0, length: acc.data.length };
         const data = Buffer.from(acc.data.subarray(slice.offset, slice.offset + slice.length)).toString("base64");
         return { owner: acc.owner, lamports: Number(acc.lamports), data: [data, "base64"], executable: false, rentEpoch: 0 };
@@ -136,7 +139,7 @@ export function liveGateway({ pricingMode = "subsidized", maxTxSize = SOLANA_TX_
 }
 
 /** A gateway over a recording executor stand-in: for checks that end at the router. */
-export function routedGateway({ pricingMode = "subsidized", policy: policyOverrides = {}, executor: executorOverrides = {}, sync, secretByte = "72" } = {}) {
+export function routedGateway({ pricingMode = "subsidized", policy: policyOverrides = {}, executor: executorOverrides = {}, sync, secretByte = "72", operations = new InMemoryOperationStore() } = {}) {
   const op = parseOperatorSecretKey(secretByte.repeat(32));
   const policy = new GatewayPolicyEngine({
     programId: PID, cluster: "mainnet-beta", feePayer: op.publicKey, pricingMode, mintPolicy: "any", solPriceUsd: 150, marginBps: 0,
@@ -145,9 +148,9 @@ export function routedGateway({ pricingMode = "subsidized", policy: policyOverri
   const { executor, calls } = relayExecutorMock({ async findMissingAccounts() { return []; }, ...executorOverrides });
   const handler = createGatewayHandler({
     sync: sync ?? usedLedger(), pool: new ProofBufSlotAllocator({ programId: PID, feePayer: op.publicKey }),
-    policy, verifyProof: () => true, executor, logger: () => {},
+    policy, verifyProof: () => true, executor, operations, logger: () => {},
   });
-  return { op, policy, executor, calls, handler };
+  return { op, policy, executor, calls, handler, operations };
 }
 
 export const relayVault = (handler, kind, ix, extra = {}) =>
@@ -160,6 +163,16 @@ export const assetOf = (token) =>
   token
     ? { assetKind: ASSET_KIND.SPL_TOKEN, assetId: deriveAssetId(USDC), mint: USDC, tokenProg: SPL_TOKEN_PROGRAM_ID }
     : { assetKind: ASSET_KIND.NATIVE_SOL, assetId: deriveNativeSolAssetId() };
+
+/** `0x04 SpendMasp` paying `pubAmount` to `recipient` in SOL or USDC, with an optional relayer fee. */
+export function directExit(op, { nfByte, token = false, recipient, pubAmount = 2_000_000n, fee = 0n, extra = {} }) {
+  return ixSpendMasp({
+    programId: PID, payer: op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, liveNextSeq: 8, liveNfCount: 0, nf1: nf(nfByte),
+    imtWit1: new Uint8Array(104), pubAmount, recipient, relayerFee: fee, ...assetOf(token),
+    ...(fee > 0n ? { feeDest: token ? usdcAta(op.publicKey) : op.publicKey } : {}),
+    proofBuf: { address: WSOL_MINT, autoClose: true }, proofInline: new Uint8Array(0), ...extra,
+  });
+}
 
 /** `0x0D OpenDefiEscrow` for a USDC -> WSOL swap whose router call takes `routerAccs`. */
 export function heavyOpen(op, nfByte, { relayerFee = 0n, routerAccs, routerIxData, liveNextSeq = 8 } = {}) {
@@ -178,11 +191,27 @@ export function heavyOpen(op, nfByte, { relayerFee = 0n, routerAccs, routerIxDat
   });
 }
 
-/** `0x0E SettleDefiEscrow` of the ticket `heavyOpen` opened for the same nullifier. */
+/** The open `DefiTicket` that `ix` settles, as the program stores it. */
+export function ticketFor(ix, nf1, { routerAccs, routerIxData, expirySlot = 900_000n }) {
+  const data = new Uint8Array(DEFI_TICKET_SIZE);
+  const view = new DataView(data.buffer);
+  const { routerIxHash, routerAccsHash } = hashRouterSpec(routerIxData, routerAccs);
+  data.set(new TextEncoder().encode(MAGIC.TKT), 0);
+  data.set([1, routerAccs.length], 14);
+  view.setBigUint64(32, expirySlot, true);
+  data.set(nf1, 56);
+  [[5, 88], [12, 120], [10, 402], [11, 434]].forEach(([account, at]) => data.set(base58Decode(ix.keys[account].pubkey), at));
+  data.set(base58Decode(ROUTER_PROGRAM), 152);
+  data.set(routerIxHash, 184);
+  data.set(routerAccsHash, 216);
+  return { owner: PID, lamports: 4_231_200n, data };
+}
+
+/** `0x0E SettleDefiEscrow` of the ticket `heavyOpen` opened for the same nullifier, which is put on the test chain. */
 export function heavySettle(op, nfByte, { routerAccs, routerIxData, liveNextSeq = 8, memoPage2 } = {}) {
   const nf1 = nf(nfByte);
   const escrowAuth = escrowAuthPda(PID, 0, nf1).address;
-  return ixSettleDefiEscrow({
+  const ix = ixSettleDefiEscrow({
     programId: PID, payer: op.publicKey, epoch: 0, nf1,
     srcAssetId: deriveAssetId(USDC), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
     escrowSrcAta: usdcAta(escrowAuth), escrowDstAta: deriveAssociatedTokenAddress(escrowAuth, WSOL_MINT, SPL_TOKEN_PROGRAM_ID),
@@ -190,6 +219,8 @@ export function heavySettle(op, nfByte, { routerAccs, routerIxData, liveNextSeq 
     liveNextSeq, refundLeftover: true, memoPage1: 0, memoPage2,
     executeRouter: { routerProg: ROUTER_PROGRAM, routerAccs, routerIxData },
   });
+  CHAIN_ACCOUNTS.set(ix.keys[4].pubkey, ticketFor(ix, nf1, { routerAccs, routerIxData }));
+  return ix;
 }
 
 export const ROUTER_PROGRAM = newKey();
@@ -218,24 +249,41 @@ export const ATA_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 export const createdAtas = (entry) =>
   entry.tx.instructions.filter((i) => i.programId === ATA_PROGRAM).map((i) => entry.tx.accountKeys[i.accountIndexes[1]]);
 
-/** A USDC spending card, its on-chain account, and SDK-built taps against it. */
-export function usdcCard(op) {
+/** A USDC spending card on the test chain, and SDK-built taps against it. */
+export function usdcCard(op, state = {}) {
   const cardPdaAddress = newKey();
+  const account = cardAccountData({ assetKind: ASSET_KIND.SPL_TOKEN, mint: USDC, ...state });
+  CHAIN_ACCOUNTS.set(cardPdaAddress, account);
   const cardAta = newKey();
   const recipientOwner = newKey();
   const recipientAta = usdcAta(recipientOwner);
-  const tap = ({ fee = 0n, recipient = recipientAta } = {}) =>
+  const tap = ({ fee = 0n, recipient = recipientAta, leafIdx = 3 } = {}) =>
     ixCardPay({
       programId: PID, payer: op.publicKey, cardPda: cardPdaAddress, assetKind: ASSET_KIND.SPL_TOKEN, cardAta, mint: USDC,
-      tokenProg: SPL_TOKEN_PROGRAM_ID, recipient, feeDest: fee > 0n ? usdcAta(op.publicKey) : undefined, flags: 0, leafIdx: 3,
+      tokenProg: SPL_TOKEN_PROGRAM_ID, recipient, feeDest: fee > 0n ? usdcAta(op.publicKey) : undefined, flags: 0, leafIdx,
       amount: 2_000_000n, fee, expirySlot: 900_000n, proof: new Uint8Array(CARD_PROOF_LEN).fill(6),
     });
   return {
     cardPdaAddress, cardAta, recipientOwner, recipientAta, tap,
-    account: cardAccountData({ assetKind: ASSET_KIND.SPL_TOKEN, mint: USDC }),
+    account,
     recipientHint: { owner: recipientOwner, mint: USDC, tokenProgram: SPL_TOKEN_PROGRAM_ID },
   };
 }
 
+/** Sends a Card instruction signed by the Card's holder. */
 export const relayCard = (handler, ix, extra = {}) =>
-  handler(post("/v1/relay/card", { instructionBase64: b64(ix.data), accounts: ix.keys, ...extra }));
+  handler(post("/v1/relay/card", { instructionBase64: b64(signCardIx(ix.data, ix.keys)), accounts: ix.keys, ...extra }));
+
+let holds = 0;
+/** Takes a plain hold of `lamports` on one part of a gateway's daily budget. */
+export const holdLamports = (policy, lamports, part = "relay") =>
+  policy.hold(`test-hold-${holds++}`, { part, txFee: lamports, maxTxs: 1, rent: 0n, repaid: 0n, ledgerOpens: [], ledgerCredit: 0n });
+
+/** A counter store behind asynchronous calls, as a shared one is; `before` and `after` see every call. */
+export const remoteStore = (backing, { before = async () => {}, after = async () => {} } = {}) =>
+  Object.fromEntries(["apply", "add", "subtract", "get", "set"].map((m) => [m, async (...args) => {
+    await before(m, args);
+    const result = backing[m](...args);
+    await after(m, args, result);
+    return result;
+  }]));

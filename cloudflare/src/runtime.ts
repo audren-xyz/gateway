@@ -35,8 +35,11 @@ import {
   type GatewayPricingMode,
   type OperatorSignerScheme,
 } from "@audren-xyz/gateway-core";
+import { sharedCounterStore, sharedOperationStore, type GatewayStateNamespace } from "./shared-state.js";
 
 export interface Env {
+  /** The `GatewayState` Durable Object: budgets, locks and operation records shared by every isolate. */
+  GATEWAY_STATE?: GatewayStateNamespace;
   SOLANA_RPC_URL?: string;
   CLUSTER?: "mainnet-beta" | "devnet" | "localnet";
   PROGRAM_ID?: string;
@@ -82,7 +85,7 @@ export interface CachedRuntime {
   key: string;
   sync: GmaSyncEngine;
   executor: SolanaRpcRelayExecutor;
-  poolConfigPda: string;
+  policy: GatewayPolicyEngine;
   handler: (req: Request, ctx?: GatewayRequestContext) => Promise<Response>;
 }
 
@@ -237,9 +240,15 @@ export function createCloudflareGatewayRuntime(
     env.MINT_RATES_JSON ?? "", priceOracleMode, env.SOL_PRICE_USD ?? "",
     marginBps, maxDailySol, autoCreateAtas, maxTxSize, signerScheme,
     corsOrigins.join(","), operatorSigner ? "1" : "0", wasmModule ? "1" : "0",
-    livePriceMints.join(","), solPriceBandBps, maxRpcCallsPerMinute,
+    livePriceMints.join(","), solPriceBandBps, maxRpcCallsPerMinute, env.GATEWAY_STATE ? "1" : "0",
   ]);
   if (!fetchImpl && cached && cached.key === cacheKey) return cached;
+
+  if (!env.GATEWAY_STATE) {
+    configBlockers.push(
+      "The GATEWAY_STATE Durable Object binding is missing, so budgets and relay locks would hold per Worker isolate only. Add the durable_objects binding and migration from the template's wrangler.jsonc.",
+    );
+  }
 
   const addrs = createGmaAddressDeriver(programId, { epoch, poolPdaOverride: env.POOL_PDA?.trim() || undefined });
   const rpcBudget = new UpstreamBudget({ name: "rpc", callsPerMinute: maxRpcCallsPerMinute });
@@ -287,6 +296,8 @@ export function createCloudflareGatewayRuntime(
     configBlockers,
     inspector,
     priceOracle,
+    stateStore: env.GATEWAY_STATE ? sharedCounterStore(env.GATEWAY_STATE) : undefined,
+    quoteKey: operatorSigner?.quoteKey,
   });
 
   const executor = new SolanaRpcRelayExecutor({
@@ -308,6 +319,7 @@ export function createCloudflareGatewayRuntime(
     pool,
     policy,
     executor,
+    ...(env.GATEWAY_STATE ? { operations: sharedOperationStore(env.GATEWAY_STATE) } : {}),
     ...(wasmModule
       ? {
           verifyProof: async (req) => {
@@ -375,7 +387,7 @@ export function createCloudflareGatewayRuntime(
     key: cacheKey,
     sync,
     executor,
-    poolConfigPda: addrs.poolConfigPda,
+    policy,
     handler,
   };
   if (!fetchImpl) cached = runtime;

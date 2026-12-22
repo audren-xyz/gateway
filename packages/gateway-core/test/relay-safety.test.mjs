@@ -19,6 +19,7 @@ import {
   UpstreamError,
   validateMintRates,
   WSOL_MINT,
+  followsStoredOperation,
 } from "../dist/index.js";
 import {
   ASSET_KIND,
@@ -29,8 +30,9 @@ import {
   ixSpendMasp,
   ixStartResumableSpend,
 } from "@audren-xyz/sdk";
-import { b64, cardAccountData, post, relayExecutorMock, rentInspector, usedLedger } from "./fixtures.mjs";
+import { b64, CHAIN_ACCOUNTS, post, relayExecutorMock, rentInspector, signCardIx, usedLedger } from "./fixtures.mjs";
 import {
+  directExit,
   assetOf,
   ATA_PROGRAM,
   audrenIx,
@@ -55,20 +57,12 @@ import {
   usdcCard,
   USDC,
   XWING_MAIL,
+  ticketFor,
+  holdLamports,
 } from "./relay-harness.mjs";
 
 const MINUTE = 60_000;
 const rentOf = (space) => BigInt(space + 128) * 2575n;
-
-/** `0x04 SpendMasp` paying `pubAmount` to `recipient` in SOL or USDC, with an optional relayer fee. */
-function directExit(op, { nfByte, token = false, recipient, pubAmount = 2_000_000n, fee = 0n, extra = {} }) {
-  return ixSpendMasp({
-    programId: PID, payer: op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, liveNextSeq: 8, liveNfCount: 0, nf1: nf(nfByte),
-    imtWit1: new Uint8Array(104), pubAmount, recipient, relayerFee: fee, ...assetOf(token),
-    ...(fee > 0n ? { feeDest: token ? usdcAta(op.publicKey) : op.publicKey } : {}),
-    proofBuf: { address: WSOL_MINT, autoClose: true }, proofInline: new Uint8Array(0), ...extra,
-  });
-}
 
 /** `0x13` + `0x14` for a USDC exit with change, optionally with a second input and a first-contact recipient note. */
 function resumableUsdcExit(op, { nfA, nfB, recipient, fee = 0n, witnessBytes = 104, xwing = false }) {
@@ -180,14 +174,15 @@ test("An instruction with bytes after its last field is refused for every relaya
 
   const settle = heavySettle(gw.op, 0x13, { routerAccs: routerAccounts(nf(0x13), 8), routerIxData });
   const refund = { data: new Uint8Array([0x0e, 1]), keys: settle.keys.slice(0, 18) };
+  const settleRoute = { routerAccs: settle.keys.slice(19), routerIxData };
   assert.deepEqual(await vault("heavy_settle", appended(refund.data), refund.keys, { proofBase64: undefined }), refused, "0x0E refund form with a trailing byte");
   assert.deepEqual(await vault("heavy_settle", new Uint8Array([0x0e, 0, 2, 9, 9]), settle.keys, { proofBase64: undefined }), refused, "0x0E with an unknown flag");
   assert.deepEqual(await vault("heavy_settle", new Uint8Array([0x0e, 2]), refund.keys, { proofBase64: undefined }), refused, "0x0E with an unknown mode");
+  CHAIN_ACCOUNTS.set(settle.keys[4].pubkey, ticketFor(settle, nf(0x13), { ...settleRoute, expirySlot: 999n }));
   assert.equal((await vault("heavy_settle", refund.data, refund.keys, { proofBase64: undefined })).status, 200);
 
   // Card instructions: 924 B, 2 B or 578 B, and 926 B plus exactly the router data they declare.
   const card = usdcCard(gw.op);
-  gw.executor.getAccountInfo = async (address) => (address === card.cardPdaAddress ? card.account : null);
   const tap = card.tap();
   const swap = ixCardSwap({
     programId: PID, payer: gw.op.publicKey, cardPda: card.cardPdaAddress, cardAta: card.cardAta, dstAta: newKey(), srcMint: USDC,
@@ -207,8 +202,8 @@ test("An instruction with bytes after its last field is refused for every relaya
   assert.deepEqual(await cardRes(new Uint8Array([0x11, 0, 0]), tap.keys.slice(0, 6)), badCard, "0x11 cold form without its signature");
   assert.deepEqual(await cardRes(appended(swap.data), swap.keys), badCard, "0x12 longer than its declared router data");
   assert.equal(gw.calls.card, before, "none of them reached the executor");
-  assert.equal((await cardRes(tap.data, tap.keys)).status, 200);
-  assert.equal((await cardRes(swap.data, swap.keys)).status, 200);
+  assert.equal((await cardRes(signCardIx(tap.data, tap.keys), tap.keys)).status, 200);
+  assert.equal((await cardRes(signCardIx(swap.data, swap.keys), swap.keys)).status, 200);
 });
 
 test("The gateway chooses the compute-unit limit: a caller can raise it but never lower it", async () => {
@@ -347,38 +342,39 @@ test("One relay per note at a time, and paid-for failures make the note and the 
   gate = null;
   assert.equal((await from("198.51.100.2", 0x71)).status, 200, "once the first has finished the note is free again");
 
-  // A relay that fails after the operator paid: the note waits 60 s, and so does the client for any note.
-  fail = true;
-  assert.equal((await from("203.0.113.5", 0x72)).status, 500);
-  fail = false;
-  const sameNote = await from("203.0.113.99", 0x72);
-  assert.equal(sameNote.status, 429);
-  const sameNoteBody = await sameNote.json();
-  assert.equal(sameNoteBody.error, "NULLIFIER_COOLDOWN");
-  assert.equal(sameNoteBody.details.retryAfterMs, 60_000);
-  const sameClient = await from("203.0.113.5", 0x73);
-  assert.equal(sameClient.status, 429);
-  const sameClientBody = await sameClient.json();
-  assert.equal(sameClientBody.error, "CLIENT_COOLDOWN");
-  assert.equal(sameClientBody.details.retryAfterMs, 60_000);
-  assert.equal((await from("203.0.113.6", 0x74)).status, 200, "another client with another note is unaffected");
+  // A relay that fails after the operator paid: its note waits 60 s, whoever sends it.
+  const failOnce = async (clientAddress, nfByte) => {
+    fail = true;
+    assert.equal((await from(clientAddress, nfByte)).status, 500);
+    fail = false;
+  };
+  const refusal = async (clientAddress, nfByte) => {
+    const res = await from(clientAddress, nfByte);
+    const body = await res.json();
+    return [res.status, body.error, body.details?.retryAfterMs];
+  };
+  await failOnce("203.0.113.5", 0x72);
+  assert.deepEqual(await refusal("203.0.113.99", 0x72), [429, "NULLIFIER_COOLDOWN", 60_000]);
 
-  // Each further failure doubles the wait, for the client across notes and for the note across clients.
+  // A client may cause two such failures (an honest one can lose a race) and waits from the third.
+  await failOnce("203.0.113.5", 0x73);
+  assert.equal((await from("203.0.113.5", 0x74)).status, 200, "two failures do not stop the client's other notes");
+  await failOnce("203.0.113.5", 0x75);
+  assert.deepEqual(await refusal("203.0.113.5", 0x76), [429, "CLIENT_COOLDOWN", 60_000]);
+  assert.equal((await from("203.0.113.6", 0x76)).status, 200, "another client with another note is unaffected");
+
+  // Each further failure doubles the wait, for the client across notes, up to an hour.
   const waits = [];
   for (let i = 0; i < 8; i++) {
     t.mock.timers.setTime(Date.now() + 3_600_000 + 1);
-    fail = true;
-    assert.equal((await from("203.0.113.5", 0x80 + i)).status, 500);
-    fail = false;
-    waits.push((await (await from("203.0.113.5", 0xa0 + i)).json()).details.retryAfterMs);
+    await failOnce("203.0.113.5", 0x80 + i);
+    waits.push((await refusal("203.0.113.5", 0xa0 + i))[2]);
   }
   assert.deepEqual(waits, [120_000, 240_000, 480_000, 960_000, 1_920_000, 3_600_000, 3_600_000, 3_600_000], "doubling from 2 minutes, capped at an hour");
   // After six quiet hours the count starts over.
   t.mock.timers.setTime(Date.now() + 6 * 3_600_000 + 1);
-  fail = true;
-  assert.equal((await from("203.0.113.5", 0xc0)).status, 500);
-  fail = false;
-  assert.equal((await (await from("203.0.113.5", 0xc1)).json()).details.retryAfterMs, 60_000);
+  await failOnce("203.0.113.5", 0xc0);
+  assert.equal((await from("203.0.113.5", 0xc1)).status, 200);
 });
 
 test("A send the RPC never acknowledged is tracked as possibly broadcast; one the RPC refused is not", async () => {
@@ -444,66 +440,79 @@ test("A send the RPC never acknowledged is tracked as possibly broadcast; one th
   }
 });
 
-test("The hold covers the transactions the actual proof needs, spare transactions and a new shard's rent; a zero budget stops every relay", async () => {
+test("The hold covers the worse of a relay's two outcomes, ledger rent is held apart from it, and a zero budget stops every relay", async () => {
   const op = parseOperatorSecretKey("76".repeat(32));
   const mk = (pricingMode, extra = {}) => new GatewayPolicyEngine({
     programId: PID, cluster: "mainnet-beta", feePayer: op.publicKey, pricingMode, mintPolicy: "any", solPriceUsd: 150, marginBps: 0,
     inspector: rentInspector(), ...extra,
   });
   const SHARD_RENT = rentOf(1056);
-  const sponsored = mk("subsidized");
-  const quote = await sponsored.quoteAsync({ operation: "spend", mint: SYSTEM_PROGRAM_ID, suiteId: SUITE_2IN_UNION, nOut: 2 });
-  const amortized = BigInt(quote.amortizedLedgerRentLamports) + BigInt(quote.amortizedKemRentLamports);
+  const shards = (n) => ({ pages: [], accounts: Array.from({ length: n }, () => ({ address: newKey(), space: 1_056 })) });
   // 18,293 B in 3,732 B chunks is 5 uploads; 0x13 and 0x14 make 7; three spare transactions.
   const base = { operation: "spend", suiteId: SUITE_2IN_UNION, isResumable: true, feeAmount: 0n, nOut: 2, kemCount: 0, missingAtaCount: 0 };
-  const typical = await sponsored.enforceVaultRelayPolicy({ ...base, proofBytes: 18_293 });
-  assert.equal(typical.lamports, 10n * BASE_FEE + amortized);
-  assert.equal(typical.releaseOnConfirm, 3n * BASE_FEE, "a confirmed relay gives back only the spare transactions it did not send");
-  // The largest proof the route accepts is held for at its own size, not at a typical one.
-  const largest = await mk("subsidized").enforceVaultRelayPolicy({ ...base, proofBytes: 32_768 });
-  assert.equal(largest.lamports, (9n + 2n + 3n) * BASE_FEE + amortized);
-  // A settlement that would be the first to write its shards fronts their rent, and that stays out.
-  const newShards = await mk("subsidized").enforceVaultRelayPolicy({ ...base, proofBytes: 18_293, newShards: 2 });
-  assert.equal(newShards.lamports, typical.lamports + 2n * SHARD_RENT);
-  assert.equal(newShards.lamports - newShards.releaseOnConfirm, 7n * BASE_FEE + amortized + 2n * SHARD_RENT);
+  const sponsored = mk("subsidized");
+  const typical = await sponsored.checkRelay({ ...base, proofBytes: 18_293 });
+  assert.deepEqual([typical.maxTxs, typical.rent, typical.repaid], [10, 0n, 0n]);
+  assert.equal(await sponsored.getDailySponsoredLamports(), 0n, "checking a relay holds nothing");
+  const largest = await sponsored.checkRelay({ ...base, proofBytes: 32_768 });
+  assert.equal(largest.maxTxs, 9 + 2 + 3, "a proof is held for at its own size, not at a typical one");
 
-  // Cost recovery: the fee repays the quoted cost; what the relay fronts beyond that stays held.
+  // Rent of two new shards sits in the ledger budget while the relay runs, and stays only if it confirms.
+  const outcomes = {};
+  for (const outcome of ["confirmed", "failed", "not_broadcast"]) {
+    const policy = mk("subsidized");
+    const held = await policy.reserveRelay(await policy.checkRelay({ ...base, proofBytes: 18_293, ledgerOpens: shards(2) }), "op_test");
+    assert.equal(await policy.getDailySponsoredLamports("relay"), 10n * BASE_FEE);
+    assert.equal(await policy.getDailySponsoredLamports("ledger"), 2n * SHARD_RENT);
+    await policy.settleHold(held, outcome, 7);
+    outcomes[outcome] = [await policy.getDailySponsoredLamports("relay"), await policy.getDailySponsoredLamports("ledger")];
+  }
+  assert.deepEqual(outcomes, {
+    confirmed: [7n * BASE_FEE, 2n * SHARD_RENT], // the transactions it sent; the spare ones go back
+    failed: [10n * BASE_FEE, 0n],
+    not_broadcast: [0n, 0n],
+  });
+
+  // Cost recovery: the fee repays the relay's transactions, and its share for ledger rent refills the ledger budget.
   const paid = mk("cost-recovery");
   const paidQuote = await paid.quoteAsync({ operation: "exit", mint: SYSTEM_PROGRAM_ID, nOut: 0 });
   const feeParams = { operation: "exit", suiteId: SUITE_1IN_UNION, feeMint: SYSTEM_PROGRAM_ID, feeDest: op.publicKey, feeAmount: BigInt(paidQuote.totalFeeAtomic), nOut: 0, kemCount: 0, missingAtaCount: 0 };
-  const covered = await paid.enforceVaultRelayPolicy({ ...feeParams, proofBytes: 12_000 });
-  assert.equal(covered.releaseOnConfirm, covered.lamports, "a fee that covers the cost leaves nothing outstanding");
-  const withShard = await mk("cost-recovery").enforceVaultRelayPolicy({ ...feeParams, proofBytes: 12_000, newShards: 1 });
-  const surplus = BigInt(paidQuote.quotedLamportsTotal) - (4n + 1n) * BASE_FEE;
-  assert.equal(withShard.lamports - withShard.releaseOnConfirm, SHARD_RENT - surplus, "the shard rent the fee did not cover stays outstanding");
+  const covered = await paid.checkRelay({ ...feeParams, proofBytes: 12_000 });
+  assert.ok(covered.repaid >= BigInt(covered.maxTxs - 2) * BASE_FEE, "the fee covers the transactions a successful relay sends");
+  const amortized = BigInt(paidQuote.amortizedLedgerRentLamports) + BigInt(paidQuote.amortizedKemRentLamports);
+  assert.ok(amortized > 0n);
+  const withShard = await paid.reserveRelay(await paid.checkRelay({ ...feeParams, proofBytes: 12_000, ledgerOpens: shards(1) }), "op_test");
+  await paid.settleHold(withShard, "confirmed", withShard.maxTxs - 2);
+  assert.equal(await paid.getDailySponsoredLamports("relay"), 0n);
+  assert.equal(await paid.getDailySponsoredLamports("ledger"), SHARD_RENT - amortized);
 
   // MAX_DAILY_SPONSORED_SOL=0 means the operator fronts nothing: no Vault relay and no card tap, paid or not.
   const zero = mk("cost-recovery", { maxDailySponsoredLamports: 0n });
-  await assert.rejects(() => zero.enforceVaultRelayPolicy({ ...feeParams, proofBytes: 12_000 }), (e) => e.code === "DAILY_BUDGET_REACHED");
-  const cardQuote = await zero.quoteAsync({ operation: "card_pay", mint: USDC, extraAtaCount: 1 });
-  await assert.rejects(
-    () => zero.enforceVaultRelayPolicy({ operation: "card_pay", suiteId: SUITE_1IN_UNION, feeMint: USDC, feeDest: usdcAta(op.publicKey), feeTokenProgram: SPL_TOKEN_PROGRAM_ID, feeAmount: BigInt(cardQuote.totalFeeAtomic), nOut: 0, kemCount: 0, missingAtaCount: 1 }),
-    (e) => e.code === "DAILY_BUDGET_REACHED",
-  );
-  const funded = mk("cost-recovery");
-  const cardHold = await funded.enforceVaultRelayPolicy({ operation: "card_pay", suiteId: SUITE_1IN_UNION, feeMint: USDC, feeDest: usdcAta(op.publicKey), feeTokenProgram: SPL_TOKEN_PROGRAM_ID, feeAmount: BigInt(cardQuote.totalFeeAtomic), nOut: 0, kemCount: 0, missingAtaCount: 1 });
-  assert.equal(cardHold.lamports, BASE_FEE + rentOf(165), "a fee-paying tap holds its fee and the rent it fronts while it runs");
-  assert.equal(cardHold.releaseOnConfirm, cardHold.lamports);
+  const reserveOn = async (policy, params) => policy.reserveRelay(await policy.checkRelay(params), "op_test");
+  await assert.rejects(() => reserveOn(zero, { ...feeParams, proofBytes: 12_000 }), (e) => e.code === "DAILY_BUDGET_REACHED");
+  await assert.rejects(() => zero.quoteAsync({ operation: "card_pay", mint: USDC, extraAtaCount: 1 }), (e) => e.code === "DAILY_BUDGET_REACHED");
+  const cardQuote = await mk("cost-recovery").quoteAsync({ operation: "card_pay", mint: USDC, extraAtaCount: 1 });
+  const paidTap = { operation: "card_pay", suiteId: SUITE_1IN_UNION, feeMint: USDC, feeDest: usdcAta(op.publicKey), feeTokenProgram: SPL_TOKEN_PROGRAM_ID, feeAmount: BigInt(cardQuote.totalFeeAtomic), nOut: 0, kemCount: 0, missingAtaCount: 1 };
+  await assert.rejects(() => reserveOn(zero, paidTap), (e) => e.code === "DAILY_BUDGET_REACHED");
+  await assert.rejects(() => reserveOn(zero, { operation: "card_pay", suiteId: SUITE_1IN_UNION, feeAmount: 0n }), (e) => e.code === "DAILY_BUDGET_REACHED" && e.details.budget === "card");
+  const cardTerms = await mk("cost-recovery").checkRelay(paidTap);
+  assert.deepEqual([cardTerms.part, cardTerms.maxTxs, cardTerms.repaid >= BASE_FEE + cardTerms.rent], ["relay", 1, true]);
+  assert.equal(cardTerms.peakLamports, BASE_FEE + rentOf(165), "a fee-paying tap needs its fee and the rent it fronts in the wallet while it runs");
 });
 
 test("A hold is released against the UTC day it was taken on, across midnight", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2031, 4, 9, 23, 59, 30) });
   const op = parseOperatorSecretKey("77".repeat(32));
-  const policy = new GatewayPolicyEngine({ programId: PID, cluster: "mainnet-beta", feePayer: op.publicKey, pricingMode: "subsidized", mintPolicy: "any", maxDailySponsoredLamports: 1_000_000n });
-  const day = await policy.reserveSponsoredLamports(600_000n);
-  assert.equal(day, "2031-05-09");
+  const policy = new GatewayPolicyEngine({ programId: PID, cluster: "mainnet-beta", feePayer: op.publicKey, pricingMode: "subsidized", mintPolicy: "any", dailyBudgets: { relay: 1_000_000n } });
+  const yesterday = await holdLamports(policy, 600_000n);
+  assert.equal(yesterday.budgetDay, "2031-05-09");
   t.mock.timers.setTime(Date.UTC(2031, 4, 10, 0, 0, 30));
   assert.equal(await policy.getDailySponsoredLamports(), 0n, "the new day starts empty");
-  assert.equal(await policy.reserveSponsoredLamports(900_000n), "2031-05-10");
-  await policy.releaseSponsoredLamports(600_000n, day);
+  assert.equal((await holdLamports(policy, 900_000n)).budgetDay, "2031-05-10");
+  await policy.settleHold(yesterday, "not_broadcast");
   assert.equal(await policy.getDailySponsoredLamports(), 900_000n, "releasing yesterday's hold does not free today's budget");
-  await assert.rejects(() => policy.reserveSponsoredLamports(200_000n), (e) => e.code === "DAILY_BUDGET_REACHED");
-  assert.equal(await policy.getDailySponsoredLamports(Date.UTC(2031, 4, 9, 12)), 0n, "and yesterday's counter went back down");
+  await assert.rejects(() => holdLamports(policy, 200_000n), (e) => e.code === "DAILY_BUDGET_REACHED");
+  assert.equal(await policy.getDailySponsoredLamports("relay", Date.UTC(2031, 4, 9, 12)), 0n, "and yesterday's counter went back down");
 });
 
 test("A quoteId names a live quote for one payment: unknown, expired, reused, or mismatched quotes are errors, and an unquoted fee must meet the live quote in full", async (t) => {
@@ -564,9 +573,19 @@ test("Live prices are held to a band against the last accepted price, and operat
   await assert.rejects(usdcFee, (e) => e.status === 503 && e.code === "SOL_PRICE_OUT_OF_BAND", "a SOL price that collapses between two quotes is refused without any operator reference");
   prices = { ...prices, [WSOL_MINT]: 185 };
   assert.ok((await usdcFee()) > 0n, "the refused price did not become the reference");
-  // After an hour with no accepted price, the next one is taken as the new reference.
+  // A feed that climbs step by step moves the reference by one band an hour at most, however many quotes are asked for.
+  for (let i = 0; i < 20; i++) await usdcFee();
+  prices = { ...prices, [WSOL_MINT]: 225 };
+  await assert.rejects(usdcFee, (e) => e.code === "SOL_PRICE_OUT_OF_BAND", "225 is within 25% of the last accepted price (185), not of the reference (150)");
   t.mock.timers.setTime(Date.now() + 3_600_001);
+  prices = { ...prices, [WSOL_MINT]: 187 };
+  await usdcFee();
+  prices = { ...prices, [WSOL_MINT]: 225 };
+  assert.ok((await usdcFee()) > 0n, "an hour later the reference has followed to 187");
+  // A move beyond the band is taken as the new reference once the old one is six hours old.
   prices = { ...prices, [WSOL_MINT]: 20 };
+  await assert.rejects(usdcFee, (e) => e.code === "SOL_PRICE_OUT_OF_BAND");
+  t.mock.timers.setTime(Date.now() + 6 * 3_600_000 + 1);
   assert.ok((await usdcFee()) > 0n);
 
   const liveFee = async () => BigInt((await policy.quoteAsync({ operation: "exit", mint: LIVE, nOut: 0 })).totalFeeAtomic);
@@ -608,7 +627,7 @@ test("Rate-limit keys cannot crowd out the budget, a full rate table shares one 
   // Five clients fill the table.
   for (let i = 0; i < 5; i++) assert.equal(await policy.checkRateLimit(`v4:10.0.0.${i}`, 1), true);
   // The first reservation of the day still succeeds: the budget does not live in that table.
-  assert.equal(await policy.reserveSponsoredLamports(1_000n), "2027-01-15");
+  assert.equal((await holdLamports(policy, 1_000n)).budgetDay, "2027-01-15");
   assert.equal(await policy.getDailySponsoredLamports(), 1_000n);
   // Late clients are served out of one shared bucket of 10x a client's units, then refused together.
   let admitted = 0;
@@ -638,7 +657,7 @@ test("A card swap's destination mint obeys the mint policy, and every 5xx error 
     programId: PID, cluster: "mainnet-beta", feePayer: op.publicKey, pricingMode: "subsidized", mintPolicy: "allowlist",
     supportedMints: [USDC, allowed], inspector: rentInspector(), maxRequestsPerMinute: 100_000,
   });
-  const { executor, calls } = relayExecutorMock({ async getAccountInfo(address) { return address === card.cardPdaAddress ? card.account : null; } });
+  const { executor, calls } = relayExecutorMock();
   const pool = new ProofBufSlotAllocator({ programId: PID, feePayer: op.publicKey, maxConcurrentCard: 1 });
   const handler = createGatewayHandler({ sync: usedLedger(), pool, policy, verifyProof: () => true, executor, logger: (e) => logged.push(e) });
   const swapInto = (dstMint) => ixCardSwap({
@@ -688,7 +707,7 @@ test("Two requests that arrive together under one operationId run one relay", as
   const slowStore = {
     // Like a remote store: the answer reflects the moment the read was made, and arrives later.
     async get(id) { const seen = records.get(id) ?? null; await new Promise((resolve) => setTimeout(resolve, 20)); return seen; },
-    async set(rec) { records.set(rec.operationId, rec); },
+    async set(rec) { const follows = followsStoredOperation(records.get(rec.operationId) ?? null, rec); if (follows) records.set(rec.operationId, rec); return follows; },
   };
   const op = parseOperatorSecretKey("7b".repeat(32));
   const policy = new GatewayPolicyEngine({ programId: PID, cluster: "mainnet-beta", feePayer: op.publicKey, pricingMode: "subsidized", mintPolicy: "any", inspector: rentInspector(), maxRequestsPerMinute: 100_000 });
@@ -735,4 +754,35 @@ test("Health, info and quotes answer from the cached ledger; only a relay forces
   now += 10_000;
   assert.equal((await relayVault(gw.handler, "exit", directExit(gw.op, { nfByte: 0x31, recipient: gw.op.publicKey }))).status, 200);
   assert.deepEqual(reads.at(-1), { maxAgeMs: 2_000, priority: "relay" }, "a relay reads the ledger fresh, on the calls reserved for relays");
+});
+
+test("A settlement that needed a second try is counted with the first one, and the balance claim lasts until the proof buffer has its full size", async () => {
+  const chain = mockChain();
+  const { fetch } = chain;
+  let finishes = 0;
+  const locked = [];
+  // Another spend of the same shard lands first: the first `0x14` fails with 7141 (stale witness).
+  chain.fetch = async (url, init) => {
+    const before = chain.sent.length;
+    const res = await fetch(url, init);
+    const last = chain.sent.length > before ? chain.sent.at(-1) : undefined;
+    // (The mock's blockhash never changes, so both tries carry the same signature.)
+    if (last && audrenIx(last, 0x14)) chain.failed[finishes++ === 0 ? "add" : "delete"](last.tx.signature);
+    return res;
+  };
+  const gw = liveGateway({ chain });
+  const claim = gw.policy.claimWorkingBalance.bind(gw.policy);
+  gw.policy.claimWorkingBalance = async (...args) => {
+    const c = await claim(...args);
+    return { ...c, locked: async (lamports) => { locked.push([chain.sent.length, lamports]); await c.locked(lamports); } };
+  };
+  const built = resumableUsdcExit(gw.op, { nfA: nf(0x61), nfB: nf(0x62), recipient: usdcAta(newKey()) });
+  const res = await gw.handler(post("/v1/relay/vault", built.body()));
+  const body = await res.json();
+  assert.equal(res.status, 200, JSON.stringify(body));
+  assert.equal(chain.sent.length, 8, "five uploads, 0x13, and 0x14 twice");
+  assert.equal(body.signatures.length, 8);
+  assert.equal(await gw.policy.getDailySponsoredLamports(), 8n * BASE_FEE);
+  // 48 + 18,293 bytes: the first upload creates 10,240 of them, the second adds the rest.
+  assert.deepEqual(locked, [[2, rentOf(48 + 18_293)], [6, rentOf(4_288)]]);
 });

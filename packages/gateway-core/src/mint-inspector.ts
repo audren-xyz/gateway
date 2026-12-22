@@ -349,11 +349,12 @@ export function offlineFallbackMintInfo(mint: string): OnChainMintInfo {
   };
 }
 
+/** Every lookup takes the priority of the request it is for (`"public"` unless stated): see `UpstreamBudget`. */
 export interface MintAndAccountInspector {
-  inspectMint(mint: string): Promise<OnChainMintInfo>;
+  inspectMint(mint: string, priority?: "public" | "relay"): Promise<OnChainMintInfo>;
   /** Whether an account exists at `address` (lamports > 0) on the cluster. */
-  accountExists(address: string): Promise<boolean>;
-  getMinimumBalanceForRentExemption(space: number): Promise<bigint>;
+  accountExists(address: string, priority?: "public" | "relay"): Promise<boolean>;
+  getMinimumBalanceForRentExemption(space: number, priority?: "public" | "relay"): Promise<bigint>;
 }
 
 function unsupportedMint(mint: string, reason: string): OnChainMintInfo {
@@ -389,20 +390,20 @@ export class SolanaRpcMintInspector implements MintAndAccountInspector {
     this.rpc = new JsonRpcClient({ url: rpcUrl, fetch: fetchImpl, budget: opts?.budget });
   }
 
-  private async requireCurrentEpoch(): Promise<number> {
-    const r = await this.rpc.call<{ epoch?: unknown }>("getEpochInfo", [{ commitment: "confirmed" }]);
+  private async requireCurrentEpoch(priority: "public" | "relay"): Promise<number> {
+    const r = await this.rpc.call<{ epoch?: unknown }>("getEpochInfo", [{ commitment: "confirmed" }], { priority });
     if (typeof r?.epoch === "number" && Number.isInteger(r.epoch) && r.epoch >= 0) {
       return r.epoch;
     }
     throw new UpstreamError({ upstream: "rpc", method: "getEpochInfo", kind: "malformed" });
   }
 
-  async accountExists(address: string): Promise<boolean> {
-    const [head] = await readAccountHeads(this.rpc, [address], 0);
+  async accountExists(address: string, priority: "public" | "relay" = "public"): Promise<boolean> {
+    const [head] = await readAccountHeads(this.rpc, [address], 0, { priority });
     return head !== null;
   }
 
-  async inspectMint(mint: string): Promise<OnChainMintInfo> {
+  async inspectMint(mint: string, priority: "public" | "relay" = "public"): Promise<OnChainMintInfo> {
     if (mint === SYSTEM_PROGRAM_ID) {
       return offlineFallbackMintInfo(SYSTEM_PROGRAM_ID);
     }
@@ -422,7 +423,7 @@ export class SolanaRpcMintInspector implements MintAndAccountInspector {
     if (absentAt !== undefined && now - absentAt < ABSENT_MINT_TTL_MS) {
       return unsupportedMint(mint, `Mint ${mint} does not exist on this cluster.`);
     }
-    const [raw] = await readAccountHeads(this.rpc, [mint], MAX_INSPECTED_MINT_BYTES + 1);
+    const [raw] = await readAccountHeads(this.rpc, [mint], MAX_INSPECTED_MINT_BYTES + 1, { priority });
     if (!raw) {
       this.absentMints.set(mint, now);
       return unsupportedMint(mint, `Mint ${mint} does not exist on this cluster.`);
@@ -436,10 +437,10 @@ export class SolanaRpcMintInspector implements MintAndAccountInspector {
       if (info.transferFeeEpochUnknown) {
         let liveEpoch: number;
         try {
-          liveEpoch = await this.requireCurrentEpoch();
+          liveEpoch = await this.requireCurrentEpoch(priority);
         } catch (err) {
           if (!(err instanceof UpstreamError)) throw err;
-          liveEpoch = await this.requireCurrentEpoch();
+          liveEpoch = await this.requireCurrentEpoch(priority);
         }
         info = parseOnChainMintData(mint, raw.owner, raw.data, liveEpoch);
       }
@@ -450,13 +451,13 @@ export class SolanaRpcMintInspector implements MintAndAccountInspector {
     return info;
   }
 
-  async getMinimumBalanceForRentExemption(space: number): Promise<bigint> {
+  async getMinimumBalanceForRentExemption(space: number, priority: "public" | "relay" = "public"): Promise<bigint> {
     if (!Number.isInteger(space) || space < 0 || space > 10 * 1024 * 1024) {
       throw new RangeError(`Invalid account space ${space}`);
     }
     const hit = this.rentCache.get(space);
     if (hit !== undefined) return hit;
-    const r = await this.rpc.call<unknown>("getMinimumBalanceForRentExemption", [space]);
+    const r = await this.rpc.call<unknown>("getMinimumBalanceForRentExemption", [space], { priority });
     if (typeof r !== "number" || !Number.isSafeInteger(r) || r < 0) {
       throw new UpstreamError({ upstream: "rpc", method: "getMinimumBalanceForRentExemption", kind: "malformed" });
     }

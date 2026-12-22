@@ -1,13 +1,15 @@
 /**
  * Production Operator-Signed Solana Transaction v1 (`0x81`, `4,096 B`) & v2 (`0x82`, SIMD-0759)
  * Relay Executor, Adaptive `0x09 WriteProofChunk` / `0x0A CloseProofBuf` Pipeline, Live Depth-30
- * IMT Witness + `NullifierPage` Refresher, Atomic Auto-ATA Creator, and Page Pre-Opener.
+ * IMT Witness + `NullifierPage` Refresher, and atomic creation of the token accounts and ledger
+ * pages a settlement needs.
  */
 
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { ml_dsa44 } from "@noble/post-quantum/ml-dsa.js";
 import {
+  PROOF_BUF_HDR,
   ASSET_KIND,
   assetVaultPda,
   checkpointRingPda,
@@ -57,7 +59,6 @@ const START_PROOF_STATE_ACCOUNT_INDEX = 5;
 const FINISH_PROOF_STATE_ACCOUNT_INDEX = 4;
 const FINISH_PROOF_BUF_ACCOUNT_INDEX = 5;
 const CU_LIMIT_FINISH_RESUMABLE = 950_000;
-import type { PagePreopenAction, PreopenSubmitter } from "./gma-sync.js";
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
   base58Decode,
@@ -69,9 +70,12 @@ import {
   TOKEN_2022_PROGRAM_ID,
 } from "./pda.js";
 import { JsonRpcClient, readAccountHeads, type RpcAccountHead } from "./bounded-fetch.js";
-import { LruMap } from "./bounds.js";
-import type { UpstreamBudget } from "./counter-store.js";
+import { LruMap, MAX_PROOF_CHUNK_BYTES, PROOF_BUF_GROWTH_BYTES } from "./bounds.js";
+import type { GatewayCounterStore, UpstreamBudget } from "./counter-store.js";
+import { openPageInstruction, type LedgerPageRef } from "./ledger-rent.js";
+import { deriveQuoteKey } from "./quote-token.js";
 import {
+  broadcastCountOf,
   ConfirmationTimeoutError,
   extractProgramErrorCode,
   GatewayHttpError,
@@ -108,6 +112,8 @@ const VALID_CARD_RELAY_OPCODES = new Set<number>([IX_TAG.CardPay, IX_TAG.CardRec
 const CU_LIMIT_CARD = 300_000;
 /** Compute units budgeted for one associated-token-account creation inside a settlement. */
 const ATA_CREATE_COMPUTE_UNITS = 40_000;
+/** Compute units budgeted for opening one ledger page inside a settlement. */
+const OPEN_PAGE_COMPUTE_UNITS = 30_000;
 /** Solana's per-transaction compute ceiling; no relay may request more. */
 export const MAX_COMPUTE_UNIT_LIMIT = 1_400_000;
 /** Longest IMT non-membership witness (`72 + 30 x 32` bytes at full Depth-30). */
@@ -155,6 +161,8 @@ export interface SpendRelayShape {
   liveNfCount: number;
   /** Token accounts created inside the settlement transaction. */
   ataCreations: number;
+  /** Ledger pages opened inside the settlement transaction. */
+  openPages: readonly LedgerPageRef[];
 }
 
 function placeholderKey(label: string): string {
@@ -193,9 +201,11 @@ export function measureSpendRelay(shape: SpendRelayShape): ReturnType<typeof mea
     ...(shape.relayerFee ? { relayerFee: 1n, feeDest: placeholderKey("fee") } : {}),
   };
   const memoPages = { memoPage1: 0, ctPage: 0, ...(changeBackup && compactMemo ? { memoPage2: 1 } : {}) };
-  const ataIxs: CompiledIx[] = [];
+  const setupIxs: CompiledIx[] = shape.openPages.map((page) =>
+    openPageInstruction({ programId: shape.programId, epoch: shape.epoch, payer: shape.feePayer, page }),
+  );
   for (let i = 0; i < shape.ataCreations; i++) {
-    ataIxs.push(
+    setupIxs.push(
       buildCreateAtaIdempotentIx({
         payer: shape.feePayer,
         ata: placeholderKey(`ata-${i}`),
@@ -260,7 +270,7 @@ export function measureSpendRelay(shape: SpendRelayShape): ReturnType<typeof mea
       ...memoPages,
     });
     const startFit = measure([start]);
-    const finishFit = measure([...ataIxs, finish]);
+    const finishFit = measure([...setupIxs, finish]);
     return !startFit.fits || (finishFit.fits && startFit.wireLength > finishFit.wireLength) ? startFit : finishFit;
   }
   const spend = ixSpendMasp({
@@ -286,13 +296,15 @@ export function measureSpendRelay(shape: SpendRelayShape): ReturnType<typeof mea
     boundRelayer: shape.feePayer,
     validUntilSlot: 1n,
   });
-  return measure([...ataIxs, spend]);
+  return measure([...setupIxs, spend]);
 }
 /** Audren program errors the executor reacts to. */
 const ERR_BAD_IMT_WITNESS = 7_141;
 const ERR_CHECKPOINT_TOO_SOON = 7_146;
-/** A `ProofBuf` / `ProofState` untouched for this many slots (about 10 minutes) belongs to no live relay. */
-export const STALE_PROOF_ACCOUNT_SLOTS = 1_500;
+/** A `ProofBuf` or `ProofState` still there this long after a sweep first met it belongs to no live relay: none runs half as long. */
+export const STALE_PROOF_ACCOUNT_MS = 900_000;
+/** How long a sweep remembers a proof account it has met. */
+const PROOF_ACCOUNT_MEMORY_MS = 24 * 3_600_000;
 
 /**
  * Compute-unit limit for one transaction. The gateway decides it: `required` is what the instruction
@@ -368,6 +380,8 @@ export interface OperatorSigner {
   readonly bump?: number;
   readonly schemePublicKeyBytes?: Uint8Array;
   readonly typedSignatureLength?: number;
+  /** Authenticates the quotes this operator issues (`deriveQuoteKey`). */
+  readonly quoteKey?: Uint8Array;
   sign(message: Uint8Array): Uint8Array;
   signTyped?(message: Uint8Array): Uint8Array;
 }
@@ -399,6 +413,7 @@ export function parseOperatorSecretKey(raw: string, scheme: OperatorSignerScheme
     throw new Error("RELAYER_SECRET_KEY is malformed (expected a 32- or 64-byte key as base58, hex, or a JSON byte array).");
   }
   const seed = bytes.slice(0, 32);
+  const quoteKey = deriveQuoteKey(seed);
   if (scheme === "ml-dsa-44") {
     const xi = sha256(concat(SIMD_0759_ML_DSA_44_DERIVE_PREFIX, seed));
     const { publicKey: pk, secretKey: sk } = ml_dsa44.keygen(xi);
@@ -412,6 +427,7 @@ export function parseOperatorSecretKey(raw: string, scheme: OperatorSignerScheme
       bump: pda.bump,
       schemePublicKeyBytes: pk,
       typedSignatureLength: ML_DSA_44_TYPED_SIG_LEN,
+      quoteKey,
       sign(message: Uint8Array): Uint8Array {
         return ml_dsa44.sign(message, sk, { context: addrBytes });
       },
@@ -429,6 +445,7 @@ export function parseOperatorSecretKey(raw: string, scheme: OperatorSignerScheme
     bump: 0,
     schemePublicKeyBytes: pub,
     typedSignatureLength: ED25519_TYPED_SIG_LEN,
+    quoteKey,
     sign(message: Uint8Array): Uint8Array {
       return ed25519.sign(message, seed);
     },
@@ -663,7 +680,11 @@ export interface ParsedSettlementPlan {
   pubAmount: bigint;
   /** Account credited with `pubAmount`: a token account for an SPL / Token-2022 asset, any account for native SOL. */
   recipient?: { address: string; isTokenAccount: boolean };
+  /** Notes the settlement appends, at most. */
   nOut: number;
+  /** Compact memos among them. */
+  compactMemos: number;
+  /** X-Wing mails among them. */
   kemCount: number;
   /** Optional user-set on-chain proof expiry slot (`validUntilSlot`) parsed from `0x04`, `0x05`, or `0x13`. */
   validUntilSlot?: bigint;
@@ -708,9 +729,8 @@ function isSupportedTokenProgram(pk?: string): boolean {
  */
 const ZERO32 = new Uint8Array(32);
 const UTF8 = new TextEncoder();
-// Solana SystemProgram create_account CPI inside 0x09 WriteProofChunk caps initial allocation at 10,240 B (48 B header + 10,192 B data),
-// and each subsequent resize() CPI caps growth at +10,240 B; capping every chunk at 10,192 B guarantees safety across 4 kB, 8 kB, 12 kB, and 32 kB txs!
-const MAX_PROOF_CHUNK_BYTES = 10_192;
+/** Index of the `0x09 WriteProofChunk` after which a `ProofBuf` for `bytes` of proof has its full size, and its rent. */
+const lastProofBufGrowth = (bytes: number): number => Math.ceil((PROOF_BUF_HDR + bytes) / PROOF_BUF_GROWTH_BYTES) - 1;
 
 function spendAccountLayout(p: {
   pid: string;
@@ -1092,6 +1112,7 @@ export function parseSettlementPlan(params: {
       feeDest: relayerFee > 0n ? feeDest : undefined,
       feeTokenProgram: relayerFee > 0n ? feeTokenProgram : undefined,
       nOut: (hasChg ? 1 : 0) + (hasBob ? 1 : 0),
+      compactMemos: (hasSb55 ? 1 : 0) + (hasBobCh55 ? 1 : 0),
       kemCount: hasBobXwing ? 1 : 0,
       ...(validUntilSlot !== undefined ? { validUntilSlot } : {}),
       proofVerify,
@@ -1348,6 +1369,7 @@ export function parseSettlementPlan(params: {
       feeDest: relayerFee > 0n ? feeDest : undefined,
       feeTokenProgram: relayerFee > 0n ? feeTokenProgram : undefined,
       nOut: (hasChg ? 1 : 0) + (hasBob ? 1 : 0),
+      compactMemos: (hasSb55 ? 1 : 0) + (hasBobCh55 ? 1 : 0),
       kemCount: hasBobXwing ? 1 : 0,
       ...(validUntilSlot !== undefined ? { validUntilSlot } : {}),
       proofVerify,
@@ -1574,6 +1596,7 @@ export function parseSettlementPlan(params: {
       feeDest: relayerFee > 0n ? feeDest : undefined,
       feeTokenProgram: relayerFee > 0n ? srcTokProg : undefined,
       nOut: 1 + (hasChg ? 1 : 0) + (refundLeftover ? 1 : 0),
+      compactMemos: 1 + (hasSb55 ? 1 : 0) + (refundLeftover ? 1 : 0),
       kemCount: 0,
       ...(validUntilSlot !== undefined ? { validUntilSlot } : {}),
       ...(proofVerify ? { proofVerify } : {}),
@@ -1765,6 +1788,7 @@ export function parseSettlementPlan(params: {
       feeDest: relayerFee > 0n ? feeDest : undefined,
       feeTokenProgram: relayerFee > 0n ? srcTokProg : undefined,
       nOut: hasChg ? 1 : 0,
+      compactMemos: hasSb55 ? 1 : 0,
       kemCount: 0,
       ...(proofVerify ? { proofVerify } : {}),
       offsets: {
@@ -1956,6 +1980,9 @@ export type LiveWitnessRefresher = (
   nf2?: Uint8Array,
 ) => Promise<{ wit1: Uint8Array; wit2?: Uint8Array; nfCount: number }>;
 
+/** What Solana knows about a transaction. `not_found` proves nothing until its blockhash has expired. */
+export type SignatureOutcome = { status: "confirmed" | "failed" | "submitted" | "not_found"; slot?: number; programErrorCode?: number };
+
 export interface ProofAccountSweepResult {
   /** Signatures of the close transactions that confirmed. */
   closed: string[];
@@ -2048,12 +2075,13 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     return BigInt(Math.floor(slot));
   }
 
-  async getOperatorBalanceLamports(): Promise<bigint | undefined> {
+  async getOperatorBalanceLamports(priority: "public" | "relay" = "public"): Promise<bigint | undefined> {
     if (!this.signer) return undefined;
-    const r = await this.rpc.call<{ value?: unknown }>("getBalance", [
-      this.signer.publicKey,
-      { commitment: "confirmed" },
-    ]);
+    const r = await this.rpc.call<{ value?: unknown }>(
+      "getBalance",
+      [this.signer.publicKey, { commitment: "confirmed" }],
+      { priority },
+    );
     if (typeof r?.value !== "number" || !Number.isFinite(r.value) || r.value < 0) {
       throw new UpstreamError({ upstream: "rpc", method: "getBalance", kind: "malformed" });
     }
@@ -2124,21 +2152,20 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       } catch (err) {
         if (!(err instanceof UpstreamError)) throw err;
       }
-      if (st) {
+      // Only a confirmed outcome counts, good or bad: a block that is merely processed can still be dropped.
+      if (st?.confirmed) {
         if (st.err !== null) throw new OnChainFailureError(signature, extractProgramErrorCode(st.err));
-        if (st.confirmed && st.slot !== undefined) return st.slot;
+        if (st.slot !== undefined) return st.slot;
       }
       await new Promise((res) => setTimeout(res, 700));
     }
     throw new ConfirmationTimeoutError(signature);
   }
 
-  async checkSignatureStatus(
-    signature: string,
-  ): Promise<{ status: "confirmed" | "failed" | "submitted"; slot?: number; programErrorCode?: number }> {
+  async checkSignatureStatus(signature: string): Promise<SignatureOutcome> {
     const st = await this.readSignatureStatus(signature, "public");
-    if (!st) return { status: "submitted" };
-    if (st.err !== null) return { status: "failed", slot: st.slot, programErrorCode: extractProgramErrorCode(st.err) };
+    if (!st) return { status: "not_found" };
+    if (st.confirmed && st.err !== null) return { status: "failed", slot: st.slot, programErrorCode: extractProgramErrorCode(st.err) };
     if (st.confirmed && st.slot !== undefined) return { status: "confirmed", slot: st.slot };
     return { status: "submitted", slot: st.slot };
   }
@@ -2213,6 +2240,17 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
   }
 
   /**
+   * Opens the ledger pages the router counted for this settlement. Like token accounts they travel
+   * inside the settlement transaction, so their rent is never spent on a settlement that then fails.
+   */
+  private openPageIxs(pages: readonly LedgerPageRef[] | undefined): CompiledIx[] {
+    if (!pages || !this.signer || !this.programId) return [];
+    const { programId, epoch } = this;
+    const payer = this.signer.publicKey;
+    return pages.map((page) => openPageInstruction({ programId, epoch, payer, page }));
+  }
+
+  /**
    * Create instructions for exactly the token accounts the router found missing and priced for this
    * relay. The executor looks nothing up and adds nothing of its own: an account that was not priced
    * is never created here, so if one has gone missing since the router's check the settlement is
@@ -2270,10 +2308,11 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       const accs = params.settlementAccounts.map((a) => ({ ...a }));
       accs[0] = { pubkey: op, isSigner: true, isWritable: true };
       const settleIx: CompiledIx = { programId: this.programId, keys: accs, data: params.settlementIxBytes };
-      this.assertFits("0x0E SettleDefiEscrow", [settleIx]);
+      const settleIxs = [...this.openPageIxs(params.openPages), settleIx];
+      this.assertFits("0x0E SettleDefiEscrow", settleIxs);
       try {
         const res = await this.sendAndConfirm(
-          [settleIx],
+          settleIxs,
           resolveComputeUnitLimit(params.computeUnitLimit, MAX_COMPUTE_UNIT_LIMIT),
         );
         return {
@@ -2327,9 +2366,13 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         epoch: this.epoch,
       });
       const missingAtaIxs = this.pricedAtaIxs(plan, params.createAtas);
+      const openPageIxs = this.openPageIxs(params.openPages);
+      const setupIxs = [...openPageIxs, ...missingAtaIxs];
       const finishCu = Math.min(
         MAX_COMPUTE_UNIT_LIMIT,
-        resolveComputeUnitLimit(params.computeUnitLimit, CU_LIMIT_FINISH_RESUMABLE) + missingAtaIxs.length * ATA_CREATE_COMPUTE_UNITS,
+        resolveComputeUnitLimit(params.computeUnitLimit, CU_LIMIT_FINISH_RESUMABLE) +
+          missingAtaIxs.length * ATA_CREATE_COMPUTE_UNITS +
+          openPageIxs.length * OPEN_PAGE_COMPUTE_UNITS,
       );
       const chunkBase = this.measure([
         {
@@ -2354,7 +2397,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       // TX A and TX B are sized before chunk 0 against the ledger as it is now: each witness at its
       // shard's current depth plus the one level it can gain before settlement, and a second
       // `NullifierPage` only when the active page is within this settlement's own appends of its
-      // boundary. TX B is sized with every priced token-account creation in it, because those are only
+      // boundary. TX B is sized with every page and token account it creates, because those are only
       // ever sent inside TX B. A settlement that cannot fit is refused while refusing is still free.
       const sizingWitness = this.refreshWitness
         ? await this.refreshWitness(plan.nf1, plan.nf2)
@@ -2391,7 +2434,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       const startFit = this.measure([{ programId: pid, keys: startKeys, data: startData }], SOLANA_TX_V1_ZK_HEAP_SIZE);
       const worstFinishIx: CompiledIx = { programId: pid, keys: worstFinish.accounts, data: worstFinish.data };
       const finishAloneFit = this.measure([worstFinishIx], SOLANA_TX_V1_ZK_HEAP_SIZE);
-      const finishFit = this.measure([...missingAtaIxs, worstFinishIx], SOLANA_TX_V1_ZK_HEAP_SIZE);
+      const finishFit = this.measure([...setupIxs, worstFinishIx], SOLANA_TX_V1_ZK_HEAP_SIZE);
       if (!startFit.fits || !finishAloneFit.fits) {
         const worst = !startFit.fits ? startFit : finishAloneFit;
         throw new GatewayHttpError(
@@ -2401,14 +2444,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
           { wireBytes: worst.wireLength, uniqueAccounts: worst.accountCount, maxTxSize: this.maxTxSize },
         );
       }
-      if (!finishFit.fits) {
-        throw new GatewayHttpError(
-          422,
-          "ATA_REQUIRES_PRECREATION",
-          `The settlement and the ${missingAtaIxs.length} token account(s) it needs created do not fit one transaction (${finishFit.wireLength} B / ${finishFit.accountCount} accounts against ${this.maxTxSize} B / ${this.maxAccountLocks}). Create the token account first, or submit directly on Solana (Direct Self-Pay).`,
-          { wireBytes: finishFit.wireLength, uniqueAccounts: finishFit.accountCount, maxTxSize: this.maxTxSize },
-        );
-      }
+      if (!finishFit.fits) throw this.setupDoesNotFit(finishFit, openPageIxs.length, missingAtaIxs.length);
 
       const signatures: string[] = [];
       let uploadedToBuf = false;
@@ -2447,6 +2483,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
             bhUpload,
           );
           signatures.push(res.signature);
+          if (idx === Math.min(chunks.length - 1, lastProofBufGrowth(bufTotalLen))) await params.onRentLocked?.("proof_buf");
         }
 
         // TX A: `0x13 StartResumableSpend` (verifies proof stage 1/2 up to checkpoint & writes `ProofState` PDA)
@@ -2458,6 +2495,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
           SOLANA_TX_V1_ZK_HEAP_SIZE,
         );
         signatures.push(startRes.signature);
+        await params.onRentLocked?.("proof_state");
 
         // Refresh live IMT witnesses & `nfCount` AFTER TX A confirms, with bounded retry on concurrent IMT shard race.
         // (If an output Leaf/Memo/Ciphertext page rolls over mid-upload, caller retries with refreshed page accounts.)
@@ -2475,6 +2513,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
                   : undefined,
                 nfCount: 0,
               };
+          if (this.refreshWitness) await params.onSettlementBuilt?.(finalWitness.nfCount);
 
           const finSpliced = spliceFreshFinishResumableIx({
             plan,
@@ -2489,10 +2528,10 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
             freshWit2: finalWitness.wit2,
             freshNfCount: finalWitness.nfCount,
           });
-          // Token accounts are created in TX B itself or not at all: their rent is never spent on a
-          // settlement that then fails, and never in a transaction of its own.
+          // Pages and token accounts are created in TX B itself or not at all: their rent is never
+          // spent on a settlement that then fails, and never in a transaction of its own.
           const finalIxs: CompiledIx[] = [
-            ...missingAtaIxs,
+            ...setupIxs,
             { programId: pid, keys: finSpliced.accounts, data: finSpliced.data },
           ];
           this.assertFits("0x14 FinishResumableSpend", finalIxs, SOLANA_TX_V1_ZK_HEAP_SIZE);
@@ -2507,6 +2546,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
             const isImtRace =
               attempt === 0 && Boolean(this.refreshWitness) && programErrorCodeOf(txBErr) === ERR_BAD_IMT_WITNESS;
             if (!isImtRace) throw txBErr;
+            if (txBErr instanceof OnChainFailureError) signatures.push(txBErr.signature);
             settlementSubmitted = false;
           }
         }
@@ -2570,15 +2610,15 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     });
 
     const missingAtaIxs = this.pricedAtaIxs(plan, params.createAtas);
-    const [freshState] = await Promise.all([
-      this.refreshWitness
-        ? this.refreshWitness(plan.nf1, plan.nf2)
-        : Promise.resolve({
-            wit1: params.settlementIxBytes.subarray(plan.offsets.imtWit1Start, plan.offsets.imtWit1Start + plan.offsets.imtWit1Len),
-            wit2: undefined,
-            nfCount: 0,
-          }),
-    ]);
+    const openPageIxs = this.openPageIxs(params.openPages);
+    const setupIxs = [...openPageIxs, ...missingAtaIxs];
+    const freshState = this.refreshWitness
+      ? await this.refreshWitness(plan.nf1, plan.nf2)
+      : {
+          wit1: params.settlementIxBytes.subarray(plan.offsets.imtWit1Start, plan.offsets.imtWit1Start + plan.offsets.imtWit1Len),
+          wit2: undefined,
+          nfCount: 0,
+        };
 
     // The settlement envelope (no inline proof bytes) is sized before chunk 0 is uploaded, with the
     // witness one level deeper than it is now, so the inline proof tail planned here still fits if the
@@ -2597,7 +2637,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       proofBuf: { address: params.bufferAddress, autoClose: true },
     });
     const previewIx: CompiledIx = { programId: pid, keys: zeroTailPreview.accounts, data: zeroTailPreview.data };
-    const combinedBase = this.measure([...missingAtaIxs, previewIx], SOLANA_TX_V1_ZK_HEAP_SIZE);
+    const combinedBase = this.measure([...setupIxs, previewIx], SOLANA_TX_V1_ZK_HEAP_SIZE);
     const settleOnlyBase = this.measure([previewIx], SOLANA_TX_V1_ZK_HEAP_SIZE);
     if (!settleOnlyBase.fits) {
       throw new GatewayHttpError(
@@ -2606,15 +2646,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         `The settlement transaction needs ${settleOnlyBase.wireLength} B / ${settleOnlyBase.accountCount} accounts, above this gateway's ${this.maxTxSize} B / ${this.maxAccountLocks} account limit.`,
       );
     }
-    if (missingAtaIxs.length > 0 && !combinedBase.fits) {
-      // Token accounts are only ever created inside the settlement transaction, so their rent is
-      // never spent on a settlement that then fails.
-      throw new GatewayHttpError(
-        422,
-        "ATA_REQUIRES_PRECREATION",
-        "Missing token accounts do not fit atomically alongside settlement in this transaction size; create the recipient token account first or submit via Direct Self-Pay.",
-      );
-    }
+    if (!combinedBase.fits) throw this.setupDoesNotFit(combinedBase, openPageIxs.length, missingAtaIxs.length);
     const maxInlineTail = Math.max(0, this.maxTxSize - combinedBase.wireLength - 24);
 
     const chunkBase = this.measure([
@@ -2661,12 +2693,14 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
           if (idx === 0) uploadedToBuf = true;
           const res = await this.sendAndConfirm([ix09], idx === 0 ? 60_000 : 30_000, bhUpload);
           signatures.push(res.signature);
+          if (idx === Math.min(chunks.length - 1, lastProofBufGrowth(bufTotalLen))) await params.onRentLocked?.("proof_buf");
         }
       }
 
       // The IMT witness and `nfCount` are refreshed right before settlement when chunks were uploaded.
       const finalWitness =
         uploadedToBuf && this.refreshWitness ? await this.refreshWitness(plan.nf1, plan.nf2) : freshState;
+      if (this.refreshWitness) await params.onSettlementBuilt?.(finalWitness.nfCount);
 
       const finalSpliced = spliceFreshSettlementIx({
         plan,
@@ -2682,7 +2716,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         proofBuf: uploadedToBuf ? { address: params.bufferAddress, autoClose: true } : undefined,
       });
       const finalIxs: CompiledIx[] = [
-        ...missingAtaIxs,
+        ...setupIxs,
         { programId: pid, keys: finalSpliced.accounts, data: finalSpliced.data },
       ];
 
@@ -2714,6 +2748,20 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     } finally {
       this.activeProofAccounts.delete(params.bufferAddress);
     }
+  }
+
+  /** The accounts a settlement creates are never sent in a transaction of their own, so one that has no room for them is refused. */
+  private setupDoesNotFit(fit: ReturnType<typeof measureV1TxSize>, pages: number, atas: number): GatewayHttpError {
+    const needs = [
+      ...(atas > 0 ? [`${atas} token account${atas > 1 ? "s" : ""}`] : []),
+      ...(pages > 0 ? [`${pages} new ledger page${pages > 1 ? "s" : ""}`] : []),
+    ].join(" and ");
+    return new GatewayHttpError(
+      422,
+      atas > 0 ? "ATA_REQUIRES_PRECREATION" : "TX_TOO_LARGE",
+      `The settlement and the ${needs} it has to create do not fit one transaction (${fit.wireLength} B / ${fit.accountCount} accounts against ${this.maxTxSize} B / ${this.maxAccountLocks}). ${atas > 0 ? "Create the token account first" : "Retry once the ledger page is open"}, or submit directly on Solana (Direct Self-Pay).`,
+      { wireBytes: fit.wireLength, uniqueAccounts: fit.accountCount, maxTxSize: this.maxTxSize },
+    );
   }
 
   /** Closes one operator-owned proof account; returns the close signature, or `null` if it did not confirm. */
@@ -2759,15 +2807,19 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
 
   /**
    * Closes `ProofBuf` and `ProofState` accounts this operator funded that no relay is using any more,
-   * returning their rent to the operator. An account is closed only when no transaction has touched
-   * it for `minIdleSlots` and it does not belong to a relay running in this instance.
+   * returning their rent to the operator. `seen` remembers when a sweep first met each account; one
+   * still there `staleAfterMs` later has outlived any relay and is closed. Nothing on Solana is asked
+   * for its age: anyone can fill an address's history with transactions that mention it.
    */
-  async sweepStaleProofAccounts(opts?: { minIdleSlots?: number; maxClosures?: number }): Promise<ProofAccountSweepResult> {
+  async sweepStaleProofAccounts(
+    seen: GatewayCounterStore,
+    opts?: { staleAfterMs?: number; maxAttempts?: number },
+  ): Promise<ProofAccountSweepResult> {
     if (!this.signer || !this.programId) return { closed: [], kept: 0 };
     const pid = this.programId;
     const op = this.signer.publicKey;
-    const minIdleSlots = BigInt(Math.max(1, Math.floor(opts?.minIdleSlots ?? STALE_PROOF_ACCOUNT_SLOTS)));
-    const maxClosures = Math.max(1, Math.floor(opts?.maxClosures ?? 8));
+    const staleAfterMs = Math.max(0, opts?.staleAfterMs ?? STALE_PROOF_ACCOUNT_MS);
+    const maxAttempts = Math.max(1, Math.floor(opts?.maxAttempts ?? 8));
     const magic = (m: string) => base58Encode(UTF8.encode(m));
 
     const [bufs, states] = await Promise.all([
@@ -2785,30 +2837,26 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       ...states.map((address) => ({ address, closeTag: IX_TAG.CloseProofState as number })),
       ...bufs.map((address) => ({ address, closeTag: IX_TAG.CloseProofBuf as number })),
     ];
-    if (candidates.length === 0) return { closed: [], kept: 0 };
 
-    const curSlot = await this.getSlot("relay");
     const closed: string[] = [];
     let kept = 0;
+    let attempts = 0;
     for (const c of candidates) {
-      if (closed.length >= maxClosures || this.activeProofAccounts.has(c.address)) {
-        kept += 1;
+      const now = Date.now();
+      const firstSeen = (await seen.get(`proof-account|${c.address}`)) || now;
+      // Written again each time, so the memory lasts as long as the account does.
+      await seen.set(`proof-account|${c.address}`, firstSeen, PROOF_ACCOUNT_MEMORY_MS);
+      const stale = now - firstSeen >= staleAfterMs && !this.activeProofAccounts.has(c.address);
+      const tried = stale && attempts < maxAttempts;
+      if (tried) attempts += 1;
+      const signature = tried ? await this.closeProofAccount(pid, c.address, c.closeTag) : null;
+      if (signature) {
+        closed.push(signature);
         continue;
       }
-      const sigs = await this.rpc.call<unknown>(
-        "getSignaturesForAddress",
-        [c.address, { limit: 1, commitment: "confirmed" }],
-        { priority: "relay" },
-      );
-      const lastSlot = Array.isArray(sigs) ? (sigs[0] as { slot?: unknown } | undefined)?.slot : undefined;
-      // Without a last-activity slot the account's age is unknown, so it is left alone.
-      if (typeof lastSlot !== "number" || !Number.isSafeInteger(lastSlot) || curSlot - BigInt(lastSlot) < minIdleSlots) {
-        kept += 1;
-        continue;
-      }
-      const sig = await this.closeProofAccount(pid, c.address, c.closeTag);
-      if (sig) closed.push(sig);
-      else kept += 1;
+      kept += 1;
+      // One that did not close waits as long again, so that it cannot cost a fee at every sweep.
+      if (tried) await seen.set(`proof-account|${c.address}`, Date.now(), PROOF_ACCOUNT_MEMORY_MS);
     }
     return { closed, kept };
   }
@@ -2898,48 +2946,21 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     }
   }
 
-  /** Build a `PreopenSubmitter` that idempotently pre-opens `LeafPage` (`0x0B`), `CompactMemoPage` (`0x08`), or `CiphertextPage` (`0x07`) at >= 85% fill. */
-  createPreopenSubmitter(poolConfigPda: string): PreopenSubmitter | undefined {
-    if (!this.signer || !this.programId) return undefined;
-    const pid = this.programId;
-    const op = this.signer.publicKey;
-    return async (action: PagePreopenAction): Promise<string> => {
-      const keys: RelayAccountMeta[] =
-        action.kind === "leaf"
-          ? [
-              { pubkey: op, isSigner: true, isWritable: true },
-              { pubkey: action.targetPagePda, isSigner: false, isWritable: true },
-              { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
-            ]
-          : [
-              { pubkey: op, isSigner: true, isWritable: true },
-              { pubkey: poolConfigPda, isSigner: false, isWritable: false },
-              { pubkey: action.targetPagePda, isSigner: false, isWritable: true },
-              { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
-            ];
-      const { signature } = await this.sendAndConfirm([{ programId: pid, keys, data: action.ixData }], 60_000);
-      return signature;
-    };
+  /** Opens one ledger page ahead of need and returns the transaction's signature. */
+  async openLedgerPage(page: LedgerPageRef): Promise<string> {
+    const { signature } = await this.sendAndConfirm(this.openPageIxs([page]), 2 * OPEN_PAGE_COMPUTE_UNITS);
+    return signature;
   }
 
-  /** Build a permissionless `0x16 PinCheckpoint` submitter that keeps `CheckpointRing` fresh. */
-  createPinCheckpointSubmitter(): (() => Promise<string | null>) | undefined {
-    if (!this.signer || !this.programId) return undefined;
-    const pid = this.programId;
-    const epoch = this.epoch;
-    return async (): Promise<string | null> => {
-      try {
-        const ix = ixPinCheckpoint({ programId: pid, epoch });
-        const { signature } = await this.sendAndConfirm(
-          [{ programId: ix.programId, keys: ix.keys, data: ix.data }],
-          30_000,
-        );
-        return signature;
-      } catch (err) {
-        // Expected while the minimum pin interval has not elapsed.
-        if (programErrorCodeOf(err) === ERR_CHECKPOINT_TOO_SOON) return null;
-        throw err;
-      }
-    };
+  /** Pins the current roots in the `CheckpointRing`; `null` when nothing was sent because the pool's minimum interval has not passed yet. */
+  async pinCheckpoint(): Promise<string | null> {
+    try {
+      const ix = ixPinCheckpoint({ programId: this.programId!, epoch: this.epoch });
+      const { signature } = await this.sendAndConfirm([{ programId: ix.programId, keys: ix.keys, data: ix.data }], 30_000);
+      return signature;
+    } catch (err) {
+      if (programErrorCodeOf(err) === ERR_CHECKPOINT_TOO_SOON && broadcastCountOf(err) === 0) return null;
+      throw err;
+    }
   }
 }

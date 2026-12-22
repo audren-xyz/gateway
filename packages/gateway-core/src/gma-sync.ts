@@ -1,5 +1,5 @@
 /**
- * Zero-Indexer `getMultipleAccounts` (`gMA`) Sync Engine & 85%-Threshold Page Pre-Opener.
+ * Zero-Indexer `getMultipleAccounts` (`gMA`) Sync Engine.
  *
  * Reconstructs BOTH the `O(1)` `889,192,448`-note/epoch Redundant 4-ary `16×16` Commitment Forest
  * AND ALL `256` Depth-30 `SHA-256` Indexed Nullifier Merkle Tree shards (`ImtShard`) purely via
@@ -20,7 +20,6 @@ import {
   ImtClient,
   imtActiveDepth,
   ImtShardClient,
-  IX_TAG,
   LEAF_PAGE_CAP,
   LEAF_PAGE_SIZE,
   parseCheckpointRing,
@@ -37,13 +36,15 @@ import { base64ToBytes, JsonRpcClient, LEDGER_BATCH_MAX_BYTES } from "./bounded-
 import { LruMap } from "./bounds.js";
 import type { UpstreamBudget } from "./counter-store.js";
 import { GatewayHttpError, UpstreamError } from "./errors.js";
+import type { LedgerPageRef, LedgerPageState } from "./ledger-rent.js";
 
-export const PREOPEN_PROACTIVE_THRESHOLD_PCT = 85;
+/** Fill of a page, in percent, from which the page after it is worth opening ahead of need. */
+export const PREOPEN_FILL_PCT = 85;
 /** Forest snapshots memoised per verified ledger state (each one costs a full replay of the leaf log). */
 const FOREST_SNAPSHOT_CACHE_SIZE = 8;
 const SYNC_FAILURE_BACKOFF_MS = 1_000;
-const CT_REC_TOTAL = CT_REC_HDR + STEALTH_XWING_MAIL_LEN;
-const CT_PAGE_CAP_EST = Math.floor((CT_PAGE_SIZE - CT_PAGE_HDR) / CT_REC_TOTAL); // 8 X-Wing mails/page
+/** X-Wing mails one `CiphertextPage` holds (8). */
+export const CT_PAGE_MAILS = Math.floor((CT_PAGE_SIZE - CT_PAGE_HDR) / (CT_REC_HDR + STEALTH_XWING_MAIL_LEN));
 
 /** Who a ledger read is for: a relay the operator will pay for, or a public read route. */
 export type LedgerReadPriority = "public" | "relay";
@@ -71,18 +72,6 @@ export interface GmaAddressDeriver {
   imtShardPda(shard: number): PdaResult;
 }
 
-export type PreopenPageKind = "leaf" | "memo" | "ct";
-
-export interface PagePreopenAction {
-  kind: PreopenPageKind;
-  epoch: number;
-  currentPageId: number;
-  targetPageId: number;
-  targetPagePda: string;
-  targetPageBump: number;
-  fillPct: number;
-  ixData: Uint8Array;
-}
 
 export interface GmaSyncSnapshot {
   epoch: number;
@@ -108,15 +97,10 @@ export interface GmaSyncSnapshot {
   checkpointSeqs: number[];
   lastCheckpointSlot: string;
   minCkptIntervalSlots: string;
-  preopenActions: PagePreopenAction[];
-}
-
-export type PreopenSubmitter = (action: PagePreopenAction) => Promise<string>;
-
-function u32le(v: number): Uint8Array {
-  const b = new Uint8Array(4);
-  new DataView(b.buffer).setUint32(0, v >>> 0, true);
-  return b;
+  /** Which ledger pages exist around the cursor. */
+  pages: LedgerPageState;
+  /** Pages the next settlements need that do not exist: a missing active page, or the page after one that is almost full. */
+  pagesToOpen: LedgerPageRef[];
 }
 
 function hashAllImtRoots(imt: ImtClient): Uint8Array {
@@ -153,6 +137,15 @@ export class GmaSyncEngine {
   private leafFillPct = 0;
   private memoFillPct = 0;
   private ctFillPct = 0;
+  private pages: LedgerPageState = {
+    leafPages: 0,
+    nextLeafPageExists: false,
+    activeMemoPageExists: false,
+    nextMemoPageExists: false,
+    activeMemoCount: 0,
+    activeCtPageExists: false,
+    nextCtPageExists: false,
+  };
   private totalMemos = 0;
   private totalKems = 0;
   private paused = 0;
@@ -160,6 +153,9 @@ export class GmaSyncEngine {
   private lastCheckpointSlot = 0n;
   private minCkptIntervalSlots = 0n;
   private lastSyncedAtMs = 0;
+  /** When the read behind the current snapshot was started, and the last time this gateway changed the ledger itself. */
+  private readStartedAtMs = 0;
+  private changedAtMs = 0;
   private lastFailure: { atMs: number; error: unknown; priority: LedgerReadPriority } | null = null;
   private inflightPriority: LedgerReadPriority = "relay";
   private spentNullifierHex = new Set<string>();
@@ -167,6 +163,7 @@ export class GmaSyncEngine {
     FOREST_SNAPSHOT_CACHE_SIZE,
   );
   private inflightSync: Promise<GmaSyncSnapshot> | null = null;
+  private inflightStartedAtMs = 0;
 
   constructor(provider: GmaAccountProvider, addrs: GmaAddressDeriver) {
     this.provider = provider;
@@ -283,23 +280,26 @@ export class GmaSyncEngine {
     return [w0, shard.buildWitness(nf1)];
   }
 
+  private pagesToOpen(): LedgerPageRef[] {
+    const { pages } = this;
+    const out: LedgerPageRef[] = [];
+    if (this.leafFillPct >= PREOPEN_FILL_PCT && !pages.nextLeafPageExists) {
+      out.push({ kind: "leaf", pageId: pages.leafPages, ...this.addrs.leafPagePda(pages.leafPages) });
+    }
+    if (!pages.activeMemoPageExists) {
+      out.push({ kind: "memo", pageId: this.memoPageSeq, ...this.addrs.memoPagePda(this.memoPageSeq) });
+    } else if (this.memoFillPct >= PREOPEN_FILL_PCT && !pages.nextMemoPageExists) {
+      out.push({ kind: "memo", pageId: this.memoPageSeq + 1, ...this.addrs.memoPagePda(this.memoPageSeq + 1) });
+    }
+    if (!pages.activeCtPageExists) {
+      out.push({ kind: "ct", pageId: this.ctPageSeq, ...this.addrs.ctPagePda(this.ctPageSeq) });
+    } else if (this.ctFillPct >= PREOPEN_FILL_PCT && !pages.nextCtPageExists) {
+      out.push({ kind: "ct", pageId: this.ctPageSeq + 1, ...this.addrs.ctPagePda(this.ctPageSeq + 1) });
+    }
+    return out;
+  }
+
   snapshot(): GmaSyncSnapshot {
-    const preopenActions: PagePreopenAction[] = [];
-    if (this.leafFillPct >= PREOPEN_PROACTIVE_THRESHOLD_PCT) {
-      const target = this.leafPageSeq + 1;
-      const pda = this.addrs.leafPagePda(target);
-      preopenActions.push(this.buildOpenPageAction("leaf", this.leafPageSeq, target, pda, this.leafFillPct));
-    }
-    if (this.memoFillPct >= PREOPEN_PROACTIVE_THRESHOLD_PCT) {
-      const target = this.memoPageSeq + 1;
-      const pda = this.addrs.memoPagePda(target);
-      preopenActions.push(this.buildOpenPageAction("memo", this.memoPageSeq, target, pda, this.memoFillPct));
-    }
-    if (this.ctFillPct >= PREOPEN_PROACTIVE_THRESHOLD_PCT) {
-      const target = this.ctPageSeq + 1;
-      const pda = this.addrs.ctPagePda(target);
-      preopenActions.push(this.buildOpenPageAction("ct", this.ctPageSeq, target, pda, this.ctFillPct));
-    }
     return {
       epoch: this.addrs.epoch,
       forestRootHex: this.forestRootHex,
@@ -322,57 +322,9 @@ export class GmaSyncEngine {
       checkpointSeqs: [...this.checkpointSeqs],
       lastCheckpointSlot: this.lastCheckpointSlot.toString(),
       minCkptIntervalSlots: this.minCkptIntervalSlots.toString(),
-      preopenActions,
+      pages: { ...this.pages },
+      pagesToOpen: this.pagesToOpen(),
     };
-  }
-
-  private buildOpenPageAction(
-    kind: PreopenPageKind,
-    currentPageId: number,
-    targetPageId: number,
-    pda: PdaResult,
-    fillPct: number,
-  ): PagePreopenAction {
-    const disc =
-      kind === "leaf"
-        ? IX_TAG.InitLeafPage
-        : kind === "memo"
-          ? IX_TAG.InitCompactMemoPage
-          : IX_TAG.InitCiphertextPage;
-    const ixData = new Uint8Array(10);
-    ixData[0] = disc;
-    ixData.set(u32le(this.addrs.epoch), 1);
-    ixData.set(u32le(targetPageId), 5);
-    ixData[9] = pda.bump;
-    return {
-      kind,
-      epoch: this.addrs.epoch,
-      currentPageId,
-      targetPageId,
-      targetPagePda: pda.address,
-      targetPageBump: pda.bump,
-      fillPct,
-      ixData,
-    };
-  }
-
-  /** Execute any pending `>= 85%` sequential page pre-open actions (`0x0B` / `0x08` / `0x07`), idempotently skipping already-opened pages. */
-  async executePreopenActions(submitter: PreopenSubmitter): Promise<string[]> {
-    const actions = this.snapshot().preopenActions;
-    if (actions.length === 0) return [];
-    const existing = await this.provider.getMultipleAccounts(actions.map((a) => a.targetPagePda));
-    const sigs: string[] = [];
-    for (let i = 0; i < actions.length; i++) {
-      const expectedLen =
-        actions[i].kind === "leaf"
-          ? LEAF_PAGE_SIZE
-          : actions[i].kind === "memo"
-            ? COMPACT_MEMO_PAGE_SIZE
-            : CT_PAGE_SIZE;
-      if (existing[i] && existing[i]!.length === expectedLen) continue;
-      sigs.push(await submitter(actions[i]));
-    }
-    return sigs;
   }
 
   private async fetchBatched(keys: string[], priority: LedgerReadPriority): Promise<Array<Uint8Array | null>> {
@@ -396,6 +348,10 @@ export class GmaSyncEngine {
    */
   async sync(opts?: { priority?: LedgerReadPriority }): Promise<GmaSyncSnapshot> {
     const priority = opts?.priority ?? "relay";
+    // A read that began before this gateway's last transaction may not show it, so nobody joins it.
+    while (this.inflightSync && this.inflightStartedAtMs <= this.changedAtMs) {
+      await this.inflightSync.catch(() => undefined);
+    }
     if (this.inflightSync) {
       if (priority !== "relay" || this.inflightPriority === "relay") return this.inflightSync;
       try {
@@ -409,19 +365,21 @@ export class GmaSyncEngine {
     });
     this.inflightSync = p;
     this.inflightPriority = priority;
+    this.inflightStartedAtMs = Date.now();
     return p;
   }
 
   /**
-   * Serves the cached verified snapshot and raw pages while they are younger than `maxAgeMs`, so a
-   * route costs at most one full ledger read per `maxAgeMs`. A sync that just failed is not retried
+   * Serves the cached verified snapshot and raw pages while they are younger than `maxAgeMs` and no
+   * transaction of this gateway has changed the ledger since (`ledgerChanged`), so a route costs at
+   * most one full ledger read per `maxAgeMs` and per relay. A sync that just failed is not retried
    * for `SYNC_FAILURE_BACKOFF_MS`: requests in that window get the same failure without another round
    * of RPC calls (a relay does not inherit the failure of a read made for a public route).
    */
   async syncWithTtl(maxAgeMs = 2_000, opts?: { priority?: LedgerReadPriority }): Promise<GmaSyncSnapshot> {
     const priority = opts?.priority ?? "relay";
     const now = Date.now();
-    if (this.rawPages && this.lastSyncedAtMs > 0 && now - this.lastSyncedAtMs < maxAgeMs) {
+    if (this.rawPages && this.lastSyncedAtMs > 0 && now - this.lastSyncedAtMs < maxAgeMs && this.readStartedAtMs > this.changedAtMs) {
       return this.snapshot();
     }
     const failed = this.lastFailure;
@@ -438,7 +396,13 @@ export class GmaSyncEngine {
     }
   }
 
+  /** Tells the cache that a transaction this gateway sent has changed the ledger, so the next request reads it again. */
+  ledgerChanged(): void {
+    this.changedAtMs = Date.now();
+  }
+
   private async runSync(priority: LedgerReadPriority): Promise<GmaSyncSnapshot> {
+    const startedAtMs = Date.now();
     const headerKeys = this.addrs.checkpointRingPda
       ? [this.addrs.maspPoolPda, this.addrs.poolConfigPda, this.addrs.checkpointRingPda]
       : [this.addrs.maspPoolPda, this.addrs.poolConfigPda];
@@ -461,7 +425,13 @@ export class GmaSyncEngine {
     const memoKeys = Array.from({ length: config.activeMemoPage + 1 }, (_, i) => this.addrs.memoPagePda(i).address);
     const ctKeys = Array.from({ length: config.activeCtPage + 1 }, (_, i) => this.addrs.ctPagePda(i).address);
 
-    const allData = await this.fetchBatched([...leafKeys, ...nfKeys, ...memoKeys, ...ctKeys], priority);
+    // The pages just past the cursor are read too: whether they exist decides who has to open them.
+    const nextKeys = [
+      this.addrs.leafPagePda(pool.leafPageCount).address,
+      this.addrs.memoPagePda(config.activeMemoPage + 1).address,
+      this.addrs.ctPagePda(config.activeCtPage + 1).address,
+    ];
+    const allData = await this.fetchBatched([...leafKeys, ...nfKeys, ...memoKeys, ...ctKeys, ...nextKeys], priority);
     let off = 0;
     const leafPagesRaw = allData.slice(off, off + leafKeys.length);
     off += leafKeys.length;
@@ -475,7 +445,9 @@ export class GmaSyncEngine {
     }
     const memoPages = allData.slice(off, off + memoKeys.length);
     off += memoKeys.length;
-    const ctPages = allData.slice(off);
+    const ctPages = allData.slice(off, off + ctKeys.length);
+    off += ctKeys.length;
+    const [nextLeafRaw, nextMemoRaw, nextCtRaw] = allData.slice(off);
 
     const ledger = AudrenLedgerState.fromGmaVerified({
       poolData: poolRaw,
@@ -550,30 +522,29 @@ export class GmaSyncEngine {
       this.lastCheckpointSlot = 0n;
     }
 
-    // Exact active-page fill percentages for >= 85% proactive pre-opening!
-    if (leafPagesRaw.length > 0) {
-      const last = leafPagesRaw[leafPagesRaw.length - 1]!;
-      const cnt = new DataView(last.buffer, last.byteOffset, last.byteLength).getUint16(16, true);
-      this.leafFillPct = Math.round((cnt / LEAF_PAGE_CAP) * 1000) / 10;
-    } else {
-      this.leafFillPct = 0;
-    }
-    const activeMemoRaw = memoPages[memoPages.length - 1];
-    if (activeMemoRaw && activeMemoRaw.length === COMPACT_MEMO_PAGE_SIZE) {
-      const cnt = new DataView(activeMemoRaw.buffer, activeMemoRaw.byteOffset, activeMemoRaw.byteLength).getUint16(16, true);
-      this.memoFillPct = Math.round((cnt / COMPACT_MEMO_CAP) * 1000) / 10;
-    } else {
-      this.memoFillPct = 0;
-    }
-    const activeCtRaw = ctPages[ctPages.length - 1];
-    if (activeCtRaw && activeCtRaw.length === CT_PAGE_SIZE) {
-      const cnt = new DataView(activeCtRaw.buffer, activeCtRaw.byteOffset, activeCtRaw.byteLength).getUint16(18, true);
-      this.ctFillPct = Math.round((cnt / Math.max(1, CT_PAGE_CAP_EST)) * 1000) / 10;
-    } else {
-      this.ctFillPct = 0;
-    }
+    const u16At = (raw: Uint8Array, at: number): number => new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getUint16(at, true);
+    const pct = (used: number, cap: number): number => Math.round((used / cap) * 1000) / 10;
+    const lastLeafRaw = leafPagesRaw.at(-1);
+    const activeMemoRaw = memoPages.at(-1);
+    const activeCtRaw = ctPages.at(-1);
+    const memoPageExists = activeMemoRaw?.length === COMPACT_MEMO_PAGE_SIZE;
+    const ctPageExists = activeCtRaw?.length === CT_PAGE_SIZE;
+    const memoCount = memoPageExists ? u16At(activeMemoRaw, 16) : 0;
+    this.leafFillPct = lastLeafRaw ? pct(u16At(lastLeafRaw, 16), LEAF_PAGE_CAP) : 0;
+    this.memoFillPct = pct(memoCount, COMPACT_MEMO_CAP);
+    this.ctFillPct = ctPageExists ? pct(u16At(activeCtRaw, 18), CT_PAGE_MAILS) : 0;
+    this.pages = {
+      leafPages: pool.leafPageCount,
+      nextLeafPageExists: nextLeafRaw?.length === LEAF_PAGE_SIZE,
+      activeMemoPageExists: memoPageExists,
+      nextMemoPageExists: nextMemoRaw?.length === COMPACT_MEMO_PAGE_SIZE,
+      activeMemoCount: memoCount,
+      activeCtPageExists: ctPageExists,
+      nextCtPageExists: nextCtRaw?.length === CT_PAGE_SIZE,
+    };
 
     this.lastSyncedAtMs = Date.now();
+    this.readStartedAtMs = startedAtMs;
     return this.snapshot();
   }
 }

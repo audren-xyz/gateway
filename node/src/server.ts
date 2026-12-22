@@ -1,5 +1,5 @@
 /**
- * Self-Hosted Node 22+ HTTP Server for Audren Gateway (Zero Database / Zero Indexer / Zero Manual ATAs!).
+ * Self-Hosted Node 22+ HTTP Server for Audren Gateway (one process, no database or indexer to run).
  *
  * Minimal startup: only `RELAYER_SECRET_KEY` (and optionally `SOLANA_RPC_URL`) is required.
  */
@@ -39,8 +39,8 @@ import {
   type GatewayRouterDeps,
   type OperatorSigner,
   type OperatorSignerScheme,
-  type ProofAccountSweepResult,
-  type PreopenSubmitter,
+  maintainLedger,
+  sweepProofAccounts,
 } from "@audren-xyz/gateway-core";
 
 const nodeRequire = createRequire(import.meta.url);
@@ -55,16 +55,24 @@ function getNodeWasmProver(): Promise<AudrenWasmProver> {
 
 /** Price-oracle calls per minute across all quotes (prices are cached for 60 seconds per mint). */
 const PRICE_ORACLE_CALLS_PER_MINUTE = 30;
+/** How often the ledger is checked for pages to open and a checkpoint to pin. */
+const LEDGER_MAINTENANCE_INTERVAL_MS = 15_000;
 /** How often stale operator `ProofBuf` / `ProofState` accounts are swept. */
 const PROOF_ACCOUNT_SWEEP_INTERVAL_MS = 10 * 60_000;
 
 export type NodeGatewayDeps = GatewayRouterDeps & {
   /** Where the client address used for rate limiting comes from (the TCP peer by default). */
   clientAddressSource: ClientAddressSource;
-  preopenSubmitter?: PreopenSubmitter;
-  pinCheckpointSubmitter?: () => Promise<string | null>;
-  sweepStaleProofAccounts?: () => Promise<ProofAccountSweepResult>;
+  /** Ledger upkeep to run on a timer (an operator-signed gateway only). */
+  maintenance?: GatewayMaintenance;
 };
+
+export interface GatewayMaintenance {
+  /** Opens the ledger pages the next relays need and pins checkpoints. */
+  ledger: () => Promise<unknown>;
+  /** Closes proof accounts no relay uses any more. */
+  proofAccounts: () => Promise<unknown>;
+}
 
 export function createNodeGatewayDeps(opts: {
   rpcUrl: string;
@@ -158,6 +166,7 @@ export function createNodeGatewayDeps(opts: {
     configBlockers,
     inspector,
     priceOracle,
+    quoteKey: operatorSigner?.quoteKey,
   });
 
   const executor = new SolanaRpcRelayExecutor({
@@ -186,9 +195,9 @@ export function createNodeGatewayDeps(opts: {
         const prover = await getNodeWasmProver();
         return prover.verifySpend(req);
       }),
-    preopenSubmitter: executor.createPreopenSubmitter(addrs.poolConfigPda),
-    pinCheckpointSubmitter: executor.createPinCheckpointSubmitter(),
-    sweepStaleProofAccounts: executor.isOperatorSigned ? () => executor.sweepStaleProofAccounts() : undefined,
+    maintenance: executor.isOperatorSigned
+      ? { ledger: () => maintainLedger({ sync, policy, executor }), proofAccounts: () => sweepProofAccounts({ policy, executor }) }
+      : undefined,
   };
 }
 
@@ -205,10 +214,8 @@ export function startNodeGatewayServer(
   opts?: {
     host?: string;
     clientAddressSource?: ClientAddressSource;
-    preopenSubmitter?: PreopenSubmitter;
-    pinCheckpointSubmitter?: () => Promise<string | null>;
-    sweepStaleProofAccounts?: () => Promise<ProofAccountSweepResult>;
-    preopenIntervalMs?: number;
+    maintenance?: GatewayMaintenance;
+    ledgerIntervalMs?: number;
     sweepIntervalMs?: number;
   },
 ): Promise<{ server: http.Server; url: string; stop: () => void }> {
@@ -216,44 +223,29 @@ export function startNodeGatewayServer(
   const handler = createGatewayHandler(deps);
   const clientAddressSource: ClientAddressSource =
     opts?.clientAddressSource ?? (deps as Partial<NodeGatewayDeps>).clientAddressSource ?? { kind: "socket" };
-  const sweep = opts?.sweepStaleProofAccounts;
-  const sweepTimer = sweep
-    ? setInterval(() => {
-        sweep().catch((err) => {
-          console.warn("[audren-gateway] stale proof account sweep failed:", err instanceof Error ? err.message : String(err));
-        });
-      }, opts?.sweepIntervalMs ?? PROOF_ACCOUNT_SWEEP_INTERVAL_MS)
-    : null;
-  sweepTimer?.unref();
-  const timer =
-    opts?.preopenSubmitter || opts?.pinCheckpointSubmitter
-      ? setInterval(async () => {
-          try {
-            const snap = await deps.sync.sync();
-            if (opts.preopenSubmitter) {
-              await deps.sync.executePreopenActions(opts.preopenSubmitter);
-            }
-            if (opts.pinCheckpointSubmitter && snap.nextSeq > 0) {
-              const latestPinned = snap.checkpointSeqs.length > 0 ? snap.checkpointSeqs[snap.checkpointSeqs.length - 1] : -1;
-              if (snap.nextSeq > latestPinned) {
-                const minInterval = BigInt(snap.minCkptIntervalSlots || "0");
-                const lastSlot = BigInt(snap.lastCheckpointSlot || "0");
-                const curSlot =
-                  "getSlot" in deps.executor && typeof (deps.executor as { getSlot?: () => Promise<bigint> }).getSlot === "function"
-                    ? await (deps.executor as { getSlot: () => Promise<bigint> }).getSlot().catch(() => null)
-                    : null;
-                if (curSlot === null || curSlot >= lastSlot + minInterval) {
-                  await opts.pinCheckpointSubmitter().catch((err) => {
-                    console.warn("[audren-gateway] 0x16 PinCheckpoint failed:", err instanceof Error ? err.message : String(err));
-                  });
-                }
-              }
-            }
-          } catch {
-            // Next tick retries cleanly
-          }
-        }, opts.preopenIntervalMs ?? 15_000)
-      : null;
+  /** Runs `task` every `intervalMs`, skipping a tick while the previous run is still going. */
+  const every = (intervalMs: number, what: string, task: () => Promise<unknown>): NodeJS.Timeout => {
+    let running = false;
+    const timer = setInterval(async () => {
+      if (running) return;
+      running = true;
+      try {
+        await task();
+      } catch (err) {
+        console.warn(`[audren-gateway] ${what} failed:`, err instanceof Error ? err.message : String(err));
+      } finally {
+        running = false;
+      }
+    }, intervalMs);
+    timer.unref();
+    return timer;
+  };
+  const timers = opts?.maintenance
+    ? [
+        every(opts.ledgerIntervalMs ?? LEDGER_MAINTENANCE_INTERVAL_MS, "ledger maintenance", opts.maintenance.ledger),
+        every(opts.sweepIntervalMs ?? PROOF_ACCOUNT_SWEEP_INTERVAL_MS, "proof account sweep", opts.maintenance.proofAccounts),
+      ]
+    : [];
 
   const server = http.createServer(async (req, res) => {
     const refuse = (status: number, error: string, message: string, extraHeaders: Record<string, string> = {}): void => {
@@ -370,8 +362,7 @@ export function startNodeGatewayServer(
         server,
         url: `http://${displayHost}:${actualPort}`,
         stop: () => {
-          if (timer) clearInterval(timer);
-          if (sweepTimer) clearInterval(sweepTimer);
+          for (const timer of timers) clearInterval(timer);
           server.close();
         },
       });
@@ -496,9 +487,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   startNodeGatewayServer(deps, port, {
     host,
     clientAddressSource: deps.clientAddressSource,
-    preopenSubmitter: deps.preopenSubmitter,
-    pinCheckpointSubmitter: deps.pinCheckpointSubmitter,
-    sweepStaleProofAccounts: deps.sweepStaleProofAccounts,
+    maintenance: deps.maintenance,
   }).then(({ url }) =>
     console.log(
       `Audren Gateway (zero-indexer gMA, ${deps.executor.isOperatorSigned ? "operator-signed" : "passthrough"}, ${deps.policy.config.pricingMode}, mints=${deps.policy.config.mintPolicy}) listening on ${host}:${port} (${url})`,

@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Standalone, zero-database Cloudflare Workers reference implementation of Audren Gateway (audren-gateway/v1).",
+  "description": "Standalone Cloudflare Workers reference implementation of Audren Gateway (audren-gateway/v1).",
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
@@ -14,8 +14,8 @@
     "test": "pnpm build && pnpm typecheck && node --test test/*.test.mjs"
   },
   "dependencies": {
-    "@audren-xyz/gateway-core": "^1.11.0",
-    "@audren-xyz/sdk": "^1.21.0"
+    "@audren-xyz/gateway-core": "^1.12.0",
+    "@audren-xyz/sdk": "^1.22.0"
   },
   "cloudflare": {
     "bindings": {

@@ -1,9 +1,12 @@
 /**
- * Zero-Capital-Lockup `ProofBuf` Slot Allocator, Dynamic Multi-Asset Policy & Fee Quoter,
- * and Pre-Upload Enforcement Engine for `audren-gateway/v1`.
+ * `ProofBuf` slot allocator, multi-asset fee quoter, and the rules that decide what the operator
+ * pays for in `audren-gateway/v1`.
  */
 
+import { hmac } from "@noble/hashes/hmac.js";
+import { sha256 } from "@noble/hashes/sha2.js";
 import {
+  bytesToHex,
   DEFI_TICKET_SIZE,
   COMPACT_MEMO_CAP,
   COMPACT_MEMO_PAGE_SIZE,
@@ -12,7 +15,8 @@ import {
   LEAF_PAGE_SIZE,
   NF_PAGE_CAP,
   NF_PAGE_SIZE,
-  IMT_SHARD_SIZE,
+  PROOF_BUF_HDR,
+  PROOF_STATE_SIZE,
   STEALTH_XWING_MAIL_LEN,
   SUITE_1IN_UNION,
   SUITE_2IN_UNION,
@@ -37,9 +41,11 @@ import {
   USDT_MINT_MAINNET,
   WSOL_MINT,
 } from "./pda.js";
-import { isPubkeyString, LruMap } from "./bounds.js";
-import { InMemoryCounterStore, type GatewayCounterStore } from "./counter-store.js";
+import { isPubkeyString, LruMap, MAX_PROOF_CHUNK_BYTES } from "./bounds.js";
+import { claimKey, InMemoryCounterStore, type CounterStep, type GatewayCounterStore } from "./counter-store.js";
 import { GatewayHttpError } from "./errors.js";
+import type { LedgerAccount, LedgerOpens } from "./ledger-rent.js";
+import { gatewayQuoteKey, openQuote, sealQuote, type OpenedQuote } from "./quote-token.js";
 
 /** Largest token account the gateway ever funds (Token-2022 with TransferFeeAmount and TransferHookAccount). */
 const MAX_SPONSORED_TOKEN_ACCOUNT_SPACE = 187;
@@ -48,8 +54,29 @@ const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_SITE_FACTOR = 8;
 /** Units per minute shared by every client that arrives while the rate table is full. */
 const RATE_LIMIT_OVERFLOW_FACTOR = 10;
-/** A live price is compared with the last one accepted for the same mint within this long. */
-const PRICE_BAND_MEMORY_MS = 3_600_000;
+/** How long a live price stays the reference that later prices of the same mint are compared with. */
+const PRICE_REFERENCE_MS = 6 * 3_600_000;
+/** The reference moves to a newer accepted price at most this often, so many small steps cannot walk it. */
+const PRICE_REFERENCE_REFRESH_MS = 3_600_000;
+const BUDGET_TTL_MS = 48 * 3_600_000;
+/** Left in the operator's wallet after a relay has everything it needs: its fees and those of maintenance. */
+const OPERATOR_BALANCE_FLOOR_LAMPORTS = 5_000_000n;
+/**
+ * Claims on the operator's balance are counted per period and read for the current and the previous
+ * one: long enough for any relay, and a claim whose instance died stops counting within two periods.
+ */
+const BALANCE_CLAIM_PERIOD_MS = 900_000;
+/** Added to the number of relays that need a ledger account once one of them has opened it: its rent is spent. */
+const LEDGER_ACCOUNT_OPENED = 2 ** 49;
+/** How often a change to the shared state is worked out again after another instance changed the same counters first. */
+const STATE_CHANGE_ATTEMPTS = 5;
+/**
+ * Quotes promise free ledger accounts only while this much of the day's ledger budget is unused, in
+ * quarters. The last quarter keeps the promises of quotes that were already given.
+ */
+const LEDGER_PROMISE_QUARTERS = 3n;
+/** Free taps one Spending Card gets per UTC day; beyond them the Card's holder pays the network fee. */
+export const FREE_CARD_TAPS_PER_DAY = 100;
 /** Transactions held for beyond the ones a successful relay sends: account cleanup after a failure and one settlement retry. */
 const DIRECT_RELAY_SPARE_TXS = 2;
 const RESUMABLE_RELAY_SPARE_TXS = 3;
@@ -90,7 +117,7 @@ export function validateMintRates(raw: unknown): { rates: Record<string, CustomM
     }
     if (e.flatFeeAtomic !== undefined) {
       const flat = typeof e.flatFeeAtomic === "number" ? String(e.flatFeeAtomic) : e.flatFeeAtomic;
-      if (typeof flat === "string" && /^(0|[1-9][0-9]{0,18})$/.test(flat) && BigInt(flat) <= 0xffff_ffff_ffff_ffffn) out.flatFeeAtomic = flat;
+      if (typeof flat === "string" && /^[1-9][0-9]{0,18}$/.test(flat) && BigInt(flat) <= 0xffff_ffff_ffff_ffffn) out.flatFeeAtomic = flat;
       else bad = "flatFeeAtomic";
     }
     if (bad !== null) {
@@ -234,12 +261,19 @@ export type GatewayOperation =
 export type GatewayPricingMode = "cost-recovery" | "subsidized";
 export type GatewayMintPolicy = "any" | "allowlist";
 
+/**
+ * The daily operator budget has three independent parts, so that using one up never stops the others:
+ * `relay` for Vault relays and fee-paying card taps, `ledger` for the rent of shared ledger accounts
+ * and checkpoint pins, `card` for card taps that pay no fee.
+ */
+export type BudgetPart = "relay" | "ledger" | "card";
+
 export interface CustomMintRate {
   /** USD price per 1 whole token (e.g. `1.0` for a USD stablecoin, `0.00002` for BONK). */
   usdPrice?: number;
   /** Whole tokens per 1 SOL (e.g. `180` if 1 SOL = 180 tokens). */
   tokensPerSol?: number;
-  /** Fixed flat fee in atomic units for this mint. */
+  /** Fixed fee in atomic units for this mint, at least 1. It pays for transactions, not for rent (`README.md`). */
   flatFeeAtomic?: string;
 }
 
@@ -268,10 +302,13 @@ export interface GatewayPolicyConfig {
   maxRequestsPerMinute?: number;
   quoteTtlMs?: number;
   /**
-   * Daily operator budget: lamports the operator sponsors (subsidized relays, unpaid card gas) plus
-   * lamports it has fronted for relays that have not settled yet or failed after broadcast.
+   * The most the operator can be out of pocket in one UTC day, whatever anyone sends: relays it
+   * sponsors, fees of relays that failed, ledger rent and free card taps. Two fifths go to relays, two
+   * fifths to ledger rent and one fifth to free card taps, unless `dailyBudgets` says otherwise.
    */
   maxDailySponsoredLamports?: bigint;
+  /** Sets a part of the daily budget directly instead of deriving it from `maxDailySponsoredLamports`. */
+  dailyBudgets?: Partial<Record<BudgetPart, bigint>>;
   /**
    * Mints whose relay fee may be priced by the live oracle. Without an entry here a fee is only
    * collected in SOL, a verified USD stablecoin, or a mint listed in `mintRates`.
@@ -280,15 +317,18 @@ export interface GatewayPolicyConfig {
   /** Largest accepted deviation, in basis points, of the live SOL/USD price from `solPriceUsd` when both are configured. */
   solPriceBandBps?: number;
   /**
-   * Shared store for both the rate limiter and the daily operator budget (for deployment-wide
-   * limits across replicas). Without it each has its own bounded in-memory table, so a flood of
-   * rate-limit keys can never crowd out the budget counter.
+   * Holds every limit that protects the operator's money: daily budgets, relay locks, quote use,
+   * failure waits and price references. A deployment that runs in more than one instance at a time
+   * must share it between them. Without it these live in this process's memory.
    */
-  counterStore?: GatewayCounterStore;
-  /** Store for rate-limit buckets only; takes precedence over `counterStore`. */
+  stateStore?: GatewayCounterStore;
+  /**
+   * Rate-limit buckets (in this process's memory by default). Kept apart from `stateStore` so that a
+   * flood of clients can never crowd out a budget or a lock.
+   */
   rateLimitStore?: GatewayCounterStore;
-  /** Store for the daily operator budget only; takes precedence over `counterStore`. */
-  budgetStore?: GatewayCounterStore;
+  /** Key that authenticates this gateway's quotes (the operator signer's `quoteKey`); random when absent. */
+  quoteKey?: Uint8Array;
   corsOrigins?: string[];
   autoCreateAtas?: boolean;
   /** Maximum Solana transaction wire size in bytes (`4096` today; `8192` SIMD-0742 Jan 2027; `12288` Feb 2027). */
@@ -318,10 +358,17 @@ export interface QuoteRequestParams {
   createRecipientAta?: boolean;
   createEscrowAta?: boolean;
   extraAtaCount?: number;
+  /** Ledger accounts the settlement would be the first to need, as the router worked them out. */
+  ledgerOpens?: LedgerOpens;
 }
+
+/** Whose RPC allowance a lookup uses: a public route's, or that of a relay the operator will pay for. */
+export type LookupPriority = "public" | "relay";
 
 export interface FeeQuoteResult {
   quoteId: string;
+  /** This gateway's clock when it priced the quote. */
+  issuedAtMs: number;
   expiresAtMs: number;
   operation: GatewayOperation;
   suiteId: number;
@@ -332,6 +379,11 @@ export interface FeeQuoteResult {
   ataCreationRentLamports: string;
   /** Rent of the `DefiTicket` a `heavy_swap` opens. It is refunded to whoever settles the ticket, so the opener charges it in full. */
   escrowTicketRentLamports: string;
+  /**
+   * Rent of the shared ledger accounts this relay opens and its fee pays for. `"0"` when it opens
+   * none, or when the gateway's daily allowance for ledger rent covers them.
+   */
+  ledgerOpenRentLamports: string;
   quotedLamportsTotal: string;
   feeDenomination: "lamports" | "micro-usdc" | "atomic";
   totalFeeAtomic: string;
@@ -409,17 +461,109 @@ function typicalProofBytesForSuite(suiteId: number): number {
   return 15_103; // SUITE_1IN_UNION (zero-conjecture default)
 }
 
-interface StoredQuote {
-  /** What the quote has been used for (a spend's nullifier, a card tap); it can be used for nothing else. */
-  usedFor?: string;
-  quote: FeeQuoteResult;
-  operation: GatewayOperation;
+/** Operations in the order a quote id numbers them. */
+const QUOTE_OPERATIONS: readonly GatewayOperation[] = ["spend", "swap", "heavy_swap", "exit", "card_pay", "card_swap", "card_reclaim"];
+
+interface NormalizedQuoteScope {
   suiteId: number;
   kemCount: number;
   nOut: number;
   extraAtaCount: number;
-  minRequiredAtomic: bigint;
-  expectedFeeAta: string;
+}
+
+/** What the fee of a relay was priced to cover. */
+interface PricedRelay {
+  quotedLamportsTotal: bigint;
+  amortizedRent: bigint;
+  ataRent: bigint;
+  ticketRent: bigint;
+  ledgerOpenRent: bigint;
+  createsFeeAccount: boolean;
+  /** Present when the relay named a quote: it is claimed for this relay's spend when the budget is reserved. */
+  quote?: { id: string; use: string; expiresAtMs: number };
+}
+
+/** A ledger account a relay opens at the operator's expense. */
+export interface LedgerRent {
+  /** `null` for the `ImtShard` of a note a quote does not name. */
+  address: string | null;
+  lamports: bigint;
+}
+
+/** What something the operator pays for can cost, worked out without holding anything. */
+export interface HoldTerms {
+  /** The part of the daily budget that carries it. */
+  part: BudgetPart;
+  /** Fee of one transaction. */
+  txFee: bigint;
+  /** Most transactions it sends, retries and clean-up included. */
+  maxTxs: number;
+  /** Rent the operator pays when it succeeds, other than for `ledgerOpens`. A failure costs transaction fees only. */
+  rent: bigint;
+  /** What the relay's own fee pays back when it succeeds. */
+  repaid: bigint;
+  /** Ledger accounts opened on the `ledger` part of the budget: those the fee does not pay for. */
+  ledgerOpens: LedgerRent[];
+  /** Amortised page rent in the fee, returned to the `ledger` part on success. */
+  ledgerCredit: bigint;
+}
+
+/** What a relay may cost the operator, and what it needs while it runs. */
+export interface RelayTerms extends HoldTerms {
+  /** Most lamports the relay takes out of the operator's wallet at one moment, refunded rent included. */
+  peakLamports: bigint;
+  /** Parts of the peak that leave the wallet before the settlement and come back with it. */
+  proofBufRent: bigint;
+  proofStateRent: bigint;
+  /** Whether the fee was priced to include creating the gateway's own fee token account. */
+  createsFeeAccount: boolean;
+  quote?: { id: string; use: string; expiresAtMs: number };
+}
+
+/** Lamports held against the daily budget of `budgetDay` until the outcome is known. */
+export interface BudgetHold extends HoldTerms {
+  id: string;
+  /** The most it can cost, whatever its outcome. */
+  lamports: bigint;
+  ledgerOpens: { address: string; lamports: bigint }[];
+  /** UTC date of the budget everything about this hold is counted in. */
+  budgetDay: string;
+}
+
+/** `1 +` the number of a hold's ledger accounts that are counted; the first ones in its list are. */
+const holdKey = (id: string): string => `hold|${id}`;
+/** How many holds need a ledger account, plus `LEDGER_ACCOUNT_OPENED` once it is open. Its rent counts while this is above zero. */
+const opensKey = (budgetDay: string, address: string): string => `opens|${budgetDay}|${address}`;
+const sumRent = (rents: readonly LedgerRent[]): bigint => rents.reduce((sum, o) => sum + o.lamports, 0n);
+/** The accounts in `opens` that `fee` pays for: of all choices it covers, the one with the most rent that is still `due`, then the most rent. */
+function accountsPaidFor(opens: readonly LedgerRent[], due: ReadonlySet<LedgerRent>, fee: bigint): Set<LedgerRent> {
+  let best = { rents: [] as LedgerRent[], due: 0n, all: 0n };
+  for (let choice = 1; fee > 0n && choice < 1 << opens.length; choice++) {
+    const rents = opens.filter((_, i) => choice & (1 << i));
+    const c = { rents, due: sumRent(rents.filter((o) => due.has(o))), all: sumRent(rents) };
+    if (c.all <= fee && (c.due > best.due || (c.due === best.due && c.all > best.all))) best = c;
+  }
+  return new Set(best.rents);
+}
+const costIfFailed = (t: Pick<HoldTerms, "maxTxs" | "txFee">): bigint => BigInt(t.maxTxs) * t.txFee;
+function costIfConfirmed(t: Pick<HoldTerms, "txFee" | "rent" | "repaid">, txs: number): bigint {
+  const spent = BigInt(txs) * t.txFee + t.rent;
+  return spent > t.repaid ? spent - t.repaid : 0n;
+}
+/** The most something can cost, whatever its outcome. */
+function costAtMost(t: Omit<HoldTerms, "part" | "ledgerOpens" | "ledgerCredit">): bigint {
+  const failed = costIfFailed(t);
+  const confirmed = costIfConfirmed(t, t.maxTxs);
+  return failed > confirmed ? failed : confirmed;
+}
+
+/** A claim on the operator's balance until what it stands for has left the wallet. */
+export interface WorkingBalanceClaim {
+  /** `lamports` of the claim have left the wallet, so its balance now shows them. */
+  locked(lamports: bigint): Promise<void>;
+  /** The relay needs `lamports` more than was claimed. */
+  extend(lamports: bigint): Promise<void>;
+  release(): Promise<void>;
 }
 
 export interface ResolvedGatewayPolicyConfig {
@@ -442,6 +586,7 @@ export interface ResolvedGatewayPolicyConfig {
   maxRequestsPerMinute: number;
   quoteTtlMs: number;
   maxDailySponsoredLamports: bigint;
+  dailyBudgets: Record<BudgetPart, bigint>;
   livePriceMints: string[];
   solPriceBandBps: number;
   corsOrigins: string[];
@@ -458,12 +603,11 @@ export class GatewayPolicyEngine {
   private readonly inspector?: MintAndAccountInspector;
   private readonly priceOracle?: PriceOracle;
   private readonly rateCounters: GatewayCounterStore;
-  private readonly budgetCounters: GatewayCounterStore;
+  /** Budgets, locks, quote use, failure waits and price references. */
+  readonly state: GatewayCounterStore;
+  private readonly quoteKey: Uint8Array;
   /** Units used this minute by clients that arrived while the rate table was full. */
   private rateOverflow = { window: -1, used: 0 };
-  /** Last accepted live USD price per mint, for the band a new price must stay within. */
-  private readonly acceptedPrices = new LruMap<string, { priceUsd: number; atMs: number }>(256);
-  private readonly storedQuotes = new LruMap<string, StoredQuote>(1_024);
   /** Accounts seen to exist, by address, with the time of the lookup (existence is re-read after 60 s). */
   private readonly seenAccounts = new LruMap<string, number>(256);
 
@@ -493,11 +637,22 @@ export class GatewayPolicyEngine {
     }
 
     this.explicitFeeAtas = explicitFeeAtas;
-    this.rateCounters = cfg.rateLimitStore ?? cfg.counterStore ?? new InMemoryCounterStore({ maxKeys: 50_000 });
-    this.budgetCounters = cfg.budgetStore ?? cfg.counterStore ?? new InMemoryCounterStore({ maxKeys: 64 });
+    this.rateCounters = cfg.rateLimitStore ?? new InMemoryCounterStore({ maxKeys: 50_000 });
+    this.state = cfg.stateStore ?? new InMemoryCounterStore({ maxKeys: 100_000 });
+    const dailyTotal = cfg.maxDailySponsoredLamports ?? 250_000_000n;
+    const fifth = dailyTotal / 5n;
     const mintRates = validateMintRates(cfg.mintRates);
     this.inspector = cfg.inspector;
     this.priceOracle = cfg.priceOracle;
+    // Quotes are good only at a gateway that prices the same way for the same pool, even when two
+    // gateways share an operator key.
+    this.quoteKey = gatewayQuoteKey(cfg.quoteKey ?? crypto.getRandomValues(new Uint8Array(32)), [
+      cfg.cluster,
+      cfg.programId,
+      String(cfg.epoch ?? 0),
+      pricingMode,
+      feeOwner,
+    ]);
     this.config = {
       cluster: cfg.cluster,
       programId: cfg.programId,
@@ -517,7 +672,8 @@ export class GatewayPolicyEngine {
       marginBps: cfg.marginBps ?? 500,
       maxRequestsPerMinute: cfg.maxRequestsPerMinute ?? 120,
       quoteTtlMs: cfg.quoteTtlMs ?? 60_000,
-      maxDailySponsoredLamports: cfg.maxDailySponsoredLamports ?? 250_000_000n,
+      maxDailySponsoredLamports: dailyTotal,
+      dailyBudgets: { relay: dailyTotal - 3n * fifth, ledger: 2n * fifth, card: fifth, ...cfg.dailyBudgets },
       livePriceMints: (cfg.livePriceMints ?? []).filter((m) => isPubkeyString(m)),
       solPriceBandBps: Math.max(0, Math.min(10_000, Math.floor(cfg.solPriceBandBps ?? 2_500))),
       corsOrigins: cfg.corsOrigins && cfg.corsOrigins.length > 0 ? [...cfg.corsOrigins] : ["*"],
@@ -573,9 +729,9 @@ export class GatewayPolicyEngine {
   }
 
   /** Rent-exempt minimum for an account of `space` bytes (live from RPC when an inspector is attached). */
-  private async rentFor(space: number): Promise<bigint> {
+  private async rentFor(space: number, priority: LookupPriority = "relay"): Promise<bigint> {
     return this.inspector
-      ? this.inspector.getMinimumBalanceForRentExemption(space)
+      ? this.inspector.getMinimumBalanceForRentExemption(space, priority)
       : BigInt(space + 128) * BigInt(this.config.lamportsPerByte);
   }
 
@@ -588,6 +744,8 @@ export class GatewayPolicyEngine {
     nOut: number;
     ataCreationRentLamports: bigint;
     ticketRentLamports: bigint;
+    /** Rent of ledger accounts the fee pays to open; passed on at cost, without the margin. */
+    ledgerOpenRentLamports?: bigint;
   }): {
     estimatedTxCount: number;
     baseFee: bigint;
@@ -621,7 +779,7 @@ export class GatewayPolicyEngine {
     const is2InResumable = params.suiteId === SUITE_2IN_UNION;
     const usesResumablePath = is2InResumable || Boolean(params.isResumable);
     const nIn = is2InResumable ? 2 : 1;
-    const chunkPayload = Math.max(512, this.config.maxTxSize - sigBytes - 200);
+    const chunkPayload = Math.min(MAX_PROOF_CHUNK_BYTES, Math.max(512, this.config.maxTxSize - sigBytes - 200));
     let uploadTxs: number;
     let extraSettleTx = 0;
     if (usesResumablePath) {
@@ -650,7 +808,7 @@ export class GatewayPolicyEngine {
     // to whichever payer settles the ticket, so it is charged here and never assumed to come back.
     const ticketRent = params.operation === "heavy_swap" ? params.ticketRentLamports : 0n;
     const sub = baseFee + ledgerAmort + kemAmort + ataRent + ticketRent;
-    const totalLamports = (sub * BigInt(10_000 + this.config.marginBps)) / 10_000n;
+    const totalLamports = (sub * BigInt(10_000 + this.config.marginBps)) / 10_000n + (params.ledgerOpenRentLamports ?? 0n);
     return { estimatedTxCount, baseFee, ledgerAmort, kemAmort, ataRent, ticketRent, totalLamports };
   }
 
@@ -679,7 +837,7 @@ export class GatewayPolicyEngine {
   async assertRelayableMint(mint: string, tokenProgram?: string): Promise<void> {
     this.assertMintAllowed(mint);
     if (mint === SYSTEM_PROGRAM_ID || !this.inspector) return;
-    const info = await this.inspector.inspectMint(mint);
+    const info = await this.inspector.inspectMint(mint, "relay");
     if (info.unsupportedReason) {
       throw new GatewayHttpError(422, "UNSUPPORTED_MINT", info.unsupportedReason, { mint, tokenProgram: info.tokenProgram });
     }
@@ -693,89 +851,193 @@ export class GatewayPolicyEngine {
     }
   }
 
-  private recordQuote(
-    quote: FeeQuoteResult,
-    meta: { suiteId: number; kemCount: number; nOut: number; extraAtaCount: number },
-  ): void {
-    this.storedQuotes.set(quote.quoteId, {
-      quote,
-      operation: canonicalOp(quote.operation),
-      suiteId: meta.suiteId,
-      kemCount: meta.kemCount,
-      nOut: meta.nOut,
-      extraAtaCount: meta.extraAtaCount,
-      minRequiredAtomic: BigInt(quote.totalFeeAtomic),
-      expectedFeeAta: quote.feeAta,
-    });
-  }
-
-  getStoredQuote(quoteId: string, nowMs = Date.now()): StoredQuote | null {
-    const rec = this.storedQuotes.get(quoteId);
-    if (!rec) return null;
-    if (rec.quote.expiresAtMs <= nowMs) {
-      this.storedQuotes.delete(quoteId);
-      return null;
-    }
-    return rec;
-  }
-
   /** UTC date (`YYYY-MM-DD`) whose daily operator budget a reservation taken at `nowMs` belongs to. */
   budgetDay(nowMs = Date.now()): string {
     return new Date(nowMs).toISOString().slice(0, 10);
   }
 
-  /**
-   * Holds lamports in today's operator budget, or throws `429 DAILY_BUDGET_REACHED`. Returns the
-   * budget day the hold belongs to, which is the day a later release must name.
-   */
-  async reserveSponsoredLamports(lamports: bigint, nowMs = Date.now()): Promise<string> {
-    const day = this.budgetDay(nowMs);
-    if (lamports <= 0n) return day;
-    const ok = await this.budgetCounters.add(
-      `budget|${day}`,
-      Number(lamports),
-      Number(this.config.maxDailySponsoredLamports),
-      48 * 3_600_000,
+  private dailyBudgetReached(part: BudgetPart): GatewayHttpError {
+    const what = part === "ledger" ? "budget for new ledger pages" : part === "card" ? "budget for free card taps" : "operator budget";
+    return new GatewayHttpError(
+      429,
+      "DAILY_BUDGET_REACHED",
+      `This gateway has committed its daily ${what} (${Number(this.config.dailyBudgets[part]) / 1e9} SOL/day). Submit directly on Solana (Direct Self-Pay) or retry after UTC midnight.`,
+      { budget: part },
     );
-    if (!ok) {
-      throw new GatewayHttpError(
-        429,
-        "DAILY_BUDGET_REACHED",
-        `This gateway has committed its daily operator budget (${Number(this.config.maxDailySponsoredLamports) / 1e9} SOL/day). Submit directly on Solana (Direct Self-Pay) or retry after UTC midnight.`,
-      );
-    }
-    return day;
+  }
+
+  private async hasBudget(part: BudgetPart, lamports: bigint, budgetDay = this.budgetDay(), limit = this.config.dailyBudgets[part]): Promise<boolean> {
+    return lamports === 0n || BigInt(Math.trunc(await this.state.get(`budget|${part}|${budgetDay}`))) + lamports <= limit;
+  }
+
+  private addToBudget(part: BudgetPart, lamports: bigint, budgetDay: string, limit = Number(this.config.dailyBudgets[part])): CounterStep {
+    return { op: "add", key: `budget|${part}|${budgetDay}`, amount: Number(lamports), limit, ttlMs: BUDGET_TTL_MS };
   }
 
   /**
-   * Returns lamports to the budget of `budgetDay` (the day they were reserved): a relay that never
-   * broadcast, fees a settlement reimbursed, or rent the program refunded.
+   * Holds the most `terms` can cost against today's budget, and with it the rent of every ledger
+   * account it opens that no other hold counts yet. All of it is held in one step or none is: a part
+   * of the budget without room throws `429 DAILY_BUDGET_REACHED`.
    */
-  async releaseSponsoredLamports(lamports: bigint, budgetDay = this.budgetDay()): Promise<void> {
-    if (lamports <= 0n) return;
-    await this.budgetCounters.subtract(`budget|${budgetDay}`, Number(lamports));
+  async hold(id: string, terms: HoldTerms): Promise<BudgetHold> {
+    const { part, txFee, maxTxs, rent, repaid, ledgerCredit } = terms;
+    const budgetDay = this.budgetDay();
+    const held: BudgetHold = {
+      id, part, txFee, maxTxs, rent, repaid, ledgerCredit, budgetDay,
+      lamports: costAtMost(terms),
+      ledgerOpens: terms.ledgerOpens.map(({ address, lamports }) => {
+        if (address === null) throw new Error("A hold names every ledger account it opens.");
+        return { address, lamports };
+      }),
+    };
+    const key = holdKey(id);
+    const counted = 1 + held.ledgerOpens.length;
+    try {
+      for (let attempt = 0; attempt < STATE_CHANGE_ATTEMPTS; attempt++) {
+        const joined = await this.joinLedgerAccounts(held.ledgerOpens, budgetDay);
+        const applied = await this.state.apply([
+          { op: "expect", key, value: 0 },
+          { op: "add", key, amount: counted, limit: counted, ttlMs: BUDGET_TTL_MS },
+          this.addToBudget(part, held.lamports, budgetDay),
+          ...joined.steps,
+        ]);
+        // A hold that is there already was taken by this very step, whose first answer was lost.
+        if (applied || (await this.state.get(key)) !== 0) return held;
+        if (!(await this.hasBudget(part, held.lamports, budgetDay))) throw this.dailyBudgetReached(part);
+        if (!(await this.hasBudget("ledger", joined.rent + (part === "ledger" ? held.lamports : 0n), budgetDay))) throw this.dailyBudgetReached("ledger");
+      }
+    } catch (err) {
+      // Without an answer from the store the hold may have been taken after all.
+      if (!(err instanceof GatewayHttpError && err.code === "DAILY_BUDGET_REACHED")) await this.settleHold(held, "not_broadcast").catch(() => {});
+      throw err;
+    }
+    throw stateUnavailable();
   }
 
-  async getDailySponsoredLamports(nowMs = Date.now()): Promise<bigint> {
-    return BigInt(Math.trunc(await this.budgetCounters.get(`budget|${this.budgetDay(nowMs)}`)));
+  /** The steps that count one more hold for each of `accounts`, and the rent they add for those nobody needed so far. */
+  private async joinLedgerAccounts(accounts: BudgetHold["ledgerOpens"], budgetDay: string): Promise<{ steps: CounterStep[]; rent: bigint }> {
+    const steps: CounterStep[] = [];
+    let rent = 0n;
+    for (const { address, lamports } of accounts) {
+      const key = opensKey(budgetDay, address);
+      if ((await this.state.get(key)) === 0) {
+        steps.push({ op: "expect", key, value: 0 }, this.addToBudget("ledger", lamports, budgetDay));
+        rent += lamports;
+      } else {
+        steps.push({ op: "atLeast", key, value: 1 });
+      }
+      steps.push({ op: "add", key, amount: 1, limit: Number.MAX_SAFE_INTEGER, ttlMs: BUDGET_TTL_MS });
+    }
+    return { steps, rent };
+  }
+
+  /** The steps that count one hold fewer for a ledger account. The last one to leave an account that nobody opened takes its rent back. */
+  private async leaveLedgerAccount(account: BudgetHold["ledgerOpens"][number], opened: boolean, budgetDay: string): Promise<CounterStep[]> {
+    const key = opensKey(budgetDay, account.address);
+    const holds = await this.state.get(key);
+    if (holds === 0) return [];
+    const leave: CounterStep = { op: "subtract", key, amount: 1 };
+    if (opened && holds < LEDGER_ACCOUNT_OPENED) {
+      return [{ op: "add", key, amount: LEDGER_ACCOUNT_OPENED, limit: 2 * LEDGER_ACCOUNT_OPENED - 1, ttlMs: BUDGET_TTL_MS }, leave];
+    }
+    if (holds > 1) return [{ op: "atLeast", key, value: 2 }, leave];
+    return [{ op: "expect", key, value: 1 }, leave, { op: "subtract", key: `budget|ledger|${budgetDay}`, amount: Number(account.lamports) }];
+  }
+
+  /**
+   * Adds to a hold a ledger account that its settlement turned out to be the first to need, and
+   * answers with the rent that adds. Throws when the ledger budget has no room for it, so that
+   * nothing is spent beyond that budget.
+   */
+  async extendHold(h: BudgetHold, account: LedgerAccount): Promise<bigint> {
+    const { address } = account;
+    if (address === null || h.ledgerOpens.some((o) => o.address === address)) return 0n;
+    const [{ lamports }] = await this.ledgerRents([account]);
+    const key = holdKey(h.id);
+    const counted = 1 + h.ledgerOpens.length;
+    // Listed before it is counted: should the answer be lost, the hold itself tells whether it was.
+    h.ledgerOpens.push({ address, lamports });
+    for (let attempt = 0; attempt < STATE_CHANGE_ATTEMPTS; attempt++) {
+      const joined = await this.joinLedgerAccounts([{ address, lamports }], h.budgetDay);
+      const applied = await this.state.apply([
+        { op: "expect", key, value: counted },
+        { op: "add", key, amount: 1, limit: counted + 1, ttlMs: BUDGET_TTL_MS },
+        ...joined.steps,
+      ]);
+      if (applied || (await this.state.get(key)) > counted) return lamports;
+      if (!(await this.hasBudget("ledger", joined.rent, h.budgetDay))) {
+        h.ledgerOpens.pop();
+        throw this.ledgerAllowanceSpent();
+      }
+    }
+    throw stateUnavailable();
+  }
+
+  /**
+   * Ends a hold: what its outcome shows it did not cost goes back to the budget it came from. `txs`
+   * is how many transactions a success took. The rent of a ledger account stays counted, once, while
+   * any hold still needs the account and for the rest of the day once one of them has opened it. A
+   * hold ends once: settling it again changes nothing.
+   */
+  async settleHold(h: BudgetHold, outcome: "confirmed" | "failed" | "not_broadcast", txs = h.maxTxs): Promise<void> {
+    const cost = outcome === "confirmed" ? costIfConfirmed(h, txs) : outcome === "failed" ? costIfFailed(h) : 0n;
+    const key = holdKey(h.id);
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const counted = await this.state.get(key);
+        if (counted === 0) return;
+        const steps: CounterStep[] = [
+          { op: "expect", key, value: counted },
+          { op: "subtract", key, amount: counted },
+          { op: "subtract", key: `budget|${h.part}|${h.budgetDay}`, amount: Number(cost < h.lamports ? h.lamports - cost : 0n) },
+        ];
+        for (const o of h.ledgerOpens.slice(0, counted - 1)) steps.push(...(await this.leaveLedgerAccount(o, outcome === "confirmed", h.budgetDay)));
+        if (outcome === "confirmed") steps.push({ op: "subtract", key: `budget|ledger|${h.budgetDay}`, amount: Number(h.ledgerCredit) });
+        if (await this.state.apply(steps)) return;
+        if (attempt === STATE_CHANGE_ATTEMPTS) throw stateUnavailable();
+      } catch (err) {
+        if (attempt === STATE_CHANGE_ATTEMPTS) throw err;
+        await new Promise((resolve) => setTimeout(resolve, 25 * 2 ** attempt));
+      }
+    }
+  }
+
+  /** Whether something that is running now is going to open this ledger account. */
+  async isOpening(address: string): Promise<boolean> {
+    return (await this.state.get(opensKey(this.budgetDay(), address))) % LEDGER_ACCOUNT_OPENED > 0;
+  }
+
+  /** Lamports counted against one part of a day's budget so far. */
+  async getDailySponsoredLamports(part: BudgetPart = "relay", nowMs = Date.now()): Promise<bigint> {
+    return BigInt(Math.trunc(await this.state.get(`budget|${part}|${this.budgetDay(nowMs)}`)));
+  }
+
+  /** The rent of each of `accounts`. */
+  async ledgerRents(accounts: readonly LedgerAccount[], priority: LookupPriority = "relay"): Promise<LedgerRent[]> {
+    const rents: LedgerRent[] = [];
+    for (const { address, space } of accounts) rents.push({ address, lamports: await this.rentFor(space, priority) });
+    return rents;
+  }
+
+  /** Those of `opens` whose rent today's ledger budget does not count yet. */
+  private async notCountedYet(opens: readonly LedgerRent[]): Promise<LedgerRent[]> {
+    const day = this.budgetDay();
+    const due: LedgerRent[] = [];
+    for (const o of opens) if (o.address === null || (await this.state.get(opensKey(day, o.address))) === 0) due.push(o);
+    return due;
   }
 
   /** Reads whether an account exists; a positive answer is reused for 60 s. `undefined` without an account reader. */
-  private async lookupAccountExists(address: string, nowMs: number): Promise<boolean | undefined> {
+  private async lookupAccountExists(address: string, nowMs: number, priority: LookupPriority): Promise<boolean | undefined> {
     if (!this.inspector) return undefined;
     const seenAt = this.seenAccounts.get(address);
     if (seenAt !== undefined && nowMs - seenAt < 60_000) return true;
-    const exists = await this.inspector.accountExists(address);
+    const exists = await this.inspector.accountExists(address, priority);
     if (exists) this.seenAccounts.set(address, nowMs);
     return exists;
   }
 
-  private normalizeQuoteParams(params: QuoteRequestParams): {
-    suiteId: number;
-    kemCount: number;
-    nOut: number;
-    extraAtaCount: number;
-  } {
+  private normalizeQuoteParams(params: QuoteRequestParams): NormalizedQuoteScope {
     if (!VALID_OPERATIONS.has(params.operation)) {
       throw new GatewayHttpError(
         400,
@@ -844,12 +1106,12 @@ export class GatewayPolicyEngine {
    * Multi-asset quote with on-chain mint inspection (Classic SPL & Token-2022 for both Vault & Card),
    * PermanentDelegate/NonTransferable rejection, missing-ATA rent, `DefiTicket` rent and oracle pricing.
    */
-  async quoteAsync(params: QuoteRequestParams, nowMs = Date.now()): Promise<FeeQuoteResult> {
+  async quoteAsync(params: QuoteRequestParams, nowMs = Date.now(), priority: LookupPriority = "public"): Promise<FeeQuoteResult> {
     const norm = this.normalizeQuoteParams(params);
     this.assertMintAllowed(params.mint);
 
     const mintInfo: OnChainMintInfo = this.inspector
-      ? await this.inspector.inspectMint(params.mint)
+      ? await this.inspector.inspectMint(params.mint, priority)
       : offlineFallbackMintInfo(params.mint);
 
     if (mintInfo.unsupportedReason) {
@@ -872,7 +1134,7 @@ export class GatewayPolicyEngine {
     let feeAtaExists: boolean | undefined;
     let missingAtaCount = norm.extraAtaCount;
     if (collectsTokenFee && !isNativeSol) {
-      feeAtaExists = await this.lookupAccountExists(feeAta, nowMs);
+      feeAtaExists = await this.lookupAccountExists(feeAta, nowMs, priority);
       if (feeAtaExists === false) {
         if (!this.config.autoCreateAtas) {
           throw new GatewayHttpError(
@@ -891,9 +1153,24 @@ export class GatewayPolicyEngine {
       if (mintInfo.ataSpace < 165) {
         throw new GatewayHttpError(400, "INVALID_REQUEST", "Token-account creation cannot be quoted for an asset without token accounts.");
       }
-      ataRentLamports = (await this.rentFor(mintInfo.ataSpace)) * BigInt(missingAtaCount);
+      // The accounts a swap needs created can belong to its other mint, which a quote does not name,
+      // so those are priced at the largest token account the gateway funds.
+      const isSwap = params.operation === "swap" || params.operation === "heavy_swap";
+      const extraSpace = isSwap ? Math.max(mintInfo.ataSpace, MAX_SPONSORED_TOKEN_ACCOUNT_SPACE) : mintInfo.ataSpace;
+      const feeAccounts = missingAtaCount - norm.extraAtaCount;
+      ataRentLamports =
+        (norm.extraAtaCount > 0 ? (await this.rentFor(extraSpace, priority)) * BigInt(norm.extraAtaCount) : 0n) +
+        (feeAccounts > 0 ? await this.rentFor(mintInfo.ataSpace, priority) : 0n);
     }
-    const ticketRentLamports = params.operation === "heavy_swap" ? await this.rentFor(DEFI_TICKET_SIZE) : 0n;
+    const ticketRentLamports = params.operation === "heavy_swap" ? await this.rentFor(DEFI_TICKET_SIZE, priority) : 0n;
+
+    // Ledger accounts the settlement is the first to need are opened on the gateway's daily allowance
+    // while it lasts. After that the relay that needs them pays for them, or is refused where the fee
+    // does not follow the cost.
+    const dueRent = sumRent(await this.notCountedYet(await this.ledgerRents(params.ledgerOpens?.accounts ?? [], priority)));
+    const promised = (this.config.dailyBudgets.ledger * LEDGER_PROMISE_QUARTERS) / 4n;
+    const ledgerOpenRent = (await this.hasBudget("ledger", dueRent, this.budgetDay(), promised)) ? 0n : dueRent;
+    if (ledgerOpenRent > 0n && !this.feeCoversLedgerRent(params.mint)) throw this.ledgerAllowanceSpent();
 
     let livePrices: Record<string, { priceUsd: number; timestampMs: number }> | null = null;
     const stableSet = verifiedUsdStablecoinsForCluster(this.config.cluster);
@@ -917,22 +1194,75 @@ export class GatewayPolicyEngine {
       livePrices = await this.priceOracle.getUsdPrices(lookupMints);
     }
 
-    return this.buildFinalQuote(params, mintInfo, feeAtaExists, ataRentLamports, ticketRentLamports, livePrices, nowMs, norm);
+    const quote = await this.buildFinalQuote(params, mintInfo, feeAtaExists, { ataRentLamports, ticketRentLamports, ledgerOpenRent }, livePrices, nowMs, norm);
+    // Nobody is quoted, and left to prove, for a relay that today's budget no longer takes.
+    const part: BudgetPart = isCardOp && !collectsTokenFee ? "card" : "relay";
+    const { relayTxs, maxTxs } = this.relayTxCounts(params.operation, norm.suiteId, params.isResumable, typicalProofBytesForSuite(norm.suiteId));
+    const ataRent = collectsTokenFee || norm.extraAtaCount === 0 ? BigInt(quote.ataCreationRentLamports) : await this.unpaidAtaRent(norm.extraAtaCount, priority);
+    const lockedRent = ataRent + BigInt(quote.escrowTicketRentLamports);
+    const repaid = collectsTokenFee
+      ? this.repaidByFee(params.isNativeSol ? SYSTEM_PROGRAM_ID : params.mint, relayTxs, lockedRent, BigInt(quote.quotedLamportsTotal) - BigInt(quote.amortizedLedgerRentLamports) - BigInt(quote.amortizedKemRentLamports))
+      : 0n;
+    const cost = costAtMost({ txFee: this.config.baseTxFeeLamports, maxTxs, rent: lockedRent + ledgerOpenRent, repaid });
+    if (!(await this.hasBudget(part, cost))) throw this.dailyBudgetReached(part);
+    return quote;
+  }
+
+  /** Transactions a relay takes when all goes well, and the most it sends, retries and clean-up included. */
+  private relayTxCounts(operation: GatewayOperation, suiteId: number, isResumable: boolean | undefined, proofBytes: number): { relayTxs: number; maxTxs: number; resumable: boolean } {
+    if (isCardOperation(operation)) return { relayTxs: 1, maxTxs: 1, resumable: false };
+    const sigBytes = this.config.signerScheme === "ml-dsa-44" ? 3_734 : this.config.txVersion === 2 ? 65 : 64;
+    const smallestChunk = Math.min(MAX_PROOF_CHUNK_BYTES, Math.max(512, this.config.maxTxSize - sigBytes - 300));
+    const resumable = suiteId === SUITE_2IN_UNION || Boolean(isResumable);
+    const relayTxs = Math.ceil(proofBytes / smallestChunk) + (resumable ? 2 : 1);
+    return { relayTxs, maxTxs: relayTxs + (resumable ? RESUMABLE_RELAY_SPARE_TXS : DIRECT_RELAY_SPARE_TXS), resumable };
+  }
+
+  /** Rent of token accounts no fee pays for, at the largest size the gateway creates. */
+  private async unpaidAtaRent(count: number, priority: LookupPriority = "relay"): Promise<bigint> {
+    return count > 0 ? BigInt(count) * (await this.rentFor(MAX_SPONSORED_TOKEN_ACCOUNT_SPACE, priority)) : 0n;
+  }
+
+  /**
+   * What a relay's fee gives back when it confirms: the quoted cost less the share kept for ledger
+   * rent (`quotedCost`) on a cost-recovery gateway, the refundable rent on a subsidized one. A flat
+   * fee is the operator's price for the transactions; it does not follow the rent a relay needs, so
+   * that rent counts against the budget.
+   */
+  private repaidByFee(feeMint: string, relayTxs: number, lockedRent: bigint, quotedCost: bigint): bigint {
+    const subsidized = this.config.pricingMode === "subsidized";
+    if (this.isFlatPriced(feeMint)) return subsidized ? 0n : BigInt(relayTxs) * this.config.baseTxFeeLamports;
+    return subsidized ? lockedRent : quotedCost;
+  }
+
+  /** Whether a fee in `mint` is worked out from what the relay costs. A subsidized relay and a flat fee do not pay for ledger rent. */
+  private feeCoversLedgerRent(mint: string): boolean {
+    return this.config.pricingMode !== "subsidized" && !this.isFlatPriced(mint);
+  }
+
+  private isFlatPriced(mint: string): boolean {
+    return this.config.mintRates[mint]?.flatFeeAtomic !== undefined;
+  }
+
+  private ledgerAllowanceSpent(): GatewayHttpError {
+    return new GatewayHttpError(
+      429,
+      "DAILY_BUDGET_REACHED",
+      `This relay is the first to need a new ledger page, and this gateway has committed its daily budget for new ledger pages (${Number(this.config.dailyBudgets.ledger) / 1e9} SOL/day). Submit directly on Solana (Direct Self-Pay) or retry after UTC midnight.`,
+      { budget: "ledger" },
+    );
   }
 
   /**
    * SOL/USD used to convert a lamport cost into a USD-priced fee. The live oracle price is used when
    * available; when the operator also configured `solPriceUsd`, a live price further than
    * `solPriceBandBps` from it is refused, and `solPriceUsd` alone is used when the oracle has no answer.
-   * Without `solPriceUsd` the band is applied against the last live price this gateway accepted.
+   * Without `solPriceUsd` the band is applied against the gateway's own reference (`acceptLivePrice`).
    */
-  private resolveSolUsd(
-    livePrices: Record<string, { priceUsd: number; timestampMs: number }> | null,
-    nowMs: number,
-  ): {
+  private async resolveSolUsd(livePrices: Record<string, { priceUsd: number; timestampMs: number }> | null): Promise<{
     solUsd: number;
     timestampMs?: number;
-  } {
+  }> {
     const live = livePrices?.[WSOL_MINT];
     const reference = this.config.solPriceUsd;
     if (live && Number.isFinite(live.priceUsd) && live.priceUsd > 0) {
@@ -946,7 +1276,7 @@ export class GatewayPolicyEngine {
           );
         }
       } else {
-        this.acceptLivePrice(WSOL_MINT, live.priceUsd, nowMs, "SOL_PRICE_OUT_OF_BAND");
+        await this.acceptLivePrice(WSOL_MINT, live.priceUsd, "SOL_PRICE_OUT_OF_BAND");
       }
       return { solUsd: live.priceUsd, timestampMs: live.timestampMs };
     }
@@ -970,84 +1300,113 @@ export class GatewayPolicyEngine {
   }
 
   /**
-   * Accepts or refuses a live USD price. With no operator reference, a price is compared with the
-   * last one accepted for the same mint in the past hour and refused when it has moved by more than
-   * `solPriceBandBps`; the first price, or one arriving after an hour without an accepted price, is
-   * taken as it is (the oracle client bounds it to a positive value below 10,000,000 USD).
+   * Accepts or refuses a live USD price. With no operator reference, a price is compared with one this
+   * gateway accepted earlier for the same mint and refused when it is further than `solPriceBandBps`
+   * from it. That reference moves to a newer accepted price at most once an hour, so a feed can move
+   * the fee by one band an hour at most, however many quotes are asked for; it lapses six hours after
+   * it was set. The first price is taken as it is (the oracle client bounds it to a positive value
+   * below 10,000,000 USD).
    */
-  private acceptLivePrice(mint: string, priceUsd: number, nowMs: number, code: string): void {
-    const last = this.acceptedPrices.get(mint);
-    if (last && nowMs - last.atMs < PRICE_BAND_MEMORY_MS) {
-      const deviationBps = (Math.abs(priceUsd - last.priceUsd) / last.priceUsd) * 10_000;
+  private async acceptLivePrice(mint: string, priceUsd: number, code: string): Promise<void> {
+    const reference = await this.state.get(`price|${mint}`);
+    if (reference > 0) {
+      const deviationBps = (Math.abs(priceUsd - reference) / reference) * 10_000;
       if (deviationBps > this.config.solPriceBandBps) {
         throw new GatewayHttpError(
           503,
           code,
-          "A live price moved further than this gateway's band allows since the last one it accepted, so fees in this mint are paused. Pay the fee in SOL, submit directly on Solana (Direct Self-Pay), or retry later.",
+          "A live price is further from this gateway's reference than its band allows, so fees in this mint are paused. Pay the fee in SOL, submit directly on Solana (Direct Self-Pay), or retry later.",
         );
       }
     }
-    this.acceptedPrices.set(mint, { priceUsd, atMs: nowMs });
+    if (await this.state.add(`price-set|${mint}`, 1, 1, PRICE_REFERENCE_REFRESH_MS)) {
+      await this.state.set(`price|${mint}`, priceUsd, PRICE_REFERENCE_MS);
+    }
   }
 
-  private buildFinalQuote(
+  private async buildFinalQuote(
     params: QuoteRequestParams,
     mintInfo: OnChainMintInfo,
     feeAtaExists: boolean | undefined,
-    ataRentLamports: bigint,
-    ticketRentLamports: bigint,
+    rent: { ataRentLamports: bigint; ticketRentLamports: bigint; ledgerOpenRent: bigint },
     livePrices: Record<string, { priceUsd: number; timestampMs: number }> | null,
     nowMs: number,
-    norm: { suiteId: number; kemCount: number; nOut: number; extraAtaCount: number },
-  ): FeeQuoteResult {
+    norm: NormalizedQuoteScope,
+  ): Promise<FeeQuoteResult> {
     const { estimatedTxCount, baseFee, ledgerAmort, kemAmort, ataRent, ticketRent, totalLamports } = this.computeLamportComponents({
       operation: params.operation,
       suiteId: norm.suiteId,
       isResumable: params.isResumable,
       kemCount: norm.kemCount,
       nOut: norm.nOut,
-      ataCreationRentLamports: ataRentLamports,
-      ticketRentLamports,
+      ataCreationRentLamports: rent.ataRentLamports,
+      ticketRentLamports: rent.ticketRentLamports,
+      ledgerOpenRentLamports: rent.ledgerOpenRent,
     });
 
     const isUsdc = params.mint === USDC_MINT_MAINNET || params.mint === USDC_MINT_DEVNET;
     const isNativeSolFee = params.mint === SYSTEM_PROGRAM_ID || Boolean(params.isNativeSol);
     const isLamportDenom = isNativeSolFee || params.mint === WSOL_MINT;
     const feeAta = isNativeSolFee ? this.config.feeOwner : this.resolveFeeAta(params.mint, mintInfo.tokenProgram);
-    const rand = crypto.getRandomValues(new Uint8Array(8));
-    const qid = "q1_" + Array.from(rand, (b) => b.toString(16).padStart(2, "0")).join("");
+    const feeMint = isNativeSolFee ? SYSTEM_PROGRAM_ID : params.mint;
+    const expiresAtSec = Math.ceil((nowMs + this.config.quoteTtlMs) / 1_000);
+
+    /** The quote's public form, under an id that carries and authenticates its terms. */
+    const issue = (
+      totalFeeAtomic: bigint,
+      feeDenomination: FeeQuoteResult["feeDenomination"],
+      pricingSource: FeeQuoteResult["pricingSource"],
+      priceTimestampMs?: number,
+    ): FeeQuoteResult => ({
+      quoteId: sealQuote(this.quoteKey, {
+        operation: QUOTE_OPERATIONS.indexOf(canonicalOp(params.operation)),
+        suiteId: norm.suiteId,
+        kemCount: norm.kemCount,
+        nOut: norm.nOut,
+        extraAtaCount: norm.extraAtaCount,
+        resumable: params.isResumable === true || norm.suiteId === SUITE_2IN_UNION,
+        createsFeeAccount: feeAtaExists === false,
+        expiresAtSec,
+        totalFeeAtomic,
+        quotedLamportsTotal: totalLamports,
+        amortizedRentLamports: ledgerAmort + kemAmort,
+        ataCreationRentLamports: ataRent,
+        escrowTicketRentLamports: ticketRent,
+        ledgerOpenRentLamports: rent.ledgerOpenRent,
+        feeMint,
+      }),
+      issuedAtMs: nowMs,
+      expiresAtMs: expiresAtSec * 1_000,
+      operation: params.operation,
+      suiteId: norm.suiteId,
+      estimatedTxCount,
+      baseFeeLamports: baseFee.toString(),
+      amortizedLedgerRentLamports: ledgerAmort.toString(),
+      amortizedKemRentLamports: kemAmort.toString(),
+      ataCreationRentLamports: ataRent.toString(),
+      escrowTicketRentLamports: ticketRent.toString(),
+      ledgerOpenRentLamports: rent.ledgerOpenRent.toString(),
+      quotedLamportsTotal: totalLamports.toString(),
+      feeDenomination,
+      totalFeeAtomic: totalFeeAtomic.toString(),
+      feeMint,
+      feeAta,
+      feeDest: feeAta,
+      ...(feeAtaExists !== undefined ? { feeAtaExists, feeDestExists: feeAtaExists } : {}),
+      mintDecimals: mintInfo.decimals,
+      tokenProgram: isNativeSolFee ? SYSTEM_PROGRAM_ID : mintInfo.tokenProgram,
+      pricingMode: this.config.pricingMode,
+      pricingSource,
+      ...(priceTimestampMs !== undefined ? { priceTimestampMs } : {}),
+      ...(mintInfo.transferFeeBps > 0 ? { transferFeeBps: mintInfo.transferFeeBps } : {}),
+    });
 
     // What the fee has to cover. On a subsidized gateway that is only the rent a heavy swap locks and
     // the program later refunds to whoever settles (ticket, escrow and fee token accounts), unmarked-up.
     const subsidized = this.config.pricingMode === "subsidized";
     const chargedLamports = subsidized ? ticketRent + ataRent : totalLamports;
     if (!this.chargesFee(params.operation, norm.extraAtaCount)) {
-      const quote: FeeQuoteResult = {
-        quoteId: qid,
-        expiresAtMs: nowMs + this.config.quoteTtlMs,
-        operation: params.operation,
-        suiteId: norm.suiteId,
-        estimatedTxCount,
-        baseFeeLamports: baseFee.toString(),
-        amortizedLedgerRentLamports: ledgerAmort.toString(),
-        amortizedKemRentLamports: kemAmort.toString(),
-        ataCreationRentLamports: ataRent.toString(),
-        escrowTicketRentLamports: ticketRent.toString(),
-        quotedLamportsTotal: totalLamports.toString(),
-        feeDenomination: isLamportDenom ? "lamports" : isUsdc ? "micro-usdc" : "atomic",
-        totalFeeAtomic: "0",
-        feeMint: isNativeSolFee ? SYSTEM_PROGRAM_ID : params.mint,
-        feeAta,
-        feeDest: feeAta,
-        ...(feeAtaExists !== undefined ? { feeAtaExists, feeDestExists: feeAtaExists } : {}),
-        mintDecimals: mintInfo.decimals,
-        tokenProgram: isNativeSolFee ? SYSTEM_PROGRAM_ID : mintInfo.tokenProgram,
-        pricingMode: this.config.pricingMode,
-        pricingSource: "subsidized",
-        ...(mintInfo.transferFeeBps > 0 ? { transferFeeBps: mintInfo.transferFeeBps } : {}),
-      };
-      this.recordQuote(quote, norm);
-      return quote;
+      return issue(0n, isLamportDenom ? "lamports" : isUsdc ? "micro-usdc" : "atomic", "subsidized");
     }
 
     let netFeeAtomic: bigint;
@@ -1072,13 +1431,13 @@ export class GatewayPolicyEngine {
       } else if (customRate.tokensPerSol !== undefined) {
         netFeeAtomic = convertLamportsToTokenAtomic(chargedLamports, customRate.tokensPerSol, mintInfo.decimals);
       } else if (customRate.usdPrice !== undefined && customRate.usdPrice > 0) {
-        const { solUsd } = this.resolveSolUsd(livePrices, nowMs);
+        const { solUsd } = await this.resolveSolUsd(livePrices);
         netFeeAtomic = convertLamportsToTokenAtomic(chargedLamports, solUsd / customRate.usdPrice, mintInfo.decimals);
       } else {
         throw new GatewayHttpError(422, "UNPRICED_MINT", `Invalid operator rate entry for mint ${params.mint}.`);
       }
     } else if (stableSet.has(params.mint)) {
-      const { solUsd, timestampMs } = this.resolveSolUsd(livePrices, nowMs);
+      const { solUsd, timestampMs } = await this.resolveSolUsd(livePrices);
       feeDenomination = isUsdc ? "micro-usdc" : "atomic";
       pricingSource = "stablecoin";
       priceTimestampMs = timestampMs ?? nowMs;
@@ -1086,9 +1445,9 @@ export class GatewayPolicyEngine {
       const minFloor = mintInfo.decimals === 6 ? 100n : 1n;
       netFeeAtomic = converted < minFloor ? minFloor : converted;
     } else if (this.config.livePriceMints.includes(params.mint) && livePrices?.[params.mint]) {
-      const { solUsd, timestampMs } = this.resolveSolUsd(livePrices, nowMs);
+      const { solUsd, timestampMs } = await this.resolveSolUsd(livePrices);
       const tokUsd = livePrices[params.mint].priceUsd;
-      this.acceptLivePrice(params.mint, tokUsd, nowMs, "TOKEN_PRICE_OUT_OF_BAND");
+      await this.acceptLivePrice(params.mint, tokUsd, "TOKEN_PRICE_OUT_OF_BAND");
       feeDenomination = "atomic";
       pricingSource = "jupiter-price";
       priceTimestampMs = Math.min(timestampMs ?? nowMs, livePrices[params.mint].timestampMs);
@@ -1114,59 +1473,29 @@ export class GatewayPolicyEngine {
       }
     }
 
-    const quote: FeeQuoteResult = {
-      quoteId: qid,
-      expiresAtMs: nowMs + this.config.quoteTtlMs,
-      operation: params.operation,
-      suiteId: norm.suiteId,
-      estimatedTxCount,
-      baseFeeLamports: baseFee.toString(),
-      amortizedLedgerRentLamports: ledgerAmort.toString(),
-      amortizedKemRentLamports: kemAmort.toString(),
-      ataCreationRentLamports: ataRent.toString(),
-      escrowTicketRentLamports: ticketRent.toString(),
-      quotedLamportsTotal: totalLamports.toString(),
-      feeDenomination,
-      totalFeeAtomic: totalFeeAtomic.toString(),
-      feeMint: isNativeSolFee ? SYSTEM_PROGRAM_ID : params.mint,
-      feeAta,
-      feeDest: feeAta,
-      ...(feeAtaExists !== undefined ? { feeAtaExists, feeDestExists: feeAtaExists } : {}),
-      mintDecimals: mintInfo.decimals,
-      tokenProgram: isNativeSolFee ? SYSTEM_PROGRAM_ID : mintInfo.tokenProgram,
-      pricingMode: this.config.pricingMode,
-      pricingSource,
-      priceTimestampMs,
-      ...(mintInfo.transferFeeBps > 0 ? { transferFeeBps: mintInfo.transferFeeBps } : {}),
-    };
-    this.recordQuote(quote, norm);
-    return quote;
+    return issue(totalFeeAtomic, feeDenomination, pricingSource, priceTimestampMs);
   }
 
   /**
-   * Pre-upload policy for an operator-signed relay: mint allow-list, fee amount and fee account, and
-   * the hold the relay places on the daily operator budget before its first transaction is broadcast.
+   * Checks one relay against this gateway's policy (mint allow-list, fee amount and fee account) and
+   * works out what it can cost the operator. Nothing is reserved here: the router verifies the proof
+   * between this and `reserveRelay`, so a junk proof can neither hold budget nor use up a quote.
    *
-   * The budget counts lamports the operator has fronted and not got back. A relay holds everything it
-   * may front: a transaction fee for every upload its actual proof needs, for the settlement, and
-   * for the spare transactions a failed relay can send (account cleanup, one settlement retry); the
-   * rent of the token accounts it creates; the `DefiTicket` rent of a heavy swap; the rent of an
-   * `ImtShard` the settlement would be the first to write; and, on a subsidized gateway, its share of
-   * amortized page rent. When the settlement confirms, the hold shrinks to what the relay's fee did
-   * not repay: nothing on a cost-recovery gateway whose fee covered the cost, and the fees and rent
-   * the operator sponsored on a subsidized one. A relay that fails after broadcasting keeps its hold.
+   * A relay's cost has two outcomes. If it fails after broadcasting, the operator is out the
+   * transaction fees and nothing else: token accounts, the `DefiTicket` and ledger accounts are
+   * created by the settlement transaction itself, and proof-account rent is refunded. If it confirms,
+   * the operator is out whatever its fee does not repay. The budget holds the larger of the two while
+   * the relay runs.
    *
-   * A `quoteId` must name a live quote: an unknown or expired one is an error, never ignored. A quote
-   * is used for one thing (`quoteUse`, the spend's nullifier or the card tap); a retry of the same
-   * spend may reuse it until it expires, a different spend may not. Without a `quoteId` the fee must
-   * meet a quote computed at relay time in full.
+   * A `quoteId` must name a quote of this gateway that has not expired: any other value is an error,
+   * never ignored. Without a `quoteId` the fee must meet a quote computed now in full.
    */
-  async enforceVaultRelayPolicy(params: {
-    operation: "spend" | "swap" | "heavy_swap" | "exit" | "card_pay";
+  async checkRelay(params: {
+    operation: "spend" | "swap" | "heavy_swap" | "exit" | "card_pay" | "card_swap" | "card_reclaim";
     suiteId: number;
     isResumable?: boolean;
     quoteId?: string;
-    /** What the quote is being used for; the same quote cannot be used for anything else. */
+    /** What the quote is being used for (a spend's nullifier, a card tap); it cannot be used for anything else. */
     quoteUse?: string;
     feeMint?: string;
     feeDest?: string;
@@ -1179,103 +1508,240 @@ export class GatewayPolicyEngine {
     assetMints?: string[];
     /** Length of the proof this relay uploads (0 for a card instruction). */
     proofBytes?: number;
-    /** `ImtShard` accounts the settlement would create (0..2). */
-    newShards?: number;
-  }): Promise<RelayBudgetReservation> {
-    const actualKem = Math.max(0, Math.min(1, params.kemCount ?? 0));
-    const actualNOut = Math.max(0, Math.min(3, params.nOut ?? 1));
-    const actualExtraAtas = Math.max(0, Math.min(4, params.missingAtaCount ?? 0));
+    /** Ledger accounts the settlement creates. */
+    ledgerOpens?: LedgerOpens;
+  }): Promise<RelayTerms> {
+    const scope = {
+      kem: Math.max(0, Math.min(1, params.kemCount ?? 0)),
+      nOut: Math.max(0, Math.min(3, params.nOut ?? 1)),
+      extraAtas: Math.max(0, Math.min(4, params.missingAtaCount ?? 0)),
+    };
     const isCard = isCardOperation(params.operation);
 
     for (const mint of new Set([...(params.assetMints ?? []), ...(params.feeMint ? [params.feeMint] : [])])) {
       this.assertMintAllowed(mint);
     }
 
-    const charged = this.chargesFee(params.operation, actualExtraAtas);
-    let pricedBy: FeeQuoteResult | null = null;
+    const subsidized = this.config.pricingMode === "subsidized";
+    const charged = this.chargesFee(params.operation, scope.extraAtas);
+    let priced: PricedRelay | null = null;
     if (charged) {
       if (!params.feeMint || !params.feeDest || params.feeAmount <= 0n) {
         throw new GatewayHttpError(
           402,
           "FEE_REQUIRED",
-          this.config.pricingMode === "subsidized"
+          subsidized
             ? "A heavy swap pays the rent its ticket and escrow accounts lock, because the program refunds that rent to whoever settles the ticket. Call POST /v1/quote first and include its feeMint, feeAta and totalFeeAtomic."
             : "This cost-recovery gateway requires a relayer fee in the settlement instruction. Call POST /v1/quote first and include its feeMint, feeAta, and totalFeeAtomic (or submit via Direct Self-Pay).",
         );
       }
-      pricedBy = await this.priceRelay(params, { kem: actualKem, nOut: actualNOut, extraAtas: actualExtraAtas });
+      priced = await this.priceRelay(params, scope);
     } else if (params.quoteId !== undefined) {
       // A fee-free relay still names a live quote when it names one at all.
-      this.requireStoredQuote(params.quoteId);
+      this.requireQuote(params.quoteId);
     }
 
-    // What the operator fronts.
     const baseFee = this.config.baseTxFeeLamports;
-    const sigBytes = this.config.signerScheme === "ml-dsa-44" ? 3_734 : this.config.txVersion === 2 ? 65 : 64;
-    const smallestChunk = Math.max(512, this.config.maxTxSize - sigBytes - 300);
     const proofBytes = Math.max(0, Math.floor(params.proofBytes ?? 0));
-    const resumable = params.suiteId === SUITE_2IN_UNION || Boolean(params.isResumable);
-    const uploadTxs = isCard ? 0 : Math.ceil(proofBytes / smallestChunk);
-    const settlementTxs = isCard ? 1 : resumable ? 2 : 1;
-    const spareTxs = isCard ? 0 : resumable ? RESUMABLE_RELAY_SPARE_TXS : DIRECT_RELAY_SPARE_TXS;
-    const successFees = BigInt(uploadTxs + settlementTxs) * baseFee;
-    const spareFees = BigInt(spareTxs) * baseFee;
-    const shardRent = BigInt(Math.max(0, Math.min(2, params.newShards ?? 0))) * (await this.rentFor(IMT_SHARD_SIZE));
-    const ataRent = pricedBy
-      ? BigInt(pricedBy.ataCreationRentLamports ?? "0")
-      : actualExtraAtas > 0
-        ? BigInt(actualExtraAtas) * (await this.rentFor(MAX_SPONSORED_TOKEN_ACCOUNT_SPACE))
-        : 0n;
+    const { relayTxs, maxTxs, resumable } = this.relayTxCounts(params.operation, params.suiteId, params.isResumable, proofBytes);
+    const ataRent = priced?.ataRent ?? (await this.unpaidAtaRent(scope.extraAtas));
     const ticketRent = params.operation === "heavy_swap" ? await this.rentFor(DEFI_TICKET_SIZE) : 0n;
-    let amortized = 0n;
-    if (this.config.pricingMode === "subsidized" && !isCard) {
-      const comp = this.computeLamportComponents({
-        operation: params.operation,
-        suiteId: params.suiteId,
-        isResumable: params.isResumable,
-        kemCount: actualKem,
-        nOut: actualNOut,
-        ataCreationRentLamports: 0n,
-        ticketRentLamports: 0n,
-      });
-      amortized = comp.ledgerAmort + comp.kemAmort;
-    }
-    const successCost = successFees + shardRent + ataRent + ticketRent + amortized;
-    const lamports = successCost + spareFees;
-    // What the fee gives back, in lamports: the whole quoted cost on a cost-recovery gateway, the
-    // refundable rent on a subsidized one.
-    const repaid = !pricedBy
-      ? 0n
-      : this.config.pricingMode === "subsidized"
-        ? ticketRent + ataRent
-        : BigInt(pricedBy.quotedLamportsTotal);
-    const outstandingAfterConfirm = successCost > repaid ? successCost - repaid : 0n;
-    const budgetDay = await this.reserveSponsoredLamports(lamports);
+    const feeCoversRent = params.feeMint !== undefined && this.feeCoversLedgerRent(params.feeMint);
+    // The rent in the fee pays for the accounts that leave the allowance the least to open.
+    const opens = await this.ledgerRents(params.ledgerOpens?.accounts ?? []);
+    const due = new Set(await this.notCountedYet(opens));
+    const paidByFee = accountsPaidFor(opens, due, priced && feeCoversRent ? priced.ledgerOpenRent : 0n);
+    const openRentPaid = sumRent([...paidByFee]);
+    const ledgerOpens = opens.filter((o) => !paidByFee.has(o));
+    if (!(await this.hasBudget("ledger", sumRent(ledgerOpens.filter((o) => due.has(o)))))) throw this.ledgerRentNotCovered(feeCoversRent);
+    const repaid = priced ? this.repaidByFee(params.feeMint!, relayTxs, ticketRent + ataRent, priced.quotedLamportsTotal - priced.amortizedRent) : 0n;
+
+    const proofBufRent = proofBytes > 0 && !isCard ? await this.rentFor(PROOF_BUF_HDR + proofBytes) : 0n;
+    const proofStateRent = resumable ? await this.rentFor(PROOF_STATE_SIZE) : 0n;
     return {
-      lamports,
-      releaseOnConfirm: lamports - outstandingAfterConfirm,
-      budgetDay,
-      createsFeeAccount: pricedBy?.feeAtaExists === false,
+      part: isCard && !charged ? "card" : "relay",
+      txFee: baseFee,
+      maxTxs,
+      rent: ataRent + ticketRent + openRentPaid,
+      repaid,
+      ledgerOpens,
+      ledgerCredit: priced && feeCoversRent ? priced.amortizedRent : 0n,
+      peakLamports:
+        proofBufRent + proofStateRent + ataRent + ticketRent + sumRent(opens) + BigInt(maxTxs) * baseFee,
+      proofBufRent,
+      proofStateRent,
+      createsFeeAccount: priced?.createsFeeAccount ?? false,
+      ...(priced?.quote ? { quote: priced.quote } : {}),
     };
   }
 
-  /** The live quote stored under `quoteId`, or `422 QUOTE_EXPIRED`. */
-  private requireStoredQuote(quoteId: string): StoredQuote {
-    const bound = this.getStoredQuote(quoteId);
-    if (!bound) {
+  /**
+   * Terms of a `0x0E SettleDefiEscrow` relay. It is one transaction with no fee of its own: the open's
+   * fee paid for it, and the program refunds the ticket and escrow rent to this payer. A ledger page
+   * it is the first to need comes out of the daily allowance.
+   */
+  async checkTicketSettlement(opens: LedgerOpens): Promise<RelayTerms> {
+    const fee = this.config.baseTxFeeLamports;
+    const ledgerOpens = await this.ledgerRents(opens.accounts);
+    if (!(await this.hasBudget("ledger", sumRent(await this.notCountedYet(ledgerOpens))))) throw this.ledgerAllowanceSpent();
+    return {
+      part: "relay",
+      txFee: fee,
+      maxTxs: 1,
+      rent: 0n,
+      repaid: fee,
+      ledgerOpens,
+      ledgerCredit: 0n,
+      peakLamports: fee + sumRent(ledgerOpens),
+      proofBufRent: 0n,
+      proofStateRent: 0n,
+      createsFeeAccount: false,
+    };
+  }
+
+  private ledgerRentNotCovered(feeCoversRent: boolean): GatewayHttpError {
+    return !feeCoversRent
+      ? this.ledgerAllowanceSpent()
+      : new GatewayHttpError(
+          422,
+          "QUOTE_SCOPE_MISMATCH",
+          "This relay is the first to need a new ledger page, and its quote does not include that page's rent. Request a fresh quote and rebuild the settlement from it.",
+        );
+  }
+
+  /**
+   * Takes a checked relay's hold on the daily budget, and claims the quote it names. A quote is used
+   * for one payment: the same payment may retry on it until it expires, another one may not.
+   */
+  async reserveRelay(terms: RelayTerms, id: string): Promise<BudgetHold> {
+    if (terms.quote) {
+      const { id, use, expiresAtMs } = terms.quote;
+      const claim = await claimKey(this.state, `quote|${id}`, use, Math.max(1_000, expiresAtMs - Date.now() + 60_000));
+      if (claim === "other") {
+        throw new GatewayHttpError(
+          409,
+          "QUOTE_ALREADY_USED",
+          "This quote was already used for another payment. Request a fresh quote for this one.",
+        );
+      }
+      if (claim === "unavailable") throw stateUnavailable();
+    }
+    try {
+      return await this.hold(id, terms);
+    } catch (err) {
+      const ledgerSpent = err instanceof GatewayHttpError && err.code === "DAILY_BUDGET_REACHED" && err.details?.budget === "ledger";
+      throw ledgerSpent ? this.ledgerRentNotCovered(terms.ledgerCredit > 0n) : err;
+    }
+  }
+
+  /** The least the operator's wallet needs to run one relay of the largest usual kind (two inputs). */
+  workingBalanceLamports(): bigint {
+    const rent = (space: number) => BigInt(space + 128) * BigInt(this.config.lamportsPerByte);
+    const proof = rent(PROOF_BUF_HDR + typicalProofBytesForSuite(SUITE_2IN_UNION)) + rent(PROOF_STATE_SIZE);
+    return proof + 10n * this.config.baseTxFeeLamports + OPERATOR_BALANCE_FLOOR_LAMPORTS;
+  }
+
+  /**
+   * Refuses what the operator's wallet cannot carry to the end, before its first transaction. The
+   * balance must cover `peakLamports`, everything else that has started but not yet left the wallet,
+   * and `spare` on top; rent that is locked already is missing from the balance itself.
+   */
+  async claimWorkingBalance(
+    peakLamports: bigint,
+    readBalance: () => Promise<bigint | undefined>,
+    spare = OPERATOR_BALANCE_FLOOR_LAMPORTS,
+  ): Promise<WorkingBalanceClaim> {
+    const period = Math.floor(Date.now() / BALANCE_CLAIM_PERIOD_MS);
+    const total = `balance-claims|${period}`;
+    const own = `balance-claim|${bytesToHex(crypto.getRandomValues(new Uint8Array(8)))}`;
+    const ttlMs = 2 * BALANCE_CLAIM_PERIOD_MS;
+    // The claim's own counter reads 1 + what is left of the claim, and changes together with the total.
+    // It tells whether a change whose answer was lost was made, so none is made twice or left undone.
+    let counted: number | null = 0;
+    let left = 0n;
+    const claim = async (lamports: bigint | null): Promise<void> => {
+      const target = lamports === null ? 0 : 1 + Number(lamports);
+      const move = (key: string, by: number): CounterStep =>
+        by < 0 ? { op: "subtract", key, amount: -by } : { op: "add", key, amount: by, limit: Number.MAX_SAFE_INTEGER, ttlMs };
+      for (let attempt = 1; ; attempt++) {
+        try {
+          const now: number = counted ?? (await this.state.get(own));
+          // Reached, or lapsed with nothing left to give back.
+          if (now === target || (now === 0 && left > 0n)) {
+            counted = now;
+            break;
+          }
+          counted = null;
+          const moved = await this.state.apply([
+            { op: "expect", key: own, value: now },
+            move(own, target - now),
+            move(total, Math.max(0, target - 1) - Math.max(0, now - 1)),
+          ]);
+          if (moved) counted = target;
+          else if (attempt >= STATE_CHANGE_ATTEMPTS) throw stateUnavailable();
+        } catch (err) {
+          if (attempt >= STATE_CHANGE_ATTEMPTS) throw err;
+          await new Promise((resolve) => setTimeout(resolve, 25 * 2 ** attempt));
+        }
+      }
+      left = lamports ?? 0n;
+    };
+    try {
+      await claim(peakLamports);
+      // Read in this order, rent that another relay locks in between is missing from the balance or counted twice, never overlooked.
+      const claimed = await this.claimedBalanceLamports(period);
+      const balance = await readBalance();
+      if (balance !== undefined) {
+        if (balance < peakLamports + spare) {
+          throw new GatewayHttpError(
+            503,
+            "OPERATOR_BALANCE_LOW",
+            "This gateway's operator wallet does not hold enough SOL to carry this relay right now. Retry shortly, use another gateway, or submit directly on Solana (Direct Self-Pay).",
+          );
+        }
+        if (balance < claimed + spare) {
+          throw new GatewayHttpError(503, "SLOTS_BUSY", "Other relays are using this gateway's working balance; retry in a few seconds.");
+        }
+      }
+    } catch (err) {
+      await claim(null).catch(() => {});
+      throw err;
+    }
+    return {
+      locked: (lamports) => claim(lamports < left ? left - lamports : 0n),
+      extend: (lamports) => claim(left + lamports),
+      release: () => claim(null),
+    };
+  }
+
+  /** What running relays and upkeep still have to take out of the operator's wallet. */
+  async claimedBalanceLamports(period = Math.floor(Date.now() / BALANCE_CLAIM_PERIOD_MS)): Promise<bigint> {
+    const claimed = (await this.state.get(`balance-claims|${period}`)) + (await this.state.get(`balance-claims|${period - 1}`));
+    return BigInt(Math.trunc(claimed));
+  }
+
+  /** A stable name for `value` that only this gateway can connect to it, for keys in shared state. */
+  pseudonym(value: string): string {
+    return bytesToHex(hmac(sha256, this.quoteKey, new TextEncoder().encode(`client|${value}`)).slice(0, 16));
+  }
+
+  /** The terms of a quote this gateway issued and that is still valid, or `422 QUOTE_EXPIRED`. */
+  private requireQuote(quoteId: string): OpenedQuote {
+    const terms = openQuote(this.quoteKey, quoteId);
+    if (!terms || terms.expiresAtSec * 1_000 <= Date.now()) {
       throw new GatewayHttpError(
         422,
         "QUOTE_EXPIRED",
         "This quoteId is unknown or has expired. Request a fresh quote with POST /v1/quote and build the settlement from it.",
       );
     }
-    return bound;
+    return terms;
   }
 
-  /** Checks a fee-paying relay against its quote (bound by `quoteId`, or computed now) and returns that quote. */
+  /** Checks a fee-paying relay against its quote (named by `quoteId`, or computed now). */
   private async priceRelay(
     params: {
-      operation: "spend" | "swap" | "heavy_swap" | "exit" | "card_pay";
+      operation: GatewayOperation;
       suiteId: number;
       isResumable?: boolean;
       quoteId?: string;
@@ -1284,113 +1750,94 @@ export class GatewayPolicyEngine {
       feeDest?: string;
       feeTokenProgram?: string;
       feeAmount: bigint;
+      ledgerOpens?: LedgerOpens;
     },
     scope: { kem: number; nOut: number; extraAtas: number },
-  ): Promise<FeeQuoteResult> {
+  ): Promise<PricedRelay> {
     const feeMint = params.feeMint!;
     const feeDest = params.feeDest!;
     const isNativeSolFee = feeMint === SYSTEM_PROGRAM_ID;
+    const wrongFeeAccount = (expected: string) =>
+      new GatewayHttpError(
+        422,
+        "INVALID_FEE_ACCOUNT",
+        `Fee destination ${feeDest} does not match this gateway's fee account ${expected} for ${feeMint}.`,
+      );
+
     if (params.quoteId !== undefined) {
-      const bound = this.requireStoredQuote(params.quoteId);
-      const opMatch =
-        bound.operation === canonicalOp(params.operation) ||
-        (bound.operation === "spend" && canonicalOp(params.operation) === "exit");
-      if (!opMatch) {
+      const terms = this.requireQuote(params.quoteId);
+      const quotedOp = QUOTE_OPERATIONS[terms.operation];
+      const op = canonicalOp(params.operation);
+      if (quotedOp !== op && !(quotedOp === "spend" && op === "exit")) {
         throw new GatewayHttpError(
           422,
           "QUOTE_OPERATION_MISMATCH",
-          `Quote ${params.quoteId} was issued for "${bound.operation}", not "${params.operation}". Request a fresh quote.`,
+          `This quote was issued for "${quotedOp}", not "${params.operation}". Request a fresh quote.`,
         );
       }
-      if (bound.suiteId !== params.suiteId) {
+      if (terms.suiteId !== params.suiteId) {
         throw new GatewayHttpError(
           422,
           "QUOTE_SCOPE_MISMATCH",
-          `Quote ${params.quoteId} was issued for suiteId=${bound.suiteId}, not suiteId=${params.suiteId}. Request a fresh quote.`,
+          `This quote was issued for suiteId=${terms.suiteId}, not suiteId=${params.suiteId}. Request a fresh quote.`,
         );
       }
-      if (bound.quote.feeMint !== feeMint) {
-        throw new GatewayHttpError(
-          422,
-          "QUOTE_MINT_MISMATCH",
-          `Quote ${params.quoteId} was issued for ${bound.quote.feeMint}, not ${feeMint}. Request a fresh quote.`,
-        );
+      if (!terms.isForMint(feeMint)) {
+        throw new GatewayHttpError(422, "QUOTE_MINT_MISMATCH", `This quote was not issued for a fee in ${feeMint}. Request a fresh quote.`);
       }
-      if (bound.kemCount < scope.kem || bound.nOut < scope.nOut || bound.extraAtaCount < scope.extraAtas) {
+      if (terms.kemCount < scope.kem || terms.nOut < scope.nOut || terms.extraAtaCount < scope.extraAtas) {
         throw new GatewayHttpError(
           422,
           "QUOTE_SCOPE_MISMATCH",
-          `Quote ${params.quoteId} does not cover this relay's scope (kem=${scope.kem}, nOut=${scope.nOut}, extraAtas=${scope.extraAtas}).`,
+          `This quote does not cover the relay's scope (kem=${scope.kem}, nOut=${scope.nOut}, extraAtas=${scope.extraAtas}).`,
         );
       }
-      if (bound.expectedFeeAta !== feeDest) {
+      if (params.isResumable && !terms.resumable) {
         throw new GatewayHttpError(
           422,
-          "INVALID_FEE_ACCOUNT",
-          `Fee destination ${feeDest} does not match this gateway's expected fee destination ${bound.expectedFeeAta}.`,
+          "QUOTE_SCOPE_MISMATCH",
+          "This quote did not include 2-stage resumable verification overhead. Re-quote with isResumable=true.",
         );
       }
-      if (params.feeAmount < bound.minRequiredAtomic) {
+      const expectedFeeDest = isNativeSolFee ? this.config.feeOwner : this.resolveFeeAta(feeMint, params.feeTokenProgram);
+      if (feeDest !== expectedFeeDest) throw wrongFeeAccount(expectedFeeDest);
+      if (params.feeAmount < terms.totalFeeAtomic) {
         throw new GatewayHttpError(
           402,
           "INSUFFICIENT_FEE",
-          `Settlement fee ${params.feeAmount} is below quoted minimum ${bound.minRequiredAtomic} for ${feeMint}.`,
+          `Settlement fee ${params.feeAmount} is below quoted minimum ${terms.totalFeeAtomic} for ${feeMint}.`,
         );
       }
-      if (params.isResumable && params.suiteId === SUITE_1IN_UNION) {
-        // A suite-1 spend relayed through the 2-stage path costs one more transaction than a quote
-        // issued without `isResumable` covers.
-        const resumableFloor = this.computeLamportComponents({
-          operation: params.operation,
-          suiteId: params.suiteId,
-          isResumable: true,
-          kemCount: scope.kem,
-          nOut: scope.nOut,
-          ataCreationRentLamports: BigInt(bound.quote.ataCreationRentLamports ?? "0"),
-          ticketRentLamports: BigInt(bound.quote.escrowTicketRentLamports ?? "0"),
-        });
-        if (this.config.pricingMode !== "subsidized" && BigInt(bound.quote.quotedLamportsTotal) < resumableFloor.totalLamports) {
-          throw new GatewayHttpError(
-            422,
-            "QUOTE_SCOPE_MISMATCH",
-            `Quote ${params.quoteId} did not include 2-stage resumable verification overhead. Re-quote with isResumable=true.`,
-          );
-        }
-      }
-      if (params.quoteUse !== undefined) {
-        if (bound.usedFor !== undefined && bound.usedFor !== params.quoteUse) {
-          throw new GatewayHttpError(
-            409,
-            "QUOTE_ALREADY_USED",
-            `Quote ${params.quoteId} was already used for another payment. Request a fresh quote for this one.`,
-          );
-        }
-        bound.usedFor = params.quoteUse;
-      }
-      return bound.quote;
+      return {
+        quotedLamportsTotal: terms.quotedLamportsTotal,
+        amortizedRent: terms.amortizedRentLamports,
+        ataRent: terms.ataCreationRentLamports,
+        ticketRent: terms.escrowTicketRentLamports,
+        ledgerOpenRent: terms.ledgerOpenRentLamports,
+        createsFeeAccount: terms.createsFeeAccount,
+        ...(params.quoteUse !== undefined
+          ? { quote: { id: params.quoteId, use: params.quoteUse, expiresAtMs: terms.expiresAtSec * 1_000 } }
+          : {}),
+      };
     }
 
-    const liveQuote = await this.quoteAsync({
-      operation: params.operation,
-      mint: feeMint,
-      isNativeSol: isNativeSolFee,
-      isResumable: params.isResumable,
-      suiteId: params.suiteId,
-      kemCount: scope.kem,
-      nOut: scope.nOut as 0 | 1 | 2 | 3,
-      extraAtaCount: scope.extraAtas,
-    });
-    const expectedFeeDest = isNativeSolFee
-      ? this.config.feeOwner
-      : this.resolveFeeAta(feeMint, params.feeTokenProgram ?? liveQuote.tokenProgram);
-    if (feeDest !== expectedFeeDest && feeDest !== liveQuote.feeAta) {
-      throw new GatewayHttpError(
-        422,
-        "INVALID_FEE_ACCOUNT",
-        `Fee destination ${feeDest} does not match this gateway's fee account ${expectedFeeDest} for ${feeMint}.`,
-      );
-    }
-    const minRequired = BigInt(liveQuote.totalFeeAtomic);
+    const live = await this.quoteAsync(
+      {
+        operation: params.operation,
+        mint: feeMint,
+        isNativeSol: isNativeSolFee,
+        isResumable: params.isResumable,
+        suiteId: params.suiteId,
+        kemCount: scope.kem,
+        nOut: scope.nOut as 0 | 1 | 2 | 3,
+        extraAtaCount: scope.extraAtas,
+        ledgerOpens: params.ledgerOpens,
+      },
+      Date.now(),
+      "relay",
+    );
+    if (feeDest !== live.feeAta) throw wrongFeeAccount(live.feeAta);
+    const minRequired = BigInt(live.totalFeeAtomic);
     if (params.feeAmount < minRequired) {
       throw new GatewayHttpError(
         402,
@@ -1398,18 +1845,18 @@ export class GatewayPolicyEngine {
         `Settlement fee ${params.feeAmount} is below the required ${minRequired} atomic units of ${feeMint}. Call POST /v1/quote and send its quoteId with the relay, so the price you built the settlement from is the one that is checked.`,
       );
     }
-    return liveQuote;
+    return {
+      quotedLamportsTotal: BigInt(live.quotedLamportsTotal),
+      amortizedRent: BigInt(live.amortizedLedgerRentLamports) + BigInt(live.amortizedKemRentLamports),
+      ataRent: BigInt(live.ataCreationRentLamports),
+      ticketRent: BigInt(live.escrowTicketRentLamports),
+      ledgerOpenRent: BigInt(live.ledgerOpenRentLamports),
+      createsFeeAccount: live.feeAtaExists === false,
+    };
   }
 }
 
-/** The hold one relay places on the daily operator budget, and how much of it a confirmed settlement returns. */
-export interface RelayBudgetReservation {
-  /** Lamports held while the relay runs. */
-  lamports: bigint;
-  /** Part of the hold released when the settlement confirms (repaid by the fee, or never spent). */
-  releaseOnConfirm: bigint;
-  /** UTC date of the daily budget the hold was taken from; releases name this day. */
-  budgetDay: string;
-  /** Whether the fee was priced to include creating the gateway's own fee token account. */
-  createsFeeAccount: boolean;
+/** The shared store cannot hold another key: nothing is relayed without its lock or its budget. */
+export function stateUnavailable(): GatewayHttpError {
+  return new GatewayHttpError(503, "GATEWAY_BUSY", "This gateway is tracking as many relays as it can hold; retry shortly or submit directly on Solana (Direct Self-Pay).");
 }

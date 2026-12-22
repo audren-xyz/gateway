@@ -1,0 +1,196 @@
+// Requests nobody signed, or that the program would refuse, cannot hold up or use up a Card, a swap
+// ticket or a note that is someone else's.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { ixCardReclaim, ixCardSwap } from "@audren-xyz/sdk";
+import { FREE_CARD_TAPS_PER_DAY, InMemoryCounterStore, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, WSOL_MINT } from "../dist/index.js";
+import { b64, CHAIN_ACCOUNTS, post, signCardIx, signCardReclaim } from "./fixtures.mjs";
+import {
+  BASE_FEE, directExit, heavySettle, liveGateway, mockChain, newKey, nf, PID, relayCard, relayVault, routedGateway, ROUTER_PROGRAM, routerAccounts,
+  ticketFor, USDC, usdcAta, usdcCard,
+  remoteStore,
+} from "./relay-harness.mjs";
+
+const answer = async (res) => { const body = await res.json(); return [res.status, body.error ?? body.status]; };
+/** Sends a Card instruction exactly as given. */
+const sendCard = async (gw, data, accounts) => answer(await gw.handler(post("/v1/relay/card", { instructionBase64: b64(data), accounts })));
+const withByte = (bytes, at, value) => { const out = Uint8Array.from(bytes); out[at] = value; return out; };
+const withKey = (keys, at, pubkey) => keys.map((k, i) => (i === at ? { ...k, pubkey } : k));
+
+test("Only taps that the Card's holder signed for exactly this payment reach the Card's daily count and its lock", async () => {
+  const gw = routedGateway();
+  const card = usdcCard(gw.op, { nextTap: 3 });
+  const tap = card.tap();
+  const signed = signCardIx(tap.data, tap.keys);
+  const invalid = [400, "INVALID_CARD_SIGNATURE"];
+
+  for (let i = 0; i <= FREE_CARD_TAPS_PER_DAY; i++) assert.deepEqual(await sendCard(gw, tap.data, tap.keys), invalid);
+  assert.deepEqual(await sendCard(gw, withByte(signed, 4, signed[4] ^ 1), tap.keys), invalid, "another amount");
+  assert.deepEqual(await sendCard(gw, withByte(signed, 20, signed[20] ^ 1), tap.keys), invalid, "another expiry");
+  assert.deepEqual(await sendCard(gw, signed, withKey(tap.keys, 5, usdcAta(newKey()))), invalid, "another recipient");
+  const other = usdcCard(gw.op, { nextTap: 3 });
+  assert.deepEqual(await sendCard(gw, signed, withKey(tap.keys, 1, other.cardPdaAddress)), invalid, "another Card with the same keys");
+  const used = card.tap({ leafIdx: 2 });
+  assert.deepEqual(await answer(await relayCard(gw.handler, used)), [409, "CARD_TAP_USED"]);
+  assert.equal(gw.calls.card, 0);
+  assert.equal(await gw.policy.getDailySponsoredLamports("card"), 0n);
+
+  for (let i = 0; i < FREE_CARD_TAPS_PER_DAY; i++) assert.deepEqual(await sendCard(gw, signed, tap.keys), [200, "confirmed"]);
+  assert.deepEqual(await sendCard(gw, signed, tap.keys), [429, "CARD_DAILY_LIMIT"]);
+});
+
+test("A tap bound to this gateway's wallet is refused for any other payer, and one Solana refuses before it is sent is not counted", async () => {
+  let refuse = true;
+  const gw = routedGateway({
+    executor: {
+      async relayCard() {
+        if (refuse) throw new Error("refused in preflight");
+        return { status: "confirmed", signatures: ["c"], finalSignature: "c", slot: 5 };
+      },
+    },
+  });
+  const card = usdcCard(gw.op);
+  const tap = card.tap();
+  const bound = withByte(tap.data, 1, 2);
+  const elsewhere = signCardIx(bound, withKey(tap.keys, 0, newKey()));
+  assert.deepEqual(await sendCard(gw, elsewhere, tap.keys), [400, "INVALID_CARD_SIGNATURE"]);
+  for (let i = 0; i < FREE_CARD_TAPS_PER_DAY + 5; i++) assert.equal((await relayCard(gw.handler, tap)).status, 500);
+  refuse = false;
+  assert.deepEqual(await sendCard(gw, signCardIx(bound, tap.keys), tap.keys), [200, "confirmed"]);
+});
+
+test("A Card swap is checked against the route the program hashes: writable flags as the runtime sets them, the Card read-only", async () => {
+  const gw = routedGateway();
+  const card = usdcCard(gw.op);
+  const pool = newKey();
+  const meta = (pubkey, isWritable = false) => ({ pubkey, isSigner: false, isWritable });
+  const swap = ixCardSwap({
+    programId: PID, payer: gw.op.publicKey, cardPda: card.cardPdaAddress, cardAta: card.cardAta, dstAta: newKey(), srcMint: USDC,
+    srcTokProg: SPL_TOKEN_PROGRAM_ID, dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID, routerProg: ROUTER_PROGRAM,
+    routerAccs: [meta(card.cardPdaAddress), meta(card.cardAta), meta(pool, true), meta(pool), meta(SYSTEM_PROGRAM_ID, true), meta(newKey())],
+    flags: 0, leafIdx: 1, maxIn: 5n, minOut: 1n, expirySlot: 900_000n, proof: new Uint8Array(896), routerIxData: new Uint8Array(24).fill(1),
+  });
+  const signed = signCardIx(swap.data, swap.keys);
+  assert.deepEqual(await sendCard(gw, signed, swap.keys), [200, "confirmed"]);
+  const invalid = [400, "INVALID_CARD_SIGNATURE"];
+  assert.deepEqual(await sendCard(gw, signed, withKey(swap.keys, swap.keys.length - 1, newKey())), invalid, "another route account");
+  assert.deepEqual(await sendCard(gw, signed, swap.keys.map((k, i) => (i === swap.keys.length - 1 ? { ...k, isWritable: true } : k))), invalid, "a flag raised");
+  assert.deepEqual(await sendCard(gw, withByte(signed, signed.length - 1, 9), swap.keys), invalid, "other router data");
+  assert.deepEqual(await sendCard(gw, signed, withKey(swap.keys, 3, newKey())), invalid, "another destination");
+  assert.equal(gw.calls.card, 1);
+});
+
+test("A Card is reclaimed only to its own reclaim address, with its recovery signature or after its inactivity timeout", async () => {
+  const gw = routedGateway(); // its RPC node is at slot 1,000
+  const reclaimDest = usdcAta(newKey());
+  const reclaim = (card, { dest = reclaimDest, coldSig } = {}) => {
+    const ix = ixCardReclaim({
+      programId: PID, payer: gw.op.publicKey, cardPda: card.cardPdaAddress, assetKind: 1, cardAta: card.cardAta, mint: USDC, tokenProg: SPL_TOKEN_PROGRAM_ID,
+      reclaimDest: dest, coldSig,
+    });
+    return sendCard(gw, ix.data, ix.keys);
+  };
+  const waiting = usdcCard(gw.op, { reclaimDest, inactivitySlots: 500n, reclaimAfterSlot: 1_001n });
+  assert.deepEqual(await reclaim(waiting), [409, "CARD_RECLAIM_TOO_EARLY"]);
+  const never = usdcCard(gw.op, { reclaimDest, inactivitySlots: 0n });
+  assert.deepEqual(await reclaim(never), [409, "CARD_RECLAIM_TOO_EARLY"]);
+  const idle = usdcCard(gw.op, { reclaimDest, inactivitySlots: 500n, reclaimAfterSlot: 1_000n });
+  assert.deepEqual(await reclaim(idle, { dest: usdcAta(newKey()) }), [400, "INVALID_CARD_ACCOUNTS"]);
+  const coldSig = signCardReclaim(never.cardPdaAddress, reclaimDest);
+  assert.deepEqual(await reclaim(waiting, { coldSig }), [400, "INVALID_CARD_SIGNATURE"], "another Card's signature");
+  assert.equal(gw.calls.card, 0);
+  assert.deepEqual(await reclaim(never, { coldSig }), [200, "confirmed"]);
+  assert.deepEqual(await reclaim(idle), [200, "confirmed"]);
+});
+
+test("A swap ticket's settlement must be the one it was opened for, and its refund waits for its expiry", async () => {
+  const gw = routedGateway(); // its RPC node is at slot 1,000
+  const routerIxData = new Uint8Array(24).fill(1);
+  const settle = async (ix) => answer(await relayVault(gw.handler, "heavy_settle", ix, { proofBase64: undefined }));
+  const build = (nfByte, extra = {}) => {
+    const routerAccs = routerAccounts(nf(nfByte), 8);
+    const ix = heavySettle(gw.op, nfByte, { routerAccs, routerIxData, ...extra });
+    return { ix, open: (expirySlot) => CHAIN_ACCOUNTS.set(ix.keys[4].pubkey, ticketFor(ix, nf(nfByte), { routerAccs, routerIxData, expirySlot })) };
+  };
+  const refundOf = (ix) => ({ data: new Uint8Array([0x0e, 1]), keys: ix.keys.slice(0, 18) });
+
+  const { ix, open } = build(0xa1);
+  const mismatch = [400, "INVALID_SETTLEMENT_ACCOUNTS"];
+  assert.deepEqual(await settle({ data: withByte(ix.data, ix.data.length - 1, 9), keys: ix.keys }), mismatch, "other router data");
+  assert.deepEqual(await settle({ data: ix.data, keys: withKey(ix.keys, ix.keys.length - 1, newKey()) }), mismatch, "another route account");
+  assert.deepEqual(await settle({ data: ix.data, keys: withKey(ix.keys, 11, newKey()) }), mismatch, "another escrow account");
+  assert.deepEqual(await settle(refundOf(ix)), [409, "TICKET_NOT_EXPIRED"]);
+  assert.equal(gw.calls.vault, 0);
+  open(1_000n);
+  assert.deepEqual(await settle(ix), [200, "confirmed"], "the ticket still settles in its last slot, and nothing refused above made it wait");
+  open(999n);
+  assert.deepEqual(await settle(ix), [409, "TICKET_EXPIRED"]);
+  assert.deepEqual(await settle(refundOf(ix)), [200, "confirmed"]);
+
+  const paged = build(0xa2, { liveNextSeq: 255, memoPage2: 1 });
+  assert.deepEqual(await settle(paged.ix), [200, "confirmed"], "the route is found behind the second pages");
+
+  CHAIN_ACCOUNTS.delete(ix.keys[4].pubkey);
+  assert.deepEqual(await settle(ix), [409, "TICKET_NOT_OPEN"]);
+  let reads = 0;
+  gw.executor.getAccountInfo = async (address) => ((reads += 1) < 3 ? null : CHAIN_ACCOUNTS.get(address) ?? null);
+  open(900_000n);
+  assert.deepEqual(await settle(ix), [200, "confirmed"], "a ticket the RPC node sees a moment late is waited for");
+});
+
+test("A lock whose answer was lost is released, and a relay that waited for a failing copy of itself waits out the cooldown", async () => {
+  const store = new InMemoryCounterStore();
+  let lose = null;
+  const stateStore = remoteStore(store, {
+    after: async (m, args) => { if (m === "apply" && args[0].some((s) => s.op === "add" && lose?.(s.key))) { lose = null; throw new Error("the answer was lost"); } },
+  });
+  let relays = 0;
+  const gw = routedGateway({
+    policy: { stateStore },
+    executor: { async relayVault() { relays += 1; return { status: "confirmed", signatures: ["s"], finalSignature: "s", slot: 4 }; } },
+  });
+  const exit = directExit(gw.op, { nfByte: 0xb1, recipient: newKey() });
+  lose = (key) => key.startsWith("lock|note|");
+  assert.equal((await relayVault(gw.handler, "exit", exit)).status, 500);
+  assert.equal(relays, 0);
+  assert.equal((await relayVault(gw.handler, "exit", exit)).status, 200, "the note is free again");
+
+  // A copy fails after this relay's first check and gives the lock back just before this relay takes it.
+  const late = directExit(gw.op, { nfByte: 0xb2, recipient: newKey() });
+  const note = `note|${"b2".repeat(32)}`;
+  const { apply } = stateStore;
+  stateStore.apply = async (steps) => {
+    if (steps.some((s) => s.op === "add" && s.key === `lock|${note}`)) store.set(`wait|${note}`, Date.now() + 30_000, 30_000);
+    return apply(steps);
+  };
+  assert.deepEqual(await answer(await relayVault(gw.handler, "exit", late)), [429, "NULLIFIER_COOLDOWN"]);
+  assert.equal(relays, 1);
+});
+
+test("Every relay can be looked up afterwards, also one the client gave no operation id", async () => {
+  const gw = liveGateway();
+  const res = await relayVault(gw.handler, "exit", directExit(gw.op, { nfByte: 0xc1, recipient: newKey() }));
+  const { operationId } = await res.json();
+  assert.match(operationId, /^op_[0-9a-f]{32}$/);
+  const status = await gw.handler(new Request(`https://gw.test/v1/operations/${operationId}`));
+  assert.equal((await status.json()).status, "confirmed");
+});
+
+test("The operator's balance is claimed until a relay's rent is locked, also across the end of a counting period", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 - 1_000 });
+  const chain = mockChain();
+  const claimed = [];
+  const gw = liveGateway({ chain });
+  chain.holdBack = (tx) => { claimed.push(gw.policy.claimedBalanceLamports()); return false; };
+  const proof = new Uint8Array(12_000).fill(7);
+  assert.equal((await relayVault(gw.handler, "exit", directExit(gw.op, { nfByte: 0xd1, recipient: newKey() }), { proofBase64: b64(proof) })).status, 200);
+  const [first, second] = await Promise.all(claimed);
+  assert.equal(first - second, BigInt(48 + proof.length + 128) * 2575n, "once the proof account exists its rent has left the balance and is claimed no more");
+  assert.equal(await gw.policy.claimedBalanceLamports(), 0n);
+
+  const running = await gw.policy.claimWorkingBalance(10n * BASE_FEE, async () => undefined);
+  t.mock.timers.setTime(Date.now() + 2_000);
+  assert.equal(await gw.policy.claimedBalanceLamports(), 10n * BASE_FEE, "a relay that started in the last period still counts");
+  await running.release();
+  assert.equal(await gw.policy.claimedBalanceLamports(), 0n);
+});

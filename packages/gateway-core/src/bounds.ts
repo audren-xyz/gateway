@@ -216,3 +216,11 @@ export function optionalIntInRange(v: unknown, field: string, min: number, max: 
   }
   return v;
 }
+
+/**
+ * Solana lets one instruction add 10,240 bytes to an account, so `0x09 WriteProofChunk` creates a
+ * `ProofBuf` of at most that size and grows it by as much with each later chunk.
+ */
+export const PROOF_BUF_GROWTH_BYTES = 10_240;
+/** Most proof bytes in one chunk, whatever the transaction size: the first one shares the account with its header. */
+export const MAX_PROOF_CHUNK_BYTES = PROOF_BUF_GROWTH_BYTES - 48;

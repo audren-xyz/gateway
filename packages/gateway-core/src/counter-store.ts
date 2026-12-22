@@ -1,28 +1,82 @@
 /**
- * Counter store behind the gateway's per-client rate limiter, daily operator budget and per-upstream
- * call ceilings.
+ * Counter store behind everything the gateway counts or locks: the operator's daily budgets, the
+ * relay lock of each note, quote use, per-client rate limits and per-upstream call ceilings.
  *
- * The default `InMemoryCounterStore` lives in one Worker isolate or Node process. A deployment with
- * several replicas that needs deployment-wide limits injects a store backed by shared state (a
- * Durable Object, Redis, a SQL row) implementing the same three operations atomically.
+ * `InMemoryCounterStore` lives in one process. A deployment that runs in several instances at once
+ * (every Cloudflare Worker does) gives `GatewayPolicyEngine` a `stateStore` backed by shared state,
+ * so a budget or a lock holds for the whole deployment: the Cloudflare gateway uses a Durable Object.
  */
+
+import { sha256 } from "@noble/hashes/sha2.js";
+
+/** One part of an `apply`. */
+export type CounterStep =
+  /** Adds `amount`, if the counter then stays `<= limit`. It expires `ttlMs` after it leaves zero. */
+  | { op: "add"; key: string; amount: number; limit: number; ttlMs: number }
+  /** Subtracts `amount`, never below zero. */
+  | { op: "subtract"; key: string; amount: number }
+  /** Holds only while the counter reads exactly `value` (`0` when it does not exist). */
+  | { op: "expect"; key: string; value: number }
+  /** Holds only while the counter reads `value` or more. */
+  | { op: "atLeast"; key: string; value: number };
 
 export interface GatewayCounterStore {
   /**
+   * Carries out every step in order as one indivisible change, or none of them when one does not hold,
+   * and reports which. A store may send the same change again after a lost answer, so callers include
+   * a condition that the change itself makes untrue.
+   */
+  apply(steps: readonly CounterStep[]): boolean | Promise<boolean>;
+  /**
    * Adds `amount` to counter `key` iff the result stays `<= limit`, and reports whether it was added.
-   * A counter expires `ttlMs` after its first increment. A store that cannot track another key
-   * returns `false`: it never discards a live counter to make room.
+   * A counter expires `ttlMs` after it leaves zero. A store that cannot track another key returns
+   * `false`: it never discards a live counter to make room.
    */
   add(key: string, amount: number, limit: number, ttlMs: number): boolean | Promise<boolean>;
-  /** Subtracts `amount` from a live counter, never below zero. */
+  /** Subtracts `amount` from a live counter, never below zero. A counter at zero no longer exists. */
   subtract(key: string, amount: number): void | Promise<void>;
   /** Current value of a live counter, `0` when absent or expired. */
   get(key: string): number | Promise<number>;
+  /** Stores `value` under `key` for `ttlMs`, replacing whatever is there. A store with no room for another key ignores it. */
+  set(key: string, value: number, ttlMs: number): void | Promise<void>;
 }
 
 interface CounterEntry {
   value: number;
   expiresAtMs: number;
+}
+
+/**
+ * Works out what `steps` leave in each counter they change, given what the counters read now, or
+ * `null` when a step does not hold. `ttlMs` is set for a counter that leaves zero, whose lifetime
+ * starts with this change.
+ */
+export function resolveCounterSteps(
+  steps: readonly CounterStep[],
+  read: (key: string) => number,
+): Map<string, { value: number; ttlMs?: number }> | null {
+  const changed = new Map<string, { value: number; ttlMs?: number }>();
+  for (const step of steps) {
+    const value = changed.get(step.key)?.value ?? read(step.key);
+    if (step.op === "expect") {
+      if (value !== step.value) return null;
+      continue;
+    }
+    if (step.op === "atLeast") {
+      if (value < step.value) return null;
+      continue;
+    }
+    if (!Number.isFinite(step.amount) || step.amount < 0) return null;
+    if (step.op === "subtract") {
+      if (value > 0) changed.set(step.key, { ...changed.get(step.key), value: Math.max(0, value - step.amount) });
+      continue;
+    }
+    if (value + step.amount > step.limit) return null;
+    if (step.amount > 0) {
+      changed.set(step.key, { ...(value > 0 ? changed.get(step.key) : { ttlMs: step.ttlMs }), value: value + step.amount });
+    }
+  }
+  return changed;
 }
 
 export class InMemoryCounterStore implements GatewayCounterStore {
@@ -33,7 +87,7 @@ export class InMemoryCounterStore implements GatewayCounterStore {
 
   constructor(opts?: { maxKeys?: number; now?: () => number }) {
     this.maxKeys = Math.max(1, Math.floor(opts?.maxKeys ?? 50_000));
-    this.now = opts?.now ?? Date.now;
+    this.now = opts?.now ?? (() => Date.now());
   }
 
   get size(): number {
@@ -47,31 +101,41 @@ export class InMemoryCounterStore implements GatewayCounterStore {
     }
   }
 
-  add(key: string, amount: number, limit: number, ttlMs: number): boolean {
-    if (!Number.isFinite(amount) || amount < 0) return false;
+  /** Whether `keys` new keys fit, after dropping expired ones when the table is full. */
+  private hasRoom(nowMs: number, keys: number): boolean {
+    if (this.entries.size + keys <= this.maxKeys) return true;
+    // A full table is swept at most once per second so a flood of fresh keys cannot turn every
+    // request into a full scan; while it stays full of live counters, new keys are refused.
+    if (nowMs - this.lastSweepMs >= 1_000) this.sweep(nowMs);
+    return this.entries.size + keys <= this.maxKeys;
+  }
+
+  apply(steps: readonly CounterStep[]): boolean {
     const nowMs = this.now();
-    const cur = this.entries.get(key);
-    if (cur && cur.expiresAtMs > nowMs) {
-      if (cur.value + amount > limit) return false;
-      cur.value += amount;
-      return true;
+    const changed = resolveCounterSteps(steps, (key) => this.get(key));
+    if (!changed) return false;
+    const live = (key: string) => (this.entries.get(key)?.expiresAtMs ?? 0) > nowMs;
+    let keys = 0;
+    for (const [key, { value }] of changed) keys += Number(value > 0) - Number(live(key));
+    if (keys > 0 && !this.hasRoom(nowMs, keys)) return false;
+    for (const [key, { value, ttlMs }] of changed) {
+      if (value === 0) this.entries.delete(key);
+      else this.entries.set(key, { value, expiresAtMs: ttlMs === undefined ? this.entries.get(key)!.expiresAtMs : nowMs + ttlMs });
     }
-    if (amount > limit) return false;
-    if (cur) this.entries.delete(key);
-    if (this.entries.size >= this.maxKeys) {
-      // A full table is swept at most once per second so a flood of fresh keys cannot turn every
-      // request into a full scan; while it stays full of live counters, new keys are refused.
-      if (nowMs - this.lastSweepMs >= 1_000) this.sweep(nowMs);
-      if (this.entries.size >= this.maxKeys) return false;
-    }
-    this.entries.set(key, { value: amount, expiresAtMs: nowMs + ttlMs });
     return true;
   }
 
+  add(key: string, amount: number, limit: number, ttlMs: number): boolean {
+    return this.apply([{ op: "add", key, amount, limit, ttlMs }]);
+  }
+
   subtract(key: string, amount: number): void {
-    const cur = this.entries.get(key);
-    if (!cur || cur.expiresAtMs <= this.now()) return;
-    cur.value = Math.max(0, cur.value - Math.max(0, amount));
+    this.apply([{ op: "subtract", key, amount }]);
+  }
+
+  set(key: string, value: number, ttlMs: number): void {
+    const nowMs = this.now();
+    if (this.entries.has(key) || this.hasRoom(nowMs, 1)) this.entries.set(key, { value, expiresAtMs: nowMs + ttlMs });
   }
 
   get(key: string): number {
@@ -79,6 +143,50 @@ export class InMemoryCounterStore implements GatewayCounterStore {
     if (!cur || cur.expiresAtMs <= this.now()) return 0;
     return cur.value;
   }
+}
+
+const UTF8 = new TextEncoder();
+
+/** A claim's owner as a positive integer below 2^48, so that it fits a counter exactly. */
+export function ownerTag(owner: string): number {
+  const h = sha256(UTF8.encode(owner));
+  let tag = 0;
+  for (let i = 0; i < 6; i++) tag = tag * 256 + h[i];
+  return tag + 1;
+}
+
+/**
+ * Claims `key` for `owner` until it is released or `ttlMs` passes, in one atomic change that includes
+ * the steps in `along`: of several instances that claim the same key at once, one gets `"claimed"`;
+ * the others learn whether it is held for the `"same"` owner or for an `"other"` one. For an owner
+ * that claims a key once, `"same"` is its own claim, whose first answer was lost. `"unavailable"`
+ * means the store could not take the key.
+ */
+export async function claimKey(
+  store: GatewayCounterStore,
+  key: string,
+  owner: string,
+  ttlMs: number,
+  along: readonly CounterStep[] = [],
+): Promise<"claimed" | "same" | "other" | "unavailable"> {
+  const tag = ownerTag(owner);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (await store.apply([{ op: "expect", key, value: 0 }, { op: "add", key, amount: tag, limit: tag, ttlMs }, ...along])) return "claimed";
+    const holder = await store.get(key);
+    if (holder !== 0) return holder === tag ? "same" : "other";
+    // Released between the two reads: try once more.
+  }
+  return "unavailable";
+}
+
+/** Releases a claim, and carries out the steps in `along` with it, if `owner` still holds it. */
+export async function releaseKey(store: GatewayCounterStore, key: string, owner: string, along: readonly CounterStep[] = []): Promise<void> {
+  const tag = ownerTag(owner);
+  await store.apply([
+    { op: "expect", key, value: tag },
+    { op: "subtract", key, amount: tag },
+    ...along,
+  ]);
 }
 
 /** Per-minute call ceiling for one upstream, shared by every component that talks to it. */

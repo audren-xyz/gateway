@@ -310,6 +310,17 @@ test("The Worker boots under wrangler dev with no operator key, serves the read 
   }
 });
 
+test("A Worker deployed without its state object reports that it is not ready", async () => {
+  const { createCloudflareGatewayRuntime } = await import("../dist/runtime.js");
+  const rpcError = async () => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: "mock rpc down" } }));
+  const health = async (env) => (await createCloudflareGatewayRuntime({ CLUSTER: "devnet", SOLANA_RPC_URL: "https://rpc.test", ...env }, rpcError).handler(new Request("https://gw.test/v1/health"))).json();
+  const missing = await health({});
+  assert.equal(missing.ready, false);
+  assert.ok(missing.blockers.some((b) => /GATEWAY_STATE Durable Object binding is missing/.test(b)));
+  const bound = await health({ GATEWAY_STATE: { getByName: () => ({}) } });
+  assert.ok(!bound.blockers.some((b) => /GATEWAY_STATE/.test(b)));
+});
+
 test("Cloudflare Worker buildRuntime blocks CLUSTER=localnet without SOLANA_RPC_URL", async () => {
   const { createCloudflareGatewayHandler } = await import("../dist/runtime.js");
   const seenUrls = [];

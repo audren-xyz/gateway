@@ -1,4 +1,5 @@
 import test from "node:test";
+import { holdLamports, remoteStore } from "./relay-harness.mjs";
 import assert from "node:assert/strict";
 import {
   AudrenLedgerState,
@@ -93,7 +94,9 @@ import {
   b64,
   cardAccountData,
   cardPayIx,
+  signedCardBody,
   ledgerSync,
+  OPEN_PAGES,
   nativeSpendIx,
   post,
   relayExecutorMock,
@@ -229,7 +232,7 @@ test("A fresh witness is refused with 409 for a nullifier that has been spent, a
   assert.ok(priorities.every((p) => p === "relay"), "a settlement's ledger read uses the calls reserved for relays");
 });
 
-test("GmaSyncEngine verifies O(1) Forest + 256-Shard IMT via NullifierPage, triggers >=85% pre-opener, and relays adaptive 4/8/12 kB & ML-DSA-44", async () => {
+test("GmaSyncEngine verifies O(1) Forest + 256-Shard IMT via NullifierPage, names the pages to open from 85% full, and relays adaptive 4/8/12 kB & ML-DSA-44", async () => {
   const pid = DEFAULT_PROGRAM_ID;
   const addrs = createGmaAddressDeriver(pid, { epoch: 0 });
   const nfA = new Uint8Array(32).fill(0x11);
@@ -261,17 +264,22 @@ test("GmaSyncEngine verifies O(1) Forest + 256-Shard IMT via NullifierPage, trig
   assert.equal(snap.forestRootHex, bytesToHex(mock.forest.snapshotHash()));
   assert.deepEqual(snap.checkpointSeqs, [225]);
   assert.ok(snap.leafPageFillPct >= 85 && snap.memoPageFillPct >= 85);
-  assert.equal(snap.preopenActions.length, 2, "Both LeafPage & CompactMemoPage >= 85% trigger pre-open");
-  assert.equal(snap.preopenActions[0].ixData[0], 0x0b); // InitLeafPage
-  assert.equal(snap.preopenActions[1].ixData[0], 0x08); // InitCompactMemoPage
+  assert.deepEqual(
+    snap.pagesToOpen.map((p) => [p.kind, p.pageId, p.address]),
+    [["leaf", 1, addrs.leafPagePda(1).address], ["memo", 1, addrs.memoPagePda(1).address]],
+    "a LeafPage and a CompactMemoPage that are 85% full call for the page after them",
+  );
 
-  const opened = [];
-  const sigs = await sync.executePreopenActions(async (a) => {
-    opened.push(a.kind);
-    return `open_${a.kind}_${a.targetPageId}`;
-  });
-  assert.deepEqual(opened, ["leaf", "memo"]);
-  assert.deepEqual(sigs, ["open_leaf_1", "open_memo_1"]);
+  // The program moves on to the next memo or mail page when one fills, whether or not that page
+  // exists yet. A missing current page is the first thing to open, and never stops the sync.
+  const missingActive = new GmaSyncEngine(
+    { getMultipleAccounts: async (list) => (await provider.getMultipleAccounts(list)).map((acc, i) => ([addrs.memoPagePda(0).address, addrs.ctPagePda(0).address].includes(list[i]) ? null : acc)) },
+    addrs,
+  );
+  const gap = await missingActive.sync();
+  assert.deepEqual(gap.pagesToOpen.map((p) => [p.kind, p.pageId]), [["leaf", 1], ["memo", 0], ["ct", 0]]);
+  assert.equal(gap.pages.activeMemoPageExists, false);
+  assert.equal(gap.pages.activeCtPageExists, false);
 
   // Verify live operator-signed 4 kB (chunked 0x09 + 0x04) AND 8/12 kB (2-TX!) AND SIMD-0759 ML-DSA-44 on zero-conjecture SUITE_1IN_UNION!
   const opEd = parseOperatorSecretKey("11".repeat(32), "ed25519");
@@ -1137,16 +1145,7 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
   const merchantAta = deriveAssociatedTokenAddress(merchant.publicKey, usdcMint, SPL_TOKEN_PROGRAM_ID);
 
   // On-chain CardAccount layout: asset_kind at 72, mint at 80..112, token program at 112..144.
-  const mkCardAccount = (assetKind, mint = usdcMint) => {
-    const buf = new Uint8Array(288);
-    buf.set(TE.encode("AUDRCRD1"), 0);
-    buf[72] = assetKind;
-    if (assetKind !== 0) {
-      buf.set(base58Decode(mint), 80);
-      buf.set(base58Decode(SPL_TOKEN_PROGRAM_ID), 112);
-    }
-    return { owner: pid, lamports: 3_000_000n, data: buf };
-  };
+  const mkCardAccount = (assetKind, mint = usdcMint) => cardAccountData({ assetKind, mint });
   const cardAccounts = new Map([
     [splCardPda.publicKey, mkCardAccount(1)],
     [solCardPda.publicKey, mkCardAccount(0)],
@@ -1196,7 +1195,10 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
           nfRootHex: "22".repeat(32),
           forestRootsHex: [],
           checkpointSeqs: [],
+          pages: OPEN_PAGES,
         }),
+        async syncWithTtl() { return this.snapshot(); },
+        ledgerChanged() {},
         isNullifierSpent: () => false,
         getImt: () => new ImtClient(),
         ledgerAgeMs: () => 0,
@@ -1240,7 +1242,7 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
   assert.equal(qNoRecip.feeDestExists, false);
   await assert.rejects(
     () =>
-      policy.enforceVaultRelayPolicy({
+      policy.checkRelay({
         operation: "exit",
         suiteId: SUITE_1IN_UNION,
         quoteId: qNoRecip.quoteId,
@@ -1276,12 +1278,12 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
   ];
   const rSpoof = await handler(new Request("https://gw.test/v1/relay/card", {
     method: "POST",
-    body: JSON.stringify({
+    body: JSON.stringify(signedCardBody({
       quoteId: q.quoteId,
       instructionBase64: Buffer.from(cardData).toString("base64"),
       accounts: spoofAccounts,
       ensureAtas: [{ owner: merchant.publicKey, mint: usdcMint, tokenProgram: SPL_TOKEN_PROGRAM_ID }],
-    }),
+    })),
   }));
   assert.equal(rSpoof.status, 400);
   assert.equal(capturedEnsureAtas, null);
@@ -1298,12 +1300,12 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
   ];
   const rNativeSpoof = await handler(new Request("https://gw.test/v1/relay/card", {
     method: "POST",
-    body: JSON.stringify({
+    body: JSON.stringify(signedCardBody({
       quoteId: q.quoteId,
       instructionBase64: Buffer.from(cardData).toString("base64"),
       accounts: nativeAsTokenAccounts,
       ensureAtas: [{ owner: merchant.publicKey, mint: usdcMint, tokenProgram: SPL_TOKEN_PROGRAM_ID }],
-    }),
+    })),
   }));
   assert.equal(rNativeSpoof.status, 400, "Native SOL CardPay using 7-account token layout MUST be rejected 400");
 
@@ -1319,14 +1321,14 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
   ];
   const rStateless = await statelessHandler(new Request("https://gw.test/v1/relay/card", {
     method: "POST",
-    body: JSON.stringify({
+    body: JSON.stringify(signedCardBody({
       instructionBase64: Buffer.from(cardData).toString("base64"),
       accounts: validAccounts,
       ensureAtas: [
         { owner: merchant.publicKey, mint: usdcMint, tokenProgram: SPL_TOKEN_PROGRAM_ID },
         { owner: attacker.publicKey, mint: usdcMint, tokenProgram: SPL_TOKEN_PROGRAM_ID }, // Unrelated ATA MUST be dropped!
       ],
-    }),
+    })),
   }));
   assert.equal(rStateless.status, 200, "a 7-account 0x0F CardPay whose fee pays for both missing token accounts relays on an instance that never issued the quote");
   assert.deepEqual(
@@ -1353,7 +1355,7 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
   }));
   const rZeroAtaDrain = await zeroBudgetHandler(new Request("https://gw.test/v1/relay/card", {
     method: "POST",
-    body: JSON.stringify({
+    body: JSON.stringify(signedCardBody({
       instructionBase64: Buffer.from(oneUnitCardData).toString("base64"),
       accounts: [
         { pubkey: op.publicKey, isSigner: true, isWritable: true },
@@ -1365,7 +1367,7 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
         { pubkey: junkOpFeeAta, isSigner: false, isWritable: true },
       ],
       ensureAtas: [],
-    }),
+    })),
   }));
   assert.equal(rZeroAtaDrain.status, 429, "a tap with a 1-unit fee and no account to create is not waved through as fee-paid");
   assert.equal((await rZeroAtaDrain.json()).error, "DAILY_BUDGET_REACHED");
@@ -1381,7 +1383,7 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
   capturedEnsureAtas = null;
   const rZeroAtaCapped = await cappedHandler(new Request("https://gw.test/v1/relay/card", {
     method: "POST",
-    body: JSON.stringify({
+    body: JSON.stringify(signedCardBody({
       instructionBase64: Buffer.from(oneUnitCardData).toString("base64"),
       accounts: [
         { pubkey: op.publicKey, isSigner: true, isWritable: true },
@@ -1393,12 +1395,12 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
         { pubkey: junkOpFeeAta, isSigner: false, isWritable: true },
       ],
       ensureAtas: [],
-    }),
+    })),
   }));
   assert.equal(rZeroAtaCapped.status, 200);
   assert.equal(capturedEnsureAtas?.length, 0, "0-ATA CardPay MUST NOT auto-create operator fee ATA");
   assert.equal(
-    await cappedPolicy.getDailySponsoredLamports(),
+    await cappedPolicy.getDailySponsoredLamports("card"),
     cappedPolicy.config.baseTxFeeLamports,
     "an unpaid tap's transaction fee is fronted and never reimbursed, so it stays in the daily budget",
   );
@@ -1425,7 +1427,7 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
   });
   const rRpcErr = await rpcErrHandler(new Request("https://gw.test/v1/relay/card", {
     method: "POST",
-    body: JSON.stringify({ instructionBase64: Buffer.from(cardData).toString("base64"), accounts: validAccounts }),
+    body: JSON.stringify(signedCardBody({ instructionBase64: Buffer.from(cardData).toString("base64"), accounts: validAccounts })),
   }));
   assert.equal(rRpcErr.status, 503, "RPC error fetching CardAccount MUST return 503 RPC_UNAVAILABLE");
 
@@ -1596,12 +1598,13 @@ test("parseSettlementPlan validUntilSlot (0x04/0x05/0x13), strict wire guards, f
     recipient: op.publicKey, feeDest: op.publicKey, proofInline: new Uint8Array(0),
     validUntilSlot: 482_500n,
   });
-  const ledgerSnap = { epoch: 0, nextSeq: 7, nfCount: 0, memoPageSeq: 0, ctPageSeq: 0, checkpointSeqs: [] };
+  const ledgerSnap = { epoch: 0, nextSeq: 7, nfCount: 0, memoPageSeq: 0, ctPageSeq: 0, checkpointSeqs: [], pages: OPEN_PAGES };
   const gwHandler = createGatewayHandler({
     sync: {
       getLedger: () => ({}),
       snapshot: () => ledgerSnap,
       async syncWithTtl() { return ledgerSnap; },
+      ledgerChanged() {},
       getForestSnapshotAt: () => {
         const f = new RedundantForestClient();
         return { forestRoots: f.forestRoots(), forestBasePos: f.forestBasePos() };
@@ -1714,6 +1717,7 @@ test("GET /v1/ledger/pages serves paginated public raw pages verified locally wi
         fullSyncCalls += 1;
         return { epoch: 0, nextSeq: 7, nfCount: 0, checkpointSeqs: [] };
       },
+      ledgerChanged() {},
       async syncWithTtl() {
         ttlSyncCalls += 1;
         return { epoch: 0, nextSeq: 7, nfCount: 0, checkpointSeqs: [] };
@@ -1812,6 +1816,18 @@ test("GET /v1/ledger/pages serves paginated public raw pages verified locally wi
   assert.ok(callsAfterFirst >= 1);
   await ttlEngine.syncWithTtl(2_000);
   assert.equal(rpcBatchCalls, callsAfterFirst, "syncWithTtl within 2s MUST serve cached raw pages without extra RPC calls");
+  // A transaction of this gateway makes the cached read too old at any age, and nobody joins a read
+  // that was already under way when it landed.
+  ttlEngine.ledgerChanged();
+  await new Promise((resolve) => setTimeout(resolve, 2));
+  const underWay = ttlEngine.syncWithTtl(30_000);
+  ttlEngine.ledgerChanged();
+  await new Promise((resolve) => setTimeout(resolve, 2));
+  await ttlEngine.syncWithTtl(30_000);
+  await underWay;
+  assert.equal(rpcBatchCalls, 3 * callsAfterFirst, "the read that was under way, and one that began after the change");
+  await ttlEngine.syncWithTtl(30_000);
+  assert.equal(rpcBatchCalls, 3 * callsAfterFirst, "after which the cache serves again");
 });
 
 test("A proof is verified before any upload, a card relay that never broadcast returns its hold, heavy_settle accepts only 0x0E, and a 12 KiB chunk 0 stays within 10,192 B", async () => {
@@ -1902,14 +1918,12 @@ test("A proof is verified before any upload, a card relay that never broadcast r
     mintPolicy: "any",
     pricingMode: "subsidized",
     solPriceUsd: 150,
-    maxDailySponsoredLamports: 10_000_000n,
+    maxDailySponsoredLamports: 100_000_000n,
   });
 
   let relayVaultCalls = 0;
   let cardFail = true;
   const nativeCard = generateEd25519Signer().signer.publicKey;
-  const nativeCardData = new Uint8Array(288);
-  nativeCardData.set(new TextEncoder().encode("AUDRCRD1"), 0);
   const mockSync = {
     addrs: createGmaAddressDeriver(pid, 0),
     getLedger: () => ({ leaves: [dep.cm], spentNullifiers: [] }),
@@ -1920,10 +1934,11 @@ test("A proof is verified before any upload, a card relay that never broadcast r
     isNullifierSpent: () => false,
     getImt: () => new ImtClient(),
     ledgerAgeMs: () => 0,
-    snapshot: () => ({ epoch: 0, nextSeq: 1, nfCount: 0, memoPageSeq: 0, ctPageSeq: 0, checkpointSeqs: [] }),
+    snapshot: () => ({ epoch: 0, nextSeq: 1, nfCount: 0, memoPageSeq: 0, ctPageSeq: 0, checkpointSeqs: [], pages: OPEN_PAGES }),
     async sync() {
       return this.snapshot();
     },
+    ledgerChanged() {},
     async syncWithTtl() {
       return this.snapshot();
     },
@@ -1936,7 +1951,7 @@ test("A proof is verified before any upload, a card relay that never broadcast r
     executor: {
       isOperatorSigned: true,
       async getAccountInfo(addr) {
-        return addr === nativeCard ? { owner: pid, lamports: 3_000_000n, data: nativeCardData } : null;
+        return addr === nativeCard ? cardAccountData({ assetKind: 0 }) : null;
       },
       async relayVault() {
         relayVaultCalls += 1;
@@ -2006,14 +2021,14 @@ test("A proof is verified before any upload, a card relay that never broadcast r
   const failCardRes = await handler(
     new Request("https://gw.test/v1/relay/card", {
       method: "POST",
-      body: JSON.stringify({
+      body: JSON.stringify(signedCardBody({
         instructionBase64: Buffer.from(dummyCardIx).toString("base64"),
         accounts: [
           { pubkey: op.publicKey, isSigner: true, isWritable: true },
           { pubkey: nativeCard, isSigner: false, isWritable: true },
           { pubkey: op.publicKey, isSigner: false, isWritable: true },
         ],
-      }),
+      })),
     }),
   );
   assert.equal(failCardRes.status, 500);
@@ -2173,10 +2188,12 @@ test("0x05 fail-closed verify, heavy_settle timeout -> submitted, post-broadcast
       checkpointSeqs: [],
       lastCheckpointSlot: "0",
       minCkptIntervalSlots: "64",
-      preopenActions: [],
+      pagesToOpen: [],
+      pages: OPEN_PAGES,
     }),
     async sync() { return this.snapshot(); },
     async syncWithTtl() { return this.snapshot(); },
+    ledgerChanged() {},
   };
 
   const handler = createGatewayHandler({
@@ -2231,7 +2248,7 @@ test("0x05 fail-closed verify, heavy_settle timeout -> submitted, post-broadcast
     new Request("https://gw.test/v1/relay/card", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ instructionBase64: Buffer.from(new Uint8Array(64)).toString("base64") }),
+      body: JSON.stringify(signedCardBody({ instructionBase64: Buffer.from(new Uint8Array(64)).toString("base64") })),
     }),
   );
   assert.equal(noAccCardRes.status, 400);
@@ -2376,7 +2393,7 @@ test("0x05 fail-closed verify, heavy_settle timeout -> submitted, post-broadcast
     new Request("https://gw.test/v1/relay/card", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ instructionBase64: "Dw==", serializedTxBase64: "AAAA", accounts: [] }),
+      body: JSON.stringify(signedCardBody({ instructionBase64: "Dw==", serializedTxBase64: "AAAA", accounts: [] })),
     }),
   );
   assert.equal(bothCardResp.status, 400);
@@ -2406,11 +2423,11 @@ test("Pubkeys, byte lengths, proofs and compute limits are bounded before any de
   // A 200,000-character "pubkey" is refused by pattern; decoding it with the SDK's BigInt base58 loop costs seconds.
   const huge = "2".repeat(200_000);
   const t0 = performance.now();
-  const hugeOwner = await handler(post("/v1/relay/card", {
+  const hugeOwner = await handler(post("/v1/relay/card", signedCardBody({
     instructionBase64: "EQ==",
     accounts: [{ pubkey: op.publicKey, isSigner: true, isWritable: true }, { pubkey: op.publicKey, isSigner: false, isWritable: true }, { pubkey: op.publicKey, isSigner: false, isWritable: true }],
     ensureAtas: [{ owner: huge, mint: WSOL_MINT }],
-  }));
+  })));
   assert.equal(hugeOwner.status, 400);
   assert.equal((await hugeOwner.json()).error, "INVALID_PUBKEY");
   assert.ok(performance.now() - t0 < 1_000, "an oversized pubkey string must be rejected without decoding it");
@@ -2449,7 +2466,7 @@ test("Pubkeys, byte lengths, proofs and compute limits are bounded before any de
   for (const cu of ["1400000", 1.5, 0, 1_400_001, -1]) {
     const r = await handler(post("/v1/relay/vault", vaultBody(ix, { computeUnitLimit: cu })));
     assert.equal(r.status, 400, `computeUnitLimit=${JSON.stringify(cu)} must be rejected`);
-    const rc = await handler(post("/v1/relay/card", { instructionBase64: b64(cardPayIx()), accounts: ix.keys.slice(0, 3), computeUnitLimit: cu }));
+    const rc = await handler(post("/v1/relay/card", signedCardBody({ instructionBase64: b64(cardPayIx()), accounts: ix.keys.slice(0, 3), computeUnitLimit: cu })));
     assert.equal(rc.status, 400, `card computeUnitLimit=${JSON.stringify(cu)} must be rejected`);
   }
   assert.throws(() => compileAndSignV1Tx({
@@ -2600,11 +2617,9 @@ test("IPv6 clients are limited per /64, live buckets are never evicted, a quote 
   const op = parseOperatorSecretKey("63".repeat(32));
   const seenKeys = [];
   const backing = new InMemoryCounterStore();
-  const recordingStore = {
-    add(key, amount, limit, ttlMs) { seenKeys.push(key); return backing.add(key, amount, limit, ttlMs); },
-    subtract(key, amount) { return backing.subtract(key, amount); },
-    get(key) { return backing.get(key); },
-  };
+  const recordingStore = remoteStore(backing, {
+    before: async (m, [first]) => void seenKeys.push(...(m === "apply" ? first.map((step) => step.key) : [first])),
+  });
   let balanceReads = 0;
   let releaseCard;
   const cardGate = new Promise((res) => { releaseCard = res; });
@@ -2616,7 +2631,7 @@ test("IPv6 clients are limited per /64, live buckets are never evicted, a quote 
   });
   const policy = new GatewayPolicyEngine({
     programId: DEFAULT_PROGRAM_ID, cluster: "devnet", feePayer: op.publicKey, pricingMode: "subsidized", mintPolicy: "any",
-    maxRequestsPerMinute: 25, counterStore: recordingStore, inspector: rentInspector(),
+    maxRequestsPerMinute: 25, rateLimitStore: recordingStore, inspector: rentInspector(),
   });
   const handler = createGatewayHandler({
     sync: ledgerSync(),
@@ -2673,18 +2688,18 @@ test("IPv6 clients are limited per /64, live buckets are never evicted, a quote 
     pool: new ProofBufSlotAllocator({ programId: DEFAULT_PROGRAM_ID, feePayer: op.publicKey, maxConcurrentCard: 1 }),
     policy: cardPolicy, executor, logger: () => {},
   });
-  const first = cardHandler(post("/v1/relay/card", cardBody));
+  const first = cardHandler(post("/v1/relay/card", signedCardBody(cardBody)));
   await new Promise((r) => setTimeout(r, 20));
-  const second = await cardHandler(post("/v1/relay/card", cardBody));
+  const second = await cardHandler(post("/v1/relay/card", signedCardBody(cardBody)));
   assert.equal(second.status, 503);
   assert.equal((await second.json()).error, "SLOTS_BUSY");
   releaseCard();
   assert.equal((await first).status, 200);
 
-  // The limiter and the daily budget both live in the injected store.
+  // The limiter and the daily budget each live in the store they were given.
   assert.ok(seenKeys.some((k) => k.startsWith("rate|v6:2001:db8:aa:bb|")));
-  const budgetPolicy = new GatewayPolicyEngine({ programId: DEFAULT_PROGRAM_ID, cluster: "devnet", feePayer: op.publicKey, counterStore: recordingStore });
-  await budgetPolicy.reserveSponsoredLamports(5_000n);
+  const budgetPolicy = new GatewayPolicyEngine({ programId: DEFAULT_PROGRAM_ID, cluster: "devnet", feePayer: op.publicKey, stateStore: recordingStore });
+  await holdLamports(budgetPolicy, 5_000n);
   assert.ok(seenKeys.some((k) => k.startsWith("budget|")));
   assert.equal(await budgetPolicy.getDailySponsoredLamports(), 5_000n);
 
@@ -2734,7 +2749,7 @@ test("The mint allow-list applies on every relay path, 503 when the ledger canno
   assert.equal((await wrongProg.json()).error, "INVALID_TOKEN_PROGRAM");
 
   // A card whose mint is outside the allow-list is refused even when the tap carries no fee and needs no token account.
-  const cardBlocked = await handler(post("/v1/relay/card", {
+  const cardBlocked = await handler(post("/v1/relay/card", signedCardBody({
     instructionBase64: b64(cardPayIx()),
     accounts: [
       { pubkey: op.publicKey, isSigner: true, isWritable: true },
@@ -2744,7 +2759,7 @@ test("The mint allow-list applies on every relay path, 503 when the ledger canno
       { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
       { pubkey: recipientAta, isSigner: false, isWritable: true },
     ],
-  }));
+  })));
   assert.equal(cardBlocked.status, 422);
   assert.equal((await cardBlocked.json()).error, "MINT_NOT_ALLOWED");
   assert.equal(calls.vault + calls.card, 0);
@@ -2807,7 +2822,7 @@ test("The mint allow-list applies on every relay path, 503 when the ledger canno
     assert.equal((await r.json()).error, code);
   }
   assert.equal(passthrough.calls.card, 3, "nothing but an Audren transaction reaches the RPC");
-  const withAccounts = await pHandler(post("/v1/relay/card", { instructionBase64: b64(cardPayIx()), accounts: [{ pubkey: op.publicKey, isSigner: true, isWritable: true }] }));
+  const withAccounts = await pHandler(post("/v1/relay/card", signedCardBody({ instructionBase64: b64(cardPayIx()), accounts: [{ pubkey: op.publicKey, isSigner: true, isWritable: true }] })));
   assert.equal(withAccounts.status, 503);
 
   // The executor enforces the same rule on its own, tracks the signature in the signed bytes, and
@@ -2869,8 +2884,8 @@ test("A card relay creates no token account for a native-SOL card, for another m
   // the tap is relayed (lamports can be credited anywhere) but the operator creates nothing.
   const attackerAta = deriveAssociatedTokenAddress(attacker, usdc, SPL_TOKEN_PROGRAM_ID);
   const fee = BigInt((await policy.quoteAsync({ operation: "card_pay", mint: SYSTEM_PROGRAM_ID })).quotedLamportsTotal);
-  const budgetBefore = await policy.getDailySponsoredLamports();
-  const nativeTap = await handler(post("/v1/relay/card", {
+  const budgetBefore = await policy.getDailySponsoredLamports("card");
+  const nativeTap = await handler(post("/v1/relay/card", signedCardBody({
     instructionBase64: b64(cardPayIx(fee)),
     accounts: [
       { pubkey: op.publicKey, isSigner: true, isWritable: true },
@@ -2879,10 +2894,11 @@ test("A card relay creates no token account for a native-SOL card, for another m
       { pubkey: op.publicKey, isSigner: false, isWritable: true },
     ],
     ensureAtas: [{ owner: attacker, mint: usdc, tokenProgram: SPL_TOKEN_PROGRAM_ID }],
-  }));
+  })));
   assert.equal(nativeTap.status, 200);
   assert.deepEqual(calls.cardParams.at(-1).createAtas, [], "no token account is ever created for a native-SOL card");
-  assert.ok((await policy.getDailySponsoredLamports()) > budgetBefore, "the tap's gas is charged to the daily budget, not waved through as fee-paid");
+  assert.ok((await policy.getDailySponsoredLamports("card")) > budgetBefore, "the tap's gas is charged to the budget for free taps, not waved through as fee-paid");
+  assert.equal(await policy.getDailySponsoredLamports("relay"), 0n, "and never to the budget vault relays run on");
 
   // Token card: a hint for another mint, even when it derives the recipient slot's address, is not created.
   const foreignAta = deriveAssociatedTokenAddress(attacker, otherMint, SPL_TOKEN_PROGRAM_ID);
@@ -2894,18 +2910,18 @@ test("A card relay creates no token account for a native-SOL card, for another m
     { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
     { pubkey: recipient, isSigner: false, isWritable: true },
   ];
-  const foreignHint = await handler(post("/v1/relay/card", {
+  const foreignHint = await handler(post("/v1/relay/card", signedCardBody({
     instructionBase64: b64(cardPayIx()),
     accounts: tokenAccounts(foreignAta),
     ensureAtas: [{ owner: attacker, mint: otherMint, tokenProgram: SPL_TOKEN_PROGRAM_ID }],
-  }));
+  })));
   assert.equal(foreignHint.status, 200);
   assert.deepEqual(calls.cardParams.at(-1).createAtas, []);
 
   // Accounts #3/#4 must be the card's own mint and token program.
   const wrongMint = tokenAccounts(foreignAta);
   wrongMint[3] = { pubkey: otherMint, isSigner: false, isWritable: false };
-  const wrongMintRes = await handler(post("/v1/relay/card", { instructionBase64: b64(cardPayIx()), accounts: wrongMint }));
+  const wrongMintRes = await handler(post("/v1/relay/card", signedCardBody({ instructionBase64: b64(cardPayIx()), accounts: wrongMint })));
   assert.equal(wrongMintRes.status, 400);
   assert.equal((await wrongMintRes.json()).error, "INVALID_CARD_ACCOUNTS");
 
@@ -2913,11 +2929,11 @@ test("A card relay creates no token account for a native-SOL card, for another m
   // gateway only by a tap whose fee pays for it (that tap also creates the operator's own fee token
   // account for the mint when it is missing; the paid case is in sdk-built-relays.test.mjs).
   const merchantAta = deriveAssociatedTokenAddress(attacker, usdc, SPL_TOKEN_PROGRAM_ID);
-  const unpaid = await handler(post("/v1/relay/card", {
+  const unpaid = await handler(post("/v1/relay/card", signedCardBody({
     instructionBase64: b64(cardPayIx()),
     accounts: tokenAccounts(merchantAta),
     ensureAtas: [{ owner: attacker, mint: usdc, tokenProgram: SPL_TOKEN_PROGRAM_ID }],
-  }));
+  })));
   assert.equal(unpaid.status, 402);
 
   // The executor itself never builds an ATA instruction under a program that is not SPL Token / Token-2022.
@@ -3032,7 +3048,7 @@ test("Settlement accounts are checked before chunk 0, fronted fees are reserved 
     solPriceUsd: 150, inspector: rentInspector(), maxDailySponsoredLamports: 1_000n,
   });
   const brokeHandler = createGatewayHandler({
-    sync: ledgerSync(), pool: new ProofBufSlotAllocator({ programId: DEFAULT_PROGRAM_ID, feePayer: op.publicKey }),
+    sync: usedLedger(), pool: new ProofBufSlotAllocator({ programId: DEFAULT_PROGRAM_ID, feePayer: op.publicKey }),
     policy: broke, verifyProof: () => true, executor: relayExecutorMock().executor, logger: () => {},
   });
   const brokeRes = await brokeHandler(post("/v1/relay/vault", vaultBody(paid(0x44))));
@@ -3091,52 +3107,6 @@ test("Fees are only collected in SOL, verified stablecoins, operator-listed rate
   assert.equal((await silent.quoteAsync({ operation: "spend", mint: USDC_MINT_MAINNET })).totalFeeAtomic, refOnly.totalFeeAtomic);
 });
 
-test("The sweep closes stale operator ProofBuf / ProofState accounts and leaves recent or in-flight ones alone", async () => {
-  const op = parseOperatorSecretKey("69".repeat(32));
-  const key = () => generateEd25519Signer().signer.publicKey;
-  const staleBuf = key();
-  const freshBuf = key();
-  const unknownAgeBuf = key();
-  const staleState = key();
-  const lastSlot = { [staleBuf]: 1_000, [freshBuf]: 9_900, [staleState]: 2_000 };
-  const closes = [];
-  const gpaFilters = [];
-  const exec = new SolanaRpcRelayExecutor({
-    rpcUrl: "https://rpc.test", programId: DEFAULT_PROGRAM_ID, operatorSigner: op,
-    fetch: rpcFetch({
-      getProgramAccounts: (params) => {
-        assert.equal(params[0], DEFAULT_PROGRAM_ID);
-        assert.deepEqual(params[1].dataSlice, { offset: 0, length: 0 });
-        gpaFilters.push(params[1].filters);
-        const isState = params[1].filters.some((f) => f.dataSize === 4288);
-        return (isState ? [staleState] : [staleBuf, freshBuf, unknownAgeBuf]).map((pubkey) => ({ pubkey, account: { data: ["", "base64"] } }));
-      },
-      getSlot: () => 10_000,
-      getSignaturesForAddress: (params) => (lastSlot[params[0]] !== undefined ? [{ signature: "s", slot: lastSlot[params[0]] }] : []),
-      getLatestBlockhash: () => ({ value: { blockhash: WSOL_MINT } }),
-      sendTransaction: (params) => {
-        const raw = Buffer.from(params[0], "base64");
-        const tx = inspectSerializedTransaction(raw);
-        closes.push({ opcode: tx.instructions[0].data[0], accountCount: tx.instructions[0].accountCount, raw });
-        return "x";
-      },
-      getSignatureStatuses: () => ({ value: [{ slot: 10_001, err: null, confirmationStatus: "confirmed" }] }),
-    }),
-  });
-  const res = await exec.sweepStaleProofAccounts();
-  assert.equal(res.closed.length, 2);
-  assert.equal(res.kept, 2, "the recently used buffer and the one with unknown age are kept");
-  assert.deepEqual(closes.map((c) => c.opcode).sort(), [0x0a, 0x15], "one 0x0A CloseProofBuf and one 0x15 CloseProofState");
-  for (const c of closes) assert.equal(c.accountCount, 2);
-  // Both listings are filtered on the account magic and on this operator's key.
-  const flat = JSON.stringify(gpaFilters);
-  assert.ok(flat.includes(op.publicKey));
-  assert.ok(flat.includes(base58Encode(TE.encode("AUDRPBF1"))) && flat.includes(base58Encode(TE.encode("AUDRPST1"))));
-  // A gateway without an operator key has nothing to sweep and makes no RPC call.
-  const keyless = new SolanaRpcRelayExecutor({ rpcUrl: "https://rpc.test", programId: DEFAULT_PROGRAM_ID, fetch: async () => { throw new Error("no RPC call expected"); } });
-  assert.deepEqual(await keyless.sweepStaleProofAccounts(), { closed: [], kept: 0 });
-});
-
 test("Operation records are bound to their request, signatures come from the signed bytes, and the contract tells clients to verify on-chain", async () => {
   const op = parseOperatorSecretKey("6a".repeat(32));
   const nativeCard = generateEd25519Signer().signer.publicKey;
@@ -3164,16 +3134,16 @@ test("Operation records are bound to their request, signatures come from the sig
   const alice = generateEd25519Signer().signer.publicKey;
   const mallory = generateEd25519Signer().signer.publicKey;
 
-  const first = await handler(post("/v1/relay/card", cardBody(alice, "op_shared_0001")));
+  const first = await handler(post("/v1/relay/card", signedCardBody(cardBody(alice, "op_shared_0001"))));
   assert.equal(first.status, 200);
   // Same id, same request: an idempotent replay of the stored outcome, with no second relay.
-  const replay = await handler(post("/v1/relay/card", cardBody(alice, "op_shared_0001")));
+  const replay = await handler(post("/v1/relay/card", signedCardBody(cardBody(alice, "op_shared_0001"))));
   const replayBody = await replay.json();
   assert.equal(replayBody.idempotentReplay, true);
   assert.equal(replayBody.status, "confirmed");
   assert.equal(calls.card, 1);
   // Same id, different request: a conflict, never someone else's "confirmed".
-  const conflict = await handler(post("/v1/relay/card", cardBody(mallory, "op_shared_0001")));
+  const conflict = await handler(post("/v1/relay/card", signedCardBody(cardBody(mallory, "op_shared_0001"))));
   assert.equal(conflict.status, 409);
   assert.equal((await conflict.json()).error, "OPERATION_ID_CONFLICT");
   assert.equal(calls.card, 1);
@@ -3184,10 +3154,10 @@ test("Operation records are bound to their request, signatures come from the sig
 
   // While a relay is running, the same request is "in progress" and a different one conflicts.
   gated = true;
-  const running = handler(post("/v1/relay/card", cardBody(alice, "op_running_0001")));
+  const running = handler(post("/v1/relay/card", signedCardBody(cardBody(alice, "op_running_0001"))));
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal((await handler(post("/v1/relay/card", cardBody(alice, "op_running_0001")))).status, 202);
-  assert.equal((await handler(post("/v1/relay/card", cardBody(mallory, "op_running_0001")))).status, 409);
+  assert.equal((await handler(post("/v1/relay/card", signedCardBody(cardBody(alice, "op_running_0001"))))).status, 202);
+  assert.equal((await handler(post("/v1/relay/card", signedCardBody(cardBody(mallory, "op_running_0001"))))).status, 409);
   gate();
   assert.equal((await running).status, 200);
 
@@ -3210,14 +3180,17 @@ test("Errors are generic with an error id, only Audren program error codes are p
   const { executor } = relayExecutorMock({
     async getAccountInfo(addr) { return addr === nativeCard ? cardAccountData({ assetKind: 0 }) : null; },
     async relayCard() { throw cardError; },
-    async getOperatorBalanceLamports() { throw new UpstreamError({ upstream: "rpc", method: "getBalance", kind: "rpc", upstreamDetail: `denied for ${SECRET}` }); },
+    async getOperatorBalanceLamports(priority) {
+      if (priority === "relay") return 500_000_000n;
+      throw new UpstreamError({ upstream: "rpc", method: "getBalance", kind: "rpc", upstreamDetail: `denied for ${SECRET}` });
+    },
   });
   const policy = new GatewayPolicyEngine({ programId: DEFAULT_PROGRAM_ID, cluster: "devnet", feePayer: op.publicKey, pricingMode: "subsidized", maxRequestsPerMinute: 10_000 });
   const handler = createGatewayHandler({
     sync: ledgerSync(), pool: new ProofBufSlotAllocator({ programId: DEFAULT_PROGRAM_ID, feePayer: op.publicKey }), policy, executor,
     verifyProof: () => true, logger: (entry) => logged.push(entry),
   });
-  const card = () => post("/v1/relay/card", {
+  const card = () => post("/v1/relay/card", signedCardBody({
     operationId: `op_${Math.random().toString(36).slice(2, 12)}`,
     instructionBase64: b64(cardPayIx()),
     accounts: [
@@ -3225,7 +3198,7 @@ test("Errors are generic with an error id, only Audren program error codes are p
       { pubkey: nativeCard, isSigner: false, isWritable: true },
       { pubkey: op.publicKey, isSigner: false, isWritable: true },
     ],
-  });
+  }));
 
   // An unexpected exception: generic body + error id; the detail is in the server log only.
   const internal = await handler(card());
@@ -3345,7 +3318,7 @@ test("Caller-keyed maps are bounded, in-flight operation records survive evictio
 
   // Operation store: terminal records are evicted first; unsettled ones never are.
   const store = new InMemoryOperationStore({ maxEntries: 3 });
-  const rec = (operationId, status) => ({ operationId, requestHash: "h", kind: "card", status, signatures: [], createdAtMs: Date.now(), updatedAtMs: Date.now() });
+  const rec = (operationId, status, revision = 1) => ({ operationId, revision, requestHash: "h", kind: "card", status, signatures: [], createdAtMs: Date.now(), updatedAtMs: Date.now() });
   store.set(rec("live-1", "in_progress"));
   store.set(rec("done-1", "confirmed"));
   store.set(rec("live-2", "submitted"));
@@ -3354,7 +3327,7 @@ test("Caller-keyed maps are bounded, in-flight operation records survive evictio
   assert.ok(store.get("live-1") && store.get("live-2") && store.get("new-1"));
   assert.throws(() => store.set(rec("new-2", "in_progress")), (e) => e.status === 503 && e.code === "OPERATIONS_BUSY");
   assert.ok(store.get("live-1") && store.get("live-2"), "another client's in-flight record is never dropped to admit a new one");
-  store.set(rec("live-1", "confirmed"));
+  assert.equal(store.set(rec("live-1", "confirmed", 2)), true);
   assert.equal(store.get("live-1").status, "confirmed", "an existing record can always be updated");
 
   const badEscape = await handler(new Request("https://gw.test/v1/operations/%E0%A4%A"));

@@ -1,0 +1,176 @@
+/**
+ * Whether a Spending Card or swap-ticket instruction is one the program accepts, judged from the
+ * account it names. The gateway checks this before it locks the Card or ticket or counts anything
+ * against it, so that a request nobody signed can neither hold up nor use up what is someone else's.
+ */
+
+import {
+  CARD_FLAGS,
+  CARD_MAX_TAPS,
+  CARD_PROOF_LEN,
+  IX_TAG,
+  RESERVED_ACCOUNT_KEYS,
+  SYSTEM_PROGRAM_ID,
+  verifyCardReclaimSig,
+  verifyCardSig,
+  verifyCardSwapSig,
+  type ParsedCardAccount,
+  type ParsedDefiTicket,
+} from "@audren-xyz/sdk";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { base58Decode } from "./pda.js";
+import { GatewayHttpError } from "./errors.js";
+import type { RelayAccountMeta } from "./router.js";
+
+/** Fixed accounts of `0x12 CardSwap` before its route. */
+const CARD_SWAP_ROUTE_START = 9;
+/** Fixed accounts of `0x0E SettleDefiEscrow` before its optional second pages. */
+const TICKET_FIXED_ACCOUNTS = 18;
+
+/**
+ * The program's hash of a route's accounts: every address, then every writable flag as the runtime
+ * sets it. An account writable anywhere in the instruction is writable everywhere, except native
+ * programs and sysvars; the program passes the Card itself on as read-only.
+ */
+function routeAccountsHash(accounts: readonly RelayAccountMeta[], start: number, end: number, card?: string): Uint8Array {
+  const writable = new Set(accounts.filter((a) => a.isWritable && !RESERVED_ACCOUNT_KEYS.has(a.pubkey)).map((a) => a.pubkey));
+  const route = accounts.slice(start, end);
+  const bytes = new Uint8Array(route.length * 33);
+  route.forEach((a, i) => {
+    bytes.set(base58Decode(a.pubkey), i * 32);
+    bytes[route.length * 32 + i] = a.pubkey !== card && writable.has(a.pubkey) ? 1 : 0;
+  });
+  return sha256(bytes);
+}
+
+const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => a.length === b.length && a.every((v, i) => v === b[i]);
+
+/**
+ * Throws unless the Card's holder signed this instruction and the Card still accepts the signature.
+ * `ix` and `accounts` have the exact shape of their opcode; `feePayer` is the operator.
+ */
+export async function assertCardAccepts(p: {
+  card: ParsedCardAccount;
+  ix: Uint8Array;
+  accounts: readonly RelayAccountMeta[];
+  feePayer: string;
+  currentSlot: () => Promise<bigint>;
+}): Promise<void> {
+  const { card, ix, accounts } = p;
+  const view = new DataView(ix.buffer, ix.byteOffset, ix.byteLength);
+  const cardPda = accounts[1].pubkey;
+  const isNative = card.assetKind === 0;
+
+  if (ix[0] === IX_TAG.CardReclaim) {
+    if (accounts[isNative ? 2 : 5]?.pubkey !== card.reclaimDest) {
+      throw new GatewayHttpError(400, "INVALID_CARD_ACCOUNTS", "0x11 CardReclaim pays only the reclaim address the Card was opened with.");
+    }
+    if (ix[1] === 0) {
+      if (!verifyCardReclaimSig({ cardId: card.cardId, cardPda, expectedRecoveryRoot: card.recoveryRoot, reclaimDest: card.reclaimDest, sig: ix.subarray(2) })) {
+        throw invalidSignature();
+      }
+      return;
+    }
+    if (card.inactivitySlots === 0n || (await p.currentSlot()) < card.reclaimAfterSlot) {
+      throw new GatewayHttpError(
+        409,
+        "CARD_RECLAIM_TOO_EARLY",
+        card.inactivitySlots === 0n
+          ? "This Card has no inactivity timeout, so it can only be reclaimed with its recovery signature."
+          : `This Card can be reclaimed without a signature from slot ${card.reclaimAfterSlot}.`,
+      );
+    }
+    return;
+  }
+
+  const leafIdx = view.getUint16(2, true);
+  if (leafIdx < card.nextTap || leafIdx >= CARD_MAX_TAPS) {
+    throw new GatewayHttpError(
+      409,
+      "CARD_TAP_USED",
+      `This Card has already moved past tap #${leafIdx} (next: #${card.nextTap}). If the payment did not arrive, sign a new tap.`,
+      { nextTap: card.nextTap },
+    );
+  }
+  const flags = ix[1];
+  const common = { cardId: card.cardId, cardPda, expectedRoot: card.wotsRoot, leafIdx, expirySlot: view.getBigUint64(20, true), flags };
+  const boundPayer = (flags & CARD_FLAGS.BIND_PAYER) !== 0 ? p.feePayer : SYSTEM_PROGRAM_ID;
+  const signed =
+    ix[0] === IX_TAG.CardPay
+      ? verifyCardSig({
+          ...common,
+          recipient: accounts[isNative ? 2 : 5].pubkey,
+          relayer: view.getBigUint64(12, true) > 0n ? accounts[isNative ? 3 : 6].pubkey : boundPayer,
+          amount: view.getBigUint64(4, true),
+          fee: view.getBigUint64(12, true),
+          proof: ix.subarray(28),
+        })
+      : verifyCardSwapSig({
+          ...common,
+          dstAta: accounts[3].pubkey,
+          routerProg: accounts[8].pubkey,
+          boundPayer,
+          maxIn: view.getBigUint64(4, true),
+          minOut: view.getBigUint64(12, true),
+          routerIxHash: sha256(ix.subarray(30 + CARD_PROOF_LEN)),
+          routerAccsHash: routeAccountsHash(accounts, CARD_SWAP_ROUTE_START, accounts.length, cardPda),
+          proof: ix.subarray(30, 30 + CARD_PROOF_LEN),
+        });
+  if (!signed) throw invalidSignature();
+}
+
+function invalidSignature(): GatewayHttpError {
+  return new GatewayHttpError(
+    400,
+    "INVALID_CARD_SIGNATURE",
+    "The Card's signature does not match this instruction and its accounts. Sign the payment again with exactly the accounts, amounts and fee that are sent.",
+  );
+}
+
+/**
+ * Throws unless the open ticket accepts this `0x0E SettleDefiEscrow`: the swap it was opened for
+ * while it is valid, or its refund afterwards.
+ */
+export function assertTicketAccepts(p: {
+  ticket: ParsedDefiTicket;
+  epoch: number;
+  ix: Uint8Array;
+  accounts: readonly RelayAccountMeta[];
+  slot: bigint;
+}): void {
+  const { ticket, ix, accounts } = p;
+  const mismatch = (what: string) =>
+    new GatewayHttpError(400, "INVALID_SETTLEMENT_ACCOUNTS", `0x0E SettleDefiEscrow names ${what} that this ticket was not opened with.`);
+  if (
+    ticket.epoch !== p.epoch ||
+    accounts[5].pubkey !== ticket.srcVault ||
+    accounts[10].pubkey !== ticket.escrowSrcAta ||
+    accounts[11].pubkey !== ticket.escrowDstAta ||
+    accounts[12].pubkey !== ticket.dstVault
+  ) {
+    throw mismatch("vault or escrow accounts");
+  }
+  const expired = p.slot > ticket.expirySlot;
+  if (ix[1] === 1) {
+    if (expired) return;
+    throw new GatewayHttpError(409, "TICKET_NOT_EXPIRED", `This swap ticket can still settle; it can be refunded after slot ${ticket.expirySlot}.`, {
+      expirySlot: ticket.expirySlot.toString(),
+    });
+  }
+  if (expired) {
+    throw new GatewayHttpError(409, "TICKET_EXPIRED", `This swap ticket expired at slot ${ticket.expirySlot}. Send its refund instead.`, {
+      expirySlot: ticket.expirySlot.toString(),
+    });
+  }
+  // The route follows the second memo page the instruction announces and, at the end of a leaf page, a second leaf page.
+  const first = TICKET_FIXED_ACCOUNTS + ix[2];
+  const router = [first, first + 1].find((i) => accounts[i]?.pubkey === ticket.routerProg);
+  if (
+    router === undefined ||
+    accounts.length < router + 1 + ticket.nRouter ||
+    !sameBytes(sha256(ix.subarray(3)), ticket.routerIxHash) ||
+    !sameBytes(routeAccountsHash(accounts, router + 1, router + 1 + ticket.nRouter), ticket.routerAccsHash)
+  ) {
+    throw mismatch("a route");
+  }
+}

@@ -104,14 +104,24 @@ test("Node Gateway server: CLUSTER=localnet never targets Mainnet, HTTP 413 retu
 
   // The stale proof-account sweep runs on an interval for as long as the server is up.
   let sweeps = 0;
+  let ledgerRuns = 0;
   const { stop: stopSweep } = await startNodeGatewayServer(directDeps, 0, {
     host: "127.0.0.1",
     sweepIntervalMs: 15,
-    sweepStaleProofAccounts: async () => { sweeps += 1; return { closed: [], kept: 0 }; },
+    ledgerIntervalMs: 15,
+    maintenance: {
+      proofAccounts: async () => { sweeps += 1; },
+      // A run that takes longer than the interval is never overlapped by the next one.
+      ledger: async () => {
+        ledgerRuns += 1;
+        await new Promise((r) => setTimeout(r, 10_000).unref());
+      },
+    },
   });
   await new Promise((r) => setTimeout(r, 120));
   stopSweep();
   assert.ok(sweeps >= 2, `expected the sweep to run repeatedly, ran ${sweeps} time(s)`);
+  assert.equal(ledgerRuns, 1);
   const settled = sweeps;
   await new Promise((r) => setTimeout(r, 60));
   assert.equal(sweeps, settled, "stopping the server stops the sweep");

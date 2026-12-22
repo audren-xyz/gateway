@@ -31,7 +31,6 @@ import {
 import {
   ASSET_KIND,
   CARD_PROOF_LEN,
-  CARD_RECLAIM_SIG_LEN,
   defiTicketPda,
   deriveAssetId,
   deriveNativeSolAssetId,
@@ -50,7 +49,7 @@ import {
   ixStartResumableSpend,
   STEALTH_XWING_MAIL_LEN,
 } from "@audren-xyz/sdk";
-import { b64, cardAccountData, ledgerSync, post, relayExecutorMock, rentInspector, rpcFetch, usedLedger } from "./fixtures.mjs";
+import { b64, cardAccountData, CHAIN_ACCOUNTS, ledgerSync, post, relayExecutorMock, rentInspector, rpcFetch, signCardReclaim, usedLedger } from "./fixtures.mjs";
 
 import {
   ATA_PROGRAM,
@@ -77,7 +76,9 @@ import {
   routedGateway,
   routerAccounts,
   usdcAta,
+  ticketFor,
   usdcCard,
+  holdLamports,
 } from "./relay-harness.mjs";
 
 test("An SDK-built heavy settle with 46 router references (65 references, 59 distinct keys) relays, with and without a page rollover", async () => {
@@ -145,7 +146,7 @@ test("A relay reported as submitted releases its budget hold exactly once when i
     const OTHER_HOLD = 1_000_000n;
 
     const immediate = liveGateway({ pricingMode });
-    await immediate.policy.reserveSponsoredLamports(OTHER_HOLD);
+    await holdLamports(immediate.policy, OTHER_HOLD);
     const r1 = await relayVault(immediate.handler, "exit", await exitFor(immediate, 0x21), { proofBase64, operationId: "op-immediate" });
     const j1 = await r1.json();
     assert.equal(r1.status, 200, JSON.stringify(j1));
@@ -157,7 +158,7 @@ test("A relay reported as submitted releases its budget hold exactly once when i
 
     // The settlement is broadcast but the chain does not report it yet.
     const delayed = liveGateway({ pricingMode, confirmTimeoutMs: 50 });
-    await delayed.policy.reserveSponsoredLamports(OTHER_HOLD);
+    await holdLamports(delayed.policy, OTHER_HOLD);
     delayed.chain.holdBack = (tx) => tx.instructions.some((i) => i.programId === PID && i.data[0] === 0x04);
     const delayedIx = await exitFor(delayed, 0x22);
     const r2 = await relayVault(delayed.handler, "exit", delayedIx, { proofBase64, operationId: "op-delayed" });
@@ -189,7 +190,7 @@ test("A relay reported as submitted releases its budget hold exactly once when i
 
     // A settlement that lands and fails keeps the hold: the fees were spent and nothing repaid them.
     const failing = liveGateway({ pricingMode, confirmTimeoutMs: 50 });
-    await failing.policy.reserveSponsoredLamports(OTHER_HOLD);
+    await holdLamports(failing.policy, OTHER_HOLD);
     failing.chain.holdBack = delayed.chain.holdBack;
     const r3 = await relayVault(failing.handler, "exit", await exitFor(failing, 0x23), { proofBase64, operationId: "op-failing" });
     assert.equal((await r3.json()).status, "submitted");
@@ -276,7 +277,7 @@ test("A quoted SDK two-input spend with a token fee, change backup and X-Wing ma
   const preview = measureSpendRelay({
     programId: PID, epoch: 0, feePayer: gw.op.publicKey, maxTxSize: 4_096, txVersion: 1, signerScheme: "ed25519",
     resumable: true, twoInputs: true, hasChange: true, hasRecipientNote: true, recipientMemo: "xwing", publicAmount: false,
-    relayerFee: true, tokenAsset: true, witnessBytes: sync.maxImtWitnessBytes() + 32, liveNextSeq: 8, liveNfCount: 0, ataCreations: 0,
+    relayerFee: true, tokenAsset: true, witnessBytes: sync.maxImtWitnessBytes() + 32, liveNextSeq: 8, liveNfCount: 0, ataCreations: 0, openPages: [],
   });
   assert.ok(preview.fits);
   assert.ok(preview.wireLength >= finishEntry.raw.length && preview.wireLength - finishEntry.raw.length <= 64 + 16,
@@ -335,7 +336,8 @@ test("A heavy swap's refundable rent is paid by its fee in both pricing modes, a
   const routerIxData = new Uint8Array(64).fill(4);
   const rentOf = (space) => BigInt(space + 128) * 2575n;
   const TICKET_RENT = rentOf(480);
-  const USDC_ACCOUNT_RENT = rentOf(165);
+  // The accounts of a swap can belong to a mint its quote does not name, so they are priced at the largest the gateway funds.
+  const ESCROW_ACCOUNT_RENT = rentOf(187);
   // A 64-byte proof is one upload and one settlement; a failed direct relay may send two more transactions.
   const SUCCESS_FEES = 2n * BASE_FEE;
   const SPARE_FEES = 2n * BASE_FEE;
@@ -354,19 +356,18 @@ test("A heavy swap's refundable rent is paid by its fee in both pricing modes, a
       pricingMode: "subsidized",
       executor: {
         async findMissingAccounts(addresses) { return addresses; },
-        async relayVault(p) { during.push({ held: await gw.policy.getDailySponsoredLamports(), createAtas: p.createAtas }); return { status: "confirmed", signatures: ["s"], finalSignature: "s", slot: 4 }; },
+        async relayVault(p) { during.push({ held: await gw.policy.getDailySponsoredLamports(), createAtas: p.createAtas }); return { status: "confirmed", signatures: p.proofBytes?.length ? ["upload", "s"] : ["s"], finalSignature: "s", slot: 4 }; },
       },
     });
     const { routerAccs, plan, quote, open } = await openAndQuote(gw, 0x51, 1);
     assert.equal(open.keys[6].pubkey, defiTicketPda(PID, 0, nf(0x51)).address);
     const escrowAtas = plan.autoAtas.filter((a) => a.role !== "fee_ata");
     assert.equal(escrowAtas.length, 1, "the open funds the escrow's source token account");
-    const refundable = TICKET_RENT + USDC_ACCOUNT_RENT;
+    const refundable = TICKET_RENT + ESCROW_ACCOUNT_RENT;
     assert.equal(quote.pricingMode, "subsidized");
     assert.equal(quote.escrowTicketRentLamports, TICKET_RENT.toString());
-    assert.equal(quote.ataCreationRentLamports, USDC_ACCOUNT_RENT.toString());
+    assert.equal(quote.ataCreationRentLamports, ESCROW_ACCOUNT_RENT.toString());
     assert.equal(BigInt(quote.totalFeeAtomic), (refundable * 15n + 99n) / 100n, "the fee is the refundable rent at 150 USD per SOL, with no margin and no transaction fees");
-    const amortized = BigInt(quote.amortizedLedgerRentLamports) + BigInt(quote.amortizedKemRentLamports);
 
     // Without that fee the open is refused, and nothing is held.
     const unpaid = await relayVault(gw.handler, "heavy_open", heavyOpen(gw.op, 0x51, { routerAccs, routerIxData }));
@@ -376,19 +377,19 @@ test("A heavy swap's refundable rent is paid by its fee in both pricing modes, a
 
     const openRes = await relayVault(gw.handler, "heavy_open", open);
     assert.equal(openRes.status, 200, JSON.stringify(await openRes.clone().json()));
-    assert.equal(during[0].held, SUCCESS_FEES + SPARE_FEES + amortized + refundable, "held while opening: fees, spare transactions, amortized rent, refundable rent");
+    assert.equal(during[0].held, SUCCESS_FEES + SPARE_FEES, "held while opening: the transactions it may send; the refundable rent is repaid by the fee if the open lands and never spent if it does not");
     assert.deepEqual(during[0].createAtas.map((a) => deriveAssociatedTokenAddress(a.owner, a.mint, a.tokenProgram)).sort(), escrowAtas.map((a) => a.ata).sort());
     assert.equal(
       await gw.policy.getDailySponsoredLamports(),
-      SUCCESS_FEES + amortized,
-      "after the open the operator is out its own fees and amortized rent only: the refundable rent came back with the fee, whoever settles the ticket",
+      SUCCESS_FEES,
+      "after the open the operator is out its own transaction fees only: the refundable rent came back with the fee, whoever settles the ticket",
     );
 
     const settle = heavySettle(gw.op, 0x51, { routerAccs, routerIxData });
     assert.equal(settle.keys[4].pubkey, open.keys[6].pubkey, "the settle names the ticket the open created");
     assert.equal((await relayVault(gw.handler, "heavy_settle", settle, { proofBase64: undefined })).status, 200);
-    assert.equal(during[1].held, SUCCESS_FEES + amortized + BASE_FEE, "the settle transaction is held once, while it runs");
-    assert.equal(await gw.policy.getDailySponsoredLamports(), SUCCESS_FEES + amortized, "and released when it confirms");
+    assert.equal(during[1].held, SUCCESS_FEES + BASE_FEE, "the settle transaction is held once, while it runs");
+    assert.equal(await gw.policy.getDailySponsoredLamports(), SUCCESS_FEES, "and released when it confirms");
   }
 
   // Cost recovery: the fee repays everything the open fronts.
@@ -403,7 +404,7 @@ test("A heavy swap's refundable rent is paid by its fee in both pricing modes, a
     const { routerAccs, open } = await openAndQuote(gw, 0x52, 0);
     const openRes = await relayVault(gw.handler, "heavy_open", open);
     assert.equal(openRes.status, 200, JSON.stringify(await openRes.clone().json()));
-    assert.equal(during[0], SUCCESS_FEES + SPARE_FEES + TICKET_RENT, "held while opening: fees, spare transactions and the ticket rent");
+    assert.equal(during[0], SUCCESS_FEES + SPARE_FEES, "held while opening: the transactions it may send");
     assert.equal(await gw.policy.getDailySponsoredLamports(), 0n, "nothing is outstanding after the open");
     const settle = heavySettle(gw.op, 0x52, { routerAccs, routerIxData });
     assert.equal((await relayVault(gw.handler, "heavy_settle", settle, { proofBase64: undefined })).status, 200);
@@ -709,11 +710,13 @@ test("An honest SDK client is not rejected by the account checks: every instruct
     ["refund after expiry", (op) => {
       const nf1 = nf(0x73);
       const escrowAuth = escrowAuthPda(PID, 0, nf1).address;
-      return ixSettleDefiEscrow({
+      const ix = ixSettleDefiEscrow({
         programId: PID, payer: op.publicKey, epoch: 0, nf1, srcAssetId: deriveAssetId(USDC), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
         escrowSrcAta: usdcAta(escrowAuth), escrowDstAta: deriveAssociatedTokenAddress(escrowAuth, WSOL_MINT, SPL_TOKEN_PROGRAM_ID),
         dstAssetId: deriveAssetId(WSOL_MINT), dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID, liveNextSeq: 8, refundLeftover: true, memoPage1: 0,
       });
+      CHAIN_ACCOUNTS.set(ix.keys[4].pubkey, ticketFor(ix, nf1, { routerAccs: routerAccounts(nf1, 20), routerIxData, expirySlot: 999n }));
+      return ix;
     }],
   ]) {
     await expectRelayed("ixSettleDefiEscrow", label, (op) => ({ paysFee: true, ix: build(op) }), (gw, built) => relayVault(gw.handler, "heavy_settle", built.ix, { proofBase64: undefined }));
@@ -726,7 +729,8 @@ test("An honest SDK client is not rejected by the account checks: every instruct
       token
         ? { programId: PID, payer: op.publicKey, cardPda: cardPdaAddress, assetKind: ASSET_KIND.SPL_TOKEN, cardAta: newKey(), mint: USDC, tokenProg: SPL_TOKEN_PROGRAM_ID }
         : { programId: PID, payer: op.publicKey, cardPda: cardPdaAddress, assetKind: ASSET_KIND.NATIVE_SOL };
-    const account = cardAccountData(token ? { assetKind: ASSET_KIND.SPL_TOKEN, mint: USDC } : { assetKind: ASSET_KIND.NATIVE_SOL });
+    const reclaimDest = token ? usdcAta(newKey()) : newKey();
+    const account = cardAccountData({ assetKind: token ? ASSET_KIND.SPL_TOKEN : ASSET_KIND.NATIVE_SOL, mint: USDC, reclaimDest });
     for (const fee of [0n, 5_000n]) {
       cardCases.push(["ixCardPay", `${token ? "USDC" : "SOL"} fee=${fee}`, account, (op, cardPdaAddress) => ixCardPay({
         ...cardFields(op, cardPdaAddress), recipient: token ? usdcAta(newKey()) : newKey(),
@@ -734,9 +738,9 @@ test("An honest SDK client is not rejected by the account checks: every instruct
         expirySlot: 900_000n, proof: new Uint8Array(CARD_PROOF_LEN).fill(3),
       })]);
     }
-    for (const coldSig of [undefined, new Uint8Array(CARD_RECLAIM_SIG_LEN).fill(4)]) {
-      cardCases.push(["ixCardReclaim", `${token ? "USDC" : "SOL"} ${coldSig ? "cold signature" : "inactivity"}`, account, (op, cardPdaAddress) => ixCardReclaim({
-        ...cardFields(op, cardPdaAddress), reclaimDest: token ? usdcAta(newKey()) : newKey(), coldSig,
+    for (const cold of [false, true]) {
+      cardCases.push(["ixCardReclaim", `${token ? "USDC" : "SOL"} ${cold ? "cold signature" : "inactivity"}`, account, (op, cardPdaAddress) => ixCardReclaim({
+        ...cardFields(op, cardPdaAddress), reclaimDest, coldSig: cold ? signCardReclaim(cardPdaAddress, reclaimDest) : undefined,
       })]);
     }
   }
@@ -748,7 +752,7 @@ test("An honest SDK client is not rejected by the account checks: every instruct
   })]);
   for (const [group, label, account, build] of cardCases) {
     const cardPdaAddress = newKey();
-    for (const gw of [sponsored, paid]) gw.executor.getAccountInfo = async (address) => (address === cardPdaAddress ? account : null);
+    CHAIN_ACCOUNTS.set(cardPdaAddress, account);
     await expectRelayed(group, label, (op) => ({ paysFee: true, card: true, ix: build(op, cardPdaAddress) }), (gw, built) => relayCard(gw.handler, built.ix));
   }
 

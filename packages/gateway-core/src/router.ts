@@ -9,27 +9,31 @@
 import {
   base58Encode,
   bytesToHex,
+  CARD_ACCOUNT_SIZE,
   CARD_PROOF_LEN,
   CARD_RECLAIM_SIG_LEN,
+  DEFI_TICKET_SIZE,
   hexToBytes,
   IX_TAG,
   maspPoolPda,
+  parseCardState,
+  parseDefiTicket,
   poolConfigPda,
   rootHistPda,
   SUITE_1IN_UNION,
   SUITE_2IN_UNION,
   type AssetIdKb,
   type DigestKb,
+  type ParsedDefiTicket,
 } from "@audren-xyz/sdk";
 import {
   decodeBase64Strict,
-  isPubkeyString,
-  LruMap,
   optionalIntInRange,
   rateLimitKeyForAddress,
   requestFingerprint,
   requirePubkey,
 } from "./bounds.js";
+import { claimKey, ownerTag, releaseKey } from "./counter-store.js";
 import {
   broadcastCountOf,
   ConfirmationTimeoutError,
@@ -39,12 +43,25 @@ import {
   UpstreamError,
 } from "./errors.js";
 import type { GmaSyncEngine, GmaSyncSnapshot } from "./gma-sync.js";
+import { assertCardAccepts, assertTicketAccepts } from "./instruction-auth.js";
+import {
+  ledgerOpensFor,
+  ledgerPageRef,
+  nullifierPageOpened,
+  type LedgerAccount,
+  type LedgerOpens,
+  type LedgerPageRef,
+} from "./ledger-rent.js";
 import { deriveAssociatedTokenAddress, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID } from "./pda.js";
-import type {
-  GatewayOperation,
-  GatewayPolicyEngine,
-  ProofBufSlotAllocator,
-  RelayBudgetReservation,
+import {
+  FREE_CARD_TAPS_PER_DAY,
+  stateUnavailable,
+  type GatewayOperation,
+  type GatewayPolicyEngine,
+  type ProofBufSlotAllocator,
+  type BudgetHold,
+  type RelayTerms,
+  type WorkingBalanceClaim,
 } from "./pool-and-policy.js";
 import {
   MAX_COMPUTE_UNIT_LIMIT,
@@ -52,6 +69,7 @@ import {
   measureSpendRelay,
   parseSettlementPlan,
   type ParsedSettlementPlan,
+  type SignatureOutcome,
 } from "./rpc-executor.js";
 import { verifyFixedAccounts, verifySettlementAccounts } from "./settlement-accounts.js";
 import { assertAudrenOnlyTransaction } from "./tx-inspect.js";
@@ -85,7 +103,12 @@ export interface RelayVaultParams {
   computeUnitLimit?: number;
   /** Exactly the token accounts the router found missing and priced; the executor creates these and no others. */
   createAtas?: EnsureAtaSpec[];
-  quoteId?: string;
+  /** Exactly the ledger pages the router counted for this settlement; they are opened inside it. */
+  openPages?: LedgerPageRef[];
+  /** Called once the rent of a proof account has left the operator's wallet. */
+  onRentLocked?: (account: "proof_buf" | "proof_state") => Promise<void>;
+  /** Called with the number of nullifiers on the ledger that the settlement is finally built against. */
+  onSettlementBuilt?: (nfCount: number) => Promise<void>;
 }
 
 export interface RelayResult {
@@ -99,7 +122,7 @@ export interface RelayResult {
 
 export interface RelayExecutor {
   readonly isOperatorSigned?: boolean;
-  getOperatorBalanceLamports?(): Promise<bigint | undefined>;
+  getOperatorBalanceLamports?(priority?: "public" | "relay"): Promise<bigint | undefined>;
   getSlot?(priority?: "public" | "relay"): Promise<bigint>;
   /** Reads at most `maxDataBytes` leading bytes of one account. */
   getAccountInfo?(
@@ -111,9 +134,7 @@ export interface RelayExecutor {
    * exists, and treats every token account a relay may create as missing.
    */
   findMissingAccounts?(addresses: string[], priority?: "public" | "relay"): Promise<string[]>;
-  checkSignatureStatus?(
-    signature: string,
-  ): Promise<{ status: "confirmed" | "failed" | "submitted"; slot?: number; programErrorCode?: number }>;
+  checkSignatureStatus?(signature: string): Promise<SignatureOutcome>;
   relayVault(params: RelayVaultParams): Promise<RelayResult>;
   relayCard(params: {
     serializedTxBytes: Uint8Array;
@@ -126,6 +147,8 @@ export interface RelayExecutor {
 
 export interface GatewayOperationRecord {
   operationId: string;
+  /** 1 for the first record of an operation, and one more each time it is replaced. */
+  revision: number;
   /** Fingerprint of the request that created the record; a different request under the same id is a conflict. */
   requestHash: string;
   kind: RelayVaultKind | "card";
@@ -141,28 +164,67 @@ export interface GatewayOperationRecord {
   updatedAtMs: number;
 }
 
-/**
- * A relay's hold on the daily operator budget, kept with its operation record so that a relay
- * reported as `submitted` is reconciled when its outcome becomes known. Amounts are decimal strings
- * so a record survives any JSON store. The hold is reconciled exactly once: `state` moves from
- * `"held"` to `"reconciled"` on the transition to `confirmed` or `failed`.
- */
+/** A relay's `BudgetHold` in a form that survives JSON: lamports are decimal strings. */
 export interface OperationBudgetHold {
   id: string;
+  /** `held` until the relay's outcome is known and what it did not cost has gone back to the budget. */
+  state: "held" | "settled";
+  part: BudgetHold["part"];
   lamports: string;
-  releaseOnConfirm: string;
+  txFee: string;
+  maxTxs: number;
+  rent: string;
+  repaid: string;
+  ledgerOpens: { address: string; lamports: string }[];
+  ledgerCredit: string;
   /** UTC date of the daily budget the hold was taken from. */
   budgetDay: string;
-  state: "held" | "reconciled";
 }
+
+const storedHold = (h: BudgetHold, state: OperationBudgetHold["state"]): OperationBudgetHold => ({
+  id: h.id,
+  state,
+  part: h.part,
+  lamports: h.lamports.toString(),
+  txFee: h.txFee.toString(),
+  maxTxs: h.maxTxs,
+  rent: h.rent.toString(),
+  repaid: h.repaid.toString(),
+  ledgerOpens: h.ledgerOpens.map((o) => ({ ...o, lamports: o.lamports.toString() })),
+  ledgerCredit: h.ledgerCredit.toString(),
+  budgetDay: h.budgetDay,
+});
+
+const holdFromStore = (h: OperationBudgetHold): BudgetHold => ({
+  id: h.id,
+  part: h.part,
+  lamports: BigInt(h.lamports),
+  txFee: BigInt(h.txFee),
+  maxTxs: h.maxTxs,
+  rent: BigInt(h.rent),
+  repaid: BigInt(h.repaid),
+  ledgerOpens: h.ledgerOpens.map((o) => ({ ...o, lamports: BigInt(o.lamports) })),
+  ledgerCredit: BigInt(h.ledgerCredit),
+  budgetDay: h.budgetDay,
+});
 
 export interface GatewayOperationStore {
   get(operationId: string): Promise<GatewayOperationRecord | null> | GatewayOperationRecord | null;
-  set(record: GatewayOperationRecord): Promise<void> | void;
+  /**
+   * Stores `record` if it follows the stored one, that is if its `revision` is one higher (1 when none
+   * is stored), as one indivisible step, and reports whether it is stored. A record that is stored
+   * already is reported as stored, so that a write may be repeated when its answer was lost.
+   */
+  set(record: GatewayOperationRecord): Promise<boolean> | boolean;
+}
+
+/** Whether `next` may replace `stored`, or is `stored`. For implementations of `GatewayOperationStore`. */
+export function followsStoredOperation(stored: GatewayOperationRecord | null, next: GatewayOperationRecord): boolean {
+  return next.revision === (stored?.revision ?? 0) + 1 || JSON.stringify(stored) === JSON.stringify(next);
 }
 
 /**
- * Operation records for one instance. Expired records are dropped first, then the oldest records in
+ * Operation records in this process's memory. Expired records are dropped first, then the oldest records in
  * a terminal state (`confirmed` / `failed`). A record that is `in_progress` or `submitted` is never
  * evicted: when the store holds only such records, new operations are refused instead.
  */
@@ -200,15 +262,17 @@ export class InMemoryOperationStore implements GatewayOperationStore {
     return rec;
   }
 
-  set(record: GatewayOperationRecord): void {
+  set(record: GatewayOperationRecord): boolean {
+    if (!followsStoredOperation(this.get(record.operationId), record)) return false;
     if (!this.records.has(record.operationId) && this.records.size >= this.maxEntries && !this.makeRoom(Date.now())) {
       throw new GatewayHttpError(
         503,
         "OPERATIONS_BUSY",
-        "This gateway is tracking as many unsettled operations as it can hold; retry shortly or relay without an operationId.",
+        "This gateway is tracking as many unsettled operations as it can hold; retry shortly or submit directly on Solana (Direct Self-Pay).",
       );
     }
     this.records.set(record.operationId, record);
+    return true;
   }
 }
 
@@ -366,22 +430,28 @@ function isTokenProgram(pk: string | undefined): boolean {
 
 const VALID_VAULT_KINDS = new Set<string>(["spend", "resumable_spend", "transact", "escrow", "heavy_open", "heavy_settle", "exit"]);
 const VALID_CARD_OPCODES = new Set<number>([IX_TAG.CardPay, IX_TAG.CardReclaim, IX_TAG.CardSwap]);
-const CARD_ACCOUNT_SIZE = 288;
 const CARD_MAGIC = "AUDRCRD1";
 /** A proof whose `validUntilSlot` is closer than this (about one minute) cannot finish a multi-transaction relay. */
 export const VALID_UNTIL_SAFETY_MARGIN_SLOTS = 150n;
-/** After a relay fails with operator fees already spent, its nullifiers are refused for this long. */
+/** After a relay fails with operator fees already spent, its note, ticket or Card waits this long. */
 export const FAILED_RELAY_COOLDOWN_MS = 60_000;
-/** Longest wait after repeated paid-for failures of one note or one client. */
+/** Longest wait after repeated paid-for failures of one note, ticket, Card or client. */
 export const MAX_FAILURE_COOLDOWN_MS = 3_600_000;
 /** A failure older than this no longer lengthens the next wait. */
 const FAILURE_MEMORY_MS = 6 * 3_600_000;
+/** Paid-for failures a client may cause on one route before it has to wait: an honest one can lose a race. */
+const CLIENT_FREE_FAILURES = 2;
+/** Longest a relay's lock outlives an instance that died in the middle of it, and longer than any transaction of the relay stays valid. */
+const RELAY_LOCK_TTL_MS = 900_000;
+/** How often, and how far apart, a swap ticket is looked for before its settlement is refused. */
+const TICKET_READS = 4;
+const TICKET_READ_INTERVAL_MS = 500;
+/** `quoteId`s this gateway issues are 123 characters. */
+const MAX_QUOTE_ID_CHARS = 128;
 
-interface FailureRecord {
-  failures: number;
-  lastFailureMs: number;
-  untilMs: number;
-}
+/** What a relay spends, in the words its client knows. */
+type RelaySubject = { kind: "note" | "ticket" | "card"; id: string };
+
 const LEDGER_MAX_AGE_MS = 2_000;
 /**
  * `/v1/info`, `/v1/health` and `/v1/quote` answer from the last verified ledger while it is younger
@@ -389,6 +459,8 @@ const LEDGER_MAX_AGE_MS = 2_000;
  * one ledger read per interval and never touches the RPC calls reserved for relays.
  */
 export const PUBLIC_LEDGER_MAX_AGE_MS = 30_000;
+/** Oldest ledger a quote relies on for which pages are full or missing when a page is about to end. */
+const CHARGED_LEDGER_MAX_AGE_MS = 2_000;
 const OPERATOR_BALANCE_TTL_MS = 10_000;
 const ROUTE_COST_RELAY = 10;
 const ROUTE_COST_QUOTE = 4;
@@ -413,8 +485,12 @@ function newErrorId(): string {
   return bytesToHex(crypto.getRandomValues(new Uint8Array(8)));
 }
 
-function publicOperation(rec: GatewayOperationRecord): Omit<GatewayOperationRecord, "requestHash" | "budget"> {
-  const { requestHash: _requestHash, budget: _budget, ...rest } = rec;
+/** Whether a relay that failed had sent a transaction, so that it cost the operator something. */
+const wasBroadcast = (err: unknown): boolean =>
+  broadcastCountOf(err) > 0 || err instanceof ConfirmationTimeoutError || err instanceof OnChainFailureError;
+
+function publicOperation(rec: GatewayOperationRecord): Omit<GatewayOperationRecord, "requestHash" | "budget" | "revision"> {
+  const { requestHash: _requestHash, budget: _budget, revision: _revision, ...rest } = rec;
   return rest;
 }
 
@@ -450,53 +526,20 @@ export function createGatewayHandler(
 ): (req: Request, ctx?: GatewayRequestContext) => Promise<Response> {
   const opStore: GatewayOperationStore = deps.operations ?? new InMemoryOperationStore();
   const verifyProof = deps.verifyProof ? createBoundedProofVerifier(deps.verifyProof) : undefined;
-  const inFlightOps = new Map<string, string>();
-  /** Notes and clients whose relays failed after the operator paid, with when they may try again. */
-  const nullifierCooldown = new LruMap<string, FailureRecord>(4_096);
-  const clientCooldown = new LruMap<string, FailureRecord>(8_192);
-  /** Nullifiers of relays running in this instance: a second relay of the same note waits for the first. */
-  const nullifiersInFlight = new Set<string>();
-  /** Operation ids whose budget hold this instance has already reconciled. */
-  const reconciledHolds = new LruMap<string, true>(8_192);
-
-  const newHold = (r: RelayBudgetReservation): OperationBudgetHold => ({
-    id: newErrorId(),
-    lamports: r.lamports.toString(),
-    releaseOnConfirm: r.releaseOnConfirm.toString(),
-    budgetDay: r.budgetDay,
-    state: "held",
-  });
+  const { state } = deps.policy;
 
   /**
-   * Reconciles a hold against the daily budget, once. `not_broadcast` returns all of it; `confirmed`
-   * returns the part the settlement repaid or never spent; `failed` returns nothing, because the
-   * fees were spent and not repaid.
+   * Records a relay that failed after the operator paid. From the first failure past `free`, the wait
+   * doubles each time, up to an hour.
    */
-  const reconcileHold = async (
-    hold: OperationBudgetHold,
-    outcome: "confirmed" | "failed" | "not_broadcast",
-  ): Promise<OperationBudgetHold> => {
-    if (hold.state !== "held" || reconciledHolds.has(hold.id)) return { ...hold, state: "reconciled" };
-    reconciledHolds.set(hold.id, true);
-    if (outcome === "not_broadcast") {
-      await deps.policy.releaseSponsoredLamports(BigInt(hold.lamports), hold.budgetDay);
-    } else if (outcome === "confirmed") {
-      await deps.policy.releaseSponsoredLamports(BigInt(hold.releaseOnConfirm), hold.budgetDay);
-    }
-    return { ...hold, state: "reconciled" };
+  const recordPaidFailure = async (key: string, free: number): Promise<void> => {
+    const failures = (await state.get(`fails|${key}`)) + 1;
+    await state.set(`fails|${key}`, failures, FAILURE_MEMORY_MS);
+    if (failures <= free) return;
+    const waitMs = Math.min(MAX_FAILURE_COOLDOWN_MS, FAILED_RELAY_COOLDOWN_MS * 2 ** Math.min(failures - free - 1, 10));
+    await state.set(`wait|${key}`, Date.now() + waitMs, waitMs);
   };
-
-  /** Records a relay that failed after the operator paid: the wait doubles with each failure, up to an hour. */
-  const recordPaidFailure = (table: LruMap<string, FailureRecord>, key: string, nowMs: number): void => {
-    const prev = table.get(key);
-    const failures = prev && nowMs - prev.lastFailureMs < FAILURE_MEMORY_MS ? prev.failures + 1 : 1;
-    const waitMs = Math.min(MAX_FAILURE_COOLDOWN_MS, FAILED_RELAY_COOLDOWN_MS * 2 ** Math.min(failures - 1, 10));
-    table.set(key, { failures, lastFailureMs: nowMs, untilMs: nowMs + waitMs });
-  };
-  const cooldownLeftMs = (table: LruMap<string, FailureRecord>, key: string, nowMs: number): number => {
-    const rec = table.get(key);
-    return rec && rec.untilMs > nowMs ? rec.untilMs - nowMs : 0;
-  };
+  const waitLeftMs = async (key: string): Promise<number> => Math.max(0, (await state.get(`wait|${key}`)) - Date.now());
   const describedErrors = new WeakMap<object, { status: number; body: Record<string, unknown> }>();
   let balanceCache: { atMs: number; value: bigint | undefined } | null = null;
   const log = deps.logger ?? ((entry: GatewayLogEntry) => console.error(JSON.stringify(entry)));
@@ -643,6 +686,8 @@ export function createGatewayHandler(
     route = `${req.method} ${path.startsWith("/v1/operations/") ? "/v1/operations/:id" : path}`;
 
     const clientKey = ctx?.clientAddress === undefined ? "local" : rateLimitKeyForAddress(ctx.clientAddress);
+    /** The client under which failed relays of one route are counted; shared state never holds its address. */
+    const clientFailureKey = ctx?.clientAddress === undefined ? undefined : `${path}|${deps.policy.pseudonym(clientKey)}`;
     if (!(await deps.policy.checkRateLimit(clientKey, routeCost(req.method, path)))) {
       // The limiter counts per clock minute; the bucket is fresh when the next one starts.
       const secondsLeft = Math.max(1, Math.ceil((60_000 - (Date.now() % 60_000)) / 1_000));
@@ -686,6 +731,38 @@ export function createGatewayHandler(
         );
       }
     };
+
+    /**
+     * Bookkeeping around a relay whose outcome is already decided on-chain. A shared store that cannot
+     * be reached is logged and never replaces the relay's own answer; what it leaves behind (a lock, a
+     * budget hold) expires by itself.
+     */
+    const keepBooks = async (step: () => Promise<unknown>): Promise<void> => {
+      try {
+        await step();
+      } catch (err) {
+        log({ level: "error", errorId: newErrorId(), route, name: "BOOKKEEPING_FAILED", message: err instanceof Error ? err.message : String(err) });
+      }
+    };
+
+    /**
+     * The claim on an operation id while its relay runs. It names this very request, so that a late
+     * release cannot end the claim of a newer one, and beside it stands what was requested.
+     */
+    const claimant = newErrorId();
+    const operationRequestKey = (opId: string): string => `operation|${opId}|request`;
+    const claimOperation = (opId: string, requestHash: string) => {
+      const request = ownerTag(requestHash);
+      return claimKey(state, `operation|${opId}`, claimant, RELAY_LOCK_TTL_MS, [
+        { op: "add", key: operationRequestKey(opId), amount: request, limit: request, ttlMs: RELAY_LOCK_TTL_MS },
+      ]);
+    };
+    const releaseOperation = (opId: string, requestHash: string): Promise<void> =>
+      releaseKey(state, `operation|${opId}`, claimant, [{ op: "subtract", key: operationRequestKey(opId), amount: ownerTag(requestHash) }]);
+    /** The operation's record as this request found it or last stored it: what its next record replaces. */
+    let operationRecord: GatewayOperationRecord | null = null;
+    /** Set when a payment was sent and its record could not be stored. Its id then stays claimed until no transaction of it can land any more, so that a repeated request does not send it again. */
+    let outcomeUnrecorded = false;
 
     /** How old the ledger behind this answer is (`null` before the first verified read), and the most it may be. */
     const ledgerAge = (): { ledgerAgeMs: number | null; ledgerMaxAgeMs: number } => {
@@ -769,12 +846,11 @@ export function createGatewayHandler(
         } else if (!verifyProof) {
           blockers.push("No SmallWood+GKR proof verifier is wired, so Vault relays are refused.");
         }
-        // Transient ProofBuf rent (~0.043 SOL, auto-refunded) + lazy ImtShard (~0.009) + lazy NullifierPage (~0.022) + gas = 0.10 SOL minimum working balance!
-        const minWorkingLamports = 100_000_000n;
+        const minWorkingLamports = deps.policy.workingBalanceLamports();
         if (opBalance !== undefined && opBalance < minWorkingLamports) {
-          const haveSol = (Number(opBalance) / 1e9).toFixed(4);
+          const sol = (lamports: bigint) => (Number(lamports) / 1e9).toFixed(4);
           blockers.push(
-            `Operator fee-payer ${deps.policy.config.feePayer} has ${haveSol} SOL, below the 0.100 SOL working balance needed for transient ProofBuf rent (auto-refunded on settle), lazy IMT/nullifier page init, and gas.`,
+            `Operator fee-payer ${deps.policy.config.feePayer} has ${sol(opBalance)} SOL, below the ${sol(minWorkingLamports)} SOL one relay needs while it runs (proof-account rent, refunded when it settles, plus transaction fees).`,
           );
         }
         return json(
@@ -806,7 +882,7 @@ export function createGatewayHandler(
             ctPageFillPct: snap.ctPageFillPct,
             checkpointSeqs: snap.checkpointSeqs,
             paused: snap.paused,
-            preopenActionsPending: snap.preopenActions.length,
+            ledgerPagesToOpen: snap.pagesToOpen.length,
             ...ledgerAge(),
           },
           syncFailed ? 503 : 200,
@@ -946,34 +1022,84 @@ export function createGatewayHandler(
           createRecipientAta?: boolean;
           createEscrowAta?: boolean;
           extraAtaCount?: number;
+          newImtShards?: number;
+          hasCompactMemo?: boolean;
         }>(req);
         if (typeof body.operation !== "string" || body.operation.length > 32) {
           return json({ error: "INVALID_REQUEST", message: "operation and mint are required" }, 400);
         }
         requirePubkey(body.mint, "mint");
-        const quote = await deps.policy.quoteAsync({
-          operation: body.operation as GatewayOperation,
-          mint: body.mint as string,
-          isNativeSol: body.isNativeSol,
-          isResumable: body.isResumable,
-          suiteId: body.suiteId,
-          kemCount: body.kemCount,
-          hasXwing: body.hasXwing,
-          nOut: body.nOut,
-          createRecipientAta: body.createRecipientAta,
-          createEscrowAta: body.createEscrowAta,
-          extraAtaCount: body.extraAtaCount,
-        });
+        // Sized and priced against the ledger as last verified (at most 30 s old when Solana RPC answers).
+        const isCardOp = body.operation.startsWith("card_");
+        const ledgerSeen = async (maxAgeMs: number) =>
+          isCardOp
+            ? deps.sync.snapshot()
+            : viaRpc("read the ledger", () => deps.sync.syncWithTtl(maxAgeMs, { priority: "public" })).catch((err) => {
+                // An older ledger still prices a quote; none at all does not.
+                if (Number.isFinite(deps.sync.ledgerAgeMs())) return deps.sync.snapshot();
+                throw err;
+              });
+        let snap = await ledgerSeen(PUBLIC_LEDGER_MAX_AGE_MS);
+        const isExit = body.operation === "exit";
+        const isSwap = body.operation === "swap" || body.operation === "heavy_swap";
+        const twoInputs = body.suiteId === SUITE_2IN_UNION;
+        const nullifiers = twoInputs ? 2 : 1;
+        const nOut = typeof body.nOut === "number" ? body.nOut : isExit ? 0 : 2;
+        const kem = typeof body.kemCount === "number" ? body.kemCount : body.hasXwing ? 1 : 0;
+        if (body.newImtShards !== undefined && body.newImtShards !== null) {
+          optionalIntInRange(body.newImtShards, "newImtShards", 0, nullifiers, 0);
+        }
+        const notes = body.operation === "heavy_swap" ? Math.min(1, nOut) : isSwap ? Math.max(1, nOut) : nOut;
+        const price = async () => {
+          // A client that says how many of its notes fall in a new nullifier shard pays for exactly
+          // those. Otherwise each note may, for as long as the ledger has shards nobody has used; a
+          // gateway whose relays carry no fee leaves that question to the relay.
+          const newShards =
+            body.newImtShards ??
+            (deps.policy.config.pricingMode !== "subsidized"
+              ? Math.min(nullifiers, deps.sync.getImt().shards.filter((shard) => shard.nextIdx() <= 1).length)
+              : 0);
+          const ledgerOpens: LedgerOpens | undefined = isCardOp
+            ? undefined
+            : ledgerOpensFor(
+                deps.policy.config.programId,
+                deps.policy.config.epoch,
+                {
+                  nullifiers,
+                  notes,
+                  compactMemos: body.hasCompactMemo === false ? 0 : Math.max(0, notes - kem),
+                  mails: kem,
+                  newShards: Array<null>(newShards).fill(null),
+                },
+                snap,
+              );
+          const quote = await deps.policy.quoteAsync({
+            operation: body.operation as GatewayOperation,
+            mint: body.mint as string,
+            isNativeSol: body.isNativeSol,
+            isResumable: body.isResumable,
+            suiteId: body.suiteId,
+            kemCount: body.kemCount,
+            hasXwing: body.hasXwing,
+            nOut: body.nOut,
+            createRecipientAta: body.createRecipientAta,
+            createEscrowAta: body.createEscrowAta,
+            extraAtaCount: body.extraAtaCount,
+            ledgerOpens,
+          });
+          return { quote, ledgerOpens };
+        };
+        let { quote, ledgerOpens } = await price();
+        if (!isCardOp && (quote.ledgerOpenRentLamports !== "0" || snap.pagesToOpen.length > 0)) {
+          // Around the end of a page the last few payments decide whether this one has to open the
+          // next page, so the price is worked out from the ledger as it is now.
+          snap = await ledgerSeen(CHARGED_LEDGER_MAX_AGE_MS);
+          ({ quote, ledgerOpens } = await price());
+        }
         // A spend whose settlement cannot fit this gateway's transaction size is refused here, at
         // quote time, with the same measurement the relay applies before chunk 0: no client is quoted
         // (and left to prove) for a relay that would then be refused.
         if (quote.operation === "spend" || quote.operation === "transact" || quote.operation === "exit") {
-          // Sized against the ledger as last verified (at most 30 s old when Solana RPC answers).
-          const snap = await deps.sync.syncWithTtl(PUBLIC_LEDGER_MAX_AGE_MS, { priority: "public" }).catch(() => deps.sync.snapshot());
-          const isExit = quote.operation === "exit";
-          const nOut = typeof body.nOut === "number" ? body.nOut : isExit ? 0 : 2;
-          const kem = typeof body.kemCount === "number" ? body.kemCount : body.hasXwing ? 1 : 0;
-          const twoInputs = quote.suiteId === SUITE_2IN_UNION;
           const hasRecipientNote = !isExit && (nOut >= 2 || kem > 0);
           const tokenAsset = body.mint !== SYSTEM_PROGRAM_ID && body.isNativeSol !== true;
           const requestedAtas =
@@ -987,7 +1113,7 @@ export function createGatewayHandler(
             signerScheme: deps.policy.config.signerScheme,
             resumable: twoInputs || body.isResumable === true,
             twoInputs,
-            hasChange: nOut >= 1,
+            hasChange: nOut > kem,
             hasRecipientNote,
             recipientMemo: kem > 0 ? "xwing" : hasRecipientNote ? "compact" : "none",
             publicAmount: isExit,
@@ -997,6 +1123,7 @@ export function createGatewayHandler(
             liveNextSeq: snap.nextSeq,
             liveNfCount: snap.nfCount,
             ataCreations: requestedAtas + (tokenAsset && quote.feeAtaExists === false ? 1 : 0),
+            openPages: ledgerOpens?.pages ?? [],
           });
           if (!fit.fits) {
             throw new GatewayHttpError(
@@ -1094,6 +1221,59 @@ export function createGatewayHandler(
         });
       }
 
+      /**
+       * An operation's record after a look at what it left open: the outcome of a transaction that was
+       * sent, the end of a relay that was cut off, and the budget hold of one whose outcome was learned
+       * late or while the shared state could not be reached. `unclaimed` tells that the caller does not
+       * hold the operation's claim itself.
+       */
+      const broughtUpToDate = async (rec: GatewayOperationRecord, unclaimed: boolean): Promise<GatewayOperationRecord> => {
+        let current = rec;
+        const failed = (error: string): GatewayOperationRecord => ({ ...rec, status: "failed", error, updatedAtMs: Date.now() });
+        const pastValidity = Date.now() - rec.updatedAtMs >= RELAY_LOCK_TTL_MS;
+        if (rec.status === "submitted" && rec.finalSignature && deps.executor.checkSignatureStatus) {
+          try {
+            const live = await deps.executor.checkSignatureStatus(rec.finalSignature);
+            if (live.status === "confirmed") {
+              current = { ...rec, status: "confirmed", slot: live.slot ?? rec.slot, updatedAtMs: Date.now() };
+            } else if (live.status === "failed") {
+              const code = isAudrenProgramErrorCode(live.programErrorCode) ? live.programErrorCode : undefined;
+              current = {
+                ...failed(`The final transaction was included on Solana and failed${code !== undefined ? ` with Audren program error ${code}` : ""}.`),
+                slot: live.slot ?? rec.slot,
+              };
+            } else if (live.status === "not_found" && pastValidity) {
+              current = failed("The final transaction did not reach Solana and is no longer valid. The same request can be sent again.");
+            }
+            if (current !== rec) deps.sync.ledgerChanged();
+          } catch (err) {
+            // The stored `submitted` state stands when the status lookup itself fails.
+            describeError(err, route);
+          }
+        } else if (rec.status === "in_progress" && unclaimed && pastValidity && (await state.get(`operation|${rec.operationId}`)) === 0) {
+          // No relay runs longer than its claim lasts. What this one cost is not known, so its hold stays for the day.
+          const { budget: _budget, ...rest } = failed(
+            "The gateway was interrupted before it recorded how this relay ended. Check on Solana whether the payment settled; the same request can be sent again and settles at most once.",
+          );
+          current = rest;
+        }
+        const { budget, status } = current;
+        if (budget?.state === "held" && (status === "confirmed" || status === "failed")) {
+          await keepBooks(async () => {
+            await deps.policy.settleHold(holdFromStore(budget), status, current.signatures.length);
+            current = { ...current, budget: { ...budget, state: "settled" } };
+          });
+        }
+        if (current !== rec) {
+          await keepBooks(async () => {
+            const next = { ...current, revision: rec.revision + 1 };
+            // Another request may have replaced the record since it was read; then that one is the answer.
+            current = (await opStore.set(next)) ? next : ((await opStore.get(rec.operationId)) ?? next);
+          });
+        }
+        return current;
+      };
+
       if (req.method === "GET" && path.startsWith("/v1/operations/")) {
         let rawId: string;
         try {
@@ -1105,38 +1285,13 @@ export function createGatewayHandler(
         if (!opId) return json({ error: "INVALID_REQUEST", message: "operationId required" }, 400);
         const rec = await opStore.get(opId);
         if (!rec) return json({ error: "NOT_FOUND", message: "Unknown operationId." }, 404);
-        if (rec.status === "submitted" && rec.finalSignature && deps.executor.checkSignatureStatus) {
-          try {
-            const live = await deps.executor.checkSignatureStatus(rec.finalSignature);
-            if (live.status === "confirmed" || live.status === "failed") {
-              const code = isAudrenProgramErrorCode(live.programErrorCode) ? live.programErrorCode : undefined;
-              // A relay first reported as `submitted` settles its budget hold here, once, when its
-              // outcome is finally observed.
-              const budget = rec.budget ? await reconcileHold(rec.budget, live.status) : undefined;
-              const updated: GatewayOperationRecord = {
-                ...rec,
-                ...(budget ? { budget } : {}),
-                status: live.status,
-                slot: live.slot ?? rec.slot,
-                ...(live.status === "failed"
-                  ? { error: `The final transaction was included on Solana and failed${code !== undefined ? ` with Audren program error ${code}` : ""}.` }
-                  : {}),
-                updatedAtMs: Date.now(),
-              };
-              await opStore.set(updated);
-              return json({ ok: true, ...publicOperation(updated) });
-            }
-          } catch (err) {
-            // The stored `submitted` state stands when the status lookup itself fails.
-            describeError(err, route);
-          }
-        }
-        return json({ ok: true, ...publicOperation(rec) });
+        const current = await broughtUpToDate(rec, true);
+        return json({ ok: true, ...publicOperation(current) });
       }
 
       /**
        * Idempotency gate. Returns a response when the operation id is already known (replay, still
-       * running, or reused for a different request); otherwise marks the id as running in this instance.
+       * running, or reused for a different request); otherwise claims the id until `endOperation`.
        */
       const beginOperation = async (opId: string | undefined, requestHash: string): Promise<Response | null> => {
         if (!opId) return null;
@@ -1148,130 +1303,237 @@ export function createGatewayHandler(
             },
             409,
           );
-        const running = inFlightOps.get(opId);
-        if (running !== undefined) {
-          if (running !== requestHash) return conflict();
-          return json({ ok: true, operationId: opId, status: "in_progress", signatures: [] }, 202);
-        }
         // The id is claimed before the stored record is read, so two requests that arrive together
         // cannot both find it free.
-        inFlightOps.set(opId, requestHash);
-        let existing: GatewayOperationRecord | null;
+        for (let attempt = 0; ; attempt++) {
+          const claim = await claimOperation(opId, requestHash);
+          if (claim === "claimed" || claim === "same") break;
+          const running = await state.get(operationRequestKey(opId));
+          if (running === ownerTag(requestHash)) return json({ ok: true, operationId: opId, status: "in_progress", signatures: [] }, 202);
+          if (running !== 0) return conflict();
+          // Released between the two reads.
+          if (attempt === 2) throw stateUnavailable();
+        }
+        let answer: Response | null = null;
         try {
-          existing = await opStore.get(opId);
+          const stored = await opStore.get(opId);
+          const existing = stored?.requestHash === requestHash ? await broughtUpToDate(stored, false) : stored;
+          operationRecord = existing;
+          if (existing && existing.requestHash !== requestHash) {
+            answer = conflict();
+          } else if (existing?.status === "confirmed" || existing?.status === "submitted") {
+            answer = json({
+              ok: true,
+              operationId: opId,
+              idempotentReplay: true,
+              status: existing.status,
+              signatures: existing.signatures,
+              ...(existing.finalSignature ? { finalSignature: existing.finalSignature } : {}),
+              ...(existing.slot !== undefined ? { slot: existing.slot } : {}),
+              ...(existing.uploadTxCount !== undefined ? { uploadTxCount: existing.uploadTxCount } : {}),
+            });
+          }
+          // An `in_progress` record nobody holds the claim of belongs to a relay that was cut off
+          // longer ago than any of its transactions stays valid, so the request runs again.
         } catch (err) {
-          inFlightOps.delete(opId);
+          await endOperation(opId, requestHash);
           throw err;
         }
-        if (existing) {
-          const answer = ((): Response | null => {
-            if (existing.requestHash !== requestHash) return conflict();
-            if (existing.status === "confirmed" || existing.status === "submitted") {
-              return json({
-                ok: true,
-                operationId: opId,
-                idempotentReplay: true,
-                status: existing.status,
-                signatures: existing.signatures,
-                ...(existing.finalSignature ? { finalSignature: existing.finalSignature } : {}),
-                ...(existing.slot !== undefined ? { slot: existing.slot } : {}),
-                ...(existing.uploadTxCount !== undefined ? { uploadTxCount: existing.uploadTxCount } : {}),
-              });
-            }
-            if (existing.status === "in_progress") {
-              return json({ ok: true, operationId: opId, status: "in_progress", signatures: existing.signatures }, 202);
-            }
-            return null;
-          })();
-          if (answer) {
-            inFlightOps.delete(opId);
-            return answer;
+        if (answer) await endOperation(opId, requestHash);
+        return answer;
+      };
+      const endOperation = async (opId: string | undefined, requestHash: string): Promise<void> => {
+        if (opId && !outcomeUnrecorded) await keepBooks(() => releaseOperation(opId, requestHash));
+      };
+
+      const SUBJECT_ERRORS: Record<RelaySubject["kind"], { waiting: string; busy: string; name: string }> = {
+        note: { waiting: "NULLIFIER_COOLDOWN", busy: "NULLIFIER_IN_FLIGHT", name: "note" },
+        ticket: { waiting: "RELAY_COOLDOWN", busy: "RELAY_IN_FLIGHT", name: "swap ticket" },
+        card: { waiting: "RELAY_COOLDOWN", busy: "RELAY_IN_FLIGHT", name: "Card" },
+      };
+      const subjectKey = (s: RelaySubject) => `${s.kind}|${s.id}`;
+
+      /** Refuses a relay whose note, ticket or Card, or whose client, still has to wait after a failure the operator paid for. */
+      const requireNoCooldown = async (subjects: readonly RelaySubject[]): Promise<void> => {
+        for (const s of subjects) {
+          const retryAfterMs = await waitLeftMs(subjectKey(s));
+          if (retryAfterMs > 0) {
+            const e = SUBJECT_ERRORS[s.kind];
+            throw new GatewayHttpError(
+              429,
+              e.waiting,
+              `A relay of this ${e.name} just failed after the operator paid for it; retry after the cooldown or submit directly on Solana.`,
+              { retryAfterMs },
+            );
           }
         }
-        return null;
+        const retryAfterMs = clientFailureKey ? await waitLeftMs(`client|${clientFailureKey}`) : 0;
+        if (retryAfterMs > 0) {
+          throw new GatewayHttpError(
+            429,
+            "CLIENT_COOLDOWN",
+            "Relays from this address have failed after the operator paid for them; retry after the cooldown or submit directly on Solana.",
+            { retryAfterMs },
+          );
+        }
       };
 
       /**
-       * Runs one relay under its operation record and its hold on the daily budget. The hold is
-       * reconciled when the outcome is known: at once for a relay that never broadcast, confirmed or
-       * failed; later, through `GET /v1/operations/:id`, for one reported as `submitted`.
+       * Runs one relay that has passed every check. In order: its note, ticket or Card is locked, so
+       * copies of one request are never paid for twice; its cost is held in the daily budget; the
+       * operator's balance is checked; and only then is anything signed. The hold is settled when the
+       * outcome is known: at once, or through `GET /v1/operations/:id` for a relay reported as
+       * `submitted`.
        */
       const runRelay = async (p: {
         opId: string | undefined;
         requestHash: string;
         kind: GatewayOperationRecord["kind"];
-        hold: OperationBudgetHold;
-        cooldownNullifiers?: Uint8Array[];
-        run: () => Promise<RelayResult>;
+        subjects: readonly RelaySubject[];
+        /** `null` for a transaction the client signed and pays for itself. */
+        terms: RelayTerms | null;
+        run: (books: {
+          balance: WorkingBalanceClaim | null;
+          /** Counts a ledger account the settlement turned out to be the first to need, or throws when the budget has no room for it. */
+          opens: (account: LedgerAccount) => Promise<void>;
+        }) => Promise<RelayResult>;
       }): Promise<Response> => {
         const startedAt = Date.now();
-        let hold = p.hold;
+        const relayId = newErrorId();
+        // Every relay has an id its outcome can be looked up by, and its hold settled, later.
+        const operationId = p.opId ?? `op_${bytesToHex(crypto.getRandomValues(new Uint8Array(16)))}`;
+        const locked: string[] = [];
+        let balance: WorkingBalanceClaim | null = null;
         try {
-          if (p.opId) {
-            await opStore.set({
-              operationId: p.opId,
-              requestHash: p.requestHash,
-              kind: p.kind,
-              status: "in_progress",
-              signatures: [],
-              budget: hold,
-              createdAtMs: startedAt,
-              updatedAtMs: startedAt,
+          for (const s of p.subjects) {
+            const key = `lock|${subjectKey(s)}`;
+            // Released at the end even if the store took the claim and its answer was lost; only this relay's own claim is.
+            locked.push(key);
+            const claim = await claimKey(state, key, relayId, RELAY_LOCK_TTL_MS);
+            if (claim === "unavailable") throw stateUnavailable();
+            if (claim === "other") {
+              const e = SUBJECT_ERRORS[s.kind];
+              throw new GatewayHttpError(
+                409,
+                e.busy,
+                `A relay of this ${e.name} is already running on this gateway. Wait for it to finish (GET /v1/operations/:operationId) instead of sending it again.`,
+              );
+            }
+          }
+          // A copy of this relay may have failed between the first check and the lock.
+          await requireNoCooldown(p.subjects);
+
+          const reservation = p.terms ? await deps.policy.reserveRelay(p.terms, relayId) : null;
+          let settled = false;
+          const settle = async (outcome: "confirmed" | "failed" | "not_broadcast", txs?: number): Promise<void> => {
+            if (!reservation) return;
+            await keepBooks(async () => {
+              await deps.policy.settleHold(reservation, outcome, txs);
+              settled = true;
             });
-          }
-        } catch (err) {
-          await reconcileHold(hold, "not_broadcast");
-          throw err;
-        }
-        let res: RelayResult;
-        try {
-          res = await p.run();
-        } catch (err) {
-          const spentFees = broadcastCountOf(err) > 0 || err instanceof ConfirmationTimeoutError || err instanceof OnChainFailureError;
-          hold = await reconcileHold(hold, spentFees ? "failed" : "not_broadcast");
-          if (spentFees) {
-            // The operator paid and was not repaid: the note and the client both wait, longer each time.
-            const failedAt = Date.now();
-            for (const nf of p.cooldownNullifiers ?? []) recordPaidFailure(nullifierCooldown, bytesToHex(nf), failedAt);
-            if (ctx?.clientAddress !== undefined) recordPaidFailure(clientCooldown, clientKey, failedAt);
-          }
-          if (p.opId) {
-            const failure = describeError(err, route);
-            const signature =
-              err instanceof ConfirmationTimeoutError || err instanceof OnChainFailureError ? err.signature : undefined;
-            await opStore.set({
-              operationId: p.opId,
+          };
+          const record = async (fields: Pick<GatewayOperationRecord, "status" | "signatures"> & Partial<GatewayOperationRecord>): Promise<void> => {
+            const next: GatewayOperationRecord = {
+              operationId,
+              revision: (operationRecord?.revision ?? 0) + 1,
               requestHash: p.requestHash,
               kind: p.kind,
-              status: "failed",
-              signatures: signature ? [signature] : [],
-              ...(signature ? { finalSignature: signature } : {}),
-              error: String(failure.body.message),
-              budget: hold,
+              ...(reservation ? { budget: storedHold(reservation, settled ? "settled" : "held") } : {}),
               createdAtMs: startedAt,
               updatedAtMs: Date.now(),
-            });
+              ...fields,
+            };
+            // Refused when another request has taken the operation over, after this one's claim ran out.
+            if (!(await opStore.set(next))) throw stateUnavailable();
+            operationRecord = next;
+          };
+
+          try {
+            const readBalance = deps.executor.getOperatorBalanceLamports?.bind(deps.executor);
+            if (p.terms && readBalance) {
+              const { peakLamports } = p.terms;
+              balance = await deps.policy.claimWorkingBalance(peakLamports, () => viaRpc("read the operator balance", () => readBalance("relay")));
+            }
+            await record({ status: "in_progress", signatures: [] });
+          } catch (err) {
+            await settle("not_broadcast");
+            throw err;
           }
-          throw err;
-        }
-        // `submitted` leaves the hold in place: the outcome is not known yet.
-        if (res.status === "confirmed") hold = await reconcileHold(hold, "confirmed");
-        if (p.opId) {
-          await opStore.set({
-            operationId: p.opId,
-            requestHash: p.requestHash,
-            kind: p.kind,
-            status: res.status,
-            signatures: res.signatures,
-            finalSignature: res.finalSignature,
-            slot: res.slot,
-            uploadTxCount: res.uploadTxCount,
-            budget: hold,
-            createdAtMs: startedAt,
-            updatedAtMs: Date.now(),
+
+          let res: RelayResult;
+          try {
+            res = await p.run({
+              balance,
+              opens: async (account) => {
+                if (!reservation) return;
+                const rent = await deps.policy.extendHold(reservation, account);
+                await keepBooks(async () => balance?.extend(rent));
+              },
+            });
+          } catch (err) {
+            const spentFees = wasBroadcast(err);
+            if (spentFees) deps.sync.ledgerChanged();
+            await settle(spentFees ? "failed" : "not_broadcast");
+            if (spentFees && p.terms) {
+              for (const s of p.subjects) await keepBooks(() => recordPaidFailure(subjectKey(s), 0));
+              if (clientFailureKey) await keepBooks(() => recordPaidFailure(`client|${clientFailureKey}`, CLIENT_FREE_FAILURES));
+            }
+            const signature = err instanceof ConfirmationTimeoutError || err instanceof OnChainFailureError ? err.signature : undefined;
+            await keepBooks(() =>
+              record({
+                status: "failed",
+                signatures: signature ? [signature] : [],
+                ...(signature ? { finalSignature: signature } : {}),
+                error: String(describeError(err, route).body.message),
+              }),
+            );
+            throw err;
+          }
+          deps.sync.ledgerChanged();
+          // `submitted` leaves the hold in place, and what the relay still needs claimed: the outcome is not known yet.
+          if (res.status === "confirmed") await settle("confirmed", res.signatures.length);
+          else balance = null;
+          outcomeUnrecorded = true;
+          await keepBooks(async () => {
+            await record({
+              status: res.status,
+              signatures: res.signatures,
+              finalSignature: res.finalSignature,
+              slot: res.slot,
+              uploadTxCount: res.uploadTxCount,
+            });
+            outcomeUnrecorded = false;
           });
+          return json({ ok: true, operationId, ...res });
+        } finally {
+          const claim = balance;
+          if (claim) await keepBooks(() => claim.release());
+          for (const key of locked) await keepBooks(() => releaseKey(state, key, relayId));
         }
-        return json({ ok: true, ...(p.opId ? { operationId: p.opId } : {}), ...res });
+      };
+
+      /** The first `size` bytes of an account (and one more, so that a longer one is recognised). */
+      const readAccount = async (address: string, size: number): Promise<{ owner: string; data: Uint8Array } | null> => {
+        if (!deps.executor.getAccountInfo) {
+          throw new GatewayHttpError(503, "RPC_UNAVAILABLE", "This gateway cannot read Solana accounts and refuses this relay.");
+        }
+        return deps.executor.getAccountInfo(address, { maxDataBytes: size + 1, priority: "relay" });
+      };
+      const currentSlot = async (): Promise<bigint> => {
+        if (!deps.executor.getSlot) {
+          throw new GatewayHttpError(503, "RPC_UNAVAILABLE", "This gateway cannot read the current Solana slot and refuses this relay.");
+        }
+        return deps.executor.getSlot("relay");
+      };
+
+      /** An open swap ticket. Its settlement often follows the open so closely that the RPC node has yet to see it. */
+      const readTicket = async (address: string): Promise<ParsedDefiTicket | null> => {
+        for (let read = 1; ; read++) {
+          const info = await readAccount(address, DEFI_TICKET_SIZE);
+          if (info?.owner === deps.policy.config.programId && info.data.length === DEFI_TICKET_SIZE) return parseDefiTicket(info.data);
+          if (read === TICKET_READS) return null;
+          await new Promise((resolve) => setTimeout(resolve, TICKET_READ_INTERVAL_MS));
+        }
       };
 
       const maxTxSize = deps.policy.config.maxTxSize;
@@ -1298,7 +1560,7 @@ export function createGatewayHandler(
           throw new GatewayHttpError(
             400,
             "SETUP_INSTRUCTIONS_NOT_ALLOWED",
-            "Caller-supplied setup instructions are never signed by the operator. Gateways pre-open ledger pages themselves and create allow-listed token accounts via ensureAtas.",
+            "Caller-supplied setup instructions are never signed by the operator. The gateway opens the ledger pages a settlement needs itself, and creates allow-listed token accounts via ensureAtas.",
           );
         }
         const suiteId = body.suiteId === undefined ? SUITE_1IN_UNION : body.suiteId;
@@ -1308,8 +1570,8 @@ export function createGatewayHandler(
             400,
           );
         }
-        if (body.quoteId !== undefined && (typeof body.quoteId !== "string" || body.quoteId.length > 64)) {
-          return json({ error: "INVALID_REQUEST", message: "quoteId must be a string of at most 64 characters." }, 400);
+        if (body.quoteId !== undefined && (typeof body.quoteId !== "string" || body.quoteId.length > MAX_QUOTE_ID_CHARS)) {
+          return json({ error: "INVALID_REQUEST", message: `quoteId must be a string of at most ${MAX_QUOTE_ID_CHARS} characters.` }, 400);
         }
         const quoteId = body.quoteId as string | undefined;
         const computeUnitLimit =
@@ -1338,7 +1600,6 @@ export function createGatewayHandler(
         const requestHash = requestFingerprint(body);
         const early = await beginOperation(opId, requestHash);
         if (early) return early;
-        const lockedNullifiers: string[] = [];
 
         try {
           const programId = deps.policy.config.programId;
@@ -1383,15 +1644,32 @@ export function createGatewayHandler(
               await deps.policy.assertRelayableMint(settlementAccounts[14].pubkey, settlementAccounts[15].pubkey);
             });
             assertAccountLocks("0x0E SettleDefiEscrow", settlementAccounts, deps.policy.config.feePayer, programId, maxAccountLocks);
-            // The settle is one transaction, and this is the only place its fee is held. The hold is
-            // released when it confirms: the open's fee already paid for it, and the program refunds
-            // the ticket and escrow rent to this payer.
-            const settleFee = deps.policy.config.baseTxFeeLamports;
-            const budgetDay = await deps.policy.reserveSponsoredLamports(settleFee);
-            const hold = newHold({ lamports: settleFee, releaseOnConfirm: settleFee, budgetDay, createsFeeAccount: false });
+            const subjects: RelaySubject[] = [{ kind: "ticket", id: settlementAccounts[4].pubkey }];
+            await requireNoCooldown(subjects);
+            const ticket = await viaRpc("inspect the swap ticket", () => readTicket(settlementAccounts[4].pubkey));
+            if (!ticket) {
+              throw new GatewayHttpError(409, "TICKET_NOT_OPEN", "This swap ticket is not open: it was settled or refunded already, or never opened.");
+            }
+            const slot = await viaRpc("read the current slot", currentSlot);
+            assertTicketAccepts({ ticket, epoch, ix: settlementIxBytes, accounts: settlementAccounts, slot });
+            // The swap's output, and a refund of what the router left over, each append a note; the
+            // instruction names a second leaf page exactly when both can be needed at a page's end.
+            const secondLeafPage = ledgerPageRef(programId, epoch, "leaf", (snap.nextSeq >>> 8) + 1).address;
+            const opens = ledgerOpensFor(
+              programId,
+              epoch,
+              {
+                nullifiers: 0,
+                notes: settleMode === 0 && settlementAccounts[18]?.pubkey === secondLeafPage ? 2 : 1,
+                compactMemos: settleMode === 0 && settlementIxBytes[2] === 1 ? 2 : 1,
+                mails: 0,
+                newShards: [],
+              },
+              snap,
+            );
+            const terms = await deps.policy.checkTicketSettlement(opens);
             const lease = deps.pool.acquire();
             if (!lease) {
-              await reconcileHold(hold, "not_broadcast");
               return json({ error: "SLOTS_BUSY", message: "All concurrent relay slots are busy; retry in a few seconds." }, 503);
             }
             try {
@@ -1399,7 +1677,8 @@ export function createGatewayHandler(
                 opId,
                 requestHash,
                 kind,
-                hold,
+                subjects,
+                terms,
                 run: () =>
                   deps.executor.relayVault({
                     kind,
@@ -1412,6 +1691,7 @@ export function createGatewayHandler(
                     settlementIxBytes,
                     settlementAccounts,
                     computeUnitLimit,
+                    openPages: opens.pages,
                   }),
               });
             } finally {
@@ -1464,45 +1744,11 @@ export function createGatewayHandler(
               "One or more input nullifiers are already spent on-chain; refusing to upload or stage proof.",
             );
           }
-          const nowMs = Date.now();
-          const noteWaitMs = Math.max(...nullifierKeys.map((k) => cooldownLeftMs(nullifierCooldown, k, nowMs)));
-          if (noteWaitMs > 0) {
-            throw new GatewayHttpError(
-              429,
-              "NULLIFIER_COOLDOWN",
-              "A relay of this note just failed after the operator paid for it; retry after the cooldown or submit directly on Solana.",
-              { retryAfterMs: noteWaitMs },
-            );
-          }
-          const clientWaitMs = ctx?.clientAddress !== undefined ? cooldownLeftMs(clientCooldown, clientKey, nowMs) : 0;
-          if (clientWaitMs > 0) {
-            throw new GatewayHttpError(
-              429,
-              "CLIENT_COOLDOWN",
-              "Relays from this address have failed after the operator paid for them; retry after the cooldown or submit directly on Solana.",
-              { retryAfterMs: clientWaitMs },
-            );
-          }
-          // One relay per note at a time: copies of the same proof would each be paid for and all but
-          // one would fail at settlement.
-          if (nullifierKeys.some((k) => nullifiersInFlight.has(k))) {
-            throw new GatewayHttpError(
-              409,
-              "NULLIFIER_IN_FLIGHT",
-              "A relay of this note is already running on this gateway. Wait for it to finish (GET /v1/operations/:operationId) instead of sending it again.",
-            );
-          }
-          for (const k of nullifierKeys) {
-            nullifiersInFlight.add(k);
-            lockedNullifiers.push(k);
-          }
+          const subjects: RelaySubject[] = nullifierKeys.map((id) => ({ kind: "note", id }));
+          await requireNoCooldown(subjects);
 
           if (plan.validUntilSlot !== undefined) {
-            const getSlot = deps.executor.getSlot?.bind(deps.executor);
-            if (!getSlot) {
-              throw new GatewayHttpError(503, "RPC_UNAVAILABLE", "This gateway cannot read the current Solana slot to check the proof deadline.");
-            }
-            const curSlot = await viaRpc("read the current slot", () => getSlot("relay"));
+            const curSlot = await viaRpc("read the current slot", currentSlot);
             if (curSlot > plan.validUntilSlot) {
               throw new GatewayHttpError(
                 422,
@@ -1572,7 +1818,24 @@ export function createGatewayHandler(
           // An `ImtShard` no nullifier has been written to yet is created, and its rent paid, by the settlement.
           const shardsUsed = new Set(nullifiers.map((nf) => nf[0]));
           const imtShards = deps.sync.getImt().shards;
-          const newShards = [...shardsUsed].filter((shard) => imtShards[shard].nextIdx() <= 1).length;
+          const newShards = [...shardsUsed].filter((shard) => imtShards[shard].nextIdx() <= 1);
+          // Ledger pages this settlement is the first to need are opened inside it.
+          const ledgerOpens = ledgerOpensFor(
+            programId,
+            epoch,
+            { nullifiers: nullifiers.length, notes: plan.nOut, compactMemos: plan.compactMemos, mails: plan.kemCount, newShards },
+            snap,
+          );
+          const namedAccounts = new Set(settlementAccounts.map((a) => a.pubkey));
+          for (const page of ledgerOpens.pages) {
+            if (!namedAccounts.has(page.address)) {
+              throw new GatewayHttpError(
+                409,
+                "STALE_LEDGER_ACCOUNTS",
+                `The settlement can write up to ${plan.nOut} notes and ${plan.compactMemos} memos, so it needs ${page.kind === "leaf" ? "LeafPage" : page.kind === "memo" ? "CompactMemoPage" : "CiphertextPage"} #${page.pageId}, which it does not name. Refresh pool state (GET /v1/info) and rebuild the settlement instruction with that page.`,
+              );
+            }
+          }
 
           const runProofVerify = async (): Promise<void> => {
             if (!verifyProof) {
@@ -1618,49 +1881,32 @@ export function createGatewayHandler(
             }
           };
 
-          const enforcePolicy = () =>
-            deps.policy.enforceVaultRelayPolicy({
-              operation: plan.operation,
-              suiteId: plan.suiteId,
-              isResumable: kind === "resumable_spend",
-              quoteId,
-              quoteUse: `nf:${nullifierKeys.join("+")}`,
-              feeMint: plan.feeMint,
-              feeDest: plan.feeDest,
-              feeTokenProgram: plan.feeTokenProgram,
-              feeAmount: plan.feeAmount,
-              nOut: plan.nOut,
-              kemCount: plan.kemCount,
-              missingAtaCount,
-              assetMints: plan.visibleMints.map((m) => m.mint),
-              proofBytes: proofBytes.length,
-              newShards,
-            });
-
-          // Subsidized: the proof is verified before any budget is reserved, so a junk proof costs the
-          // operator nothing. Cost-recovery: the fee carried by the instruction is checked first, so an
-          // underpaying request is refused without spending verifier CPU.
-          let reservation: RelayBudgetReservation;
-          if (deps.policy.config.pricingMode === "subsidized") {
-            await runProofVerify();
-            reservation = await enforcePolicy();
-          } else {
-            reservation = await enforcePolicy();
-            try {
-              await runProofVerify();
-            } catch (err) {
-              await deps.policy.releaseSponsoredLamports(reservation.lamports, reservation.budgetDay);
-              throw err;
-            }
-          }
-          const hold = newHold(reservation);
+          // The fee is checked first, so an underpaying request costs no verifier CPU; then the proof.
+          // Nothing is locked, held or counted for a relay whose proof does not verify.
+          const terms = await deps.policy.checkRelay({
+            operation: plan.operation,
+            suiteId: plan.suiteId,
+            isResumable: kind === "resumable_spend",
+            quoteId,
+            quoteUse: `nf:${nullifierKeys.join("+")}`,
+            feeMint: plan.feeMint,
+            feeDest: plan.feeDest,
+            feeTokenProgram: plan.feeTokenProgram,
+            feeAmount: plan.feeAmount,
+            nOut: plan.nOut,
+            kemCount: plan.kemCount,
+            missingAtaCount,
+            assetMints: plan.visibleMints.map((m) => m.mint),
+            proofBytes: proofBytes.length,
+            ledgerOpens,
+          });
+          await runProofVerify();
           // The fee was priced to include the gateway's own fee token account when that was missing.
-          const feeAccount = reservation.createsFeeAccount ? plan.autoAtas.find((a) => a.role === "fee_ata") : undefined;
+          const feeAccount = terms.createsFeeAccount ? plan.autoAtas.find((a) => a.role === "fee_ata") : undefined;
           if (feeAccount) createAtas.push({ owner: feeAccount.owner, mint: feeAccount.mint, tokenProgram: feeAccount.tokenProgram });
 
           const lease = deps.pool.acquire();
           if (!lease) {
-            await reconcileHold(hold, "not_broadcast");
             return json(
               {
                 error: "SLOTS_BUSY",
@@ -1674,9 +1920,9 @@ export function createGatewayHandler(
               opId,
               requestHash,
               kind,
-              hold,
-              cooldownNullifiers: nullifiers,
-              run: () =>
+              subjects,
+              terms,
+              run: ({ balance, opens }) =>
                 deps.executor.relayVault({
                   kind,
                   suiteId: plan.suiteId,
@@ -1691,15 +1937,21 @@ export function createGatewayHandler(
                   startAccounts,
                   computeUnitLimit,
                   createAtas,
-                  quoteId,
+                  openPages: ledgerOpens.pages,
+                  onRentLocked: (account) =>
+                    keepBooks(async () => balance?.locked(account === "proof_buf" ? terms.proofBufRent : terms.proofStateRent)),
+                  // Other spends can fill the active `NullifierPage` while this proof is uploaded.
+                  onSettlementBuilt: async (nfCount) => {
+                    const page = nullifierPageOpened(programId, epoch, nfCount, nullifiers.length);
+                    if (page && !ledgerOpens.accounts.some((a) => a.address === page.address)) await opens(page);
+                  },
                 }),
             });
           } finally {
             deps.pool.release(lease.slotId, lease.sessionId);
           }
         } finally {
-          for (const k of lockedNullifiers) nullifiersInFlight.delete(k);
-          if (opId) inFlightOps.delete(opId);
+          await endOperation(opId, requestHash);
         }
       }
 
@@ -1721,8 +1973,8 @@ export function createGatewayHandler(
           body.computeUnitLimit === undefined || body.computeUnitLimit === null
             ? undefined
             : optionalIntInRange(body.computeUnitLimit, "computeUnitLimit", 1, MAX_COMPUTE_UNIT_LIMIT, MAX_COMPUTE_UNIT_LIMIT);
-        if (body.quoteId !== undefined && (typeof body.quoteId !== "string" || body.quoteId.length > 64)) {
-          return json({ error: "INVALID_REQUEST", message: "quoteId must be a string of at most 64 characters." }, 400);
+        if (body.quoteId !== undefined && (typeof body.quoteId !== "string" || body.quoteId.length > MAX_QUOTE_ID_CHARS)) {
+          return json({ error: "INVALID_REQUEST", message: `quoteId must be a string of at most ${MAX_QUOTE_ID_CHARS} characters.` }, 400);
         }
         const quoteId = body.quoteId as string | undefined;
 
@@ -1752,14 +2004,15 @@ export function createGatewayHandler(
                 opId,
                 requestHash,
                 kind: "card",
-                hold: newHold({ lamports: 0n, releaseOnConfirm: 0n, budgetDay: deps.policy.budgetDay(), createsFeeAccount: false }),
+                subjects: [],
+                terms: null,
                 run: () => deps.executor.relayCard({ serializedTxBytes: txBytes }),
               });
             } finally {
               deps.pool.releaseCard();
             }
           } finally {
-            if (opId) inFlightOps.delete(opId);
+            await endOperation(opId, requestHash);
           }
         }
 
@@ -1810,17 +2063,13 @@ export function createGatewayHandler(
         const early = await beginOperation(opId, requestHash);
         if (early) return early;
 
+        const subjects: RelaySubject[] = [{ kind: "card", id: accounts[1].pubkey }];
         try {
+          await requireNoCooldown(subjects);
           // The on-chain CardAccount (accounts[1]) is the source of truth for the card's asset: its kind
           // (byte 72), mint (80..112) and token program (112..144) drive the allow-list, the exact
           // 0x0F account layout, and which single token account the operator may fund.
-          const readAccount = deps.executor.getAccountInfo?.bind(deps.executor);
-          if (!readAccount) {
-            throw new GatewayHttpError(503, "RPC_UNAVAILABLE", "This gateway cannot read the CardAccount and refuses card relays.");
-          }
-          const cardInfo = await viaRpc("inspect the CardAccount", () =>
-            readAccount(accounts[1].pubkey, { maxDataBytes: CARD_ACCOUNT_SIZE + 1, priority: "relay" }),
-          );
+          const cardInfo = await viaRpc("inspect the CardAccount", () => readAccount(accounts[1].pubkey, CARD_ACCOUNT_SIZE));
           if (
             !cardInfo ||
             cardInfo.owner !== deps.policy.config.programId ||
@@ -1922,6 +2171,16 @@ export function createGatewayHandler(
             await viaRpc("inspect the destination mint", () => deps.policy.assertRelayableMint(accounts[6].pubkey, accounts[7].pubkey));
           }
 
+          const card = parseCardState(cardInfo.data);
+          if (card.tombstone) throw new GatewayHttpError(400, "INVALID_CARD_ACCOUNT", "This Card is closed.");
+          await assertCardAccepts({
+            card,
+            ix: cardBytes,
+            accounts,
+            feePayer: deps.policy.config.feePayer,
+            currentSlot: () => viaRpc("read the current slot", currentSlot),
+          });
+
           // The recipient's account is looked up once, here; the gateway's own fee account is looked
           // up by the fee quote, and created exactly when the quote priced it.
           let recipientAtaMissing = recipientAtaSpec !== null;
@@ -1942,49 +2201,37 @@ export function createGatewayHandler(
           // On a cost-recovery gateway a missing recipient token account is only created when the tap
           // itself carries a fee that covers it; the operator's fee token account is created in that
           // same case, when missing, and never otherwise.
-          const isCostRecovery = deps.policy.config.pricingMode !== "subsidized";
-          let reservation: RelayBudgetReservation;
-          let paidForAta = false;
           assertAccountLocks("The card instruction", accounts, deps.policy.config.feePayer, deps.policy.config.programId, maxAccountLocks);
-          if (isCostRecovery && recipientAtaMissing) {
-            if (cardFeeFromIx > 0n && cardFeeDest && cardFeeMint) {
-              reservation = await deps.policy.enforceVaultRelayPolicy({
-                operation: "card_pay",
-                suiteId: SUITE_1IN_UNION,
-                quoteId,
-                quoteUse: `card:${accounts[1].pubkey}:${cardBytes[2] | (cardBytes[3] << 8)}`,
-                feeMint: cardFeeMint,
-                feeDest: cardFeeDest,
-                feeTokenProgram: cardTokenProgram,
-                feeAmount: cardFeeFromIx,
-                kemCount: 0,
-                nOut: 0,
-                missingAtaCount: 1,
-              });
-              paidForAta = true;
-            } else {
-              throw new GatewayHttpError(
-                402,
-                "CARD_ATA_SPONSORSHIP_DISABLED",
-                "This cost-recovery gateway requires a quoted card_pay fee to cover missing ATA creation. Call POST /v1/quote with createRecipientAta=true and include its fee in 0x0F CardPay, or create the missing ATA directly.",
-              );
-            }
-          } else {
-            // The tap's transaction fee (and, on a subsidized gateway, the recipient token account's
-            // rent) is fronted by the operator and not repaid, so it is held and stays held.
-            const ataRent = recipientAtaMissing ? BigInt(187 + 128) * BigInt(deps.policy.config.lamportsPerByte) : 0n;
-            const lamports = deps.policy.config.baseTxFeeLamports + ataRent;
-            reservation = { lamports, releaseOnConfirm: 0n, budgetDay: await deps.policy.reserveSponsoredLamports(lamports), createsFeeAccount: false };
+          const paysForAccount = deps.policy.config.pricingMode !== "subsidized" && recipientAtaMissing;
+          if (paysForAccount && !(cardFeeFromIx > 0n && cardFeeDest && cardFeeMint)) {
+            throw new GatewayHttpError(
+              402,
+              "CARD_ATA_SPONSORSHIP_DISABLED",
+              "This cost-recovery gateway requires a quoted card_pay fee to cover missing ATA creation. Call POST /v1/quote with createRecipientAta=true and include its fee in 0x0F CardPay, or create the missing ATA directly.",
+            );
           }
-          const hold = newHold(reservation);
-          const finalCardAtaSpecs: EnsureAtaSpec[] = [
+          // Any other tap is relayed at the operator's expense, out of the part of the daily budget kept
+          // for that; one Card can only take so much of it.
+          const terms = await deps.policy.checkRelay({
+            operation: isCardPay ? "card_pay" : cardOpcode === IX_TAG.CardSwap ? "card_swap" : "card_reclaim",
+            suiteId: SUITE_1IN_UNION,
+            quoteId: paysForAccount ? quoteId : undefined,
+            quoteUse: `card:${accounts[1].pubkey}:${cardBytes[2] | (cardBytes[3] << 8)}`,
+            feeMint: cardFeeMint,
+            feeDest: cardFeeDest,
+            feeTokenProgram: cardTokenProgram,
+            feeAmount: cardFeeFromIx,
+            kemCount: 0,
+            nOut: 0,
+            missingAtaCount: recipientAtaMissing ? 1 : 0,
+          });
+          const createAtas: EnsureAtaSpec[] = [
             ...(recipientAtaSpec && recipientAtaMissing ? [recipientAtaSpec] : []),
             // The gateway's own fee account is created exactly when the fee was priced to include it.
-            ...(paidForAta && opFeeAtaSpec && reservation.createsFeeAccount ? [opFeeAtaSpec] : []),
+            ...(opFeeAtaSpec && terms.createsFeeAccount ? [opFeeAtaSpec] : []),
           ];
 
           if (!deps.pool.acquireCard()) {
-            await reconcileHold(hold, "not_broadcast");
             return json({ error: "SLOTS_BUSY", message: "All concurrent relay slots are busy; retry in a few seconds." }, 503);
           }
           try {
@@ -1992,20 +2239,37 @@ export function createGatewayHandler(
               opId,
               requestHash,
               kind: "card",
-              hold,
-              run: () =>
-                deps.executor.relayCard({
-                  serializedTxBytes: cardBytes,
-                  accounts,
-                  computeUnitLimit,
-                  createAtas: finalCardAtaSpecs,
-                }),
+              subjects,
+              terms,
+              run: async () => {
+                const relay = () => deps.executor.relayCard({ serializedTxBytes: cardBytes, accounts, computeUnitLimit, createAtas });
+                if (terms.part !== "card") return relay();
+                // The Card's own lock is held here, so its taps are counted one at a time. A tap Solana
+                // refused before it was sent cost nothing and does not count.
+                const tapsKey = `taps|${accounts[1].pubkey}|${deps.policy.budgetDay()}`;
+                if ((await state.get(tapsKey)) >= FREE_CARD_TAPS_PER_DAY) {
+                  throw new GatewayHttpError(
+                    429,
+                    "CARD_DAILY_LIMIT",
+                    `This gateway relays ${FREE_CARD_TAPS_PER_DAY} payments a day per Card for free. Send the payment from your own wallet or retry after UTC midnight.`,
+                  );
+                }
+                const countTap = () => keepBooks(async () => state.add(tapsKey, 1, FREE_CARD_TAPS_PER_DAY, 48 * 3_600_000));
+                try {
+                  const res = await relay();
+                  await countTap();
+                  return res;
+                } catch (err) {
+                  if (wasBroadcast(err)) await countTap();
+                  throw err;
+                }
+              },
             });
           } finally {
             deps.pool.releaseCard();
           }
         } finally {
-          if (opId) inFlightOps.delete(opId);
+          await endOperation(opId, requestHash);
         }
       }
 
