@@ -1,6 +1,7 @@
 /**
  * Upkeep an operator-signed gateway does between relays: opening ledger pages before a relay needs
- * them, pinning checkpoints, and closing proof accounts that a failed relay left behind.
+ * them, pinning checkpoints, returning the funds of swaps that expired unsettled, and closing proof
+ * accounts that a failed relay left behind.
  *
  * Pages and pins are paid from the `ledger` part of the daily budget and never get their rent back,
  * so they stop when that part is used up, and whenever the operator's wallet would be left with less
@@ -20,7 +21,14 @@ export interface MaintenanceDeps {
   policy: GatewayPolicyEngine;
   executor: Pick<
     SolanaRpcRelayExecutor,
-    "isOperatorSigned" | "getOperatorBalanceLamports" | "getSlot" | "openLedgerPage" | "pinCheckpoint" | "sweepStaleProofAccounts"
+    | "isOperatorSigned"
+    | "getOperatorBalanceLamports"
+    | "getSlot"
+    | "openLedgerPage"
+    | "pinCheckpoint"
+    | "sweepStaleProofAccounts"
+    | "listExpiredSwapTickets"
+    | "refundExpiredSwap"
   >;
   /** Receives one line per step that failed. */
   warn?: (message: string) => void;
@@ -35,6 +43,16 @@ export interface MaintenanceResult {
 
 /** Longest one run's claim on the upkeep outlives an instance that died in the middle of it. */
 const UPKEEP_CLAIM_TTL_MS = 300_000;
+
+/** Refund transactions one run sends at most, and how many it prepares when Solana refuses some before they are sent. */
+const REFUNDS_PER_RUN = 4;
+const REFUND_ATTEMPTS_PER_RUN = 12;
+/** A run starts no refund after this long, so that it is over before its claim lapses. */
+const REFUND_RUN_MS = 120_000;
+/** A refund that failed is tried again once the swap has been expired for twice as long, within these bounds. */
+const REFUND_RETRY_MIN_MS = 10 * 60_000;
+const REFUND_RETRY_MAX_MS = 24 * 3_600_000;
+const SLOT_MS = 200;
 
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
@@ -107,13 +125,12 @@ async function runUpkeep(deps: MaintenanceDeps): Promise<MaintenanceResult> {
     return true;
   };
 
+  // A paused pool still takes refunds of expired swaps, and each one writes to these pages.
   const snap = await deps.sync.sync();
-  if (snap.paused === 0) {
-    for (const page of snap.pagesToOpen) {
-      if (await policy.isOpening(page.address)) continue;
-      const [rent] = await policy.ledgerRents([ledgerPageAccount(page)]);
-      if (!(await spend(`opening ${page.kind} page #${page.pageId}`, [rent], () => executor.openLedgerPage(page), (signature) => result.opened.push(signature)))) break;
-    }
+  for (const page of snap.pagesToOpen) {
+    if (await policy.isOpening(page.address)) continue;
+    const [rent] = await policy.ledgerRents([ledgerPageAccount(page)]);
+    if (!(await spend(`opening ${page.kind} page #${page.pageId}`, [rent], () => executor.openLedgerPage(page), (signature) => result.opened.push(signature)))) break;
   }
   if (result.opened.length > 0) deps.sync.ledgerChanged();
   if (pinIsDue(snap, await executor.getSlot("relay"))) {
@@ -131,4 +148,55 @@ export async function sweepProofAccounts(deps: Pick<MaintenanceDeps, "policy" | 
   } catch (err) {
     (deps.warn ?? ((m: string) => console.warn(`[audren-gateway] ${m}`)))(`stale proof account sweep failed: ${messageOf(err)}`);
   }
+}
+
+/**
+ * Returns the funds of swaps that expired before they settled to their owners' Vaults, whoever opened
+ * them and through whichever gateway. Solana does not act on an expiry by itself: someone has to send the
+ * refund. The program decides where the money goes, so sending it needs no trust in the sender; the rent
+ * of the closed ticket and escrow accounts goes to this operator and is more than the transaction costs.
+ *
+ * Returns the signatures of the refunds that confirmed. It never throws: a refund that fails is reported
+ * and tried again later, less often the longer it has been failing, so it cannot hold up the others.
+ */
+export async function refundExpiredSwaps(deps: MaintenanceDeps): Promise<string[]> {
+  const refunded: string[] = [];
+  const { executor, sync } = deps;
+  const state = deps.policy.state;
+  const warn = deps.warn ?? ((m: string) => console.warn(`[audren-gateway] ${m}`));
+  if (!executor.isOperatorSigned) return refunded;
+  const run = bytesToHex(crypto.getRandomValues(new Uint8Array(8)));
+  const startedAt = Date.now();
+  let sent = 0;
+  try {
+    const claim = await claimKey(state, "swap-refunds", run, UPKEEP_CLAIM_TTL_MS);
+    if (claim !== "claimed" && claim !== "same") return refunded;
+    const { slot, tickets } = await executor.listExpiredSwapTickets();
+    let attempts = 0;
+    for (const { address, expirySlot } of tickets) {
+      if (sent >= REFUNDS_PER_RUN || attempts >= REFUND_ATTEMPTS_PER_RUN || Date.now() - startedAt > REFUND_RUN_MS) break;
+      if ((await state.get(`swap-refund|${address}`)) > 0) continue;
+      attempts += 1;
+      const expiredForMs = Number(slot - expirySlot) * SLOT_MS;
+      const waitMs = Math.min(REFUND_RETRY_MAX_MS, Math.max(REFUND_RETRY_MIN_MS, expiredForMs));
+      // Noted before it is sent, so an instance that dies here does not leave the next one repeating it.
+      await state.set(`swap-refund|${address}`, 1, waitMs);
+      try {
+        const signature = await executor.refundExpiredSwap(address);
+        if (signature === null) continue;
+        sent += 1;
+        refunded.push(signature);
+      } catch (err) {
+        // One that was sent counts, whether it failed on-chain or may still land.
+        if (broadcastCountOf(err) > 0 || err instanceof ConfirmationTimeoutError) sent += 1;
+        warn(`refunding the expired swap ${address} failed: ${messageOf(err)}`);
+      }
+    }
+  } catch (err) {
+    warn(`looking for expired swaps failed: ${messageOf(err)}`);
+  } finally {
+    if (sent > 0) sync.ledgerChanged();
+    await releaseKey(state, "swap-refunds", run).catch(() => {});
+  }
+  return refunded;
 }

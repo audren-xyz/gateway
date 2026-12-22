@@ -10,7 +10,8 @@
   //   - Budgets, relay locks and operation records live in the GatewayState Durable Object below,
   //     which `wrangler deploy` creates. The per-client request rate limit is per isolate: put a zone
   //     rate-limiting rule in front of this Worker (see "Limits, budgets, and shared state" in the README).
-  //   - The cron below opens ledger pages before they are needed, pins checkpoints, and every 10
+  //   - The cron below opens ledger pages before they are needed, pins checkpoints, returns the
+  //     funds of expired swaps to their owners, and every 10
   //     minutes closes stale ProofBuf / ProofState accounts so their rent returns to the operator.
   "name": "audren-gateway",
   "main": "src/index.ts",

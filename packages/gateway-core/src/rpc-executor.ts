@@ -17,6 +17,8 @@ import {
   computeSpendCtx,
   computeTicketOpenCtx,
   DEFAULT_PROGRAM_ID,
+  ASSET_VAULT_SIZE,
+  DEFI_TICKET_SIZE,
   defiTicketPda,
   escrowAuthPda,
   imtShardPda,
@@ -37,6 +39,13 @@ import {
   FINISH_FLAGS,
   IX_TAG,
   ixPinCheckpoint,
+  ixSettleDefiEscrow,
+  MASP_POOL_SIZE,
+  parseAssetVault,
+  parseDefiTicket,
+  parseMaspPool,
+  parsePoolConfig,
+  POOL_CONFIG_SIZE,
   nfPagePda,
   planProofChunks,
   PROOF_ASM_CAP,
@@ -69,7 +78,7 @@ import {
   SYSTEM_PROGRAM_ID,
   TOKEN_2022_PROGRAM_ID,
 } from "./pda.js";
-import { JsonRpcClient, readAccountHeads, type RpcAccountHead } from "./bounded-fetch.js";
+import { base64ToBytes, JsonRpcClient, readAccountHeads, type RpcAccountHead } from "./bounded-fetch.js";
 import { LruMap, MAX_PROOF_CHUNK_BYTES, PROOF_BUF_GROWTH_BYTES } from "./bounds.js";
 import type { GatewayCounterStore, UpstreamBudget } from "./counter-store.js";
 import { openPageInstruction, type LedgerPageRef } from "./ledger-rent.js";
@@ -303,6 +312,10 @@ const ERR_BAD_IMT_WITNESS = 7_141;
 const ERR_CHECKPOINT_TOO_SOON = 7_146;
 /** A `ProofBuf` or `ProofState` still there this long after a sweep first met it belongs to no live relay: none runs half as long. */
 export const STALE_PROOF_ACCOUNT_MS = 900_000;
+/** Where a `DefiTicket` keeps its expiry slot. */
+const TICKET_EXPIRY_OFFSET = 32;
+/** `0x0E` mode 1 takes about 55,000 units for SPL tokens, and more when both sides are Token-2022 with a transfer fee. */
+const REFUND_COMPUTE_UNITS = 400_000;
 /** How long a sweep remembers a proof account it has met. */
 const PROOF_ACCOUNT_MEMORY_MS = 24 * 3_600_000;
 
@@ -1983,6 +1996,12 @@ export type LiveWitnessRefresher = (
 /** What Solana knows about a transaction. `not_found` proves nothing until its blockhash has expired. */
 export type SignatureOutcome = { status: "confirmed" | "failed" | "submitted" | "not_found"; slot?: number; programErrorCode?: number };
 
+/** A swap ticket that expired before its swap settled. */
+export interface ExpiredSwapTicket {
+  address: string;
+  expirySlot: bigint;
+}
+
 export interface ProofAccountSweepResult {
   /** Signatures of the close transactions that confirmed. */
   closed: string[];
@@ -2949,6 +2968,88 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
   /** Opens one ledger page ahead of need and returns the transaction's signature. */
   async openLedgerPage(page: LedgerPageRef): Promise<string> {
     const { signature } = await this.sendAndConfirm(this.openPageIxs([page]), 2 * OPEN_PAGE_COMPUTE_UNITS);
+    return signature;
+  }
+
+  /**
+   * Every swap ticket of the pool that expired unsettled, longest expired first. The answer of
+   * `getProgramAccounts` carries each ticket's address and expiry slot only.
+   */
+  async listExpiredSwapTickets(): Promise<{ slot: bigint; tickets: ExpiredSwapTicket[] }> {
+    if (!this.programId) return { slot: 0n, tickets: [] };
+    const epoch = new Uint8Array(4);
+    new DataView(epoch.buffer).setUint32(0, this.epoch, true);
+    const [slot, listed] = await Promise.all([
+      this.getSlot("relay"),
+      this.rpc.call<unknown>(
+        "getProgramAccounts",
+        [
+          this.programId,
+          {
+            encoding: "base64",
+            commitment: "confirmed",
+            dataSlice: { offset: TICKET_EXPIRY_OFFSET, length: 8 },
+            filters: [
+              { dataSize: DEFI_TICKET_SIZE },
+              { memcmp: { offset: 0, bytes: base58Encode(new Uint8Array([...UTF8.encode(MAGIC.TKT), ...epoch])) } },
+            ],
+          },
+        ],
+        { priority: "relay", maxBytes: 4 * 1024 * 1024, timeoutMs: 20_000 },
+      ),
+    ]);
+    if (!Array.isArray(listed)) throw new UpstreamError({ upstream: "rpc", method: "getProgramAccounts", kind: "malformed" });
+    const tickets: ExpiredSwapTicket[] = [];
+    for (const item of listed as Array<{ pubkey?: unknown; account?: { data?: unknown } } | null>) {
+      const b64 = Array.isArray(item?.account?.data) ? item.account.data[0] : undefined;
+      if (typeof item?.pubkey !== "string" || typeof b64 !== "string") continue;
+      const data = base64ToBytes(b64);
+      if (data.length !== 8) continue;
+      const expirySlot = new DataView(data.buffer, data.byteOffset, 8).getBigUint64(0, true);
+      if (slot > expirySlot) tickets.push({ address: item.pubkey, expirySlot });
+    }
+    tickets.sort((a, b) => (a.expirySlot < b.expirySlot ? -1 : a.expirySlot > b.expirySlot ? 1 : 0));
+    return { slot, tickets };
+  }
+
+  /**
+   * Refunds one expired swap (`0x0E` mode 1). The program sends the escrowed amount back to the pool's
+   * vault as a note for the key the owner's proof fixed when the swap was opened, whoever signs this:
+   * nothing in the transaction names a recipient. `null` when the ticket is no longer there.
+   */
+  async refundExpiredSwap(address: string): Promise<string | null> {
+    const programId = this.programId!;
+    const read = async (addresses: string[], size: number) =>
+      (await readAccountHeads(this.rpc, addresses, size, { priority: "relay" })).map((a) => (a?.owner === programId ? a.data : null));
+    const [ticketData, poolData, configData] = await read(
+      [address, maspPoolPda(programId, this.epoch).address, poolConfigPda(programId, this.epoch).address],
+      Math.max(DEFI_TICKET_SIZE, MASP_POOL_SIZE, POOL_CONFIG_SIZE),
+    );
+    if (!ticketData) return null;
+    const ticket = parseDefiTicket(ticketData);
+    if (!poolData || !configData) throw new UpstreamError({ upstream: "rpc", method: "getMultipleAccounts", kind: "malformed" });
+    const [src, dst] = (await read([ticket.srcVault, ticket.dstVault], ASSET_VAULT_SIZE)).map((data) => {
+      if (!data) throw new UpstreamError({ upstream: "rpc", method: "getMultipleAccounts", kind: "malformed" });
+      return parseAssetVault(data);
+    });
+    const ix = ixSettleDefiEscrow({
+      programId,
+      payer: this.signer!.publicKey,
+      epoch: this.epoch,
+      nf1: ticket.nf1,
+      srcAssetId: src.assetId,
+      srcMint: src.mintKey,
+      srcTokProg: src.tokProgKey,
+      escrowSrcAta: ticket.escrowSrcAta,
+      escrowDstAta: ticket.escrowDstAta,
+      dstAssetId: dst.assetId,
+      dstMint: dst.mintKey,
+      dstTokProg: dst.tokProgKey,
+      liveNextSeq: parseMaspPool(poolData).nextSeq,
+      refundLeftover: ticket.refundLeftover,
+      memoPage1: parsePoolConfig(configData).activeMemoPage,
+    });
+    const { signature } = await this.sendAndConfirm([{ programId: ix.programId, keys: ix.keys, data: ix.data }], REFUND_COMPUTE_UNITS);
     return signature;
   }
 

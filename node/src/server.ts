@@ -40,6 +40,7 @@ import {
   type OperatorSigner,
   type OperatorSignerScheme,
   maintainLedger,
+  refundExpiredSwaps,
   sweepProofAccounts,
 } from "@audren-xyz/gateway-core";
 
@@ -57,6 +58,8 @@ function getNodeWasmProver(): Promise<AudrenWasmProver> {
 const PRICE_ORACLE_CALLS_PER_MINUTE = 30;
 /** How often the ledger is checked for pages to open and a checkpoint to pin. */
 const LEDGER_MAINTENANCE_INTERVAL_MS = 15_000;
+/** How often expired swaps are looked for and refunded to their owners. */
+const SWAP_REFUND_INTERVAL_MS = 2 * 60_000;
 /** How often stale operator `ProofBuf` / `ProofState` accounts are swept. */
 const PROOF_ACCOUNT_SWEEP_INTERVAL_MS = 10 * 60_000;
 
@@ -70,6 +73,8 @@ export type NodeGatewayDeps = GatewayRouterDeps & {
 export interface GatewayMaintenance {
   /** Opens the ledger pages the next relays need and pins checkpoints. */
   ledger: () => Promise<unknown>;
+  /** Returns the funds of swaps that expired unsettled to their owners. */
+  expiredSwaps: () => Promise<unknown>;
   /** Closes proof accounts no relay uses any more. */
   proofAccounts: () => Promise<unknown>;
 }
@@ -196,7 +201,11 @@ export function createNodeGatewayDeps(opts: {
         return prover.verifySpend(req);
       }),
     maintenance: executor.isOperatorSigned
-      ? { ledger: () => maintainLedger({ sync, policy, executor }), proofAccounts: () => sweepProofAccounts({ policy, executor }) }
+      ? {
+          ledger: () => maintainLedger({ sync, policy, executor }),
+          expiredSwaps: () => refundExpiredSwaps({ sync, policy, executor }),
+          proofAccounts: () => sweepProofAccounts({ policy, executor }),
+        }
       : undefined,
   };
 }
@@ -216,6 +225,7 @@ export function startNodeGatewayServer(
     clientAddressSource?: ClientAddressSource;
     maintenance?: GatewayMaintenance;
     ledgerIntervalMs?: number;
+    refundIntervalMs?: number;
     sweepIntervalMs?: number;
   },
 ): Promise<{ server: http.Server; url: string; stop: () => void }> {
@@ -243,6 +253,7 @@ export function startNodeGatewayServer(
   const timers = opts?.maintenance
     ? [
         every(opts.ledgerIntervalMs ?? LEDGER_MAINTENANCE_INTERVAL_MS, "ledger maintenance", opts.maintenance.ledger),
+        every(opts.refundIntervalMs ?? SWAP_REFUND_INTERVAL_MS, "expired swap refund", opts.maintenance.expiredSwaps),
         every(opts.sweepIntervalMs ?? PROOF_ACCOUNT_SWEEP_INTERVAL_MS, "proof account sweep", opts.maintenance.proofAccounts),
       ]
     : [];

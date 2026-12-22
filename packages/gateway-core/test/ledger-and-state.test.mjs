@@ -303,9 +303,10 @@ test("Ledger upkeep opens missing pages only from its own budget and never below
   await maintainLedger(reverted.deps);
   assert.equal(await reverted.policy.getDailySponsoredLamports("ledger"), 2n * BASE_FEE);
 
+  // Refunds of expired swaps go on in a paused pool, and need somewhere to write.
   const paused = setup({ snap: { paused: 2, nextSeq: 0 } });
   await maintainLedger(paused.deps);
-  assert.deepEqual(paused.opened, []);
+  assert.deepEqual(paused.opened, ["memo:4", "leaf:9"]);
 });
 
 test("Budgets, note locks, quotes and operation records hold across instances that share a state store", async () => {
