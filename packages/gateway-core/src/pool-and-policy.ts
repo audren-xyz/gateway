@@ -1466,6 +1466,10 @@ export class GatewayPolicyEngine {
         ? grossUpForToken2022Fee(netFeeAtomic, mintInfo.transferFeeBps, mintInfo.transferFeeMax)
         : netFeeAtomic;
 
+    if (totalFeeAtomic > 0xffff_ffff_ffff_ffffn) {
+      throw new GatewayHttpError(422, "UNPRICED_MINT", `At its current price, the fee in ${params.mint} is more than a token account can hold. Pay the fee in another token, or submit directly on Solana.`);
+    }
+
     if (mintInfo.transferFeeBps > 0) {
       const t22Fee = computeToken2022TransferFee(totalFeeAtomic, mintInfo.transferFeeBps, mintInfo.transferFeeMax);
       if (totalFeeAtomic - t22Fee < netFeeAtomic) {

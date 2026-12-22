@@ -3079,6 +3079,9 @@ test("Fees are only collected in SOL, verified stablecoins, operator-listed rate
   assert.equal(lookups.length, 0, "the oracle is not even asked about a mint that is not opted in");
   const optedIn = await mk({ livePriceMints: [market] }).quoteAsync({ operation: "spend", mint: market });
   assert.equal(optedIn.pricingSource, "jupiter-price");
+  // A token worth so little that the fee does not fit a token account is no way to pay it.
+  const worthless = { [market]: { tokensPerSol: 1e18 } };
+  await assert.rejects(() => mk({ mintRates: worthless }).quoteAsync({ operation: "spend", mint: market }), (e) => e.status === 422 && e.code === "UNPRICED_MINT" && /more than a token account can hold/.test(e.message));
   const listed = await mk({ mintRates: { [market]: { tokensPerSol: 300 } } }).quoteAsync({ operation: "spend", mint: market });
   assert.equal(listed.pricingSource, "operator-rate");
   assert.equal((await mk().quoteAsync({ operation: "spend", mint: USDC_MINT_MAINNET })).pricingSource, "stablecoin");
