@@ -53,16 +53,6 @@ export interface OnChainMintInfo {
   unsupportedReason?: string;
 }
 
-export interface MintPriceQuote {
-  /** Atomic units of `mint` equivalent to `1.0 SOL` (`1_000_000_000` lamports), scaled by `10^decimals`. */
-  usdPrice?: number;
-  solUsdPrice?: number;
-  tokensPerSol?: number;
-  flatFeeAtomic?: bigint;
-  source: "native-sol" | "stablecoin" | "operator-rate" | "jupiter-price" | "subsidized";
-  priceTimestampMs: number;
-}
-
 function isNonZero32(slice: Uint8Array): boolean {
   for (let i = 0; i < 32 && i < slice.length; i++) {
     if (slice[i] !== 0) return true;
@@ -378,11 +368,14 @@ function unsupportedMint(mint: string, reason: string): OnChainMintInfo {
 }
 
 const ABSENT_MINT_TTL_MS = 60_000;
+/** Rent is a parameter of the cluster that Solana changes from time to time, so it is read again this often. */
+const RENT_CACHE_TTL_MS = 10 * 60_000;
 
 export class SolanaRpcMintInspector implements MintAndAccountInspector {
   private readonly rpc: JsonRpcClient;
   private readonly mintCache = new LruMap<string, { info: OnChainMintInfo; fetchedAtMs: number }>(MINT_CACHE_ENTRIES);
-  private readonly rentCache = new LruMap<number, bigint>(64);
+  private readonly rentCache = new LruMap<number, { lamports: bigint; fetchedAtMs: number; request: number }>(64);
+  private rentRequests = 0;
   /** Addresses recently found not to exist, with when they were looked up. */
   private readonly absentMints = new LruMap<string, number>(MINT_CACHE_ENTRIES);
 
@@ -455,15 +448,27 @@ export class SolanaRpcMintInspector implements MintAndAccountInspector {
     if (!Number.isInteger(space) || space < 0 || space > 10 * 1024 * 1024) {
       throw new RangeError(`Invalid account space ${space}`);
     }
+    const now = Date.now();
     const hit = this.rentCache.get(space);
-    if (hit !== undefined) return hit;
-    const r = await this.rpc.call<unknown>("getMinimumBalanceForRentExemption", [space], { priority });
-    if (typeof r !== "number" || !Number.isSafeInteger(r) || r < 0) {
-      throw new UpstreamError({ upstream: "rpc", method: "getMinimumBalanceForRentExemption", kind: "malformed" });
+    if (hit && now - hit.fetchedAtMs < RENT_CACHE_TTL_MS) return hit.lamports;
+    const request = ++this.rentRequests;
+    try {
+      const r = await this.rpc.call<unknown>("getMinimumBalanceForRentExemption", [space], { priority });
+      if (typeof r !== "number" || !Number.isSafeInteger(r) || r <= 0) {
+        throw new UpstreamError({ upstream: "rpc", method: "getMinimumBalanceForRentExemption", kind: "malformed" });
+      }
+      // An answer that was overtaken by one to a later request is the older rent.
+      const latest = this.rentCache.get(space);
+      if (latest && latest.request > request) return latest.lamports;
+      const lamports = BigInt(r);
+      this.rentCache.set(space, { lamports, fetchedAtMs: now, request });
+      return lamports;
+    } catch (err) {
+      // Rent changes only with an upgrade of Solana: the last value read is a better answer than none.
+      const known = this.rentCache.get(space);
+      if (known) return known.lamports;
+      throw err;
     }
-    const val = BigInt(r);
-    this.rentCache.set(space, val);
-    return val;
   }
 }
 
@@ -474,7 +479,7 @@ export interface PriceOracle {
 
 /**
  * Live Jupiter Price API v3 oracle (`lite-api.jup.ag/price/v3` with `api.jup.ag/price/v3` fallback)
- * with a 60-second cache and strict sanity bounds. Also accepts v2-shaped custom oracle payloads.
+ * with a 60-second cache and strict sanity bounds.
  * A mint the oracle does not price is remembered for the same 60 seconds, so repeated quotes for it
  * cost no further upstream calls.
  */
@@ -485,13 +490,9 @@ export class JupiterPriceOracle implements PriceOracle {
   private readonly budget?: UpstreamBudget;
   private readonly cache = new LruMap<string, { priceUsd: number | null; timestampMs: number }>(PRICE_CACHE_ENTRIES);
 
-  constructor(opts?: { fetch?: typeof fetch; endpoint?: string; endpoints?: string[]; ttlMs?: number; budget?: UpstreamBudget }) {
+  constructor(opts?: { fetch?: typeof fetch; endpoints?: string[]; ttlMs?: number; budget?: UpstreamBudget }) {
     this.fetchImpl = opts?.fetch ?? globalThis.fetch.bind(globalThis);
-    this.endpoints = opts?.endpoints?.length
-      ? [...opts.endpoints]
-      : opts?.endpoint
-        ? [opts.endpoint]
-        : ["https://lite-api.jup.ag/price/v3", "https://api.jup.ag/price/v3"];
+    this.endpoints = opts?.endpoints?.length ? [...opts.endpoints] : ["https://lite-api.jup.ag/price/v3", "https://api.jup.ag/price/v3"];
     this.ttlMs = opts?.ttlMs ?? 60_000;
     this.budget = opts?.budget;
   }
@@ -529,13 +530,9 @@ export class JupiterPriceOracle implements PriceOracle {
       }
       if (!body || typeof body !== "object" || Array.isArray(body)) continue;
       answered = true;
-      const top = body as Record<string, unknown>;
-      const nested =
-        top.data && typeof top.data === "object" && !Array.isArray(top.data) ? (top.data as Record<string, unknown>) : null;
+      const prices = body as Record<string, { usdPrice?: unknown } | null>;
       for (const m of remaining) {
-        const v3Entry = Object.hasOwn(top, m) ? (top[m] as Record<string, unknown> | null) : null;
-        const v2Entry = nested && Object.hasOwn(nested, m) ? (nested[m] as Record<string, unknown> | null) : null;
-        const rawPrice = v3Entry?.usdPrice ?? v3Entry?.price ?? v2Entry?.usdPrice ?? v2Entry?.price;
+        const rawPrice = Object.hasOwn(prices, m) ? prices[m]?.usdPrice : undefined;
         const p = typeof rawPrice === "number" || typeof rawPrice === "string" ? Number(rawPrice) : Number.NaN;
         if (Number.isFinite(p) && p > 0 && p < 10_000_000) {
           this.cache.set(m, { priceUsd: p, timestampMs: now });

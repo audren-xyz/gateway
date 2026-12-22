@@ -35,11 +35,11 @@ import {
 } from "./bounds.js";
 import { claimKey, ownerTag, releaseKey } from "./counter-store.js";
 import {
-  broadcastCountOf,
   ConfirmationTimeoutError,
   GatewayHttpError,
   isAudrenProgramErrorCode,
   OnChainFailureError,
+  signatureOf,
   UpstreamError,
 } from "./errors.js";
 import type { GmaSyncEngine, GmaSyncSnapshot } from "./gma-sync.js";
@@ -88,6 +88,12 @@ export interface EnsureAtaSpec {
 
 export type RelayVaultKind = "spend" | "resumable_spend" | "transact" | "escrow" | "heavy_open" | "heavy_settle" | "exit";
 
+/**
+ * Told the signature of each transaction of a relay as soon as Solana may have it, so also when its outcome
+ * is not known. `settles` marks the one that completes the relay. What a failed relay cost is known from this.
+ */
+export type BroadcastListener = (signature: string, settles: boolean) => void;
+
 export interface RelayVaultParams {
   kind: RelayVaultKind;
   suiteId: number;
@@ -109,6 +115,7 @@ export interface RelayVaultParams {
   onRentLocked?: (account: "proof_buf" | "proof_state") => Promise<void>;
   /** Called with the number of nullifiers on the ledger that the settlement is finally built against. */
   onSettlementBuilt?: (nfCount: number) => Promise<void>;
+  onBroadcast?: BroadcastListener;
 }
 
 export interface RelayResult {
@@ -142,6 +149,7 @@ export interface RelayExecutor {
     computeUnitLimit?: number;
     /** Exactly the token accounts the router priced for this card instruction. */
     createAtas?: EnsureAtaSpec[];
+    onBroadcast?: BroadcastListener;
   }): Promise<RelayResult>;
 }
 
@@ -476,18 +484,12 @@ function routeCost(method: string, path: string): number {
 /** Exact length of `0x0F CardPay`, and the fixed part of `0x12 CardSwap` before its router data. */
 const CARD_PAY_IX_LEN = 28 + CARD_PROOF_LEN;
 const CARD_SWAP_HEADER_LEN = 30 + CARD_PROOF_LEN;
-/** Rent-exempt minimum of an account with no data: the least a native-SOL payout can leave in a new account. */
-const RENT_EXEMPT_MINIMUM_LAMPORTS = 890_880n;
 /** JSON-RPC error code of a `sendTransaction` whose preflight simulation failed. */
 const RPC_PREFLIGHT_FAILURE = -32002;
 
 function newErrorId(): string {
   return bytesToHex(crypto.getRandomValues(new Uint8Array(8)));
 }
-
-/** Whether a relay that failed had sent a transaction, so that it cost the operator something. */
-const wasBroadcast = (err: unknown): boolean =>
-  broadcastCountOf(err) > 0 || err instanceof ConfirmationTimeoutError || err instanceof OnChainFailureError;
 
 function publicOperation(rec: GatewayOperationRecord): Omit<GatewayOperationRecord, "requestHash" | "budget" | "revision"> {
   const { requestHash: _requestHash, budget: _budget, revision: _revision, ...rest } = rec;
@@ -750,6 +752,8 @@ export function createGatewayHandler(
      * release cannot end the claim of a newer one, and beside it stands what was requested.
      */
     const claimant = newErrorId();
+    /** Set once a relay has a record, so that an error after that can name it. */
+    let startedOperation: string | undefined;
     const operationRequestKey = (opId: string): string => `operation|${opId}|request`;
     const claimOperation = (opId: string, requestHash: string) => {
       const request = ownerTag(requestHash);
@@ -780,7 +784,6 @@ export function createGatewayHandler(
           cluster: deps.policy.config.cluster,
           epoch: deps.policy.config.epoch,
           programId: deps.policy.config.programId,
-          poolPda: deps.policy.config.poolPda,
           maspPoolPda: deps.policy.config.poolPda,
           poolConfigPda: deps.policy.config.poolConfigPda ?? deps.sync.addrs.poolConfigPda,
           ...(deps.sync.addrs.checkpointRingPda ? { checkpointRingPda: deps.sync.addrs.checkpointRingPda } : {}),
@@ -802,14 +805,10 @@ export function createGatewayHandler(
           nfPageSeq: snap.nfPageSeq,
           memoPageSeq: snap.memoPageSeq,
           ctPageSeq: snap.ctPageSeq,
-          activeLeafPage: snap.leafPageSeq,
-          activeMemoPage: snap.memoPageSeq,
-          activeCtPage: snap.ctPageSeq,
           checkpointSeqs: snap.checkpointSeqs,
           paused: snap.paused,
           ...ledgerAge(),
           zeroIndexerGma: true,
-          proofExpirySupported: true,
           relayMode: deps.executor.isOperatorSigned ? "operator-signed" : "passthrough",
         });
       }
@@ -846,12 +845,19 @@ export function createGatewayHandler(
         } else if (!verifyProof) {
           blockers.push("No SmallWood+GKR proof verifier is wired, so Vault relays are refused.");
         }
-        const minWorkingLamports = deps.policy.workingBalanceLamports();
-        if (opBalance !== undefined && opBalance < minWorkingLamports) {
-          const sol = (lamports: bigint) => (Number(lamports) / 1e9).toFixed(4);
-          blockers.push(
-            `Operator fee-payer ${deps.policy.config.feePayer} has ${sol(opBalance)} SOL, below the ${sol(minWorkingLamports)} SOL one relay needs while it runs (proof-account rent, refunded when it settles, plus transaction fees).`,
-          );
+        if (opBalance !== undefined) {
+          try {
+            const minWorkingLamports = await deps.policy.workingBalanceLamports("public");
+            const sol = (lamports: bigint) => (Number(lamports) / 1e9).toFixed(4);
+            if (opBalance < minWorkingLamports) {
+              blockers.push(
+                `Operator fee-payer ${deps.policy.config.feePayer} has ${sol(opBalance)} SOL, below the ${sol(minWorkingLamports)} SOL one relay needs while it runs (proof-account rent, refunded when it settles, plus transaction fees).`,
+              );
+            }
+          } catch (err) {
+            const errorId = (describeError(err, route).body.details as { errorId?: string } | undefined)?.errorId;
+            blockers.push(`Unable to read account rent from Solana RPC${errorId ? ` (ref ${errorId})` : ""}.`);
+          }
         }
         return json(
           {
@@ -874,9 +880,6 @@ export function createGatewayHandler(
             nfPageSeq: snap.nfPageSeq,
             memoPageSeq: snap.memoPageSeq,
             ctPageSeq: snap.ctPageSeq,
-            activeLeafPage: snap.leafPageSeq,
-            activeMemoPage: snap.memoPageSeq,
-            activeCtPage: snap.ctPageSeq,
             leafPageFillPct: snap.leafPageFillPct,
             memoPageFillPct: snap.memoPageFillPct,
             ctPageFillPct: snap.ctPageFillPct,
@@ -1023,7 +1026,6 @@ export function createGatewayHandler(
           createEscrowAta?: boolean;
           extraAtaCount?: number;
           newImtShards?: number;
-          hasCompactMemo?: boolean;
         }>(req);
         if (typeof body.operation !== "string" || body.operation.length > 32) {
           return json({ error: "INVALID_REQUEST", message: "operation and mint are required" }, 400);
@@ -1067,7 +1069,7 @@ export function createGatewayHandler(
                 {
                   nullifiers,
                   notes,
-                  compactMemos: body.hasCompactMemo === false ? 0 : Math.max(0, notes - kem),
+                  compactMemos: Math.max(0, notes - kem),
                   mails: kem,
                   newShards: Array<null>(newShards).fill(null),
                 },
@@ -1176,9 +1178,6 @@ export function createGatewayHandler(
             nfPageSeq: snap.nfPageSeq,
             memoPageSeq: snap.memoPageSeq,
             ctPageSeq: snap.ctPageSeq,
-            activeLeafPage: snap.leafPageSeq,
-            activeMemoPage: snap.memoPageSeq,
-            activeCtPage: snap.ctPageSeq,
             checkpointSeqs: snap.checkpointSeqs,
             paused: snap.paused,
             shard0: s0,
@@ -1210,9 +1209,6 @@ export function createGatewayHandler(
           nfPageSeq: snap.nfPageSeq,
           memoPageSeq: snap.memoPageSeq,
           ctPageSeq: snap.ctPageSeq,
-          activeLeafPage: snap.leafPageSeq,
-          activeMemoPage: snap.memoPageSeq,
-          activeCtPage: snap.ctPageSeq,
           checkpointSeqs: snap.checkpointSeqs,
           paused: snap.paused,
           shard0: s0,
@@ -1220,6 +1216,16 @@ export function createGatewayHandler(
           witness0Base64: toB64(w0),
         });
       }
+
+      /** Replaces a record and answers with what is stored now, which is another request's if that one was faster. */
+      const replaceRecord = async (rec: GatewayOperationRecord, next: GatewayOperationRecord): Promise<GatewayOperationRecord | undefined> => {
+        let stored: GatewayOperationRecord | undefined;
+        await keepBooks(async () => {
+          const replacement = { ...next, revision: rec.revision + 1 };
+          stored = (await opStore.set(replacement)) ? replacement : ((await opStore.get(rec.operationId)) ?? undefined);
+        });
+        return stored;
+      };
 
       /**
        * An operation's record after a look at what it left open: the outcome of a transaction that was
@@ -1257,18 +1263,19 @@ export function createGatewayHandler(
           );
           current = rest;
         }
+        // Stored first, then settled: of two looks that saw different things only one decides what the hold becomes.
+        if (current !== rec) {
+          const kept = await replaceRecord(rec, current);
+          if (!kept) return current;
+          current = kept;
+        }
         const { budget, status } = current;
         if (budget?.state === "held" && (status === "confirmed" || status === "failed")) {
           await keepBooks(async () => {
-            await deps.policy.settleHold(holdFromStore(budget), status, current.signatures.length);
-            current = { ...current, budget: { ...budget, state: "settled" } };
-          });
-        }
-        if (current !== rec) {
-          await keepBooks(async () => {
-            const next = { ...current, revision: rec.revision + 1 };
-            // Another request may have replaced the record since it was read; then that one is the answer.
-            current = (await opStore.set(next)) ? next : ((await opStore.get(rec.operationId)) ?? next);
+            // A relay that failed before anything was sent cost nothing.
+            const outcome = status === "failed" && current.signatures.length === 0 ? "not_broadcast" : status;
+            await deps.policy.settleHold(holdFromStore(budget), outcome, current.signatures.length);
+            current = (await replaceRecord(current, { ...current, budget: { ...budget, state: "settled" } })) ?? current;
           });
         }
         return current;
@@ -1396,6 +1403,7 @@ export function createGatewayHandler(
           balance: WorkingBalanceClaim | null;
           /** Counts a ledger account the settlement turned out to be the first to need, or throws when the budget has no room for it. */
           opens: (account: LedgerAccount) => Promise<void>;
+          onBroadcast: BroadcastListener;
         }) => Promise<RelayResult>;
       }): Promise<Response> => {
         const startedAt = Date.now();
@@ -1455,15 +1463,23 @@ export function createGatewayHandler(
               balance = await deps.policy.claimWorkingBalance(peakLamports, () => viaRpc("read the operator balance", () => readBalance("relay")));
             }
             await record({ status: "in_progress", signatures: [] });
+            startedOperation = operationId;
           } catch (err) {
             await settle("not_broadcast");
             throw err;
           }
 
+          const sent: string[] = [];
+          let settlement: string | undefined;
+          const onBroadcast: BroadcastListener = (signature, settles) => {
+            sent.push(signature);
+            if (settles) settlement = signature;
+          };
           let res: RelayResult;
           try {
             res = await p.run({
               balance,
+              onBroadcast,
               opens: async (account) => {
                 if (!reservation) return;
                 const rent = await deps.policy.extendHold(reservation, account);
@@ -1471,19 +1487,20 @@ export function createGatewayHandler(
               },
             });
           } catch (err) {
-            const spentFees = wasBroadcast(err);
+            const failing = signatureOf(err);
+            if (failing !== undefined && !sent.includes(failing)) onBroadcast(failing, true);
+            const spentFees = sent.length > 0;
             if (spentFees) deps.sync.ledgerChanged();
             await settle(spentFees ? "failed" : "not_broadcast");
             if (spentFees && p.terms) {
               for (const s of p.subjects) await keepBooks(() => recordPaidFailure(subjectKey(s), 0));
               if (clientFailureKey) await keepBooks(() => recordPaidFailure(`client|${clientFailureKey}`, CLIENT_FREE_FAILURES));
             }
-            const signature = err instanceof ConfirmationTimeoutError || err instanceof OnChainFailureError ? err.signature : undefined;
             await keepBooks(() =>
               record({
                 status: "failed",
-                signatures: signature ? [signature] : [],
-                ...(signature ? { finalSignature: signature } : {}),
+                signatures: sent,
+                ...(settlement !== undefined ? { finalSignature: settlement } : {}),
                 error: String(describeError(err, route).body.message),
               }),
             );
@@ -1679,8 +1696,9 @@ export function createGatewayHandler(
                 kind,
                 subjects,
                 terms,
-                run: () =>
+                run: ({ onBroadcast }) =>
                   deps.executor.relayVault({
+                    onBroadcast,
                     kind,
                     suiteId: SUITE_1IN_UNION,
                     bufNonce: lease.bufNonce,
@@ -1788,8 +1806,12 @@ export function createGatewayHandler(
           const recipient = plan.pubAmount > 0n ? plan.recipient : undefined;
           const mustExist: string[] = [];
           if (recipient && recipient.isTokenAccount && !creatable.has(recipient.address)) mustExist.push(recipient.address);
-          const nativeDust = Boolean(recipient && !recipient.isTokenAccount && plan.pubAmount < RENT_EXEMPT_MINIMUM_LAMPORTS);
-          if (recipient && nativeDust) mustExist.push(recipient.address);
+          // A SOL payout below the rent of an empty account only reaches a wallet that exists.
+          let newWalletMinimum: bigint | undefined;
+          if (recipient && !recipient.isTokenAccount) {
+            newWalletMinimum = await viaRpc("read the rent of an empty account", () => deps.policy.newWalletMinimumLamports());
+            if (newWalletMinimum !== undefined && plan.pubAmount < newWalletMinimum) mustExist.push(recipient.address);
+          }
           const toProbe = [...creatable.keys(), ...mustExist];
           // An executor that cannot look accounts up gets none of these checks: every creatable
           // account is then priced and created (idempotently) as if it were missing.
@@ -1802,7 +1824,7 @@ export function createGatewayHandler(
               "RECIPIENT_ACCOUNT_MISSING",
               recipient.isTokenAccount
                 ? "The recipient token account does not exist and is not the associated token account of an owner named in ensureAtas, so the settlement cannot pay it. Create it first, or name its owner in ensureAtas."
-                : `The recipient account does not exist and the amount is below Solana's rent-exempt minimum (${RENT_EXEMPT_MINIMUM_LAMPORTS} lamports), so the settlement cannot pay it. Send at least that much or pay an existing account.`,
+                : `The recipient account does not exist and the amount is below Solana's rent-exempt minimum (${newWalletMinimum} lamports), so the settlement cannot pay it. Send at least that much or pay an existing account.`,
               { recipient: recipient.address },
             );
           }
@@ -1922,8 +1944,9 @@ export function createGatewayHandler(
               kind,
               subjects,
               terms,
-              run: ({ balance, opens }) =>
+              run: ({ balance, opens, onBroadcast }) =>
                 deps.executor.relayVault({
+                  onBroadcast,
                   kind,
                   suiteId: plan.suiteId,
                   bufNonce: lease.bufNonce,
@@ -1987,7 +2010,7 @@ export function createGatewayHandler(
               "This operator-signed gateway relays card instructions (instructionBase64 with accounts); it does not forward pre-signed transactions.",
             );
           }
-          if (body.accounts !== undefined && !(Array.isArray(body.accounts) && body.accounts.length === 0)) {
+          if (body.accounts !== undefined) {
             return json({ error: "INVALID_REQUEST", message: "serializedTxBase64 is a complete transaction and takes no accounts." }, 400);
           }
           const txBytes = decodeBase64Strict(body.serializedTxBase64, "serializedTxBase64", maxTxSize);
@@ -2006,7 +2029,7 @@ export function createGatewayHandler(
                 kind: "card",
                 subjects: [],
                 terms: null,
-                run: () => deps.executor.relayCard({ serializedTxBytes: txBytes }),
+                run: ({ onBroadcast }) => deps.executor.relayCard({ serializedTxBytes: txBytes, onBroadcast }),
               });
             } finally {
               deps.pool.releaseCard();
@@ -2103,9 +2126,6 @@ export function createGatewayHandler(
           let opFeeAtaSpec: EnsureAtaSpec | null = null;
           const isCardPay = cardBytes[0] === IX_TAG.CardPay;
           if (isCardPay) {
-            if (cardBytes.length < 28) {
-              throw new GatewayHttpError(400, "INVALID_CARD_INSTRUCTION", "0x0F CardPay instruction is truncated.");
-            }
             cardFeeFromIx = new DataView(cardBytes.buffer, cardBytes.byteOffset, cardBytes.byteLength).getBigUint64(12, true);
             const expectedLen = isNativeCard ? (cardFeeFromIx > 0n ? 4 : 3) : (cardFeeFromIx > 0n ? 7 : 6);
             if (accounts.length !== expectedLen) {
@@ -2159,7 +2179,7 @@ export function createGatewayHandler(
             // 0x12 accounts: payer, card, card token account, destination token account, source mint,
             // source token program, destination mint, destination token program, router program, ...
             if (isNativeCard || accounts.length < 10) {
-              throw new GatewayHttpError(400, "INVALID_CARD_ACCOUNTS", "0x12 CardSwap needs a token card and at least its 10 fixed accounts.");
+              throw new GatewayHttpError(400, "INVALID_CARD_ACCOUNTS", "0x12 CardSwap needs a token card, its 9 fixed accounts and at least one router account.");
             }
             if (accounts[4].pubkey !== cardMint || accounts[5].pubkey !== cardTokenProgram) {
               throw new GatewayHttpError(400, "INVALID_CARD_ACCOUNTS", "0x12 CardSwap accounts #4 and #5 must be the card's own mint and token program.");
@@ -2200,10 +2220,13 @@ export function createGatewayHandler(
 
           // On a cost-recovery gateway a missing recipient token account is only created when the tap
           // itself carries a fee that covers it; the operator's fee token account is created in that
-          // same case, when missing, and never otherwise.
+          // same case, when missing, and never otherwise. A tap signed with a quoted fee stays a paid
+          // one if somebody else creates the recipient's account first: it still pays the fee account.
           assertAccountLocks("The card instruction", accounts, deps.policy.config.feePayer, deps.policy.config.programId, maxAccountLocks);
-          const paysForAccount = deps.policy.config.pricingMode !== "subsidized" && recipientAtaMissing;
-          if (paysForAccount && !(cardFeeFromIx > 0n && cardFeeDest && cardFeeMint)) {
+          const paysFee = cardFeeFromIx > 0n && Boolean(cardFeeDest && cardFeeMint);
+          const paysForAccount =
+            deps.policy.config.pricingMode !== "subsidized" && (recipientAtaMissing || (paysFee && quoteId !== undefined && isCardPay));
+          if (paysForAccount && !paysFee) {
             throw new GatewayHttpError(
               402,
               "CARD_ATA_SPONSORSHIP_DISABLED",
@@ -2215,7 +2238,7 @@ export function createGatewayHandler(
           const terms = await deps.policy.checkRelay({
             operation: isCardPay ? "card_pay" : cardOpcode === IX_TAG.CardSwap ? "card_swap" : "card_reclaim",
             suiteId: SUITE_1IN_UNION,
-            quoteId: paysForAccount ? quoteId : undefined,
+            quoteId,
             quoteUse: `card:${accounts[1].pubkey}:${cardBytes[2] | (cardBytes[3] << 8)}`,
             feeMint: cardFeeMint,
             feeDest: cardFeeDest,
@@ -2223,7 +2246,7 @@ export function createGatewayHandler(
             feeAmount: cardFeeFromIx,
             kemCount: 0,
             nOut: 0,
-            missingAtaCount: recipientAtaMissing ? 1 : 0,
+            missingAtaCount: paysForAccount || recipientAtaMissing ? 1 : 0,
           });
           const createAtas: EnsureAtaSpec[] = [
             ...(recipientAtaSpec && recipientAtaMissing ? [recipientAtaSpec] : []),
@@ -2241,8 +2264,16 @@ export function createGatewayHandler(
               kind: "card",
               subjects,
               terms,
-              run: async () => {
-                const relay = () => deps.executor.relayCard({ serializedTxBytes: cardBytes, accounts, computeUnitLimit, createAtas });
+              run: async ({ onBroadcast }) => {
+                let sent = false;
+                const relay = () =>
+                  deps.executor.relayCard({
+                    serializedTxBytes: cardBytes, accounts, computeUnitLimit, createAtas,
+                    onBroadcast(signature, settles) {
+                      sent = true;
+                      onBroadcast(signature, settles);
+                    },
+                  });
                 if (terms.part !== "card") return relay();
                 // The Card's own lock is held here, so its taps are counted one at a time. A tap Solana
                 // refused before it was sent cost nothing and does not count.
@@ -2260,7 +2291,7 @@ export function createGatewayHandler(
                   await countTap();
                   return res;
                 } catch (err) {
-                  if (wasBroadcast(err)) await countTap();
+                  if (sent) await countTap();
                   throw err;
                 }
               },
@@ -2276,7 +2307,7 @@ export function createGatewayHandler(
       return json({ error: "NOT_FOUND", message: "Unknown route." }, 404);
     } catch (err) {
       const { status, body } = describeError(err, route);
-      return json(body, status);
+      return json(startedOperation === undefined ? body : { ...body, details: { ...(body.details as object | undefined), operationId: startedOperation } }, status);
     }
   };
 }

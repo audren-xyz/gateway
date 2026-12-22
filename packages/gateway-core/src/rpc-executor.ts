@@ -77,23 +77,23 @@ import {
   SPL_TOKEN_PROGRAM_ID,
   SYSTEM_PROGRAM_ID,
   TOKEN_2022_PROGRAM_ID,
+  randomPdaNonce,
 } from "./pda.js";
 import { base64ToBytes, JsonRpcClient, readAccountHeads, type RpcAccountHead } from "./bounded-fetch.js";
-import { LruMap, MAX_PROOF_CHUNK_BYTES, PROOF_BUF_GROWTH_BYTES } from "./bounds.js";
+import { MAX_PROOF_CHUNK_BYTES, PROOF_BUF_GROWTH_BYTES } from "./bounds.js";
 import type { GatewayCounterStore, UpstreamBudget } from "./counter-store.js";
 import { openPageInstruction, type LedgerPageRef } from "./ledger-rent.js";
 import { deriveQuoteKey } from "./quote-token.js";
 import {
-  broadcastCountOf,
   ConfirmationTimeoutError,
   extractProgramErrorCode,
   GatewayHttpError,
-  markBroadcast,
   OnChainFailureError,
   programErrorCodeOf,
+  signatureOf,
   UpstreamError,
 } from "./errors.js";
-import type { EnsureAtaSpec, RelayAccountMeta, RelayExecutor, RelayResult, RelayVaultParams } from "./router.js";
+import type { BroadcastListener, EnsureAtaSpec, RelayAccountMeta, RelayExecutor, RelayResult, RelayVaultParams } from "./router.js";
 import type { SettlementAccountLayout } from "./settlement-accounts.js";
 import { assertAudrenOnlyTransaction } from "./tx-inspect.js";
 
@@ -388,10 +388,7 @@ export type OperatorSignerScheme = "ed25519" | "ml-dsa-44";
 
 export interface OperatorSigner {
   readonly publicKey: string;
-  readonly publicKeyBytes: Uint8Array;
   readonly scheme?: OperatorSignerScheme;
-  readonly bump?: number;
-  readonly schemePublicKeyBytes?: Uint8Array;
   readonly typedSignatureLength?: number;
   /** Authenticates the quotes this operator issues (`deriveQuoteKey`). */
   readonly quoteKey?: Uint8Array;
@@ -436,9 +433,6 @@ export function parseOperatorSecretKey(raw: string, scheme: OperatorSignerScheme
     return {
       scheme: "ml-dsa-44",
       publicKey: pda.address,
-      publicKeyBytes: addrBytes,
-      bump: pda.bump,
-      schemePublicKeyBytes: pk,
       typedSignatureLength: ML_DSA_44_TYPED_SIG_LEN,
       quoteKey,
       sign(message: Uint8Array): Uint8Array {
@@ -454,9 +448,6 @@ export function parseOperatorSecretKey(raw: string, scheme: OperatorSignerScheme
   return {
     scheme: "ed25519",
     publicKey: base58Encode(pub),
-    publicKeyBytes: pub,
-    bump: 0,
-    schemePublicKeyBytes: pub,
     typedSignatureLength: ED25519_TYPED_SIG_LEN,
     quoteKey,
     sign(message: Uint8Array): Uint8Array {
@@ -715,9 +706,8 @@ export interface ParsedSettlementPlan {
     proofInlineStart: number;
     proofInlineLen: number;
   };
-  /** Account indices for `nf_page1`, optional `nf_page2`, and optional `proof_buf`. */
+  /** Account index of `nf_page1`. */
   nfPage1AccIdx: number;
-  hasNfPage2Acc: boolean;
   /** True only when `is2In` + `leaf_page2` possible + `rem === 2` (resolved cryptographically via `nfPagePda` in `spliceFreshSettlementIx`). */
   ambiguousLeaf2OrNf2?: boolean;
   hasProofBufAcc: boolean;
@@ -735,11 +725,6 @@ function isSupportedTokenProgram(pk?: string): boolean {
   return pk === SPL_TOKEN_PROGRAM_ID || pk === TOKEN_2022_PROGRAM_ID;
 }
 
-/**
- * Exact canonical wire decoder for Audren `0x04 SpendMasp`, `0x05 ExecViaEscrowMasp`,
- * and `0x0D OpenDefiEscrow`. Extracts fee amount/mint/dest, exact IMT/proof byte offsets,
- * `nf_page` account positions, and typed auto-ATAs BEFORE uploading chunk 0!
- */
 const ZERO32 = new Uint8Array(32);
 const UTF8 = new TextEncoder();
 /** Index of the `0x09 WriteProofChunk` after which a `ProofBuf` for `bytes` of proof has its full size, and its rent. */
@@ -795,6 +780,12 @@ function spendAccountLayout(p: {
   };
 }
 
+/**
+ * Decodes a settlement instruction (`0x04 SpendMasp`, `0x05 ExecViaEscrowMasp`, `0x0D OpenDefiEscrow`
+ * or `0x13`/`0x14` ResumableSpend) before its first proof chunk is uploaded: fee amount, mint and
+ * destination, IMT witness and proof byte offsets, the `nf_page1` position, and the token accounts
+ * it may need created.
+ */
 export function parseSettlementPlan(params: {
   kind: "spend" | "resumable_spend" | "transact" | "escrow" | "heavy_open" | "exit";
   settlementIxBytes: Uint8Array;
@@ -1141,7 +1132,6 @@ export function parseSettlementPlan(params: {
         proofInlineLen: 0,
       },
       nfPage1AccIdx,
-      hasNfPage2Acc,
       ambiguousLeaf2OrNf2,
       hasProofBufAcc: false,
       autoAtas,
@@ -1397,7 +1387,6 @@ export function parseSettlementPlan(params: {
         proofInlineLen,
       },
       nfPage1AccIdx,
-      hasNfPage2Acc: false,
       hasProofBufAcc: proofInAcc,
       autoAtas,
       allowedRecipientOrTokenAccounts: allowedTargets,
@@ -1624,7 +1613,6 @@ export function parseSettlementPlan(params: {
         proofInlineLen,
       },
       nfPage1AccIdx,
-      hasNfPage2Acc: false,
       hasProofBufAcc: proofInAcc,
       autoAtas,
       allowedRecipientOrTokenAccounts: allowedTargets,
@@ -1815,7 +1803,6 @@ export function parseSettlementPlan(params: {
         proofInlineLen,
       },
       nfPage1AccIdx,
-      hasNfPage2Acc: false,
       hasProofBufAcc: proofInAcc,
       autoAtas,
       allowedRecipientOrTokenAccounts: allowedTargets,
@@ -2009,7 +1996,40 @@ export interface ProofAccountSweepResult {
   kept: number;
 }
 
+/** Whether `v` has the shape Solana gives the error of a failed transaction: a name, or an object with one. */
+const isTransactionError = (v: unknown): boolean =>
+  typeof v === "string" ? v !== "" : typeof v === "object" && v !== null && !Array.isArray(v) && Object.keys(v).length === 1;
+
+/** A node that has not reached the `minContextSlot` of the request yet. */
+const NODE_BEHIND_CODE = -32_016;
+const NODE_BEHIND_RETRIES = 10;
+const NODE_BEHIND_PAUSE_MS = 800;
+
+/**
+ * RPC error codes that say a transaction was not sent: JSON-RPC's own for a request it cannot act on, and those a
+ * Solana node gives for a transaction it does not take (failed preflight, bad signature, unhealthy or lagging node).
+ */
+const NOT_SENT_RPC_CODES: ReadonlySet<number | undefined> = new Set([
+  -32_700, -32_600, -32_601, -32_602, -32_002, -32_003, -32_005, -32_006, -32_013, -32_015, NODE_BEHIND_CODE,
+]);
+
+/**
+ * Whether a failed `sendTransaction` certainly sent nothing. A timeout, a dropped connection, a 5xx, an unreadable
+ * answer and any other RPC error leave that open.
+ */
+function sendRefused(err: unknown): boolean {
+  if (!(err instanceof UpstreamError)) return true;
+  if (err.kind === "http") return err.httpStatus !== undefined && err.httpStatus >= 400 && err.httpStatus < 500 && err.httpStatus !== 408;
+  return err.kind === "rpc" && NOT_SENT_RPC_CODES.has(err.rpcCode);
+}
+
 export class SolanaRpcRelayExecutor implements RelayExecutor {
+  /**
+   * The newest slot that what this executor sends rests on: that of the last blockhash it was given and of the
+   * last transaction it saw confirmed. An endpoint is many nodes, and one that has not reached this slot would
+   * fail the preflight of a good transaction, because it does not know the blockhash or an account just created.
+   */
+  private restsOnSlot = 0;
   private readonly rpc: JsonRpcClient;
   private readonly programId?: string;
   private readonly epoch: number;
@@ -2076,13 +2096,14 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
   }
 
   async getLatestBlockhash(): Promise<string> {
-    const r = await this.rpc.call<{ value?: { blockhash?: unknown } }>(
+    const r = await this.rpc.call<{ context?: { slot?: unknown }; value?: { blockhash?: unknown } }>(
       "getLatestBlockhash",
       [{ commitment: "confirmed" }],
       { priority: "relay" },
     );
     const bh = r?.value?.blockhash;
     if (typeof bh !== "string") throw new UpstreamError({ upstream: "rpc", method: "getLatestBlockhash", kind: "malformed" });
+    this.restsOn(r.context?.slot);
     return bh;
   }
 
@@ -2130,28 +2151,45 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
    * Broadcasts a signed transaction with RPC preflight simulation. The signature string the RPC
    * returns is not used: callers track the transaction by the signature in the bytes they signed.
    */
+  private restsOn(slot: unknown): void {
+    if (typeof slot === "number" && Number.isSafeInteger(slot) && slot > this.restsOnSlot) this.restsOnSlot = slot;
+  }
+
+  /** A node that is behind `restsOnSlot` sends nothing and is waited for, a few seconds at most. */
   async sendRawTransaction(txBytes: Uint8Array): Promise<void> {
-    await this.rpc.call<unknown>(
-      "sendTransaction",
-      [toB64(txBytes), { encoding: "base64", skipPreflight: false, preflightCommitment: "confirmed", maxRetries: 5 }],
-      { priority: "relay", timeoutMs: 20_000 },
-    );
+    const config = {
+      encoding: "base64", skipPreflight: false, preflightCommitment: "confirmed", maxRetries: 5,
+      ...(this.restsOnSlot > 0 ? { minContextSlot: this.restsOnSlot } : {}),
+    };
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await this.rpc.call<unknown>("sendTransaction", [toB64(txBytes), config], { priority: "relay", timeoutMs: 20_000 });
+        return;
+      } catch (err) {
+        if (!(err instanceof UpstreamError) || err.rpcCode !== NODE_BEHIND_CODE || attempt >= NODE_BEHIND_RETRIES) throw err;
+        await new Promise((res) => setTimeout(res, NODE_BEHIND_PAUSE_MS));
+      }
+    }
   }
 
   private async readSignatureStatus(
     signature: string,
     priority: "public" | "relay",
-  ): Promise<{ slot?: number; err: unknown; confirmed: boolean } | null> {
+  ): Promise<{ slot: number; err: unknown; confirmed: boolean } | null> {
     const r = await this.rpc.call<{ value?: unknown }>(
       "getSignatureStatuses",
       [[signature], { searchTransactionHistory: true }],
       { priority, timeoutMs: 5_000 },
     );
-    const st = Array.isArray(r?.value) ? (r.value[0] as { slot?: unknown; err?: unknown; confirmationStatus?: unknown } | null) : null;
-    if (!st || typeof st !== "object") return null;
+    // Only an explicit `null` says that Solana does not know the signature, and only an explicit `err` how it ended.
+    const st = Array.isArray(r?.value) && r.value.length === 1 ? (r.value[0] as { slot?: unknown; err?: unknown; confirmationStatus?: unknown } | null) : undefined;
+    if (st === null) return null;
+    if (typeof st !== "object" || !Number.isSafeInteger(st.slot) || (st.slot as number) < 0 || !(st.err === null || isTransactionError(st.err))) {
+      throw new UpstreamError({ upstream: "rpc", method: "getSignatureStatuses", kind: "malformed" });
+    }
     return {
-      slot: typeof st.slot === "number" && Number.isSafeInteger(st.slot) ? st.slot : undefined,
-      err: st.err ?? null,
+      slot: st.slot as number,
+      err: st.err,
       confirmed: st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized",
     };
   }
@@ -2168,13 +2206,14 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       let st: Awaited<ReturnType<SolanaRpcRelayExecutor["readSignatureStatus"]>> = null;
       try {
         st = await this.readSignatureStatus(signature, "relay");
-      } catch (err) {
-        if (!(err instanceof UpstreamError)) throw err;
+      } catch {
+        // A lookup that failed says nothing about the transaction.
       }
       // Only a confirmed outcome counts, good or bad: a block that is merely processed can still be dropped.
       if (st?.confirmed) {
         if (st.err !== null) throw new OnChainFailureError(signature, extractProgramErrorCode(st.err));
-        if (st.slot !== undefined) return st.slot;
+        this.restsOn(st.slot);
+        return st.slot;
       }
       await new Promise((res) => setTimeout(res, 700));
     }
@@ -2185,8 +2224,18 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     const st = await this.readSignatureStatus(signature, "public");
     if (!st) return { status: "not_found" };
     if (st.confirmed && st.err !== null) return { status: "failed", slot: st.slot, programErrorCode: extractProgramErrorCode(st.err) };
-    if (st.confirmed && st.slot !== undefined) return { status: "confirmed", slot: st.slot };
+    if (st.confirmed) return { status: "confirmed", slot: st.slot };
     return { status: "submitted", slot: st.slot };
+  }
+
+  /** Sends a signed transaction, and tells `onSent` about it unless Solana certainly never got it. */
+  private async broadcast(txBytes: Uint8Array, signature: string, onSent?: (signature: string) => void): Promise<void> {
+    try {
+      await this.sendRawTransaction(txBytes);
+    } catch (err) {
+      if (sendRefused(err)) throw err;
+    }
+    onSent?.(signature);
   }
 
   private async sendAndConfirm(
@@ -2194,6 +2243,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     computeUnitLimit: number,
     blockhash?: string,
     heapSize?: number,
+    onSent?: (signature: string) => void,
   ): Promise<{ signature: string; slot?: number }> {
     if (!this.signer) throw new Error("Operator signer not configured");
     const bh = blockhash ?? (await this.getLatestBlockhash());
@@ -2208,25 +2258,8 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       maxAccountLocks: this.maxAccountLocks,
       txVersion: this.txVersion,
     });
-    try {
-      await this.sendRawTransaction(wire);
-    } catch (err) {
-      // An RPC that answered with a JSON-RPC error (preflight failure, node behind, bad blockhash)
-      // or an HTTP 4xx did not broadcast. Any other upstream failure (a timeout, a dropped
-      // connection, a 5xx from a proxy, an unreadable answer) leaves it unknown whether the
-      // transaction went out, so it is tracked like one that did.
-      const refused =
-        err instanceof UpstreamError &&
-        (err.kind === "rpc" || (err.kind === "http" && err.httpStatus !== undefined && err.httpStatus >= 400 && err.httpStatus < 500));
-      if (refused || !(err instanceof UpstreamError)) throw err;
-    }
-    try {
-      const slot = await this.confirmSignature(signature);
-      return { signature, slot };
-    } catch (err) {
-      markBroadcast(err, 1);
-      throw err;
-    }
+    await this.broadcast(wire, signature, onSent);
+    return { signature, slot: await this.confirmSignature(signature) };
   }
 
   /**
@@ -2333,6 +2366,9 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         const res = await this.sendAndConfirm(
           settleIxs,
           resolveComputeUnitLimit(params.computeUnitLimit, MAX_COMPUTE_UNIT_LIMIT),
+          undefined,
+          undefined,
+          (signature) => params.onBroadcast?.(signature, true),
         );
         return {
           status: res.slot !== undefined ? "confirmed" : "submitted",
@@ -2408,9 +2444,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       const { chunks } = planProofChunks(params.proofBytes, maxChunk, 0);
       const bufTotalLen = params.proofBytes.length;
 
-      const pstateNonceArr = new Uint32Array(2);
-      crypto.getRandomValues(pstateNonceArr);
-      const pstateNonce = (BigInt(pstateNonceArr[0]) << 32n) | BigInt(pstateNonceArr[1] | 1);
+      const pstateNonce = randomPdaNonce();
       const pstate = proofStatePda(pid, op, pstateNonce);
 
       // TX A and TX B are sized before chunk 0 against the ledger as it is now: each witness at its
@@ -2466,8 +2500,10 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       if (!finishFit.fits) throw this.setupDoesNotFit(finishFit, openPageIxs.length, missingAtaIxs.length);
 
       const signatures: string[] = [];
-      let uploadedToBuf = false;
-      let createdProofState = false;
+      const sent = (settles: boolean) => (signature: string) => {
+        signatures.push(signature);
+        params.onBroadcast?.(signature, settles);
+      };
       let settlementSubmitted = false;
       this.activeProofAccounts.add(params.bufferAddress);
       this.activeProofAccounts.add(pstate.address);
@@ -2485,8 +2521,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
             u16le(bufTotalLen),
             ch.data,
           );
-          if (idx === 0) uploadedToBuf = true;
-          const res = await this.sendAndConfirm(
+          await this.sendAndConfirm(
             [
               {
                 programId: pid,
@@ -2500,20 +2535,20 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
             ],
             idx === 0 ? 60_000 : 30_000,
             bhUpload,
+            undefined,
+            sent(false),
           );
-          signatures.push(res.signature);
           if (idx === Math.min(chunks.length - 1, lastProofBufGrowth(bufTotalLen))) await params.onRentLocked?.("proof_buf");
         }
 
         // TX A: `0x13 StartResumableSpend` (verifies proof stage 1/2 up to checkpoint & writes `ProofState` PDA)
-        createdProofState = true;
-        const startRes = await this.sendAndConfirm(
+        await this.sendAndConfirm(
           [{ programId: pid, keys: startKeys, data: startData }],
           CU_LIMIT_START_RESUMABLE,
           undefined,
           SOLANA_TX_V1_ZK_HEAP_SIZE,
+          sent(false),
         );
-        signatures.push(startRes.signature);
         await params.onRentLocked?.("proof_state");
 
         // Refresh live IMT witnesses & `nfCount` AFTER TX A confirms, with bounded retry on concurrent IMT shard race.
@@ -2558,18 +2593,16 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
           // TX B: `0x14 FinishResumableSpend` (completes verification, inserts IMTs + NullifierPages, settles outputs, closes PDAs!)
           settlementSubmitted = true;
           try {
-            finRes = await this.sendAndConfirm(finalIxs, finishCu, undefined, SOLANA_TX_V1_ZK_HEAP_SIZE);
+            finRes = await this.sendAndConfirm(finalIxs, finishCu, undefined, SOLANA_TX_V1_ZK_HEAP_SIZE, sent(true));
             break;
           } catch (txBErr) {
             // A concurrent spend in the same IMT shard invalidates the witness; one retry with a fresh one.
             const isImtRace =
               attempt === 0 && Boolean(this.refreshWitness) && programErrorCodeOf(txBErr) === ERR_BAD_IMT_WITNESS;
             if (!isImtRace) throw txBErr;
-            if (txBErr instanceof OnChainFailureError) signatures.push(txBErr.signature);
             settlementSubmitted = false;
           }
         }
-        signatures.push(finRes!.signature);
         return {
           status: finRes!.slot !== undefined ? "confirmed" : "submitted",
           signatures,
@@ -2579,7 +2612,6 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         };
       } catch (err) {
         if (err instanceof ConfirmationTimeoutError && settlementSubmitted) {
-          signatures.push(err.signature);
           return {
             status: "submitted",
             signatures,
@@ -2589,9 +2621,9 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         }
         // Rent reclamation on failure or intermediate timeout; whatever this cannot close is left for
         // `sweepStaleProofAccounts`.
-        if (createdProofState) await this.closeProofAccount(pid, pstate.address, IX_TAG.CloseProofState);
-        if (uploadedToBuf) await this.closeProofAccount(pid, params.bufferAddress, IX_TAG.CloseProofBuf);
-        markBroadcast(err, Math.max(signatures.length, uploadedToBuf || createdProofState ? 1 : 0));
+        // A first upload that Solana refused left nothing to close and cost nothing.
+        if (signatures.length > chunks.length) await this.closeProofAccount(pid, pstate.address, IX_TAG.CloseProofState);
+        if (signatures.length > 0) await this.closeProofAccount(pid, params.bufferAddress, IX_TAG.CloseProofBuf);
         throw err;
       } finally {
         this.activeProofAccounts.delete(params.bufferAddress);
@@ -2683,12 +2715,16 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     const { chunks, inlineTail: tail } = planProofChunks(params.proofBytes, maxChunk, maxInlineTail);
     const bufTotalLen = params.proofBytes.length - tail.length;
     const signatures: string[] = [];
-    let uploadedToBuf = false;
+    const sent = (settles: boolean) => (signature: string) => {
+      signatures.push(signature);
+      params.onBroadcast?.(signature, settles);
+    };
+    const viaBuffer = chunks.length > 0;
     let settlementSubmitted = false;
     this.activeProofAccounts.add(params.bufferAddress);
 
     try {
-      if (chunks.length > 0) {
+      if (viaBuffer) {
         const bhUpload = await this.getLatestBlockhash();
         for (let idx = 0; idx < chunks.length; idx++) {
           const ch = chunks[idx];
@@ -2709,16 +2745,14 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
             ],
             data: data09,
           };
-          if (idx === 0) uploadedToBuf = true;
-          const res = await this.sendAndConfirm([ix09], idx === 0 ? 60_000 : 30_000, bhUpload);
-          signatures.push(res.signature);
+          await this.sendAndConfirm([ix09], idx === 0 ? 60_000 : 30_000, bhUpload, undefined, sent(false));
           if (idx === Math.min(chunks.length - 1, lastProofBufGrowth(bufTotalLen))) await params.onRentLocked?.("proof_buf");
         }
       }
 
       // The IMT witness and `nfCount` are refreshed right before settlement when chunks were uploaded.
       const finalWitness =
-        uploadedToBuf && this.refreshWitness ? await this.refreshWitness(plan.nf1, plan.nf2) : freshState;
+        viaBuffer && this.refreshWitness ? await this.refreshWitness(plan.nf1, plan.nf2) : freshState;
       if (this.refreshWitness) await params.onSettlementBuilt?.(finalWitness.nfCount);
 
       const finalSpliced = spliceFreshSettlementIx({
@@ -2732,7 +2766,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         freshWit2: finalWitness.wit2,
         freshNfCount: finalWitness.nfCount,
         proofInlineTail: tail,
-        proofBuf: uploadedToBuf ? { address: params.bufferAddress, autoClose: true } : undefined,
+        proofBuf: viaBuffer ? { address: params.bufferAddress, autoClose: true } : undefined,
       });
       const finalIxs: CompiledIx[] = [
         ...setupIxs,
@@ -2740,8 +2774,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       ];
 
       settlementSubmitted = true;
-      const setRes = await this.sendAndConfirm(finalIxs, settleCu, undefined, SOLANA_TX_V1_ZK_HEAP_SIZE);
-      signatures.push(setRes.signature);
+      const setRes = await this.sendAndConfirm(finalIxs, settleCu, undefined, SOLANA_TX_V1_ZK_HEAP_SIZE, sent(true));
       return {
         status: setRes.slot !== undefined ? "confirmed" : "submitted",
         signatures,
@@ -2751,7 +2784,6 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       };
     } catch (err) {
       if (err instanceof ConfirmationTimeoutError && settlementSubmitted) {
-        signatures.push(err.signature);
         return {
           status: "submitted",
           signatures,
@@ -2761,8 +2793,8 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       }
       // Rent reclamation when settlement reverted or an upload chunk timed out; whatever this cannot
       // close is left for `sweepStaleProofAccounts`.
-      if (uploadedToBuf) await this.closeProofAccount(pid, params.bufferAddress, IX_TAG.CloseProofBuf);
-      markBroadcast(err, Math.max(signatures.length, uploadedToBuf ? 1 : 0));
+      // A first upload that Solana refused left nothing to close and cost nothing.
+      if (viaBuffer && signatures.length > 0) await this.closeProofAccount(pid, params.bufferAddress, IX_TAG.CloseProofBuf);
       throw err;
     } finally {
       this.activeProofAccounts.delete(params.bufferAddress);
@@ -2889,7 +2921,9 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     accounts?: RelayAccountMeta[];
     computeUnitLimit?: number;
     createAtas?: EnsureAtaSpec[];
+    onBroadcast?: BroadcastListener;
   }): Promise<RelayResult> {
+    const onSent = (signature: string) => params.onBroadcast?.(signature, true);
     if (!this.signer || !this.programId) {
       if (params.accounts && params.accounts.length > 0) {
         throw new GatewayHttpError(
@@ -2899,7 +2933,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         );
       }
       const tx = assertAudrenOnlyTransaction(params.serializedTxBytes, this.programId ?? DEFAULT_PROGRAM_ID);
-      await this.sendRawTransaction(params.serializedTxBytes);
+      await this.broadcast(params.serializedTxBytes, tx.signature, onSent);
       try {
         const slot = await this.confirmSignature(tx.signature);
         return {
@@ -2912,7 +2946,6 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         if (err instanceof ConfirmationTimeoutError) {
           return { status: "submitted", signatures: [tx.signature], finalSignature: tx.signature };
         }
-        markBroadcast(err, 1);
         throw err;
       }
     }
@@ -2950,7 +2983,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     const cardIxs: CompiledIx[] = [...ataIxs, { programId: this.programId, keys: accs, data: params.serializedTxBytes }];
     this.assertFits("card", cardIxs);
     try {
-      const res = await this.sendAndConfirm(cardIxs, Math.min(MAX_COMPUTE_UNIT_LIMIT, cu + ataIxs.length * ATA_CREATE_COMPUTE_UNITS));
+      const res = await this.sendAndConfirm(cardIxs, Math.min(MAX_COMPUTE_UNIT_LIMIT, cu + ataIxs.length * ATA_CREATE_COMPUTE_UNITS), undefined, undefined, onSent);
       return {
         status: res.slot !== undefined ? "confirmed" : "submitted",
         signatures: [res.signature],
@@ -3060,7 +3093,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       const { signature } = await this.sendAndConfirm([{ programId: ix.programId, keys: ix.keys, data: ix.data }], 30_000);
       return signature;
     } catch (err) {
-      if (programErrorCodeOf(err) === ERR_CHECKPOINT_TOO_SOON && broadcastCountOf(err) === 0) return null;
+      if (programErrorCodeOf(err) === ERR_CHECKPOINT_TOO_SOON && signatureOf(err) === undefined) return null;
       throw err;
     }
   }

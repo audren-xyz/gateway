@@ -4,28 +4,21 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  createGatewayHandler,
-  DEFAULT_PROGRAM_ID,
   deriveAssociatedTokenAddress,
   GatewayPolicyEngine,
   ImtClient,
-  InMemoryOperationStore,
-  inspectSerializedTransaction,
   MAX_IMT_WITNESS_BYTES,
   MAX_INSTRUCTION_ACCOUNT_REFERENCES,
   measureSpendRelay,
   parseOperatorSecretKey,
   parseSettlementPlan,
-  ProofBufSlotAllocator,
   SOLANA_TX_SIZE_SIMD_0742,
   SOLANA_TX_V1_MAX_SIZE,
-  SolanaRpcRelayExecutor,
   SPL_TOKEN_PROGRAM_ID,
   SUITE_1IN_UNION,
   SUITE_2IN_UNION,
   SYSTEM_PROGRAM_ID,
   TOKEN_2022_PROGRAM_ID,
-  USDC_MINT_MAINNET,
   WSOL_MINT,
 } from "../dist/index.js";
 import {
@@ -33,9 +26,7 @@ import {
   CARD_PROOF_LEN,
   defiTicketPda,
   deriveAssetId,
-  deriveNativeSolAssetId,
   escrowAuthPda,
-  generateEd25519Signer,
   hashRouterSpec,
   imtActiveDepth,
   ixCardPay,
@@ -47,18 +38,15 @@ import {
   ixSettleDefiEscrow,
   ixSpendMasp,
   ixStartResumableSpend,
-  STEALTH_XWING_MAIL_LEN,
 } from "@audren-xyz/sdk";
-import { b64, cardAccountData, CHAIN_ACCOUNTS, ledgerSync, post, relayExecutorMock, rentInspector, rpcFetch, signCardReclaim, usedLedger } from "./fixtures.mjs";
+import { b64, cardAccountData, CHAIN_ACCOUNTS, ledgerSync, post, rentInspector, signCardReclaim } from "./fixtures.mjs";
 
 import {
-  ATA_PROGRAM,
   BASE_FEE,
   CHANGE_BACKUP,
   COMPACT_MEMO,
   DIGEST,
   PID,
-  PROOF,
   ROUTER_PROGRAM,
   USDC,
   XWING_MAIL,
@@ -570,7 +558,6 @@ test("With AUTO_CREATE_ATAS=false a quote that asks for token-account creation i
   const nativeQuote = await noFeeAccount.quoteAsync({ operation: "exit", mint: SYSTEM_PROGRAM_ID, nOut: 0 });
   assert.equal(nativeQuote.ataCreationRentLamports, "0", "a SOL fee is paid to the operator's wallet, which needs no token account");
   assert.equal(nativeQuote.feeAtaExists, undefined, "and no token account was looked up, so none is reported");
-  assert.equal(nativeQuote.feeDestExists, undefined);
 });
 
 test("An honest SDK client is not rejected by the account checks: every instruction kind, built by the SDK, relays", async () => {

@@ -32,7 +32,8 @@ import {
 } from "./mint-inspector.js";
 import {
   deriveAssociatedTokenAddress,
-  deriveProofBufPda,
+  proofBufPda,
+  randomPdaNonce,
   SPL_TOKEN_PROGRAM_ID,
   SYSTEM_PROGRAM_ID,
   USDC_MINT_DEVNET,
@@ -82,9 +83,10 @@ const DIRECT_RELAY_SPARE_TXS = 2;
 const RESUMABLE_RELAY_SPARE_TXS = 3;
 
 /**
- * Checks operator-supplied mint rates. A usable entry prices by exactly one positive finite number
- * (`usdPrice`, `tokensPerSol`) or a non-negative integer `flatFeeAtomic`; anything else is dropped and
- * reported by mint and field name, never by value.
+ * Checks operator-supplied mint rates. A usable entry prices in exactly one way: by a positive finite number
+ * (`usdPrice` or `tokensPerSol`), or by `flatFeeAtomic`, a positive u64 that is written as a string above
+ * 2^53 - 1, where a JSON number has already lost digits. Anything else is dropped and reported by mint and
+ * field name, never by value.
  */
 export function validateMintRates(raw: unknown): { rates: Record<string, CustomMintRate>; problems: string[] } {
   const rates: Record<string, CustomMintRate> = {};
@@ -116,16 +118,16 @@ export function validateMintRates(raw: unknown): { rates: Record<string, CustomM
       else bad = "tokensPerSol";
     }
     if (e.flatFeeAtomic !== undefined) {
-      const flat = typeof e.flatFeeAtomic === "number" ? String(e.flatFeeAtomic) : e.flatFeeAtomic;
-      if (typeof flat === "string" && /^[1-9][0-9]{0,18}$/.test(flat) && BigInt(flat) <= 0xffff_ffff_ffff_ffffn) out.flatFeeAtomic = flat;
+      const flat = Number.isSafeInteger(e.flatFeeAtomic) ? String(e.flatFeeAtomic) : e.flatFeeAtomic;
+      if (typeof flat === "string" && /^[1-9][0-9]{0,19}$/.test(flat) && BigInt(flat) <= 0xffff_ffff_ffff_ffffn) out.flatFeeAtomic = flat;
       else bad = "flatFeeAtomic";
     }
     if (bad !== null) {
       problems.push(`Mint rate for ${mint} has an invalid or unknown field: ${bad.slice(0, 32).replace(/[^A-Za-z0-9_]/g, "?")}.`);
       continue;
     }
-    if (out.usdPrice === undefined && out.tokensPerSol === undefined && out.flatFeeAtomic === undefined) {
-      problems.push(`Mint rate for ${mint} sets none of usdPrice, tokensPerSol, flatFeeAtomic.`);
+    if (Object.keys(out).length !== 1) {
+      problems.push(`Mint rate for ${mint} must set exactly one of usdPrice, tokensPerSol, flatFeeAtomic.`);
       continue;
     }
     rates[mint] = out;
@@ -146,12 +148,6 @@ function randomSessionId(): number {
   const arr = new Uint32Array(1);
   crypto.getRandomValues(arr);
   return (arr[0] | 1) >>> 0;
-}
-
-function randomNonce64(): bigint {
-  const arr = new Uint32Array(2);
-  crypto.getRandomValues(arr);
-  return (BigInt(arr[0]) << 32n) | BigInt(arr[1] | 1);
 }
 
 /**
@@ -211,8 +207,8 @@ export class ProofBufSlotAllocator {
     this.evictExpired(nowMs);
     for (let slot = 0; slot < this.maxConcurrent; slot++) {
       if (!this.leases.has(slot)) {
-        const bufNonce = randomNonce64();
-        const pda = deriveProofBufPda(this.programId, this.feePayer, bufNonce);
+        const bufNonce = randomPdaNonce();
+        const pda = proofBufPda(this.programId, this.feePayer, bufNonce);
         const lease: ProofBufLease = {
           slotId: slot,
           bufNonce,
@@ -294,7 +290,7 @@ export interface GatewayPolicyConfig {
   pricingMode?: GatewayPricingMode;
   mintRates?: Record<string, CustomMintRate>;
   solPriceUsd?: number;
-  /** Live lamports-per-byte rent factor (Mainnet SIMD-0437-3 = `2,575` lpb). */
+  /** Rent per byte for a policy without an `inspector` (default `2575`). With one, rent is what Solana RPC reports. */
   lamportsPerByte?: number;
   baseTxFeeLamports?: bigint;
   marginBps?: number;
@@ -343,7 +339,7 @@ export interface GatewayPolicyConfig {
 export interface QuoteRequestParams {
   operation: GatewayOperation;
   mint: string;
-  /** Explicitly mark a SOL quote as Native SOL (`ASSET_KIND.NATIVE_SOL`, `feeDest = feeOwner`) vs SPL WSOL (`feeDest = operator WSOL ATA`). `mint === "11111111111111111111111111111111"` is always Native SOL. */
+  /** Explicitly mark a SOL quote as Native SOL (`ASSET_KIND.NATIVE_SOL`, `feeAta = feeOwner`) vs SPL WSOL (`feeAta = operator WSOL ATA`). `mint === "11111111111111111111111111111111"` is always Native SOL. */
   isNativeSol?: boolean;
   /** Explicitly price a 2-stage resumable relay (`0x13` + `0x14`) even when `suiteId === 1`. */
   isResumable?: boolean;
@@ -388,6 +384,7 @@ export interface FeeQuoteResult {
   feeDenomination: "lamports" | "micro-usdc" | "atomic";
   totalFeeAtomic: string;
   feeMint: string;
+  /** Where the fee goes: the gateway's token account for `feeMint`, or its wallet for a fee in native SOL. */
   feeAta: string;
   /**
    * Whether the fee token account exists on-chain, as read from Solana (a positive answer is reused
@@ -395,9 +392,6 @@ export interface FeeQuoteResult {
    * in native SOL to the operator's wallet, or the gateway has no account reader.
    */
   feeAtaExists?: boolean;
-  /** Canonical alias of `feeAta` (native SOL fee-payer pubkey for SOL, or token ATA for SPL/Token-2022). */
-  feeDest: string;
-  feeDestExists?: boolean;
   mintDecimals: number;
   tokenProgram: string;
   pricingMode: GatewayPricingMode;
@@ -417,20 +411,15 @@ export function defaultKnownPricedMintsForCluster(cluster: "mainnet-beta" | "dev
   return [WSOL_MINT, USDC_MINT_DEVNET];
 }
 
-function pow10BigInt(decimals: number): bigint {
-  let out = 1n;
-  for (let i = 0; i < decimals; i++) out *= 10n;
-  return out;
-}
-
 function convertLamportsToTokenAtomic(totalLamports: bigint, tokensPerSol: number, decimals: number): bigint {
   if (totalLamports <= 0n) return 0n;
   if (!Number.isFinite(tokensPerSol) || tokensPerSol <= 0) {
     throw new GatewayHttpError(422, "UNPRICED_MINT", "Invalid positive exchange rate for token pricing.");
   }
-  const SCALE = 1_000_000_000n;
-  const scaledRate = BigInt(Math.max(1, Math.round(tokensPerSol * 1_000_000_000)));
-  const decScale = pow10BigInt(Math.max(0, Math.min(18, decimals)));
+  // Eighteen decimals keep the rate of a token that is worth many SOL.
+  const SCALE = 10n ** 18n;
+  const scaledRate = BigInt(Math.max(1, Math.round(tokensPerSol * 1e18)));
+  const decScale = 10n ** BigInt(decimals);
   const numerator = totalLamports * scaledRate * decScale;
   const denominator = 1_000_000_000n * SCALE;
   const converted = (numerator + denominator - 1n) / denominator;
@@ -534,6 +523,8 @@ export interface BudgetHold extends HoldTerms {
 const holdKey = (id: string): string => `hold|${id}`;
 /** How many holds need a ledger account, plus `LEDGER_ACCOUNT_OPENED` once it is open. Its rent counts while this is above zero. */
 const opensKey = (budgetDay: string, address: string): string => `opens|${budgetDay}|${address}`;
+/** The rent the ledger budget holds for that account: what the first hold on it added. */
+const opensRentKey = (budgetDay: string, address: string): string => `ledger-open-rent|${budgetDay}|${address}`;
 const sumRent = (rents: readonly LedgerRent[]): bigint => rents.reduce((sum, o) => sum + o.lamports, 0n);
 /** The accounts in `opens` that `fee` pays for: of all choices it covers, the one with the most rent that is still `due`, then the most rent. */
 function accountsPaidFor(opens: readonly LedgerRent[], due: ReadonlySet<LedgerRent>, fee: bigint): Set<LedgerRent> {
@@ -616,12 +607,13 @@ export class GatewayPolicyEngine {
     const mintPolicy: GatewayMintPolicy =
       cfg.mintPolicy ?? (cfg.supportedMints && cfg.supportedMints.length > 0 ? "allowlist" : "any");
     const pricingMode: GatewayPricingMode = cfg.pricingMode ?? "cost-recovery";
+    const mintRates = validateMintRates(cfg.mintRates);
     const advertisedMints =
       cfg.supportedMints && cfg.supportedMints.length > 0
         ? [...cfg.supportedMints]
         : [
             ...defaultKnownPricedMintsForCluster(cfg.cluster),
-            ...Object.keys(cfg.mintRates ?? {}),
+            ...Object.keys(mintRates.rates),
           ].filter((v, i, a) => a.indexOf(v) === i);
 
     const explicitFeeAtas: Record<string, string> = { ...(cfg.feeAtas ?? {}) };
@@ -641,7 +633,6 @@ export class GatewayPolicyEngine {
     this.state = cfg.stateStore ?? new InMemoryCounterStore({ maxKeys: 100_000 });
     const dailyTotal = cfg.maxDailySponsoredLamports ?? 250_000_000n;
     const fifth = dailyTotal / 5n;
-    const mintRates = validateMintRates(cfg.mintRates);
     this.inspector = cfg.inspector;
     this.priceOracle = cfg.priceOracle;
     // Quotes are good only at a gateway that prices the same way for the same pool, even when two
@@ -735,6 +726,19 @@ export class GatewayPolicyEngine {
       : BigInt(space + 128) * BigInt(this.config.lamportsPerByte);
   }
 
+  /** Rent of one byte. An account without data pays for its 128 bytes of metadata. */
+  private async rentPerByte(priority: LookupPriority = "relay"): Promise<bigint> {
+    return (await this.rentFor(0, priority)) / 128n;
+  }
+
+  /**
+   * The least a payout must leave in a wallet that does not exist yet, or `undefined` for a policy
+   * without an `inspector` to read it with.
+   */
+  async newWalletMinimumLamports(): Promise<bigint | undefined> {
+    return this.inspector ? this.rentFor(0) : undefined;
+  }
+
   /** Computes exact lamport cost components (adaptive 4/8/12 kB TX count + amortized Leaf/NF/Memo/CT page rent). */
   private computeLamportComponents(params: {
     operation: GatewayOperation;
@@ -742,6 +746,7 @@ export class GatewayPolicyEngine {
     isResumable?: boolean;
     kemCount: number;
     nOut: number;
+    rentPerByte: bigint;
     ataCreationRentLamports: bigint;
     ticketRentLamports: bigint;
     /** Rent of ledger accounts the fee pays to open; passed on at cost, without the margin. */
@@ -755,7 +760,7 @@ export class GatewayPolicyEngine {
     ticketRent: bigint;
     totalLamports: bigint;
   } {
-    const lpb = BigInt(this.config.lamportsPerByte);
+    const lpb = params.rentPerByte;
     const leafPageRent = BigInt(LEAF_PAGE_SIZE + 128) * lpb;
     const nfPageRent = BigInt(NF_PAGE_SIZE + 128) * lpb;
     const memoPageRent = BigInt(COMPACT_MEMO_PAGE_SIZE + 128) * lpb;
@@ -870,6 +875,21 @@ export class GatewayPolicyEngine {
     return lamports === 0n || BigInt(Math.trunc(await this.state.get(`budget|${part}|${budgetDay}`))) + lamports <= limit;
   }
 
+  /**
+   * Whether a day's ledger budget has room for `lamports` and the rent of those of `opens` it does not
+   * count yet. Other relays may count or release an account between the two reads, so a "no" is given only
+   * when the budget stood still meanwhile.
+   */
+  private async ledgerBudgetCovers(opens: readonly LedgerRent[], lamports = 0n, day = this.budgetDay()): Promise<boolean> {
+    const key = `budget|ledger|${day}`;
+    for (let attempt = 0; attempt < STATE_CHANGE_ATTEMPTS; attempt++) {
+      const counted = await this.state.get(key);
+      if (await this.hasBudget("ledger", lamports + sumRent(await this.notCountedYet(opens, day)), day)) return true;
+      if ((await this.state.get(key)) === counted) return false;
+    }
+    return true;
+  }
+
   private addToBudget(part: BudgetPart, lamports: bigint, budgetDay: string, limit = Number(this.config.dailyBudgets[part])): CounterStep {
     return { op: "add", key: `budget|${part}|${budgetDay}`, amount: Number(lamports), limit, ttlMs: BUDGET_TTL_MS };
   }
@@ -894,17 +914,16 @@ export class GatewayPolicyEngine {
     const counted = 1 + held.ledgerOpens.length;
     try {
       for (let attempt = 0; attempt < STATE_CHANGE_ATTEMPTS; attempt++) {
-        const joined = await this.joinLedgerAccounts(held.ledgerOpens, budgetDay);
         const applied = await this.state.apply([
           { op: "expect", key, value: 0 },
           { op: "add", key, amount: counted, limit: counted, ttlMs: BUDGET_TTL_MS },
           this.addToBudget(part, held.lamports, budgetDay),
-          ...joined.steps,
+          ...(await this.joinLedgerAccounts(held.ledgerOpens, budgetDay)),
         ]);
         // A hold that is there already was taken by this very step, whose first answer was lost.
         if (applied || (await this.state.get(key)) !== 0) return held;
         if (!(await this.hasBudget(part, held.lamports, budgetDay))) throw this.dailyBudgetReached(part);
-        if (!(await this.hasBudget("ledger", joined.rent + (part === "ledger" ? held.lamports : 0n), budgetDay))) throw this.dailyBudgetReached("ledger");
+        if (!(await this.ledgerBudgetCovers(held.ledgerOpens, part === "ledger" ? held.lamports : 0n, budgetDay))) throw this.dailyBudgetReached("ledger");
       }
     } catch (err) {
       // Without an answer from the store the hold may have been taken after all.
@@ -914,26 +933,31 @@ export class GatewayPolicyEngine {
     throw stateUnavailable();
   }
 
-  /** The steps that count one more hold for each of `accounts`, and the rent they add for those nobody needed so far. */
-  private async joinLedgerAccounts(accounts: BudgetHold["ledgerOpens"], budgetDay: string): Promise<{ steps: CounterStep[]; rent: bigint }> {
+  /** The steps that count one more hold for each of `accounts`, and with it the rent of those nobody needed so far. */
+  private async joinLedgerAccounts(accounts: BudgetHold["ledgerOpens"], budgetDay: string): Promise<CounterStep[]> {
     const steps: CounterStep[] = [];
-    let rent = 0n;
     for (const { address, lamports } of accounts) {
       const key = opensKey(budgetDay, address);
       if ((await this.state.get(key)) === 0) {
-        steps.push({ op: "expect", key, value: 0 }, this.addToBudget("ledger", lamports, budgetDay));
-        rent += lamports;
+        steps.push(
+          { op: "expect", key, value: 0 },
+          this.addToBudget("ledger", lamports, budgetDay),
+          { op: "add", key: opensRentKey(budgetDay, address), amount: Number(lamports), limit: Number.MAX_SAFE_INTEGER, ttlMs: BUDGET_TTL_MS },
+        );
       } else {
         steps.push({ op: "atLeast", key, value: 1 });
       }
       steps.push({ op: "add", key, amount: 1, limit: Number.MAX_SAFE_INTEGER, ttlMs: BUDGET_TTL_MS });
     }
-    return { steps, rent };
+    return steps;
   }
 
-  /** The steps that count one hold fewer for a ledger account. The last one to leave an account that nobody opened takes its rent back. */
-  private async leaveLedgerAccount(account: BudgetHold["ledgerOpens"][number], opened: boolean, budgetDay: string): Promise<CounterStep[]> {
-    const key = opensKey(budgetDay, account.address);
+  /**
+   * The steps that count one hold fewer for a ledger account. The last one to leave an account that nobody
+   * opened takes back the rent the first one added, which need not be the rent this hold read.
+   */
+  private async leaveLedgerAccount(address: string, opened: boolean, budgetDay: string): Promise<CounterStep[]> {
+    const key = opensKey(budgetDay, address);
     const holds = await this.state.get(key);
     if (holds === 0) return [];
     const leave: CounterStep = { op: "subtract", key, amount: 1 };
@@ -941,7 +965,15 @@ export class GatewayPolicyEngine {
       return [{ op: "add", key, amount: LEDGER_ACCOUNT_OPENED, limit: 2 * LEDGER_ACCOUNT_OPENED - 1, ttlMs: BUDGET_TTL_MS }, leave];
     }
     if (holds > 1) return [{ op: "atLeast", key, value: 2 }, leave];
-    return [{ op: "expect", key, value: 1 }, leave, { op: "subtract", key: `budget|ledger|${budgetDay}`, amount: Number(account.lamports) }];
+    const rentKey = opensRentKey(budgetDay, address);
+    const rent = await this.state.get(rentKey);
+    return [
+      { op: "expect", key, value: 1 },
+      leave,
+      { op: "expect", key: rentKey, value: rent },
+      { op: "subtract", key: rentKey, amount: rent },
+      { op: "subtract", key: `budget|ledger|${budgetDay}`, amount: rent },
+    ];
   }
 
   /**
@@ -958,14 +990,13 @@ export class GatewayPolicyEngine {
     // Listed before it is counted: should the answer be lost, the hold itself tells whether it was.
     h.ledgerOpens.push({ address, lamports });
     for (let attempt = 0; attempt < STATE_CHANGE_ATTEMPTS; attempt++) {
-      const joined = await this.joinLedgerAccounts([{ address, lamports }], h.budgetDay);
       const applied = await this.state.apply([
         { op: "expect", key, value: counted },
         { op: "add", key, amount: 1, limit: counted + 1, ttlMs: BUDGET_TTL_MS },
-        ...joined.steps,
+        ...(await this.joinLedgerAccounts([{ address, lamports }], h.budgetDay)),
       ]);
       if (applied || (await this.state.get(key)) > counted) return lamports;
-      if (!(await this.hasBudget("ledger", joined.rent, h.budgetDay))) {
+      if (!(await this.ledgerBudgetCovers([{ address, lamports }], 0n, h.budgetDay))) {
         h.ledgerOpens.pop();
         throw this.ledgerAllowanceSpent();
       }
@@ -991,7 +1022,7 @@ export class GatewayPolicyEngine {
           { op: "subtract", key, amount: counted },
           { op: "subtract", key: `budget|${h.part}|${h.budgetDay}`, amount: Number(cost < h.lamports ? h.lamports - cost : 0n) },
         ];
-        for (const o of h.ledgerOpens.slice(0, counted - 1)) steps.push(...(await this.leaveLedgerAccount(o, outcome === "confirmed", h.budgetDay)));
+        for (const o of h.ledgerOpens.slice(0, counted - 1)) steps.push(...(await this.leaveLedgerAccount(o.address, outcome === "confirmed", h.budgetDay)));
         if (outcome === "confirmed") steps.push({ op: "subtract", key: `budget|ledger|${h.budgetDay}`, amount: Number(h.ledgerCredit) });
         if (await this.state.apply(steps)) return;
         if (attempt === STATE_CHANGE_ATTEMPTS) throw stateUnavailable();
@@ -1020,8 +1051,7 @@ export class GatewayPolicyEngine {
   }
 
   /** Those of `opens` whose rent today's ledger budget does not count yet. */
-  private async notCountedYet(opens: readonly LedgerRent[]): Promise<LedgerRent[]> {
-    const day = this.budgetDay();
+  private async notCountedYet(opens: readonly LedgerRent[], day = this.budgetDay()): Promise<LedgerRent[]> {
     const due: LedgerRent[] = [];
     for (const o of opens) if (o.address === null || (await this.state.get(opensKey(day, o.address))) === 0) due.push(o);
     return due;
@@ -1069,6 +1099,9 @@ export class GatewayPolicyEngine {
       );
     }
     const rawKem = params.kemCount ?? (params.hasXwing ? 1 : 0);
+    if (params.hasXwing !== undefined && params.hasXwing !== (rawKem === 1)) {
+      throw new GatewayHttpError(400, "INVALID_REQUEST", "hasXwing and kemCount contradict each other; send one of them.");
+    }
     if (typeof rawKem !== "number" || !Number.isInteger(rawKem) || rawKem < 0 || rawKem > 1) {
       throw new GatewayHttpError(400, "INVALID_REQUEST", "kemCount must be 0 or 1.");
     }
@@ -1076,6 +1109,9 @@ export class GatewayPolicyEngine {
     const rawNOut = params.nOut ?? defaultNOut;
     if (typeof rawNOut !== "number" || !Number.isInteger(rawNOut) || rawNOut < 0 || rawNOut > 3) {
       throw new GatewayHttpError(400, "INVALID_REQUEST", "nOut must be an integer between 0 and 3.");
+    }
+    if (params.operation === "exit" && (rawNOut > 0 || rawKem > 0)) {
+      throw new GatewayHttpError(400, "INVALID_REQUEST", 'An exit creates no private notes, so it takes neither nOut nor kemCount / hasXwing. Quote a payout that leaves private change as operation "spend".');
     }
     const rawExtra = params.extraAtaCount ?? 0;
     if (typeof rawExtra !== "number" || !Number.isInteger(rawExtra) || rawExtra < 0 || rawExtra > 4) {
@@ -1133,19 +1169,24 @@ export class GatewayPolicyEngine {
     // wallet, has no token account to look up and reports nothing.
     let feeAtaExists: boolean | undefined;
     let missingAtaCount = norm.extraAtaCount;
+    const feeAccountMissing = (why: string) =>
+      new GatewayHttpError(
+        503,
+        "FEE_ACCOUNT_MISSING",
+        `This gateway's fee account for ${isNativeSol ? "SOL" : params.mint} does not exist${why}. Pay the fee in another asset or submit directly on Solana (Direct Self-Pay).`,
+        { mint: params.mint, feeAta },
+      );
     if (collectsTokenFee && !isNativeSol) {
       feeAtaExists = await this.lookupAccountExists(feeAta, nowMs, priority);
       if (feeAtaExists === false) {
-        if (!this.config.autoCreateAtas) {
-          throw new GatewayHttpError(
-            503,
-            "FEE_ACCOUNT_MISSING",
-            `This gateway's fee account for ${params.mint} does not exist and it does not create token accounts (AUTO_CREATE_ATAS=false). Pay the fee in another asset or submit directly on Solana (Direct Self-Pay).`,
-            { mint: params.mint, feeAta },
-          );
-        }
+        if (!this.config.autoCreateAtas) throw feeAccountMissing(" and it does not create token accounts (AUTO_CREATE_ATAS=false)");
+        // Only an associated token account can be created at a given address.
+        if (feeAta !== deriveAssociatedTokenAddress(this.config.feeOwner, params.mint, mintInfo.tokenProgram)) throw feeAccountMissing("");
         missingAtaCount += 1;
       }
+    } else if (collectsTokenFee && this.config.feeOwner !== this.config.feePayer) {
+      // A fee below the rent of an empty account cannot open the fee owner's wallet.
+      if ((await this.lookupAccountExists(feeAta, nowMs, priority)) === false) throw feeAccountMissing("");
     }
 
     let ataRentLamports = 0n;
@@ -1194,7 +1235,7 @@ export class GatewayPolicyEngine {
       livePrices = await this.priceOracle.getUsdPrices(lookupMints);
     }
 
-    const quote = await this.buildFinalQuote(params, mintInfo, feeAtaExists, { ataRentLamports, ticketRentLamports, ledgerOpenRent }, livePrices, nowMs, norm);
+    const quote = await this.buildFinalQuote(params, mintInfo, feeAtaExists, { perByte: isCardOp ? 0n : await this.rentPerByte(priority), ataRentLamports, ticketRentLamports, ledgerOpenRent }, livePrices, nowMs, norm);
     // Nobody is quoted, and left to prove, for a relay that today's budget no longer takes.
     const part: BudgetPart = isCardOp && !collectsTokenFee ? "card" : "relay";
     const { relayTxs, maxTxs } = this.relayTxCounts(params.operation, norm.suiteId, params.isResumable, typicalProofBytesForSuite(norm.suiteId));
@@ -1328,7 +1369,7 @@ export class GatewayPolicyEngine {
     params: QuoteRequestParams,
     mintInfo: OnChainMintInfo,
     feeAtaExists: boolean | undefined,
-    rent: { ataRentLamports: bigint; ticketRentLamports: bigint; ledgerOpenRent: bigint },
+    rent: { perByte: bigint; ataRentLamports: bigint; ticketRentLamports: bigint; ledgerOpenRent: bigint },
     livePrices: Record<string, { priceUsd: number; timestampMs: number }> | null,
     nowMs: number,
     norm: NormalizedQuoteScope,
@@ -1339,6 +1380,7 @@ export class GatewayPolicyEngine {
       isResumable: params.isResumable,
       kemCount: norm.kemCount,
       nOut: norm.nOut,
+      rentPerByte: rent.perByte,
       ataCreationRentLamports: rent.ataRentLamports,
       ticketRentLamports: rent.ticketRentLamports,
       ledgerOpenRentLamports: rent.ledgerOpenRent,
@@ -1391,8 +1433,7 @@ export class GatewayPolicyEngine {
       totalFeeAtomic: totalFeeAtomic.toString(),
       feeMint,
       feeAta,
-      feeDest: feeAta,
-      ...(feeAtaExists !== undefined ? { feeAtaExists, feeDestExists: feeAtaExists } : {}),
+      ...(feeAtaExists !== undefined ? { feeAtaExists } : {}),
       mintDecimals: mintInfo.decimals,
       tokenProgram: isNativeSolFee ? SYSTEM_PROGRAM_ID : mintInfo.tokenProgram,
       pricingMode: this.config.pricingMode,
@@ -1557,7 +1598,7 @@ export class GatewayPolicyEngine {
     const paidByFee = accountsPaidFor(opens, due, priced && feeCoversRent ? priced.ledgerOpenRent : 0n);
     const openRentPaid = sumRent([...paidByFee]);
     const ledgerOpens = opens.filter((o) => !paidByFee.has(o));
-    if (!(await this.hasBudget("ledger", sumRent(ledgerOpens.filter((o) => due.has(o)))))) throw this.ledgerRentNotCovered(feeCoversRent);
+    if (!(await this.ledgerBudgetCovers(ledgerOpens))) throw this.ledgerRentNotCovered(feeCoversRent);
     const repaid = priced ? this.repaidByFee(params.feeMint!, relayTxs, ticketRent + ataRent, priced.quotedLamportsTotal - priced.amortizedRent) : 0n;
 
     const proofBufRent = proofBytes > 0 && !isCard ? await this.rentFor(PROOF_BUF_HDR + proofBytes) : 0n;
@@ -1587,7 +1628,7 @@ export class GatewayPolicyEngine {
   async checkTicketSettlement(opens: LedgerOpens): Promise<RelayTerms> {
     const fee = this.config.baseTxFeeLamports;
     const ledgerOpens = await this.ledgerRents(opens.accounts);
-    if (!(await this.hasBudget("ledger", sumRent(await this.notCountedYet(ledgerOpens))))) throw this.ledgerAllowanceSpent();
+    if (!(await this.ledgerBudgetCovers(ledgerOpens))) throw this.ledgerAllowanceSpent();
     return {
       part: "relay",
       txFee: fee,
@@ -1639,9 +1680,9 @@ export class GatewayPolicyEngine {
   }
 
   /** The least the operator's wallet needs to run one relay of the largest usual kind (two inputs). */
-  workingBalanceLamports(): bigint {
-    const rent = (space: number) => BigInt(space + 128) * BigInt(this.config.lamportsPerByte);
-    const proof = rent(PROOF_BUF_HDR + typicalProofBytesForSuite(SUITE_2IN_UNION)) + rent(PROOF_STATE_SIZE);
+  async workingBalanceLamports(priority: LookupPriority = "relay"): Promise<bigint> {
+    const proof =
+      (await this.rentFor(PROOF_BUF_HDR + typicalProofBytesForSuite(SUITE_2IN_UNION), priority)) + (await this.rentFor(PROOF_STATE_SIZE, priority));
     return proof + 10n * this.config.baseTxFeeLamports + OPERATOR_BALANCE_FLOOR_LAMPORTS;
   }
 

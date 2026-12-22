@@ -6,7 +6,7 @@ import {
   POOL_CONFIG_SIZE, poolConfigPda, vaultAtaPda,
 } from "@audren-xyz/sdk";
 import {
-  base58Decode, base58Encode, ConfirmationTimeoutError, deriveAssociatedTokenAddress, GatewayPolicyEngine, InMemoryCounterStore, refundExpiredSwaps,
+  base58Decode, base58Encode, ConfirmationTimeoutError, deriveAssociatedTokenAddress, GatewayPolicyEngine, InMemoryCounterStore, OnChainFailureError, refundExpiredSwaps,
   SolanaRpcRelayExecutor, SPL_TOKEN_PROGRAM_ID, WSOL_MINT,
 } from "../dist/index.js";
 import { ledgerSync, rentInspector } from "./fixtures.mjs";
@@ -197,7 +197,7 @@ const stubbed = (count, refund, stateStore = new InMemoryCounterStore()) => {
 test("A run sends four refunds at most, counting those that failed on-chain or may still land", async () => {
   const mayLand = stubbed(10, (address) => {
     if (address === "t0") throw new ConfirmationTimeoutError("sig", 1);
-    if (address === "t1") throw Object.assign(new Error("reverted"), { broadcastCount: 1 });
+    if (address === "t1") throw new OnChainFailureError("s1");
     if (address === "t2") throw new Error("refused in preflight");
     if (address === "t3") return null;
     return `sig-${address}`;

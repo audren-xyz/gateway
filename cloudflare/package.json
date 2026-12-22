@@ -14,8 +14,8 @@
     "test": "pnpm build && pnpm typecheck && node --test test/*.test.mjs"
   },
   "dependencies": {
-    "@audren-xyz/gateway-core": "^1.13.0",
-    "@audren-xyz/sdk": "^1.22.0"
+    "@audren-xyz/gateway-core": "^1.14.0",
+    "@audren-xyz/sdk": "^1.23.0"
   },
   "cloudflare": {
     "bindings": {

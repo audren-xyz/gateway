@@ -15,8 +15,8 @@
  * 8. Every error body is `{ error: UPPER_SNAKE_CODE, message, details? }`, and the info and error responses
  *    probed carry `x-content-type-options: nosniff` + `cache-control: no-store` (the public
  *    `/v1/ledger/pages` is cacheable for 2 s and is not part of this check)
- * 9. Relay routes bound their inputs before doing any work (oversized pubkey, non-canonical base64,
- *    relays without accounts, malformed `operationId` escapes all answer `400`)
+ * 9. Relay routes bound their inputs before doing any work (oversized pubkeys, relays without accounts
+ *    and malformed `operationId` escapes all answer `400`)
  */
 
 export interface ConformanceReport {
@@ -29,6 +29,16 @@ const WSOL_MINT = "So11111111111111111111111111111111111111112";
 const VALID_DENOMS = new Set(["lamports", "micro-usdc", "atomic"]);
 const VALID_MINT_POLICIES = new Set(["any", "allowlist"]);
 const VALID_PRICING_MODES = new Set(["cost-recovery", "subsidized"]);
+const BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/** Whether `v` is base58 for 32 bytes, as every Solana address is. */
+function isAddress(v: unknown): v is string {
+  if (typeof v !== "string" || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(v)) return false;
+  let n = 0n;
+  for (const c of v) n = n * 58n + BigInt(BASE58.indexOf(c));
+  const zeros = v.length - v.replace(/^1+/, "").length;
+  return zeros + (n === 0n ? 0 : Math.ceil(n.toString(16).length / 2)) === 32;
+}
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
 /** Relayable mints the quote check probes (two quotes each); bounds what a long allow-list costs the run. */
 const MAX_PROBED_MINTS = 2;
@@ -120,15 +130,14 @@ export async function runGatewayConformance(
     ) {
       throw new Error(`invalid health payload: ${JSON.stringify(j)}`);
     }
-    if (j.ready !== undefined && typeof j.ready !== "boolean") {
-      throw new Error(`health.ready must be boolean when present, got ${typeof j.ready}`);
+    if (typeof j.ready !== "boolean" || !Array.isArray(j.blockers)) {
+      throw new Error("health must carry a boolean ready and a blockers array");
     }
     if (opts?.requireReady) {
       if (j.ready !== true) {
-        const blockers = Array.isArray(j.blockers) ? j.blockers.join("; ") : "unknown";
-        throw new Error(`gateway health.ready must be true when --require-ready is set (blockers: ${blockers})`);
+        throw new Error(`gateway health.ready must be true when --require-ready is set (blockers: ${j.blockers.join("; ")})`);
       }
-      if (Array.isArray(j.blockers) && j.blockers.length > 0) {
+      if (j.blockers.length > 0) {
         throw new Error(`gateway reported health blockers: ${j.blockers.join("; ")}`);
       }
     }
@@ -158,6 +167,7 @@ export async function runGatewayConformance(
       if (typeof cj.feeDenomination !== "string" || !VALID_DENOMS.has(cj.feeDenomination)) {
         throw new Error(`invalid feeDenomination: ${String(cj.feeDenomination)}`);
       }
+      if (!isAddress(cj.feeAta)) throw new Error(`the card quote for ${mint} names no fee account (feeAta)`);
 
       const spend = await quote({ operation: "spend", mint, kemCount: 1 });
       if (spend.status !== 200) {
@@ -183,10 +193,11 @@ export async function runGatewayConformance(
       if (pricingMode === "subsidized" && String(sj.totalFeeAtomic) !== "0") {
         throw new Error(`subsidized gateway must quote totalFeeAtomic="0", got ${String(sj.totalFeeAtomic)}`);
       }
+      if (!isAddress(sj.feeAta)) throw new Error(`the quote for ${mint} names no fee account (feeAta)`);
       for (const [other, ata] of feeAtaByMint) {
         if (ata === sj.feeAta) throw new Error(`mints ${other} and ${mint} must resolve to distinct per-mint feeAtas`);
       }
-      feeAtaByMint.set(mint, String(sj.feeAta));
+      feeAtaByMint.set(mint, sj.feeAta);
     }
     if (!kemRentChecked && probed.some(isFeeAsset)) {
       throw new Error("no fee asset produced a spend quote");
@@ -279,7 +290,7 @@ export async function runGatewayConformance(
     }
   });
 
-  await run("Relay routes bound pubkeys, base64, accounts and operationId escapes before doing any work", async () => {
+  await run("Relay routes bound pubkeys, accounts and operationId escapes before doing any work", async () => {
     const postJson = (path: string, body: unknown) =>
       fetch(`${url}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     const hugeKey = "2".repeat(50_000);

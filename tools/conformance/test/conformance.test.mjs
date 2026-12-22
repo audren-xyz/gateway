@@ -317,3 +317,26 @@ test("A run fits the default rate limit of the gateway it tests, and waits out a
   assert.equal(report.failed, 0, JSON.stringify(report.checks, null, 2));
   assert.equal(limited, 0, "the run never reached the default limit");
 });
+
+test("Health without readiness, and a fee asset's quote without a fee account, do not conform", async () => {
+  const t22Mint = "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo";
+  const good = mixedMintGateway(t22Mint, { maxRequestsPerMinute: 10_000 });
+  const failuresWith = async (path, edit) => {
+    const report = await runServerTest(async (req) => {
+      const res = await good(req);
+      if (new URL(req.url).pathname !== path || res.status !== 200) return res;
+      const body = await res.json();
+      edit(body);
+      return Response.json(body, { headers: res.headers });
+    });
+    return report.checks.filter((c) => !c.ok).map((c) => c.detail).join("; ");
+  };
+  assert.equal(await failuresWith("/v1/health", () => {}), "");
+  assert.match(await failuresWith("/v1/health", (b) => { delete b.ready; }), /boolean ready/);
+  assert.match(await failuresWith("/v1/health", (b) => { delete b.blockers; }), /blockers array/);
+  assert.match(await failuresWith("/v1/quote", (b) => { delete b.feeAta; }), /names no fee account/);
+  for (const bad of ["not-an-address", "1".repeat(31), "1".repeat(33), "z".repeat(44)]) {
+    assert.match(await failuresWith("/v1/quote", (b) => { b.feeAta = bad; }), /names no fee account/, bad);
+  }
+  assert.match(await failuresWith("/v1/quote", (b) => { if (b.operation === "card_pay") delete b.feeAta; }), /card quote .* names no fee account/);
+});

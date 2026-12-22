@@ -31,7 +31,6 @@ import {
   envMintPolicy,
   envNumber,
   envPositiveNumber,
-  type GatewayMintPolicy,
   type GatewayPricingMode,
   type OperatorSignerScheme,
 } from "@audren-xyz/gateway-core";
@@ -76,12 +75,12 @@ export interface Env {
 const DEFAULT_MAINNET_RPC = "https://api.mainnet-beta.solana.com";
 const DEFAULT_DEVNET_RPC = "https://api.devnet.solana.com";
 const DEFAULT_FEE_PAYER = "11111111111111111111111111111111";
-export const MAX_CF_BODY_BYTES = 512 * 1024;
+const MAX_CF_BODY_BYTES = 512 * 1024;
 
 /** Price-oracle calls per minute across all quotes (prices are cached for 60 seconds per mint). */
 const PRICE_ORACLE_CALLS_PER_MINUTE = 30;
 
-export interface CachedRuntime {
+interface CachedRuntime {
   key: string;
   sync: GmaSyncEngine;
   executor: SolanaRpcRelayExecutor;
@@ -200,7 +199,7 @@ export function createCloudflareGatewayRuntime(
     .filter((s) => s.length > 0 && s !== "*");
   const mintPolicy = envMintPolicy(env.MINT_POLICY, rawSupported.length, configBlockers);
 
-  let solPriceUsd = envPositiveNumber(env.SOL_PRICE_USD, "SOL_PRICE_USD", configBlockers);
+  const solPriceUsd = envPositiveNumber(env.SOL_PRICE_USD, "SOL_PRICE_USD", configBlockers);
   const defaultOracle = cluster === "mainnet-beta" ? "jupiter" : "static";
   const priceOracleMode = envChoice(env.PRICE_ORACLE, "PRICE_ORACLE", ["jupiter", "static"] as const, { fallback: defaultOracle, whenInvalid: defaultOracle }, configBlockers);
   const marginBps = envNumber(env.MARGIN_BPS, "MARGIN_BPS", { fallback: 500, min: 0, max: 5000, integer: true }, configBlockers);

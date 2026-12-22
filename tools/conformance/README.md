@@ -1,4 +1,4 @@
-# `@audren-xyz/gateway-conformance` (`v1.5.0`)
+# `@audren-xyz/gateway-conformance` (`v1.5.1`)
 
 Black-box HTTP conformance runner for any live `audren-gateway/v1` deployment.
 
@@ -9,7 +9,7 @@ npx --yes @audren-xyz/gateway-conformance --require-ready https://gateway.audren
 Nine checks, about 95 rate-limit units against the default budget of 120 a minute (a `429` is waited out for its `retry-after`, at most twice per request):
 
 1. `/v1/info`: protocol, mint policy, pricing mode.
-2. `/v1/health`: 64-hex `forestRootHex`, `cmRootHex` and `nfRootHex`; with `--require-ready`, `ready: true` and no blockers.
+2. `/v1/health`: 64-hex `forestRootHex`, `cmRootHex` and `nfRootHex`, a boolean `ready` and a `blockers` list; with `--require-ready`, `ready: true` and no blockers.
 3. `/v1/quote`: the first two relayable mints in `supportedMints` each quote `card_pay` with zero ledger rent; every fee asset among them (any relayable mint on a subsidized gateway, and on a cost-recovery gateway the relayable mints it publishes a fee account for in `feeAtas`) quotes `spend` with amortized KEM rent and its own fee ATA; a relayable mint that is not a fee asset may answer `422 UNPRICED_MINT`.
 4. `/v1/witness`: a two-input and a one-input request each return Depth-30 IMT witnesses of a valid length.
 5. `/v1/relay/vault` and `/v1/relay/card` reject an empty body with `400`.

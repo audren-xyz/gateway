@@ -1,8 +1,8 @@
-# `@audren-xyz/gateway-core` (`v1.12.1`)
+# `@audren-xyz/gateway-core` (`v1.14.0`)
 
 Runtime-agnostic core engine for `audren-gateway/v1`, powering both Cloudflare Workers (`cloudflare/`) and Node 22+ (`node/`).
 
-- **Fetch-API Router:** `createGatewayHandler()` serves `/v1/info`, `/v1/health`, `/v1/ledger/pages`, `/v1/quote`, `/v1/witness`, `/v1/relay/vault` (with optional pre-upload WASM proof verification), `/v1/relay/card`, and `/v1/operations/:id`.
+- **Fetch-API Router:** `createGatewayHandler()` serves `/v1/info`, `/v1/health`, `/v1/ledger/pages`, `/v1/quote`, `/v1/witness`, `/v1/relay/vault` (which verifies the proof in WASM before its first upload), `/v1/relay/card`, and `/v1/operations/:id`.
 - **Direct RPC Sync:** `GmaSyncEngine` reconstructs the commitment forest and 256-shard Depth-30 IMT purely via `getMultipleAccounts`.
 - **Bounded Inputs & Upstreams:** `bounds.ts` (strict pubkey / base64 / length checks, `/64` rate-limit keys, LRU maps), `bounded-fetch.ts` (the one deadline- and size-capped HTTP path for Solana RPC and the price oracle), `settlement-accounts.ts` (pre-upload PDA checks), `tx-inspect.ts` (passthrough transaction inspection), and `counter-store.ts` (the injectable store behind the rate limiter, daily operator budget and upstream ceilings).
 - **What a relay may cost the operator:** every instruction is parsed at the exact length the program accepts; the token accounts a relay creates are the ones the router found missing and priced, created only inside the settlement transaction; the gateway sets the compute-unit limit; one relay runs per note at a time; and a failure the operator paid for makes the note and the client wait, longer each time. The daily budget holds what a relay may front and keeps what its fee did not repay.

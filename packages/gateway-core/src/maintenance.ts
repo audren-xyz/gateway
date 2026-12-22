@@ -10,7 +10,7 @@
 
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { claimKey, releaseKey } from "./counter-store.js";
-import { broadcastCountOf, ConfirmationTimeoutError, GatewayHttpError } from "./errors.js";
+import { signatureOf, ConfirmationTimeoutError, GatewayHttpError } from "./errors.js";
 import type { GmaSyncEngine, GmaSyncSnapshot } from "./gma-sync.js";
 import { ledgerPageAccount } from "./ledger-rent.js";
 import type { BudgetHold, GatewayPolicyEngine, LedgerRent, WorkingBalanceClaim } from "./pool-and-policy.js";
@@ -94,7 +94,7 @@ async function runUpkeep(deps: MaintenanceDeps): Promise<MaintenanceResult> {
     let hold: BudgetHold;
     try {
       const lamports = opens.reduce((sum, o) => sum + o.lamports, txFee);
-      balance = await policy.claimWorkingBalance(lamports, () => executor.getOperatorBalanceLamports("relay"), policy.workingBalanceLamports());
+      balance = await policy.claimWorkingBalance(lamports, () => executor.getOperatorBalanceLamports("relay"), await policy.workingBalanceLamports());
       hold = await policy.hold(bytesToHex(crypto.getRandomValues(new Uint8Array(8))), {
         part: "ledger", txFee, maxTxs: 1, rent: 0n, repaid: 0n, ledgerOpens: opens, ledgerCredit: 0n,
       });
@@ -117,7 +117,7 @@ async function runUpkeep(deps: MaintenanceDeps): Promise<MaintenanceResult> {
       // page that did not get opened after all is still missing at the next run, which opens it.
       maySettleLater = err instanceof ConfirmationTimeoutError;
       if (maySettleLater) outcome = "confirmed";
-      else if (broadcastCountOf(err) > 0) outcome = "failed";
+      else if (signatureOf(err) !== undefined) outcome = "failed";
     }
     // Until it is known to have left the wallet, what may still land stays claimed until the claim lapses.
     if (!maySettleLater) await balance.release();
@@ -188,7 +188,7 @@ export async function refundExpiredSwaps(deps: MaintenanceDeps): Promise<string[
         refunded.push(signature);
       } catch (err) {
         // One that was sent counts, whether it failed on-chain or may still land.
-        if (broadcastCountOf(err) > 0 || err instanceof ConfirmationTimeoutError) sent += 1;
+        if (signatureOf(err) !== undefined) sent += 1;
         warn(`refunding the expired swap ${address} failed: ${messageOf(err)}`);
       }
     }

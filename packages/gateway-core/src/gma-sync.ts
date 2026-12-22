@@ -72,7 +72,6 @@ export interface GmaAddressDeriver {
   imtShardPda(shard: number): PdaResult;
 }
 
-
 export interface GmaSyncSnapshot {
   epoch: number;
   forestRootHex: string;
@@ -89,10 +88,6 @@ export interface GmaSyncSnapshot {
   leafPageFillPct: number;
   memoPageFillPct: number;
   ctPageFillPct: number;
-  totalLeaves: number;
-  totalNullifiers: number;
-  totalMemos: number;
-  totalKems: number;
   paused: number;
   checkpointSeqs: number[];
   lastCheckpointSlot: string;
@@ -146,8 +141,6 @@ export class GmaSyncEngine {
     activeCtPageExists: false,
     nextCtPageExists: false,
   };
-  private totalMemos = 0;
-  private totalKems = 0;
   private paused = 0;
   private checkpointSeqs: number[] = [];
   private lastCheckpointSlot = 0n;
@@ -202,7 +195,7 @@ export class GmaSyncEngine {
     if (!Number.isInteger(targetSeq) || targetSeq < 0 || targetSeq > this.ledger.leaves.length || targetSeq > this.nextSeq) {
       return null;
     }
-    // Mirror on-chain `load_forest_at_target_seq` (`program/src/helpers.rs:753`):
+    // Mirror on-chain `load_forest_at_target_seq` (`program/src/helpers.rs`):
     // only accept roots within `HIST_OPS_CAP = 256` steps of `nextSeq` OR pinned in `CheckpointRing` (prevents arbitrary-seq rebuild DoS).
     const HIST_OPS_CAP = 256;
     const withinHistoryWindow = this.nextSeq - targetSeq <= HIST_OPS_CAP;
@@ -314,10 +307,6 @@ export class GmaSyncEngine {
       leafPageFillPct: this.leafFillPct,
       memoPageFillPct: this.memoFillPct,
       ctPageFillPct: this.ctFillPct,
-      totalLeaves: this.nextSeq,
-      totalNullifiers: this.nfCount,
-      totalMemos: this.totalMemos,
-      totalKems: this.totalKems,
       paused: this.paused,
       checkpointSeqs: [...this.checkpointSeqs],
       lastCheckpointSlot: this.lastCheckpointSlot.toString(),
@@ -504,8 +493,6 @@ export class GmaSyncEngine {
     this.nfPageSeq = pool.nfPageCount > 0 ? pool.nfPageCount - 1 : 0;
     this.memoPageSeq = config.activeMemoPage;
     this.ctPageSeq = config.activeCtPage;
-    this.totalMemos = ledger.memos.length;
-    this.totalKems = ledger.mails.length;
     this.paused = config.paused;
     this.minCkptIntervalSlots = config.minCkptIntervalSlots;
     if (ckptRaw) {

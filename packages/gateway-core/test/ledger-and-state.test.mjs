@@ -6,30 +6,28 @@ import {
   base58Encode,
   claimKey,
   createGatewayHandler,
-  createGmaAddressDeriver,
   FREE_CARD_TAPS_PER_DAY,
   gatewayQuoteKey,
   GatewayPolicyEngine,
-  ImtClient,
   InMemoryCounterStore,
   InMemoryOperationStore,
   inspectSerializedTransaction,
   ledgerPageRef,
   maintainLedger,
+  OnChainFailureError,
   openQuote,
   parseOperatorSecretKey,
   ProofBufSlotAllocator,
   releaseKey,
   SolanaRpcRelayExecutor,
-  SPL_TOKEN_PROGRAM_ID,
   SUITE_1IN_UNION,
   SYSTEM_PROGRAM_ID,
   WSOL_MINT,
 } from "../dist/index.js";
 import { ixSpendMasp } from "@audren-xyz/sdk";
-import { b64, ledgerSync, OPEN_PAGES, post, relayExecutorMock, rentInspector, rpcFetch, usedLedger } from "./fixtures.mjs";
+import { ledgerSync, post, relayExecutorMock, rentInspector, rpcFetch, usedLedger } from "./fixtures.mjs";
 import {
-  assetOf, audrenIx, BASE_FEE, CHANGE_BACKUP, createdAtas, DIGEST, heavySettle, liveGateway, mockChain, newKey, nf, PID, PROOF,
+  assetOf, audrenIx, BASE_FEE, CHANGE_BACKUP, DIGEST, heavySettle, liveGateway, mockChain, newKey, nf, PID,
   relayCard, relayVault, routedGateway, routerAccounts, USDC, usdcAta, usdcCard,
   remoteStore,
 } from "./relay-harness.mjs";
@@ -203,7 +201,7 @@ test("Relays that need the same new page count its rent once, whichever of them 
     },
   });
   const confirmed = { status: "confirmed", signatures: ["s"], finalSignature: "s", slot: 4 };
-  const reverted = () => Object.assign(new Error("reverted"), { broadcastCount: 1 });
+  const reverted = () => new OnChainFailureError("s1");
   const ledger = () => gw.policy.getDailySponsoredLamports("ledger");
   const start = async (nfByte) => {
     const n = gates.length;
@@ -215,7 +213,7 @@ test("Relays that need the same new page count its rent once, whichever of them 
   const [a, b, c] = [await start(0x36), await start(0x37), await start(0x38)];
   assert.equal(await ledger(), PAGE_RENT, "three relays wait to open one page");
   a.gate.reject(reverted());
-  assert.equal((await a.done).status, 500);
+  assert.equal((await a.done).status, 422);
   assert.equal(await ledger(), PAGE_RENT, "the other two still need it");
   b.gate.resolve(confirmed);
   assert.equal((await b.done).status, 200);
@@ -279,8 +277,8 @@ test("Ledger upkeep opens missing pages only from its own budget and never below
   const poor = setup({ balance: PAGE_RENT + 10_000_000n });
   await maintainLedger(poor.deps);
   assert.deepEqual(poor.opened, [], "a page is not bought with the balance relays run on");
-  const needed = (policy) => policy.workingBalanceLamports() + PAGE_RENT + BASE_FEE;
-  const busy = setup({ balance: needed(poor.policy) + 1_000_000n });
+  const needed = async (policy) => (await policy.workingBalanceLamports()) + PAGE_RENT + BASE_FEE;
+  const busy = setup({ balance: (await needed(poor.policy)) + 1_000_000n });
   const running = await busy.policy.claimWorkingBalance(2_000_000n, async () => undefined);
   await maintainLedger(busy.deps);
   assert.deepEqual(busy.opened, [], "nor with what a running relay has yet to take out");
@@ -299,7 +297,7 @@ test("Ledger upkeep opens missing pages only from its own budget and never below
   const refused = setup({ fail: new Error("preflight refused"), snap: { nextSeq: 0 } });
   await maintainLedger(refused.deps);
   assert.equal(await refused.policy.getDailySponsoredLamports("ledger"), 0n);
-  const reverted = setup({ fail: Object.assign(new Error("reverted"), { broadcastCount: 1 }), snap: { nextSeq: 0 } });
+  const reverted = setup({ fail: new OnChainFailureError("s1"), snap: { nextSeq: 0 } });
   await maintainLedger(reverted.deps);
   assert.equal(await reverted.policy.getDailySponsoredLamports("ledger"), 2n * BASE_FEE);
 
@@ -451,11 +449,11 @@ test("Free card taps have a budget and a per-Card limit of their own, and failed
     pricingMode: "subsidized", policy,
     executor: {
       async relayCard() {
-        if (fail) throw Object.assign(new Error("reverted"), { broadcastCount: 1 });
+        if (fail) throw new OnChainFailureError("s1");
         return { status: "confirmed", signatures: ["c"], finalSignature: "c", slot: 5 };
       },
       async relayVault() {
-        if (fail) throw Object.assign(new Error("reverted"), { broadcastCount: 1 });
+        if (fail) throw new OnChainFailureError("s1");
         return { status: "confirmed", signatures: ["s"], finalSignature: "s", slot: 5 };
       },
     },
@@ -479,8 +477,8 @@ test("Free card taps have a budget and a per-Card limit of their own, and failed
   // A tap that failed at the operator's cost makes its Card wait; so does a settlement for its ticket.
   const card = newCard(gw);
   fail = true;
-  assert.equal((await relayCard(gw.handler, card.tap())).status, 500);
-  assert.equal((await relayVault(gw.handler, "heavy_settle", settleOf(gw, 0x72), { proofBase64: undefined })).status, 500);
+  assert.equal((await relayCard(gw.handler, card.tap())).status, 422);
+  assert.equal((await relayVault(gw.handler, "heavy_settle", settleOf(gw, 0x72), { proofBase64: undefined })).status, 422);
   fail = false;
   const waitingTap = await bodyOf(await relayCard(gw.handler, card.tap()));
   assert.deepEqual([waitingTap.http, waitingTap.error], [429, "RELAY_COOLDOWN"]);

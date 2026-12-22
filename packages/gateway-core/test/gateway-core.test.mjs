@@ -3,7 +3,6 @@ import { holdLamports, remoteStore } from "./relay-harness.mjs";
 import assert from "node:assert/strict";
 import {
   AudrenLedgerState,
-  base58Decode,
   base58Encode,
   bytesToHex,
   compileAndSignV1Tx,
@@ -61,7 +60,6 @@ import {
   buildSetComputeUnitLimitIx,
   buildSystemTransferIx,
   CHECKPOINT_RING_SIZE,
-  COMPACT_MEMO_HDR,
   COMPACT_MEMO_PAGE_SIZE,
   CT_PAGE_HDR,
   CT_PAGE_SIZE,
@@ -520,7 +518,6 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
   const qT22Spend = await (await handler(new Request("https://gw.test/v1/quote", { method: "POST", body: JSON.stringify({ operation: "spend", mint: t22Mint, hasXwing: true }) }))).json();
   assert.equal(qT22Spend.tokenProgram, TOKEN_2022_PROGRAM_ID);
   assert.equal(qT22Spend.transferFeeBps, 500);
-  assert.equal(qT22Spend.feeDest, qT22Spend.feeAta);
   assert.equal(BigInt(qT22SpendNoKem.amortizedKemRentLamports), 0n);
   assert.ok(BigInt(qT22Spend.amortizedKemRentLamports) > 0n, "hasXwing=true must include amortizedKemRentLamports");
   assert.ok(BigInt(qT22Spend.totalFeeAtomic) > BigInt(qT22SpendNoKem.totalFeeAtomic), "hasXwing=true quote must cover X-Wing relay overhead");
@@ -957,11 +954,11 @@ test("Setup instructions are refused, an intermediate timeout cleans up and thro
   }))).json();
   const expectedWsolAta = deriveAssociatedTokenAddress(op.publicKey, WSOL_MINT, SPL_TOKEN_PROGRAM_ID);
   assert.equal(qNative.feeMint, SYSTEM_PROGRAM_ID);
-  assert.equal(qNative.feeDest, op.publicKey, "Native SOL feeDest MUST be operator feeOwner");
+  assert.equal(qNative.feeAta, op.publicKey, "Native SOL feeAta MUST be operator feeOwner");
   assert.equal(qNative.tokenProgram, SYSTEM_PROGRAM_ID);
   assert.equal(qWsol.feeMint, WSOL_MINT);
-  assert.equal(qWsol.feeDest, expectedWsolAta, "SPL WSOL feeDest MUST be operator WSOL ATA, NOT raw feeOwner");
-  assert.notEqual(qWsol.feeDest, op.publicKey);
+  assert.equal(qWsol.feeAta, expectedWsolAta, "SPL WSOL feeAta MUST be operator WSOL ATA, NOT raw feeOwner");
+  assert.notEqual(qWsol.feeAta, op.publicKey);
   assert.equal(qWsol.tokenProgram, SPL_TOKEN_PROGRAM_ID);
 
   // G-1: Arbitrary SystemProgram::Transfer setupInstruction MUST be rejected 400 with 0 executor calls!
@@ -1075,7 +1072,7 @@ test("Setup instructions are refused, an intermediate timeout cleans up and thro
       settlementAccounts: spentIx.keys,
     }),
   }));
-  assert.equal(rSpent.status, 409, "G-4: already-spent nullifier MUST fail closed with 409 before upload");
+  assert.equal(rSpent.status, 409, "an already-spent nullifier MUST fail closed with 409 before upload");
   assert.equal(execCalls, 0);
 
   // G-2: Intermediate TX A (0x13) confirmation timeout MUST run 0x15/0x0A cleanup and throw (NEVER return status="submitted")!
@@ -1127,9 +1124,9 @@ test("Setup instructions are refused, an intermediate timeout cleans up and thro
         settlementAccounts: finGood.keys,
       }),
     /confirmation timed out/i,
-    "G-2: TX A timeout MUST throw instead of returning fake submitted status",
+    "a TX A timeout MUST throw instead of returning fake submitted status",
   );
-  assert.deepEqual(cleanupOpcodes, [0x15, 0x0a], "G-2: TX A timeout MUST run BOTH 0x15 CloseProofState and 0x0A CloseProofBuf cleanup");
+  assert.deepEqual(cleanupOpcodes, [0x15, 0x0a], "a TX A timeout MUST run BOTH 0x15 CloseProofState and 0x0A CloseProofBuf cleanup");
 });
 
 test("CardPay security & ATA accounting: native-vs-token spoof rejected, stateless cross-isolate CardPay succeeds, Vault non-fee ATA smuggling rejected, DeFi suite=3 rejected, Card respects baseTxFeeLamports", async () => {
@@ -1239,7 +1236,7 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
 
   // Vault quote without createRecipientAta MUST NOT allow smuggling a missing recipient ATA when fee_ata is missing!
   const qNoRecip = await policy.quoteAsync({ operation: "exit", mint: usdcMint, createRecipientAta: false });
-  assert.equal(qNoRecip.feeDestExists, false);
+  assert.equal(qNoRecip.feeAtaExists, false);
   await assert.rejects(
     () =>
       policy.checkRelay({
@@ -1260,7 +1257,7 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
     method: "POST",
     body: JSON.stringify({ operation: "card_pay", mint: usdcMint, createRecipientAta: true }),
   }))).json();
-  assert.equal(q.feeDestExists, false);
+  assert.equal(q.feeAtaExists, false);
   const cardData = new Uint8Array(924); // exact 0x0F CardPay length
   cardData[0] = 0x0f; // IX_TAG.CardPay
   new DataView(cardData.buffer).setBigUint64(12, BigInt(q.totalFeeAtomic), true);
@@ -2180,10 +2177,6 @@ test("0x05 fail-closed verify, heavy_settle timeout -> submitted, post-broadcast
       leafPageFillPct: 1,
       memoPageFillPct: 1,
       ctPageFillPct: 0,
-      totalLeaves: 1,
-      totalNullifiers: 1,
-      totalMemos: 1,
-      totalKems: 0,
       paused: 0,
       checkpointSeqs: [],
       lastCheckpointSlot: "0",
@@ -2206,12 +2199,11 @@ test("0x05 fail-closed verify, heavy_settle timeout -> submitted, post-broadcast
     },
     executor: {
       isOperatorSigned: true,
-      async relayVault() {
+      async relayVault({ onBroadcast }) {
         relayVaultCalls += 1;
         if (failPostBroadcast) {
-          const e = new Error("Settlement reverted after chunks were broadcast");
-          e.broadcastCount = 2;
-          throw e;
+          ["s1", "s2"].forEach((s) => onBroadcast(s, false));
+          throw new Error("Settlement reverted after chunks were broadcast");
         }
         return { status: "confirmed", signatures: ["ok"], finalSignature: "ok" };
       },
@@ -2283,7 +2275,7 @@ test("0x05 fail-closed verify, heavy_settle timeout -> submitted, post-broadcast
   assert.equal(relayVaultCalls, 0);
   assert.equal(verifyCalls, 0);
 
-  // 5. Post-broadcast error (broadcastCount > 0) MUST NOT refund daily sponsorship budget!
+  // 5. Post-broadcast error (something was broadcast) MUST NOT refund daily sponsorship budget!
   const validSpendIx = ixSpendMasp({
     programId: pid,
     payer: op.publicKey,
@@ -2596,6 +2588,8 @@ test("Every upstream call has a deadline and a byte cap, account reads use dataS
   const afterFirst = oracleCalls;
   assert.deepEqual(await oracle.getUsdPrices([unpriced]), {});
   assert.equal(oracleCalls, afterFirst);
+  const priced = new JupiterPriceOracle({ fetch: async () => Response.json({ [WSOL_MINT]: { usdPrice: 151.25, decimals: 9 } }) });
+  assert.equal((await priced.getUsdPrices([WSOL_MINT]))[WSOL_MINT].priceUsd, 151.25);
 });
 
 test("IPv6 clients are limited per /64, live buckets are never evicted, a quote costs 4 units, upstream calls have ceilings, proxies are handled, the balance is cached, card relays have a concurrency limit, and the store is injectable", async () => {
@@ -2979,13 +2973,12 @@ test("Settlement accounts are checked before chunk 0, fronted fees are reserved 
     solPriceUsd: 150, inspector: rentInspector(), maxRequestsPerMinute: 10_000,
   });
   const { executor, calls } = relayExecutorMock({
-    async relayVault() {
+    async relayVault({ onBroadcast }) {
       calls.vault += 1;
       midRelayBudget = await policy.getDailySponsoredLamports();
       if (failAfterBroadcast) {
-        const e = new Error("settlement reverted after the chunks were paid for");
-        e.broadcastCount = 4;
-        throw e;
+        ["s1", "s2", "s3", "s4"].forEach((s) => onBroadcast(s, s === "s4"));
+        throw new Error("settlement reverted after the chunks were paid for");
       }
       return { status: "confirmed", signatures: ["a", "b"], finalSignature: "b", slot: 3 };
     },
@@ -3084,6 +3077,19 @@ test("Fees are only collected in SOL, verified stablecoins, operator-listed rate
   await assert.rejects(() => mk({ livePriceMints: [worthless] }).quoteAsync({ operation: "spend", mint: worthless }), (e) => e.status === 422 && e.code === "UNPRICED_MINT" && /more than a token account can hold/.test(e.message));
   const listed = await mk({ mintRates: { [market]: { tokensPerSol: 300 } } }).quoteAsync({ operation: "spend", mint: market });
   assert.equal(listed.pricingSource, "operator-rate");
+  // The rate of a token worth billions of SOL is used as it is.
+  const precious = (tokensPerSol, decimals) => mk({
+    mintRates: { [market]: { tokensPerSol } },
+    inspector: rentInspector({ async inspectMint(m) { return { ...(await rentInspector().inspectMint(m)), decimals }; } }),
+  }).quoteAsync({ operation: "spend", mint: market });
+  for (const [tokensPerSol, decimals] of [[3e-10, 18], [1.5e-9, 18], [300, 18], [1, 19]]) {
+    const q = await precious(tokensPerSol, decimals);
+    const exact = Number(q.quotedLamportsTotal) * tokensPerSol * 10 ** (decimals - 9);
+    assert.ok(Math.abs(Number(q.totalFeeAtomic) - exact) <= 1 + exact * 1e-12, `${tokensPerSol}: ${q.totalFeeAtomic} against ${exact}`);
+  }
+  // Only a rate the gateway prices with makes it advertise a mint.
+  assert.ok(mk({ mintRates: { [market]: { tokensPerSol: 300 } } }).config.supportedMints.includes(market));
+  assert.ok(!mk({ mintRates: { [market]: { tokensPerSol: -1 } } }).config.supportedMints.includes(market));
   assert.equal((await mk().quoteAsync({ operation: "spend", mint: USDC_MINT_MAINNET })).pricingSource, "stablecoin");
   assert.equal((await mk().quoteAsync({ operation: "spend", mint: SYSTEM_PROGRAM_ID })).pricingSource, "native-sol");
 

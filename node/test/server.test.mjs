@@ -1,5 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtemp, rm, symlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { createNodeGatewayDepsFromEnv, startNodeGatewayServer } from "../dist/server.js";
 
 const rpcDown = async () =>
@@ -272,4 +277,40 @@ test("Node Gateway configuration: a value that cannot be understood is a readine
   assert.equal(good.policy.config.autoCreateAtas, false);
   assert.equal(good.policy.config.pricingMode, "subsidized");
   assert.equal(good.policy.config.configBlockers.filter((b) => /MINT_POLICY|AUTO_CREATE_ATAS|PRICING_MODE/.test(b)).length, 0);
+});
+
+test("Node Gateway server: importing it starts nothing, whatever arguments the program was given", async () => {
+  const run = (...args) =>
+    new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ["--input-type=module", "-e", `await import(${JSON.stringify(new URL("../dist/server.js", import.meta.url).href)}); console.log("imported");`, ...args], { env: { PATH: process.env.PATH } });
+      let out = "";
+      for (const stream of [child.stdout, child.stderr]) stream.on("data", (d) => { out += d; });
+      child.on("error", reject);
+      child.on("close", () => resolve(out));
+    });
+  for (const args of [[], ["no-such-input.json"]]) assert.equal(await run(...args), "imported\n");
+});
+
+test("Node Gateway server: starts when it is run through a symlink or a path with a space", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "audren gateway "));
+  await symlink(fileURLToPath(new URL("../dist", import.meta.url)), path.join(dir, "dist"));
+  try {
+    const output = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [path.join(dir, "dist", "server.js")], {
+        env: { PATH: process.env.PATH, CLUSTER: "localnet", SOLANA_RPC_URL: "http://127.0.0.1:1", HOST: "127.0.0.1", PORT: "0" },
+      });
+      let out = "";
+      const onData = (d) => {
+        out += d;
+        if (out.includes("listening on")) child.kill();
+      };
+      child.stdout.on("data", onData);
+      child.stderr.on("data", onData);
+      child.on("error", reject);
+      child.on("close", () => resolve(out));
+    });
+    assert.match(output, /listening on 127\.0\.0\.1:/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

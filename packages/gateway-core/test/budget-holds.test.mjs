@@ -10,6 +10,7 @@ import {
   InMemoryOperationStore,
   ledgerPageRef,
   maintainLedger,
+  OnChainFailureError,
   releaseKey,
   SolanaRpcRelayExecutor,
   SYSTEM_PROGRAM_ID,
@@ -17,19 +18,19 @@ import {
 import { ixSpendMasp, SUITE_1IN_UNION, WSOL_MINT } from "@audren-xyz/sdk";
 import { ledgerSync, post, rentInspector, rpcFetch, usedLedger } from "./fixtures.mjs";
 import {
-  assetOf, BASE_FEE, CHANGE_BACKUP, DIGEST, directExit, holdLamports, liveGateway, mockChain, newKey, nf, PID, relayVault, remoteStore, routedGateway, USDC, usdcAta,
+  assetOf, BASE_FEE, CHANGE_BACKUP, DIGEST, directExit, holdLamports, liveGateway, mockChain, newKey, nf, PID, relayVault, remoteStore, routedGateway, until, USDC, usdcAta,
 } from "./relay-harness.mjs";
 
 const rentOf = (space) => BigInt(space + 128) * 2575n;
 const PAGE_RENT = rentOf(8_256);
 const SHARD_RENT = rentOf(1_056);
 const LANDED = { status: "confirmed", signatures: ["s"], finalSignature: "s", slot: 4 };
-const reverted = () => Object.assign(new Error("reverted"), { broadcastCount: 1 });
+const reverted = () => new OnChainFailureError("s1");
 const spentOn = async (policy) => ({ relay: await policy.getDailySponsoredLamports("relay"), ledger: await policy.getDailySponsoredLamports("ledger") });
 const transfer = (op, nfByte, { liveNfCount = 0 } = {}) =>
   ixSpendMasp({
     programId: PID, payer: op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, liveNextSeq: 8, liveNfCount, nf1: nf(nfByte),
-    imtWit1: new Uint8Array(104), pubAmount: 0n, relayerFee: 0n, cmChg: DIGEST, sb55: CHANGE_BACKUP, ...assetOf(false),
+    imtWit1: new Uint8Array(104), pubAmount: 0n, relayerFee: 0n, cmChg: DIGEST, sb55: CHANGE_BACKUP, memoPage1: 0, ...assetOf(false),
     proofBuf: { address: WSOL_MINT, autoClose: true }, proofInline: new Uint8Array(0),
   });
 const quote = async (gw, body) => {
@@ -70,7 +71,8 @@ test("A page that a relay turns out to need is opened within the budget or not a
       executor: {
         // Another spend fills the nullifier page while this one uploads its proof.
         async relayVault(p) {
-          try { await p.onSettlementBuilt(256); } catch (err) { throw Object.assign(err, { broadcastCount: 2 }); }
+          ["s1", "s2"].forEach((s) => p.onBroadcast(s, false));
+          await p.onSettlementBuilt(256);
           return LANDED;
         },
       },
@@ -94,7 +96,7 @@ test("A ledger page several relays need is counted once, in whatever order they 
       const running = [];
       for (let i = 0; i < 3; i++) {
         running.push(relayVault(gw.handler, "spend", transfer(gw.op, 0x36 + i)));
-        while (gates.length === i) await new Promise((r) => setImmediate(r));
+        await until(() => gates.length > i);
       }
       assert.equal((await spentOn(gw.policy)).ledger, PAGE_RENT);
       for (const i of order) {
@@ -205,6 +207,14 @@ test("A relay whose bookkeeping failed is settled by the next look at its operat
   assert.ok((await spentOn(gw.policy)).relay > 2n * BASE_FEE);
   assert.equal((await look("op_now")).status, "confirmed");
   assert.equal((await spentOn(gw.policy)).relay, 2n * BASE_FEE);
+
+  // And for one that Solana refused before anything was sent, which cost nothing.
+  gw.executor.relayVault = async () => { down = true; throw new Error("refused in preflight"); };
+  assert.ok((await relay("op_refused", 0x43)).status >= 500);
+  down = false;
+  assert.ok((await spentOn(gw.policy)).relay > 2n * BASE_FEE);
+  assert.equal((await look("op_refused")).status, "failed");
+  assert.equal((await spentOn(gw.policy)).relay, 2n * BASE_FEE);
 });
 
 test("A flat fee pays for transactions, so the rent of accounts it creates counts against the budget", async () => {
@@ -239,7 +249,12 @@ test("A quote is refused once the budget that would carry its relay is used up, 
   const noMemoPage = charging(usedLedger({ pages: { activeMemoPageExists: false, activeMemoCount: 0 } }));
   const rent = async (gw, body) => (await quote(gw, body)).ledgerOpenRentLamports;
   assert.equal(await rent(noMemoPage, { operation: "spend", nOut: 1, newImtShards: 0 }), PAGE_RENT.toString());
-  assert.equal(await rent(noMemoPage, { operation: "spend", nOut: 1, newImtShards: 0, hasCompactMemo: false }), "0", "a note without a memo needs no memo page");
+  const exitWithChange = await quote(noMemoPage, { operation: "exit", nOut: 1 });
+  assert.deepEqual([exitWithChange.http, exitWithChange.error], [400, "INVALID_REQUEST"], "a relay with change is a spend, so an exit quote could not be used for it");
+  for (const note of [{ kemCount: 1 }, { hasXwing: true }, { kemCount: 0, hasXwing: true }]) {
+    const { http, error } = await quote(noMemoPage, { operation: "exit", ...note });
+    assert.deepEqual([http, error], [400, "INVALID_REQUEST"], "nor one for a payment that carries a note");
+  }
 
   // Shards nobody has used: none, one and all of them.
   for (const [unused, expected] of [[0, 0n], [1, SHARD_RENT], [256, 2n * SHARD_RENT]]) {
@@ -286,7 +301,8 @@ test("A finished settlement makes the gateway read the ledger again, also when i
 test("Whatever relays overlap, fail, land, need another page or lose an answer, the ledger budget holds the rent of what is open or still needed", async (t) => {
   t.mock.method(globalThis, "setTimeout", (fn) => setImmediate(fn)); // retries do not wait
   let seed = 11;
-  const random = (n) => (seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648) % n;
+  // The low bits of such a generator repeat early, so only the high ones are used.
+  const random = (n) => ((seed = (Math.imul(seed, 1_103_515_245) + 12_345) >>> 0) >>> 16) % n;
   const accounts = Array.from({ length: 4 }, () => ({ address: newKey(), space: 8_256 }));
   for (let round = 0; round < 250; round++) {
     let lossy = true;
@@ -329,6 +345,23 @@ test("Whatever relays overlap, fail, land, need another page or lose an answer, 
   }
 });
 
+test("Rent that changes between two holds on one page is given back as it was taken", async () => {
+  for (const [first, second] of [[2n * PAGE_RENT, PAGE_RENT], [PAGE_RENT, 2n * PAGE_RENT]]) {
+    for (const order of [[0, 1], [1, 0]]) {
+      const policy = new GatewayPolicyEngine({ programId: PID, cluster: "devnet", feePayer: newKey(), pricingMode: "subsidized", inspector: rentInspector(), dailyBudgets: { ledger: 10n * PAGE_RENT } });
+      const page = newKey();
+      const hold = (id, address, lamports) => policy.hold(id, { part: "relay", txFee: BASE_FEE, maxTxs: 2, rent: 0n, repaid: 0n, ledgerOpens: [{ address, lamports }], ledgerCredit: 0n });
+      await policy.settleHold(await hold("opened", newKey(), PAGE_RENT), "confirmed", 1);
+      const both = [await hold("a", page, first), await hold("b", page, second)];
+      assert.equal((await spentOn(policy)).ledger, PAGE_RENT + first);
+      for (const i of order) await policy.settleHold(both[i], "not_broadcast");
+      assert.equal((await spentOn(policy)).ledger, PAGE_RENT, "only the page that was opened is still counted");
+      await policy.settleHold(await hold("c", page, second), "not_broadcast");
+      assert.equal((await spentOn(policy)).ledger, PAGE_RENT);
+    }
+  }
+});
+
 test("A page counted for a waiting relay stays counted when the relay that counted it fails", async () => {
   const policy = new GatewayPolicyEngine({ programId: PID, cluster: "devnet", feePayer: newKey(), pricingMode: "subsidized", inspector: rentInspector(), dailyBudgets: { ledger: PAGE_RENT } });
   const [shared, other] = [newKey(), newKey()];
@@ -342,6 +375,68 @@ test("A page counted for a waiting relay stays counted when the relay that count
   assert.equal(await policy.isOpening(shared), false);
   await hold("fourth", shared);
   assert.equal((await spentOn(policy)).ledger, PAGE_RENT, "an open page costs nothing more");
+});
+
+test("Relays that need the same page at the same moment share the budget's last page", async () => {
+  // All of them look before any of them counts the page.
+  const together = (n) => {
+    const seen = Promise.withResolvers();
+    let looking = 0;
+    return async (m, [key]) => { if (m === "get" && String(key).startsWith("opens|") && looking < n) { if (++looking === n) seen.resolve(); await seen.promise; } };
+  };
+  const page = { address: newKey(), space: 8_256 };
+  const terms = (ledgerOpens) => ({ part: "relay", txFee: BASE_FEE, maxTxs: 2, rent: 0n, repaid: 0n, ledgerOpens, ledgerCredit: 0n });
+  const engine = (after) => new GatewayPolicyEngine({
+    programId: PID, cluster: "devnet", feePayer: newKey(), pricingMode: "subsidized", inspector: rentInspector(), dailyBudgets: { ledger: PAGE_RENT },
+    stateStore: remoteStore(new InMemoryCounterStore(), { after }),
+  });
+  const held = engine(together(2));
+  await Promise.all(["a", "b"].map((id) => held.hold(id, terms([{ address: page.address, lamports: PAGE_RENT }]))));
+  assert.equal((await spentOn(held)).ledger, PAGE_RENT);
+
+  const extended = engine(together(2));
+  const holds = await Promise.all(["a", "b"].map((id) => extended.hold(id, terms([]))));
+  await Promise.all(holds.map((h) => extended.extendHold(h, page)));
+  assert.equal((await spentOn(extended)).ledger, PAGE_RENT);
+  await assert.rejects(extended.extendHold(holds[0], { address: newKey(), space: 8_256 }), (e) => e.code === "DAILY_BUDGET_REACHED");
+
+  // Another relay counts the page between the two reads that a refusal would rest on.
+  let interrupt = null;
+  const late = engine(async (m, [key]) => {
+    if (m !== "get" || !interrupt || !String(key).startsWith("opens|")) return;
+    const step = interrupt;
+    interrupt = null;
+    await step();
+  });
+  interrupt = () => late.hold("first", terms([{ address: page.address, lamports: PAGE_RENT }]));
+  const settlement = await late.checkTicketSettlement({ accounts: [page], pages: [] });
+  assert.equal(settlement.ledgerOpens.length, 1);
+});
+
+test("Two looks at one payment that see different things settle its budget once, by the outcome that is kept", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
+  let answers = [];
+  const gw = routedGateway({
+    sync: usedLedger({ pages: { activeMemoPageExists: false, activeMemoCount: 0 } }),
+    executor: {
+      async relayVault() { return { status: "submitted", signatures: ["s"], finalSignature: "s" }; },
+      async checkSignatureStatus() { return answers.shift(); },
+    },
+  });
+  await relayVault(gw.handler, "spend", transfer(gw.op, 0x3a), { operationId: "twice" });
+  assert.equal((await spentOn(gw.policy)).ledger, PAGE_RENT);
+  t.mock.timers.tick(900_001);
+  // The look that finds nothing stores what it found only after the other one is done.
+  const set = gw.operations.set.bind(gw.operations);
+  let other = null;
+  gw.operations.set = async (rec) => { if (rec.status === "failed") await other; return set(rec); };
+  const look = async () => (await (await gw.handler(new Request("https://gw.test/v1/operations/twice"))).json()).status;
+  answers = [{ status: "not_found" }, { status: "confirmed", slot: 9 }];
+  const first = look();
+  other = look();
+  const seen = await Promise.all([first, other]);
+  assert.deepEqual(seen, ["confirmed", "confirmed"]);
+  assert.deepEqual(await spentOn(gw.policy), { relay: BASE_FEE, ledger: PAGE_RENT });
 });
 
 test("A page added to a running relay is given back when it fails, whether or not the answer to adding it was lost", async () => {
@@ -400,7 +495,7 @@ test("A quote is given exactly while the budget has room for the relay it is for
     const quoted = await quote(probe, { operation: "exit" });
     const terms = await probe.policy.checkRelay({
       operation: "exit", suiteId: SUITE_1IN_UNION, nOut: 0, proofBytes: 15_103, feeAmount: BigInt(quoted.totalFeeAtomic),
-      ...(pricingMode === "cost-recovery" ? { quoteId: quoted.quoteId, quoteUse: "note", feeMint: quoted.feeMint, feeDest: quoted.feeDest } : {}),
+      ...(pricingMode === "cost-recovery" ? { quoteId: quoted.quoteId, quoteUse: "note", feeMint: quoted.feeMint, feeDest: quoted.feeAta } : {}),
     });
     const { lamports } = await probe.policy.hold(`typical-${pricingMode}`, terms);
     assert.ok(lamports > BigInt(quoted.estimatedTxCount) * BASE_FEE, "retries included");
@@ -419,7 +514,7 @@ test("A quote charges for a new ledger account only while no other relay is payi
   const other = await gw.policy.hold("other", { part: "relay", txFee: BASE_FEE, maxTxs: 1, rent: 0n, repaid: 0n, ledgerOpens: [{ address: memo, lamports: PAGE_RENT }], ledgerCredit: 0n });
   const one = await quote(gw, { operation: "spend", nOut: 1, newImtShards: 0 });
   assert.equal(one.ledgerOpenRentLamports, PAGE_RENT.toString(), "the other relay counts the memo page");
-  const { fee, ...terms } = { fee: BigInt(one.totalFeeAtomic), operation: "spend", suiteId: SUITE_1IN_UNION, nOut: 1, quoteId: one.quoteId, quoteUse: "note", feeMint: one.feeMint, feeDest: one.feeDest };
+  const { fee, ...terms } = { fee: BigInt(one.totalFeeAtomic), operation: "spend", suiteId: SUITE_1IN_UNION, nOut: 1, quoteId: one.quoteId, quoteUse: "note", feeMint: one.feeMint, feeDest: one.feeAta };
   const leaf = ledgerPageRef(PID, 0, "leaf", 0).address;
   const checked = await gw.policy.checkRelay({
     ...terms, feeAmount: fee, proofBytes: 9_000, ledgerOpens: { accounts: [{ address: memo, space: 8_256 }, { address: leaf, space: 8_256 }], pages: [] },
@@ -443,7 +538,7 @@ test("A lagging answer about an operation never replaces what a newer attempt re
   const send = () => relayVault(gw.handler, "exit", exit, { operationId: "op_again" });
   assert.equal((await send()).status, 200);
   const [slow, quick] = [look("op_again"), look("op_again")];
-  while (gates.length < 2) await new Promise((r) => setImmediate(r));
+  await until(() => gates.length === 2);
   gates[1].resolve({ status: "failed", slot: 5 });
   assert.equal((await quick).status, "failed");
   gw.executor.relayVault = async () => ({ ...LANDED, signatures: ["s2"], finalSignature: "s2" });
@@ -501,7 +596,8 @@ test("Rent that another relay locks while the balance is read is never taken for
 test("Whatever answers are lost, the claims on the operator's balance add up to what is still needed, and to nothing at the end", async (t) => {
   t.mock.method(globalThis, "setTimeout", (fn) => setImmediate(fn));
   let seed = 5;
-  const random = (n) => (seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648) % n;
+  // The low bits of such a generator repeat early, so only the high ones are used.
+  const random = (n) => ((seed = (Math.imul(seed, 1_103_515_245) + 12_345) >>> 0) >>> 16) % n;
   for (let round = 0; round < 120; round++) {
     let lossy = true;
     const lose = async () => { if (lossy && random(6) === 0) throw new Error("the answer was lost"); };
@@ -600,7 +696,7 @@ test("The rent in a fee opens the accounts that leave the least to the allowance
   const q = await quote(gw, { operation: "spend", nOut: 1, newImtShards: 0 });
   assert.equal(q.ledgerOpenRentLamports, (2n * PAGE_RENT).toString());
   const checked = await gw.policy.checkRelay({
-    operation: "spend", suiteId: SUITE_1IN_UNION, nOut: 1, quoteId: q.quoteId, quoteUse: "note", feeMint: q.feeMint, feeDest: q.feeDest, feeAmount: BigInt(q.totalFeeAtomic), proofBytes: 9_000,
+    operation: "spend", suiteId: SUITE_1IN_UNION, nOut: 1, quoteId: q.quoteId, quoteUse: "note", feeMint: q.feeMint, feeDest: q.feeAta, feeAmount: BigInt(q.totalFeeAtomic), proofBytes: 9_000,
     ledgerOpens: { accounts: [{ address: mail, space: 9_600 }, { address: leaf, space: 8_256 }, { address: memo, space: 8_256 }], pages: [] },
   });
   assert.deepEqual(checked.ledgerOpens.map((o) => o.address), [mail], "two pages for the fee, the dearest one for the allowance");
@@ -638,7 +734,7 @@ test("An operation nobody is running any more is reported as ended and can be se
   // Cut off in the middle.
   crash = true;
   void send("op_cut", 0x57);
-  while (relays < 3) await new Promise((r) => setImmediate(r));
+  await until(() => relays === 3);
   assert.deepEqual(await look("op_cut"), ["in_progress", undefined]);
   const { relay: held } = await spentOn(gw.policy);
   t.mock.timers.setTime(Date.now() + 900_001);
@@ -657,13 +753,12 @@ test("A record is replaced only by the one that follows it, whoever writes late"
   const runs = [];
   const gw = routedGateway({ operations, executor: { relayVault() { const run = Promise.withResolvers(); runs.push(run); return run.promise; } } });
   const send = () => relayVault(gw.handler, "exit", directExit(gw.op, { nfByte: 0x58, recipient: gw.op.publicKey }), { operationId: "op_late" });
-  const until = async (n) => { while (runs.length < n) await new Promise((r) => setImmediate(r)); };
   // The first relay stalls for longer than its claim lasts, and a second one takes over.
   const first = send();
-  await until(1);
+  await until(() => runs.length === 1);
   t.mock.timers.setTime(Date.now() + 900_001);
   const second = send();
-  await until(2);
+  await until(() => runs.length === 2);
   runs[1].resolve({ ...LANDED, signatures: ["s2"], finalSignature: "s2" });
   assert.equal((await second).status, 200);
   runs[0].reject(reverted());
@@ -679,7 +774,7 @@ test("A record is replaced only by the one that follows it, whoever writes late"
   const { wait } = gate;
   gate = null;
   const taken = relayVault(gw.handler, "exit", directExit(gw.op, { nfByte: 0x59, recipient: gw.op.publicKey }), { operationId: "op_held" });
-  await until(3);
+  await until(() => runs.length === 3);
   wait.resolve();
   assert.equal((await slow).status, 503);
   assert.equal(runs.length, 3, "only the newer request relays");

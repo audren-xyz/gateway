@@ -13,7 +13,10 @@
           "200": {
             "description": "Gateway info",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/InfoResponse" } } }
-          }
+          },
+          "403": { "$ref": "#/components/responses/OriginNotAllowed" },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "500": { "$ref": "#/components/responses/InternalError" }
         }
       }
     },
@@ -25,6 +28,9 @@
             "description": "Synced gMA health",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/HealthResponse" } } }
           },
+          "403": { "$ref": "#/components/responses/OriginNotAllowed" },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "500": { "$ref": "#/components/responses/InternalError" },
           "503": {
             "description": "Solana RPC unreachable during gMA sync. The body is a HealthResponse (ok=false, ready=false, blockers populated, last verified roots and cursors), not the generic ErrorResponse.",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/HealthResponse" } } }
@@ -48,9 +54,21 @@
             "description": "Raw base64 public ledger pages (verify against live Solana RPC via syncLedgerFromGateway(..., { rpc }))",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/LedgerPagesResponse" } } }
           },
-          "400": { "description": "Invalid pagination cursor, snapshotNextSeq, or limit outside 1..100" },
-          "409": { "description": "Requested snapshotNextSeq no longer matches current ledger snapshot (SNAPSHOT_CHANGED); the current value is in details.snapshotNextSeq" },
-          "503": { "description": "Solana RPC unreachable during gMA sync" }
+          "400": {
+            "description": "Invalid pagination cursor, snapshotNextSeq, or limit outside 1..100 (INVALID_REQUEST)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "403": { "$ref": "#/components/responses/OriginNotAllowed" },
+          "409": {
+            "description": "Requested snapshotNextSeq no longer matches current ledger snapshot (SNAPSHOT_CHANGED); the current value is in details.snapshotNextSeq",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": {
+            "description": "Solana RPC unreachable during gMA sync (RPC_UNAVAILABLE), or its call ceiling reached (UPSTREAM_BUSY)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          }
         }
       }
     },
@@ -66,11 +84,25 @@
             "description": "Fee quote",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/QuoteResponse" } } }
           },
-          "400": { "description": "Invalid request parameters (INVALID_REQUEST, INVALID_JSON, INVALID_PUBKEY). Token-account creation cannot be quoted for native SOL, nor on a gateway that does not create token accounts (info.autoCreateAtas=false): create the account first and quote without createRecipientAta / createEscrowAta / extraAtaCount." },
-          "413": { "description": "Request body exceeds 512 KiB limit (Cloudflare Workers & Node server)" },
-          "422": { "description": "Unsupported mint (outside 7-extension Token-2022 allowlist: TransferFeeConfig, MetadataPointer, TokenMetadata, GroupPointer, TokenGroup, GroupMemberPointer, TokenGroupMember), allowlist rejection (MINT_NOT_ALLOWED), or a mint this gateway does not collect fees in (UNPRICED_MINT: fees are accepted in SOL, verified USD stablecoins, operator-priced mints, and mints the operator opted into live pricing), or a spend whose settlement cannot fit this gateway's transaction size with the ledger as it is now (TX_TOO_LARGE, with details.wireBytes / details.uniqueAccounts / details.maxTxSize): the size check a relay applies before its first transaction is applied here, so a quoted spend is one the gateway can settle" },
-          "429": { "description": "Rate limit reached (RATE_LIMITED), or the part of the daily operator budget this relay would draw on is used up (DAILY_BUDGET_REACHED, details.budget)" },
-          "503": { "description": "SOL/USD price unavailable (SOL_PRICE_UNAVAILABLE), a live SOL or token price outside the gateway's band (SOL_PRICE_OUT_OF_BAND, TOKEN_PRICE_OUT_OF_BAND), the gateway's RPC ceiling reached (UPSTREAM_BUSY) or its RPC failing (RPC_UNAVAILABLE), or the gateway's own fee token account for the mint missing on a gateway that does not create token accounts (FEE_ACCOUNT_MISSING)" }
+          "400": {
+            "description": "Invalid request parameters (INVALID_REQUEST, INVALID_JSON, INVALID_PUBKEY), or a swap quoted for two inputs (INVALID_SUITE). Token-account creation cannot be quoted for native SOL, nor on a gateway that does not create token accounts (info.autoCreateAtas=false): create the account first and quote without createRecipientAta / createEscrowAta / extraAtaCount.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "403": { "$ref": "#/components/responses/OriginNotAllowed" },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "422": {
+            "description": "Unsupported mint (UNSUPPORTED_MINT: outside 7-extension Token-2022 allowlist: TransferFeeConfig, MetadataPointer, TokenMetadata, GroupPointer, TokenGroup, GroupMemberPointer, TokenGroupMember), allowlist rejection (MINT_NOT_ALLOWED), or a mint this gateway does not collect fees in (UNPRICED_MINT: fees are accepted in SOL, verified USD stablecoins, operator-priced mints, and mints the operator opted into live pricing), or a spend whose settlement cannot fit this gateway's transaction size with the ledger as it is now (TX_TOO_LARGE, with details.wireBytes / details.uniqueAccounts / details.maxTxSize): the size check a relay applies before its first transaction is applied here, so a quoted spend is one the gateway can settle",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "429": {
+            "description": "Rate limit reached (RATE_LIMITED), or the part of the daily operator budget this relay would draw on is used up (DAILY_BUDGET_REACHED, details.budget)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": {
+            "description": "SOL/USD price unavailable (SOL_PRICE_UNAVAILABLE), a live SOL or token price outside the gateway's band (SOL_PRICE_OUT_OF_BAND, TOKEN_PRICE_OUT_OF_BAND), the gateway's RPC ceiling reached (UPSTREAM_BUSY) or its RPC failing (RPC_UNAVAILABLE), or the account the fee would go to missing and not one this gateway creates (FEE_ACCOUNT_MISSING): a fee token account set by its operator, any fee token account where it creates none, or a separate wallet for SOL fees",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          }
         }
       }
     },
@@ -86,8 +118,22 @@
             "description": "IMT witness(es) and verified shard root(s)",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WitnessResponse" } } }
           },
-          "400": { "description": "Invalid nullifier hex or already spent" },
-          "413": { "description": "Request body exceeds 512 KiB limit (Cloudflare Workers & Node server)" }
+          "400": {
+            "description": "Invalid nullifier hex (INVALID_REQUEST, INVALID_JSON)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "403": { "$ref": "#/components/responses/OriginNotAllowed" },
+          "409": {
+            "description": "A nullifier that is already spent on-chain, or the same one given twice (NULLIFIER_ALREADY_SPENT)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": {
+            "description": "Solana RPC unreachable during gMA sync (RPC_UNAVAILABLE), or its call ceiling reached (UPSTREAM_BUSY)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          }
         }
       }
     },
@@ -108,16 +154,37 @@
             "description": "Duplicate operationId still in progress",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RelayResponse" } } }
           },
-          "400": { "description": "Invalid payload (INVALID_REQUEST, INVALID_JSON, INVALID_PUBKEY, INVALID_BASE64, INVALID_OPERATION_ID), a proof or instruction over its byte cap (FIELD_TOO_LARGE), unsupported or mismatched suiteId (INVALID_SUITE), an instruction that is not the exact length and opcode its kind takes or that carries inline proof bytes (INVALID_SETTLEMENT_IX), an account that is not the PDA the program requires (INVALID_SETTLEMENT_ACCOUNTS, with details.index / details.role / details.expected), a token program that does not own the mint (INVALID_TOKEN_PROGRAM), or caller-supplied setup instructions (SETUP_INSTRUCTIONS_NOT_ALLOWED)" },
-          "402": { "description": "No relayer fee where one is required (FEE_REQUIRED: every relay on a cost-recovery gateway, a heavy swap on a subsidized one) or a fee below the quote (INSUFFICIENT_FEE)" },
-          "403": { "description": "Origin not permitted by CORS_ORIGINS" },
-          "409": { "description": "Input nullifier already spent on-chain (NULLIFIER_ALREADY_SPENT), a relay of the same nullifier already running (NULLIFIER_IN_FLIGHT), a ledger page account that is not the active page or a settlement that appends more than the current page holds and does not name the next one (STALE_LEDGER_ACCOUNTS: refresh and rebuild), a swap ticket that is not open (TICKET_NOT_OPEN), has expired (TICKET_EXPIRED: send its refund) or cannot be refunded yet (TICKET_NOT_EXPIRED), a relay of the same ticket already running (RELAY_IN_FLIGHT), a quote already used for another spend (QUOTE_ALREADY_USED), or an operationId already used for a different request (OPERATION_ID_CONFLICT)" },
-          "413": { "description": "Request body exceeds 512 KiB limit (Cloudflare Workers & Node server)" },
-          "422": { "description": "Invalid SmallWood+GKR proof rejected locally before upload (INVALID_PROOF); an unknown or expired quoteId (QUOTE_EXPIRED) or one issued for another operation, mint or scope (QUOTE_OPERATION_MISMATCH, QUOTE_MINT_MISMATCH, QUOTE_SCOPE_MISMATCH); a fee destination that is not the gateway's (INVALID_FEE_ACCOUNT); a mint outside the allow-list (MINT_NOT_ALLOWED) or unsupported (UNSUPPORTED_MINT); an expired proof deadline (PROOF_EXPIRED) or one less than 150 slots ahead (PROOF_EXPIRES_TOO_SOON); a payout to an account that does not exist and cannot be created (RECIPIENT_ACCOUNT_MISSING); a settlement that cannot fit the gateway's transaction size (TX_TOO_LARGE), or cannot fit together with the token accounts it needs created, or needs one on a gateway that creates none (ATA_REQUIRES_PRECREATION); Solana preflight refusing a transaction (SETTLEMENT_REJECTED, with details.programErrorCode when an Audren program error); or a relayed transaction that landed and failed (SETTLEMENT_FAILED, details.signature)" },
-          "429": { "description": "Rate limit reached (RATE_LIMITED, with a retry-after header), a part of the daily operator budget used up (DAILY_BUDGET_REACHED, with details.budget), or this note (NULLIFIER_COOLDOWN), swap ticket (RELAY_COOLDOWN) or client address (CLIENT_COOLDOWN) is waiting after a relay that failed after the operator paid: 60 s, doubling per failure up to an hour, in details.retryAfterMs" },
-          "500": { "description": "Unexpected internal error (INTERNAL_ERROR, details.errorId)" },
-          "503": { "description": "All concurrent proof slots, or the operator's working balance, in use by other relays (SLOTS_BUSY), an operator wallet that cannot carry this relay to the end (OPERATOR_BALANCE_LOW), shared state that cannot be reached or is full (GATEWAY_BUSY), pool state or RPC unavailable (RPC_UNAVAILABLE, UPSTREAM_BUSY), operation store full of unsettled operations (OPERATIONS_BUSY), no operator key (RELAY_UNAVAILABLE), or no proof verifier (PROOF_VERIFIER_UNAVAILABLE)" },
-          "504": { "description": "A transaction was broadcast but its confirmation was not observed in time (CONFIRMATION_TIMEOUT, details.signature); check the signature on Solana before retrying" }
+          "400": {
+            "description": "Invalid payload (INVALID_REQUEST, INVALID_JSON, INVALID_PUBKEY, INVALID_BASE64, INVALID_OPERATION_ID), a proof or instruction over its byte cap (FIELD_TOO_LARGE), a suiteId that is not the one of the settlement instruction (INVALID_SUITE), an instruction that is not the exact length and opcode its kind takes or that carries inline proof bytes (INVALID_SETTLEMENT_IX), an account that is not the PDA the program requires (INVALID_SETTLEMENT_ACCOUNTS, with details.index / details.role / details.expected), a token program that does not own the mint (INVALID_TOKEN_PROGRAM), or caller-supplied setup instructions (SETUP_INSTRUCTIONS_NOT_ALLOWED)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "402": {
+            "description": "No relayer fee where one is required (FEE_REQUIRED: every relay on a cost-recovery gateway except a heavy_settle, whose open paid for it; a heavy swap on a subsidized one) or a fee below the quote (INSUFFICIENT_FEE)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "403": { "$ref": "#/components/responses/OriginNotAllowed" },
+          "409": {
+            "description": "Input nullifier already spent on-chain (NULLIFIER_ALREADY_SPENT), a relay of the same nullifier already running (NULLIFIER_IN_FLIGHT), a ledger page account that is not the active page or a settlement that appends more than the current page holds and does not name the next one (STALE_LEDGER_ACCOUNTS: refresh and rebuild), a swap ticket that is not open (TICKET_NOT_OPEN), has expired (TICKET_EXPIRED: send its refund) or cannot be refunded yet (TICKET_NOT_EXPIRED), a relay of the same ticket already running (RELAY_IN_FLIGHT), a quote already used for another spend (QUOTE_ALREADY_USED), or an operationId already used for a different request (OPERATION_ID_CONFLICT)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "422": {
+            "description": "Invalid SmallWood+GKR proof rejected locally before upload (INVALID_PROOF); an unknown or expired quoteId (QUOTE_EXPIRED) or one issued for another operation, mint or scope (QUOTE_OPERATION_MISMATCH, QUOTE_MINT_MISMATCH, QUOTE_SCOPE_MISMATCH); a fee destination that is not the gateway's (INVALID_FEE_ACCOUNT); a mint outside the allow-list (MINT_NOT_ALLOWED) or unsupported (UNSUPPORTED_MINT), or a fee in a mint this gateway does not price (UNPRICED_MINT); an expired proof deadline (PROOF_EXPIRED) or one less than 150 slots ahead (PROOF_EXPIRES_TOO_SOON); a payout to an account that does not exist and cannot be created (RECIPIENT_ACCOUNT_MISSING); a settlement that cannot fit the gateway's transaction size (TX_TOO_LARGE), or cannot fit together with the token accounts it needs created, or needs one on a gateway that creates none (ATA_REQUIRES_PRECREATION); Solana preflight refusing a transaction (SETTLEMENT_REJECTED, with details.programErrorCode when an Audren program error); or a relayed transaction that landed and failed (SETTLEMENT_FAILED, details.signature)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "429": {
+            "description": "Rate limit reached (RATE_LIMITED, with a retry-after header), a part of the daily operator budget used up (DAILY_BUDGET_REACHED, with details.budget), or this note (NULLIFIER_COOLDOWN), swap ticket (RELAY_COOLDOWN) or client address (CLIENT_COOLDOWN) is waiting after a relay that failed after the operator paid: 60 s, doubling per failure up to an hour, in details.retryAfterMs",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": {
+            "description": "All concurrent proof slots, or the operator's working balance, in use by other relays (SLOTS_BUSY), an operator wallet that cannot carry this relay to the end (OPERATOR_BALANCE_LOW), shared state that cannot be reached or is full (GATEWAY_BUSY), pool state or RPC unavailable (RPC_UNAVAILABLE, UPSTREAM_BUSY), a relay sent without a quoteId that cannot be priced now (SOL_PRICE_UNAVAILABLE, SOL_PRICE_OUT_OF_BAND, TOKEN_PRICE_OUT_OF_BAND, FEE_ACCOUNT_MISSING), operation store full of unsettled operations (OPERATIONS_BUSY), no operator key (RELAY_UNAVAILABLE), or no proof verifier (PROOF_VERIFIER_UNAVAILABLE)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "504": {
+            "description": "A transaction was broadcast but its confirmation was not observed in time (CONFIRMATION_TIMEOUT, details.signature); check the signature on Solana before retrying",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          }
         }
       }
     },
@@ -138,15 +205,33 @@
             "description": "Duplicate operationId still in progress",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RelayResponse" } } }
           },
-          "400": { "description": "Invalid payload, a disallowed opcode or an instruction that is not the exact length the program accepts (INVALID_CARD_INSTRUCTION: 0x0F is 924 B; 0x11 is 2 B, or 578 B with a cold signature; 0x12 is 926 B plus its router data), a wrong account layout or CardAccount (INVALID_CARD_ACCOUNTS, INVALID_CARD_ACCOUNT), a signature that does not match the instruction and its accounts (INVALID_CARD_SIGNATURE), serializedTxBase64 sent to an operator-signed gateway, or a malformed transaction (INVALID_TRANSACTION)" },
-          "402": { "description": "A cost-recovery gateway asked to create the recipient's token account by a tap that carries no fee (CARD_ATA_SPONSORSHIP_DISABLED), or a fee below the quote (INSUFFICIENT_FEE)" },
-          "403": { "description": "Origin not permitted by CORS_ORIGINS" },
-          "409": { "description": "A tap the Card has already moved past (CARD_TAP_USED, with details.nextTap), a reclaim without a signature before the Card's inactivity timeout (CARD_RECLAIM_TOO_EARLY), a relay of the same Card already running (RELAY_IN_FLIGHT), a quote already used for another payment (QUOTE_ALREADY_USED), or an operationId already used for a different request (OPERATION_ID_CONFLICT)" },
-          "413": { "description": "Request body exceeds 512 KiB limit (Cloudflare Workers & Node server)" },
-          "422": { "description": "Card mint, or the mint a 0x12 swaps into, outside the allow-list (MINT_NOT_ALLOWED) or unsupported (UNSUPPORTED_MINT), an unknown or expired quoteId (QUOTE_EXPIRED), a recipient token account that is missing on a gateway that does not create token accounts (ATA_REQUIRES_PRECREATION), an instruction over the transaction size or account-lock limit (TX_TOO_LARGE), a passthrough transaction that invokes anything but the Audren program (TRANSACTION_NOT_ALLOWED), or a transaction rejected by preflight / failed on-chain (SETTLEMENT_REJECTED, SETTLEMENT_FAILED)" },
-          "429": { "description": "Rate limit reached (RATE_LIMITED, with a retry-after header), a part of the daily operator budget used up (DAILY_BUDGET_REACHED, with details.budget: a tap whose fee pays for it draws on the relay part, one relayed for free on the card part), this Card's free taps for the day used (CARD_DAILY_LIMIT), or this Card (RELAY_COOLDOWN) or this client address (CLIENT_COOLDOWN) waiting after a tap that failed after the operator paid, in details.retryAfterMs" },
-          "500": { "description": "Unexpected internal error (INTERNAL_ERROR, details.errorId)" },
-          "503": { "description": "Concurrent card relay slots, or the operator's working balance, in use by other relays (SLOTS_BUSY), an operator wallet that cannot carry this relay (OPERATOR_BALANCE_LOW), shared state that cannot be reached or is full (GATEWAY_BUSY), Solana RPC unavailable (RPC_UNAVAILABLE, UPSTREAM_BUSY), or instructionBase64 sent to a gateway without an operator key (RELAY_UNAVAILABLE)" }
+          "400": {
+            "description": "Invalid payload (INVALID_REQUEST, INVALID_JSON, INVALID_PUBKEY, INVALID_BASE64, FIELD_TOO_LARGE, INVALID_OPERATION_ID), a disallowed opcode or an instruction that is not the exact length the program accepts (INVALID_CARD_INSTRUCTION: 0x0F is 924 B; 0x11 is 2 B, or 578 B with a cold signature; 0x12 is 926 B plus its router data), a wrong account layout or CardAccount (INVALID_CARD_ACCOUNTS, INVALID_CARD_ACCOUNT), a signature that does not match the instruction and its accounts (INVALID_CARD_SIGNATURE), a token program that does not own the mint (INVALID_TOKEN_PROGRAM), serializedTxBase64 sent to an operator-signed gateway, or a malformed transaction (INVALID_TRANSACTION)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "402": {
+            "description": "A cost-recovery gateway asked to create the recipient's token account by a tap that carries no fee (CARD_ATA_SPONSORSHIP_DISABLED), or a fee below the quote (INSUFFICIENT_FEE)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "403": { "$ref": "#/components/responses/OriginNotAllowed" },
+          "409": {
+            "description": "A tap the Card has already moved past (CARD_TAP_USED, with details.nextTap), a reclaim without a signature before the Card's inactivity timeout (CARD_RECLAIM_TOO_EARLY), a relay of the same Card already running (RELAY_IN_FLIGHT), a quote already used for another payment (QUOTE_ALREADY_USED), or an operationId already used for a different request (OPERATION_ID_CONFLICT)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "422": {
+            "description": "Card mint, or the mint a 0x12 swaps into, outside the allow-list (MINT_NOT_ALLOWED) or unsupported (UNSUPPORTED_MINT), an unknown or expired quoteId (QUOTE_EXPIRED) or one issued for another operation, mint or scope (QUOTE_OPERATION_MISMATCH, QUOTE_MINT_MISMATCH, QUOTE_SCOPE_MISMATCH), a fee destination that is not the gateway's (INVALID_FEE_ACCOUNT), a fee in a mint this gateway does not price (UNPRICED_MINT), a recipient token account that is missing on a gateway that does not create token accounts (ATA_REQUIRES_PRECREATION), an instruction over the transaction size or account-lock limit (TX_TOO_LARGE), a passthrough transaction that invokes anything but the Audren program (TRANSACTION_NOT_ALLOWED), or a transaction rejected by preflight / failed on-chain (SETTLEMENT_REJECTED, SETTLEMENT_FAILED)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "429": {
+            "description": "Rate limit reached (RATE_LIMITED, with a retry-after header), a part of the daily operator budget used up (DAILY_BUDGET_REACHED, with details.budget: a tap whose fee pays for it draws on the relay part, one relayed for free on the card part), this Card's free taps for the day used (CARD_DAILY_LIMIT), or this Card (RELAY_COOLDOWN) or this client address (CLIENT_COOLDOWN) waiting after a tap that failed after the operator paid, in details.retryAfterMs",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": {
+            "description": "Concurrent card relay slots, or the operator's working balance, in use by other relays (SLOTS_BUSY), an operator wallet that cannot carry this relay (OPERATOR_BALANCE_LOW), shared state that cannot be reached or is full (GATEWAY_BUSY), Solana RPC unavailable (RPC_UNAVAILABLE, UPSTREAM_BUSY), a paid tap sent without a quoteId that cannot be priced now (SOL_PRICE_UNAVAILABLE, SOL_PRICE_OUT_OF_BAND, TOKEN_PRICE_OUT_OF_BAND, FEE_ACCOUNT_MISSING), operation store full of unsettled operations (OPERATIONS_BUSY), or instructionBase64 sent to a gateway without an operator key (RELAY_UNAVAILABLE)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          }
         }
       }
     },
@@ -161,13 +246,44 @@
             "description": "Recorded operation status and signatures",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OperationStatusResponse" } } }
           },
-          "400": { "description": "Malformed operationId (INVALID_OPERATION_ID)" },
-          "404": { "description": "Unknown operationId" }
+          "400": {
+            "description": "Malformed operationId (INVALID_OPERATION_ID)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "403": { "$ref": "#/components/responses/OriginNotAllowed" },
+          "404": {
+            "description": "Unknown operationId (NOT_FOUND)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": {
+            "description": "Shared state that cannot be reached (GATEWAY_BUSY)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          }
         }
       }
     }
   },
   "components": {
+    "responses": {
+      "OriginNotAllowed": {
+        "description": "The request's Origin is not in the gateway's CORS_ORIGINS (ORIGIN_NOT_ALLOWED)",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      },
+      "PayloadTooLarge": {
+        "description": "Request body over 512 KiB (PAYLOAD_TOO_LARGE)",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      },
+      "RateLimited": {
+        "description": "Rate limit reached (RATE_LIMITED, with a retry-after header)",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      },
+      "InternalError": {
+        "description": "Unexpected internal error (INTERNAL_ERROR, details.errorId)",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      }
+    },
     "schemas": {
       "AccountMeta": {
         "type": "object",
@@ -180,14 +296,13 @@
       },
       "InfoResponse": {
         "type": "object",
-        "required": ["protocol", "protocolVersion", "cluster", "epoch", "programId", "poolPda", "feePayer", "supportedMints", "maxConcurrentProofs", "availableProofSlots", "zeroIndexerGma"],
+        "required": ["protocol", "protocolVersion", "cluster", "epoch", "programId", "maspPoolPda", "poolConfigPda", "feePayer", "supportedMints", "maxConcurrentProofs", "availableProofSlots", "zeroIndexerGma"],
         "properties": {
           "protocol": { "type": "string", "const": "audren-gateway/v1" },
           "protocolVersion": { "type": "integer", "const": 1 },
           "cluster": { "type": "string", "enum": ["mainnet-beta", "devnet", "localnet"] },
           "epoch": { "type": "integer" },
           "programId": { "type": "string" },
-          "poolPda": { "type": "string" },
           "maspPoolPda": { "type": "string" },
           "poolConfigPda": { "type": "string" },
           "checkpointRingPda": { "type": "string" },
@@ -209,13 +324,9 @@
           "nfPageSeq": { "type": "integer" },
           "memoPageSeq": { "type": "integer" },
           "ctPageSeq": { "type": "integer" },
-          "activeLeafPage": { "type": "integer" },
-          "activeMemoPage": { "type": "integer" },
-          "activeCtPage": { "type": "integer" },
           "checkpointSeqs": { "type": "array", "items": { "type": "integer" } },
           "paused": { "type": "integer" },
           "zeroIndexerGma": { "type": "boolean", "const": true },
-          "proofExpirySupported": { "type": "boolean" },
           "ledgerAgeMs": { "type": ["integer", "null"], "description": "Age of the verified ledger the cursors come from; null before the first successful read." },
           "ledgerMaxAgeMs": { "type": "integer" },
           "relayMode": { "type": "string", "enum": ["operator-signed", "passthrough"] }
@@ -223,7 +334,7 @@
       },
       "HealthResponse": {
         "type": "object",
-        "required": ["ok", "cmRootHex", "forestRootHex", "nfRootHex", "nextSeq", "nfCount"],
+        "required": ["ok", "ready", "blockers", "cmRootHex", "forestRootHex", "nfRootHex", "nextSeq", "nfCount"],
         "properties": {
           "ok": { "type": "boolean" },
           "ready": { "type": "boolean" },
@@ -250,9 +361,6 @@
           "checkpointSeqs": { "type": "array", "items": { "type": "integer" } },
           "paused": { "type": "integer" },
           "ledgerPagesToOpen": { "type": "integer", "description": "Ledger pages the next settlements need that do not exist yet; the gateway opens them on its next upkeep run." },
-          "activeLeafPage": { "type": "integer" },
-          "activeMemoPage": { "type": "integer" },
-          "activeCtPage": { "type": "integer" },
           "ledgerAgeMs": { "type": ["integer", "null"], "description": "Age of the verified ledger this answer was built from; null before the first successful read." },
           "ledgerMaxAgeMs": { "type": "integer", "description": "Most the ledger behind this answer may age before the gateway reads it again (30000)." }
         }
@@ -262,17 +370,16 @@
         "required": ["operation", "mint"],
         "properties": {
           "operation": { "type": "string", "enum": ["spend", "transact", "swap", "heavy_swap", "exit", "card_pay", "card_swap", "card_reclaim"] },
-          "mint": { "type": "string", "description": "Use 11111111111111111111111111111111 for Native SOL (feeDest = feeOwner) or an SPL/Token-2022 mint (including So11111...2 for SPL WSOL, feeDest = operator ATA)." },
+          "mint": { "type": "string", "description": "Use 11111111111111111111111111111111 for Native SOL (feeAta = feeOwner) or an SPL/Token-2022 mint (including So11111...2 for SPL WSOL, feeAta = operator ATA)." },
           "isNativeSol": { "type": "boolean" },
           "isResumable": { "type": "boolean" },
           "suiteId": { "type": "integer", "enum": [1, 3], "description": "1 = SUITE_1IN_UNION (required for swap and heavy_swap); 3 = SUITE_2IN_UNION (spend/transact/exit, relayed via kind=\"resumable_spend\")." },
           "kemCount": { "type": "integer", "minimum": 0, "maximum": 1 },
-          "hasXwing": { "type": "boolean" },
-          "nOut": { "type": "integer", "minimum": 0, "maximum": 3 },
+          "hasXwing": { "type": "boolean", "description": "The same as kemCount 1. An exit creates no private note and takes neither." },
+          "nOut": { "type": "integer", "minimum": 0, "maximum": 3, "description": "Private notes the relay creates, change included. An exit creates none; a payout that leaves private change is a spend." },
           "createRecipientAta": { "type": "boolean" },
           "createEscrowAta": { "type": "boolean" },
           "extraAtaCount": { "type": "integer", "minimum": 0, "maximum": 4 },
-          "hasCompactMemo": { "type": "boolean", "description": "false when none of the notes this spend creates carries a compact memo, so that no memo page is priced." },
           "newImtShards": { "type": "integer", "minimum": 0, "maximum": 2, "description": "How many ImtShards this spend's nullifiers are the first to use, when the client knows (at most one per input). Without it a cost-recovery gateway prices the most that is possible with the ledger as it is now." }
         }
       },
@@ -296,10 +403,8 @@
           "feeDenomination": { "type": "string", "enum": ["lamports", "micro-usdc", "atomic"] },
           "totalFeeAtomic": { "type": "string" },
           "feeMint": { "type": "string" },
-          "feeAta": { "type": "string" },
+          "feeAta": { "type": "string", "description": "Where the fee goes: the gateway's token account for feeMint, or its wallet for a fee in native SOL." },
           "feeAtaExists": { "type": "boolean", "description": "Whether the fee token account exists on-chain, as read from Solana (a positive answer is reused for up to 60 s). Absent when no token account was looked up: the quote collects no fee, or the fee is paid in native SOL to the operator's wallet. When false on a gateway that creates token accounts, ataCreationRentLamports includes the rent of the gateway's fee token account." },
-          "feeDest": { "type": "string" },
-          "feeDestExists": { "type": "boolean", "description": "Alias of feeAtaExists; present and absent together with it." },
           "mintDecimals": { "type": "integer" },
           "tokenProgram": { "type": "string" },
           "transferFeeBps": { "type": "integer" },
@@ -330,9 +435,6 @@
           "nfPageSeq": { "type": "integer" },
           "memoPageSeq": { "type": "integer" },
           "ctPageSeq": { "type": "integer" },
-          "activeLeafPage": { "type": "integer" },
-          "activeMemoPage": { "type": "integer" },
-          "activeCtPage": { "type": "integer" },
           "checkpointSeqs": { "type": "array", "items": { "type": "integer" } },
           "paused": { "type": "integer" },
           "shard0": { "type": "integer" },
@@ -362,7 +464,7 @@
         ],
         "properties": {
           "operationId": { "type": "string", "pattern": "^[A-Za-z0-9_.:-]{4,96}$", "description": "Client-chosen idempotency key. Use a fresh, unguessable id per request (for example 96 random bits): the stored outcome is returned to whoever repeats the same request under the same id, and a different request under a known id is refused with 409 OPERATION_ID_CONFLICT." },
-          "quoteId": { "type": "string", "maxLength": 128 },
+          "quoteId": { "type": "string", "maxLength": 128, "description": "The quote the settlement's fee comes from. A heavy_settle carries no fee and ignores it." },
           "kind": { "type": "string", "enum": ["spend", "resumable_spend", "transact", "escrow", "heavy_open", "heavy_settle", "exit"] },
           "suiteId": { "type": "integer", "enum": [1, 3], "description": "1 = SUITE_1IN_UNION (spend, transact, escrow, heavy_open, heavy_settle, exit, resumable_spend); 3 = SUITE_2IN_UNION (ONLY valid with kind=\"resumable_spend\")." },
           "proofBase64": { "type": "string", "description": "Canonical base64 of the whole proof (1..16,384 B for suiteId 1, 1..20,480 B for suiteId 3)." },
@@ -395,7 +497,7 @@
           },
           {
             "required": ["serializedTxBase64"],
-            "not": { "required": ["instructionBase64"] }
+            "not": { "anyOf": [{ "required": ["instructionBase64"] }, { "required": ["accounts"] }] }
           }
         ],
         "properties": {
@@ -427,7 +529,13 @@
         "properties": {
           "error": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]*$" },
           "message": { "type": "string" },
-          "details": { "type": "object" }
+          "details": {
+            "type": "object",
+            "properties": {
+              "errorId": { "type": "string", "description": "The entry in the gateway's own log, for a failure that is not the caller's." },
+              "operationId": { "type": "string", "description": "The relay this error ended, when it had started. Look it up with GET /v1/operations/{operationId}." }
+            }
+          }
         }
       },
       "RelayResponse": {

@@ -5,13 +5,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   createGatewayHandler,
-  deriveAssociatedTokenAddress,
   GatewayPolicyEngine,
   InMemoryCounterStore,
-  inspectSerializedTransaction,
   MAX_IMT_WITNESS_BYTES,
   parseOperatorSecretKey,
   ProofBufSlotAllocator,
+  SolanaRpcMintInspector,
+  SolanaRpcRelayExecutor,
   SPL_TOKEN_PROGRAM_ID,
   SUITE_1IN_UNION,
   SUITE_2IN_UNION,
@@ -20,14 +20,14 @@ import {
   validateMintRates,
   WSOL_MINT,
   followsStoredOperation,
+  inspectSerializedTransaction,
 } from "../dist/index.js";
 import {
-  ASSET_KIND,
   CARD_PROOF_LEN,
   deriveAssetId,
+  IX_TAG,
   ixCardSwap,
   ixFinishResumableSpend,
-  ixSpendMasp,
   ixStartResumableSpend,
 } from "@audren-xyz/sdk";
 import { b64, CHAIN_ACCOUNTS, post, relayExecutorMock, rentInspector, signCardIx, usedLedger } from "./fixtures.mjs";
@@ -59,6 +59,7 @@ import {
   XWING_MAIL,
   ticketFor,
   holdLamports,
+  until,
 } from "./relay-harness.mjs";
 
 const MINUTE = 60_000;
@@ -237,12 +238,11 @@ test("The gateway chooses the compute-unit limit: a caller can raise it but neve
   }
 });
 
-test("A payout that cannot land is refused before the operator pays: a missing token account that is not a named owner's, or a new SOL account below rent", async () => {
+test("A payout to a missing token account that is not a named owner's is refused before the operator pays", async () => {
   const stranger = newKey();
   const owner = newKey();
   const ownerAta = usdcAta(owner);
-  const freshWallet = newKey();
-  const missing = new Set([stranger, ownerAta, freshWallet]);
+  const missing = new Set([stranger, ownerAta]);
   const gw = routedGateway({ pricingMode: "subsidized", executor: { async findMissingAccounts(addresses) { return addresses.filter((a) => missing.has(a)); } } });
   const send = async (ix, extra = {}) => {
     const res = await relayVault(gw.handler, "exit", ix, extra);
@@ -264,14 +264,115 @@ test("A payout that cannot land is refused before the operator pays: a missing t
   const existing = await send(directExit(gw.op, { nfByte: 0x54, token: true, recipient: newKey() }));
   assert.equal(existing.status, 200);
   assert.deepEqual(gw.calls.vaultParams.at(-1).createAtas, []);
+  assert.equal(gw.calls.vault, 2, "only the two relays that can land reached the executor");
+});
 
-  // Native SOL: 890,879 lamports cannot open a new account; 890,880 can; any amount reaches an existing one.
-  const dust = await send(directExit(gw.op, { nfByte: 0x55, recipient: freshWallet, pubAmount: 890_879n }));
-  assert.equal(dust.status, 422);
-  assert.equal(dust.body.error, "RECIPIENT_ACCOUNT_MISSING");
-  assert.equal((await send(directExit(gw.op, { nfByte: 0x56, recipient: freshWallet, pubAmount: 890_880n }))).status, 200);
-  assert.equal((await send(directExit(gw.op, { nfByte: 0x57, recipient: newKey(), pubAmount: 1n }))).status, 200);
-  assert.equal(gw.calls.vault, 4, "only the four relays that can land reached the executor");
+test("A SOL payout to a new wallet needs the rent Solana asks for now, and is not started while that rent cannot be read", async () => {
+  const freshWallet = newKey();
+  const gatewayWithRent = (emptyAccountRent) =>
+    routedGateway({
+      policy: {
+        inspector: rentInspector({
+          async getMinimumBalanceForRentExemption(space) { return space === 0 ? emptyAccountRent() : BigInt(space + 128) * 2_575n; },
+        }),
+      },
+      executor: { async findMissingAccounts(addresses) { return addresses.filter((a) => a === freshWallet); } },
+    });
+  const pay = (gw, nfByte, recipient, pubAmount) => relayVault(gw.handler, "exit", directExit(gw.op, { nfByte, recipient, pubAmount }));
+
+  for (const rent of [329_600n, 890_880n, 128n]) {
+    const gw = gatewayWithRent(() => rent);
+    const below = await pay(gw, 0x55, freshWallet, rent - 1n);
+    const { error, message } = await below.json();
+    assert.deepEqual([below.status, error], [422, "RECIPIENT_ACCOUNT_MISSING"], `${rent - 1n} lamports cannot open an account at a rent of ${rent}`);
+    assert.match(message, new RegExp(`\\(${rent} lamports\\)`));
+    assert.equal(gw.calls.vault, 0);
+    assert.equal((await pay(gw, 0x56, freshWallet, rent)).status, 200, `${rent} lamports can`);
+    assert.equal((await pay(gw, 0x57, newKey(), 1n)).status, 200, "any amount reaches a wallet that exists");
+  }
+  const unreadable = gatewayWithRent(() => { throw new UpstreamError({ upstream: "rpc", method: "getMinimumBalanceForRentExemption", kind: "timeout" }); });
+  const unknown = await pay(unreadable, 0x58, freshWallet, 1n);
+  assert.deepEqual([unknown.status, (await unknown.json()).error, unreadable.calls.vault], [503, "RPC_UNAVAILABLE", 0]);
+});
+
+test("Page rent in a quote and the working balance a relay needs follow the rent Solana reports", async () => {
+  const at = async (perByte) => {
+    const policy = new GatewayPolicyEngine({
+      programId: PID, cluster: "mainnet-beta", feePayer: newKey(), pricingMode: "cost-recovery", solPriceUsd: 150,
+      inspector: rentInspector({ async getMinimumBalanceForRentExemption(space) { return BigInt(space + 128) * perByte; } }),
+    });
+    const quote = await policy.quoteAsync({ operation: "spend", mint: SYSTEM_PROGRAM_ID, kemCount: 1 });
+    return { ledger: BigInt(quote.amortizedLedgerRentLamports), kem: BigInt(quote.amortizedKemRentLamports), wallet: await policy.workingBalanceLamports() };
+  };
+  const [low, high] = [await at(1_000n), await at(4_000n)];
+  // Each share is rounded up to a whole lamport, so four times the rent is at most a few lamports less than four times the share.
+  for (const part of ["ledger", "kem"]) assert.ok(high[part] <= 4n * low[part] && high[part] > 4n * low[part] - 20n, `${part}: ${low[part]} -> ${high[part]}`);
+  const fixed = (4n * low.wallet - high.wallet) / 3n;
+  assert.equal(fixed, 5_060_000n, "the fees and the reserve in the working balance are not rent");
+  // A two-input relay locks its proof (48 + 18,293 bytes, 128 more in rent) and its proof state at once.
+  assert.equal(low.wallet - fixed, 1_000n * (48n + 18_293n + 128n + 4_288n + 128n));
+});
+
+test("Readiness weighs the operator's balance against the rent Solana reports, and says so when that rent cannot be read", async () => {
+  const health = async (rentOf) => {
+    const gw = routedGateway({
+      policy: { inspector: rentInspector({ async getMinimumBalanceForRentExemption(space) { return rentOf(space); } }) },
+      executor: { async getOperatorBalanceLamports() { return 100_000_000n; } },
+    });
+    return (await gw.handler(new Request("https://gw.test/v1/health"))).json();
+  };
+  assert.deepEqual((await health((space) => BigInt(space + 128) * 2_575n)).blockers, []);
+  const dear = await health((space) => BigInt(space + 128) * 6_960n);
+  assert.equal(dear.ready, false);
+  assert.match(dear.blockers.join(), /has 0\.1000 SOL, below the 0\.1\d+ SOL one relay needs/);
+  const unread = await health(() => { throw new UpstreamError({ upstream: "rpc", method: "getMinimumBalanceForRentExemption", kind: "timeout" }); });
+  assert.equal(unread.ready, false);
+  assert.match(unread.blockers.join(), /^Unable to read account rent from Solana RPC \(ref [0-9a-f]+\)\.$/);
+});
+
+test("Rent is read again after ten minutes, and the last known rent serves while it cannot be read", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  let rent = 890_880;
+  let reads = 0;
+  const inspector = new SolanaRpcMintInspector("https://rpc.test", async () => {
+    reads += 1;
+    return Response.json(rent === null ? { jsonrpc: "2.0", id: 1, error: { code: -32000, message: "down" } } : { jsonrpc: "2.0", id: 1, result: rent });
+  });
+  assert.equal(await inspector.getMinimumBalanceForRentExemption(0), 890_880n);
+  rent = 329_600;
+  assert.equal(await inspector.getMinimumBalanceForRentExemption(0), 890_880n);
+  assert.equal(reads, 1, "a repeated question costs no RPC call");
+  t.mock.timers.tick(10 * 60_000);
+  assert.equal(await inspector.getMinimumBalanceForRentExemption(0), 329_600n);
+  rent = null;
+  t.mock.timers.tick(10 * 60_000);
+  assert.equal(await inspector.getMinimumBalanceForRentExemption(0), 329_600n);
+  await assert.rejects(inspector.getMinimumBalanceForRentExemption(165), (e) => e.name === "UpstreamError");
+  rent = 0;
+  await assert.rejects(inspector.getMinimumBalanceForRentExemption(165), (e) => e.kind === "malformed", "no account is free");
+});
+
+test("A slow answer about rent does not replace a newer one", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  const answers = [];
+  const inspector = new SolanaRpcMintInspector("https://rpc.test", () => { const a = Promise.withResolvers(); answers.push(a); return a.promise; });
+  const reply = (i, rent) => answers[i].resolve(Response.json({ jsonrpc: "2.0", id: 1, result: rent }));
+  const early = inspector.getMinimumBalanceForRentExemption(0);
+  const late = inspector.getMinimumBalanceForRentExemption(0);
+  await until(() => answers.length === 2);
+  reply(1, 329_600);
+  assert.equal(await late, 329_600n);
+  reply(0, 890_880);
+  assert.deepEqual([await early, await inspector.getMinimumBalanceForRentExemption(0), answers.length], [329_600n, 329_600n, 2]);
+
+  // One that fails after another was answered has that answer to give.
+  const failing = inspector.getMinimumBalanceForRentExemption(165);
+  const answered = inspector.getMinimumBalanceForRentExemption(165);
+  await until(() => answers.length === 4);
+  reply(3, 754_475);
+  assert.equal(await answered, 754_475n);
+  answers[2].resolve(Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: "down" } }));
+  assert.equal(await failing, 754_475n);
 });
 
 test("The executor creates exactly the token accounts the router priced: one that goes missing afterwards is not created at the operator's cost", async () => {
@@ -320,9 +421,12 @@ test("One relay per note at a time, and paid-for failures make the note and the 
     pricingMode: "subsidized",
     policy: { maxDailySponsoredLamports: 10_000_000_000n },
     executor: {
-      async relayVault() {
+      async relayVault({ onBroadcast }) {
         if (gate) await gate.promise;
-        if (fail) throw Object.assign(new Error("settlement reverted after the chunks were paid for"), { broadcastCount: 4 });
+        if (fail) {
+          ["s1", "s2", "s3", "s4"].forEach((s) => onBroadcast(s, s === "s4"));
+          throw new Error("settlement reverted after the chunks were paid for");
+        }
         return { status: "confirmed", signatures: ["s"], finalSignature: "s", slot: 4 };
       },
     },
@@ -609,6 +713,12 @@ test("Live prices are held to a band against the last accepted price, and operat
   assert.deepEqual(Object.keys(rates), [USDC]);
   assert.equal(problems.length, 7);
   assert.doesNotMatch(problems.join(" "), /SECRET|-5|Infinity/, "a problem names the mint and the field, never the value");
+  const U64_MAX = "18446744073709551615";
+  assert.deepEqual(validateMintRates({ [LIVE]: { flatFeeAtomic: U64_MAX } }), { rates: { [LIVE]: { flatFeeAtomic: U64_MAX } }, problems: [] });
+  assert.equal(validateMintRates({ [LIVE]: { flatFeeAtomic: "18446744073709551616" } }).problems.length, 1, "a flat fee is a u64");
+  assert.deepEqual(validateMintRates({ [LIVE]: { flatFeeAtomic: 5_000 } }).rates, { [LIVE]: { flatFeeAtomic: "5000" } });
+  assert.equal(validateMintRates(JSON.parse(`{"${LIVE}":{"flatFeeAtomic":12345678901234567890}}`)).problems.length, 1, "a number that JSON has rounded is not the fee that was written");
+  assert.equal(validateMintRates({ [LIVE]: { usdPrice: 1, flatFeeAtomic: "1" } }).problems.length, 1, "one way to price, not two");
   const misconfigured = new GatewayPolicyEngine({
     programId: PID, cluster: "mainnet-beta", feePayer: op.publicKey, pricingMode: "cost-recovery", mintPolicy: "any", solPriceUsd: 150,
     inspector: rentInspector(), mintRates: { [LIVE]: { flatFeeAtomic: "-1" } },
@@ -785,4 +895,228 @@ test("A settlement that needed a second try is counted with the first one, and t
   assert.equal(await gw.policy.getDailySponsoredLamports(), 8n * BASE_FEE);
   // 48 + 18,293 bytes: the first upload creates 10,240 of them, the second adds the rest.
   assert.deepEqual(locked, [[2, rentOf(48 + 18_293)], [6, rentOf(4_288)]]);
+});
+
+test("Every proof-buffer nonce is a u64 drawn from the whole range", () => {
+  const pool = new ProofBufSlotAllocator({ programId: PID, feePayer: newKey(), maxConcurrent: 1 });
+  const nonces = Array.from({ length: 64 }, () => {
+    const lease = pool.acquire();
+    pool.release(lease.slotId, lease.sessionId);
+    return lease.bufNonce;
+  });
+  for (const nonce of nonces) assert.ok(nonce > 0n && nonce < 1n << 64n, `${nonce} is not a u64`);
+  // Every bit but the lowest, which is always set, takes both values.
+  const [ever, always] = [nonces.reduce((a, b) => a | b), nonces.reduce((a, b) => a & b)];
+  assert.deepEqual([ever, always], [(1n << 64n) - 1n, 1n]);
+});
+
+test("A relay whose first upload Solana refuses costs nothing and may be sent again at once", async () => {
+  const chain = mockChain();
+  const { fetch } = chain;
+  const methods = [];
+  let refusing = true;
+  chain.fetch = async (url, init) => {
+    const { method } = JSON.parse(String(init.body));
+    methods.push(method);
+    if (refusing && method === "sendTransaction") return Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32002, message: "Transaction simulation failed" } });
+    return fetch(url, init);
+  };
+  const gw = liveGateway({ chain });
+  const recipient = newKey();
+  const pay = () => relayVault(gw.handler, "exit", directExit(gw.op, { nfByte: 0xd1, recipient }), { proofBase64: b64(new Uint8Array(15_103).fill(7)) });
+  const refused = await pay();
+  assert.notEqual(refused.status, 200);
+  assert.equal(methods.filter((m) => m === "sendTransaction").length, 1, "there is no buffer to close");
+  assert.equal(await gw.policy.getDailySponsoredLamports(), 0n);
+  refusing = false;
+  const again = await pay();
+  assert.equal(again.status, 200, JSON.stringify(await again.json()));
+});
+
+test("The report of a failed relay names every transaction it sent, and a final one only if the settlement was sent", async (t) => {
+  // Five uploads, 0x13, 0x14: each case stops at one of them, which Solana refuses, fails or never confirms.
+  const tagOf = (tx) => tx.instructions.find((i) => i.programId === PID)?.data[0];
+  for (const [step, how, reported, final, closed] of [
+    [0x09, "fails", 1, false, [0x0a]],
+    [0x13, "refused", 5, false, [0x0a]],
+    [0x13, "fails", 6, false, [IX_TAG.CloseProofState, 0x0a]],
+    [0x14, "refused", 6, false, [IX_TAG.CloseProofState, 0x0a]],
+    [0x14, "fails", 7, true, [IX_TAG.CloseProofState, 0x0a]],
+  ]) {
+    await t.test(`0x${step.toString(16)} ${how}`, async () => {
+      const chain = mockChain();
+      const { fetch } = chain;
+      chain.fetch = async (url, init) => {
+        const { method, params } = JSON.parse(String(init.body));
+        const tag = method === "sendTransaction" ? tagOf(inspectSerializedTransaction(Uint8Array.from(Buffer.from(params[0], "base64")))) : undefined;
+        if (tag === step && how === "refused") return Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32002, message: "Transaction simulation failed" } });
+        const res = await fetch(url, init);
+        if (tag === step) chain.failed.add(chain.sent.at(-1).tx.signature);
+        return res;
+      };
+      const gw = liveGateway({ chain });
+      gw.executor.refreshWitness = undefined; // no second try
+      const res = await gw.handler(post("/v1/relay/vault", { ...resumableUsdcExit(gw.op, { nfA: nf(0x63), nfB: nf(0x64), recipient: usdcAta(newKey()) }).body(), operationId: "stopped" }));
+      assert.notEqual(res.status, 200);
+      const steps = chain.sent.filter((s) => [0x09, 0x13, 0x14].includes(tagOf(s.tx))).map((s) => s.tx.signature);
+      const report = await (await gw.handler(new Request("https://gw.test/v1/operations/stopped"))).json();
+      assert.equal(report.status, "failed");
+      assert.deepEqual(report.signatures, steps);
+      assert.equal(steps.length, reported);
+      assert.equal(report.finalSignature, final ? steps.at(-1) : undefined);
+      assert.deepEqual(chain.sent.slice(steps.length).map((s) => tagOf(s.tx)), closed, "closes what was opened, nothing else");
+    });
+  }
+});
+
+test("A failure that two relays share tells neither what the other one sent", async () => {
+  const gw = liveGateway({ chain: mockChain() });
+  const { refreshWitness } = gw.executor;
+  const down = new UpstreamError({ upstream: "rpc", method: "getMultipleAccounts", kind: "timeout" });
+  let looks = 0;
+  // The first relay reads the ledger once before its uploads; every read after that shares one failure.
+  gw.executor.refreshWitness = async (...args) => { if (looks++ > 0) throw down; return refreshWitness(...args); };
+  const pay = (nfByte, operationId) => relayVault(gw.handler, "exit", directExit(gw.op, { nfByte, recipient: newKey() }), { proofBase64: b64(new Uint8Array(15_103).fill(7)), operationId });
+  const responses = [await pay(0xd2, "uploaded"), await pay(0xd3, "nothing-sent")];
+  const report = async (id) => (await gw.handler(new Request(`https://gw.test/v1/operations/${id}`))).json();
+  const [uploaded, nothing] = [await report("uploaded"), await report("nothing-sent")];
+  const uploads = gw.chain.sent.filter((s) => audrenIx(s, 0x09)).map((s) => s.tx.signature);
+  assert.ok(uploads.length > 1);
+  assert.deepEqual([uploaded.status, uploaded.signatures], ["failed", uploads]);
+  assert.deepEqual([nothing.status, nothing.signatures], ["failed", []]);
+  assert.deepEqual(await Promise.all(responses.map(async (r) => (await r.json()).details.operationId)), ["uploaded", "nothing-sent"], "an error names its own relay");
+  const spent = await gw.policy.getDailySponsoredLamports();
+  assert.ok(spent > 0n);
+  assert.notEqual((await (await pay(0xd2)).json()).error, (await (await pay(0xd3)).json()).error, "only the note whose relay cost something has to wait");
+  assert.equal(await gw.policy.getDailySponsoredLamports(), spent);
+});
+
+test("A send counts as refused only when the answer says so", async () => {
+  const reply = (body, status = 200) => () => Response.json({ jsonrpc: "2.0", id: 1, ...body }, { status });
+  for (const [answer, landed] of [
+    [reply({ error: { code: -32002, message: "preflight" } }), false],
+    [reply({ error: { code: -32602, message: "invalid params" } }), false],
+    [reply({}, 429), false],
+    [reply({ error: false, result: "sig" }), true],
+    [reply({ error: { message: "no code" } }), true],
+    [reply({ error: { code: -32603, message: "internal" } }), true],
+    [reply({ error: { code: -32000, message: "upstream timed out" } }), true],
+    [reply({}, 408), true],
+    [reply({}, 502), true],
+  ]) {
+    const chain = mockChain();
+    const { fetch } = chain;
+    chain.fetch = async (url, init) => {
+      const res = await fetch(url, init);
+      return JSON.parse(String(init.body)).method === "sendTransaction" ? answer() : res;
+    };
+    const gw = liveGateway({ chain });
+    const card = usdcCard(gw.op, { nextTap: 3 });
+    const res = await relayCard(gw.handler, card.tap());
+    assert.equal(res.status === 200, landed, JSON.stringify(await answer().text()));
+  }
+});
+
+test("Each transaction of a relay is preflighted by a node that has seen the one before it", async () => {
+  const chain = mockChain();
+  const { fetch } = chain;
+  const asked = [];
+  let behind = 1;
+  chain.fetch = async (url, init) => {
+    const { method, params } = JSON.parse(String(init.body));
+    if (method === "sendTransaction") {
+      asked.push(params[1].minContextSlot);
+      if (asked.length === 2 && behind-- > 0) return Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32016, message: "Minimum context slot has not been reached" } });
+    }
+    return fetch(url, init);
+  };
+  const gw = liveGateway({ chain });
+  const res = await relayVault(gw.handler, "exit", directExit(gw.op, { nfByte: 0xd4, recipient: newKey() }), { proofBase64: b64(new Uint8Array(15_103).fill(7)) });
+  assert.equal(res.status, 200);
+  assert.equal(asked.length, chain.sent.length + 1, "the node that was behind sent nothing");
+  assert.deepEqual(asked, [70, ...Array(asked.length - 1).fill(77)]);
+});
+
+test("A transaction the client signed is followed when the RPC's answer to it was lost", async () => {
+  const chain = mockChain();
+  const { fetch } = chain;
+  chain.fetch = async (url, init) => {
+    const res = await fetch(url, init);
+    if (JSON.parse(String(init.body)).method === "sendTransaction") throw new TypeError("socket hang up");
+    return res;
+  };
+  const client = parseOperatorSecretKey("7a".repeat(32));
+  const card = usdcCard(client);
+  const signer = liveGateway({ chain: mockChain(), secretByte: "7a" });
+  assert.equal((await relayCard(signer.handler, card.tap())).status, 200);
+  const wire = signer.chain.sent[0].raw;
+  const passthrough = new SolanaRpcRelayExecutor({ rpcUrl: "https://rpc.test", programId: PID, fetch: chain.fetch, confirmTimeoutMs: 2_000 });
+  const told = [];
+  const res = await passthrough.relayCard({ serializedTxBytes: wire, onBroadcast: (...args) => told.push(args) });
+  assert.equal(res.status, "confirmed");
+  assert.deepEqual(told, [[res.finalSignature, true]]);
+});
+
+test("Only an answer that names the outcome of a transaction decides it", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
+  const chain = mockChain();
+  const { fetch } = chain;
+  let answer = null;
+  chain.fetch = async (url, init) => {
+    const { method } = JSON.parse(String(init.body));
+    return answer && method === "getSignatureStatuses" ? Response.json({ jsonrpc: "2.0", id: 1, result: answer }) : fetch(url, init);
+  };
+  const gw = liveGateway({ chain });
+  const now = Date.now();
+  await gw.operations.set({ operationId: "op_open", revision: 1, requestHash: "x", kind: "exit", status: "submitted", signatures: ["sig"], finalSignature: "sig", createdAtMs: now, updatedAtMs: now });
+  const look = async () => (await (await gw.handler(new Request("https://gw.test/v1/operations/op_open"))).json()).status;
+  t.mock.timers.setTime(now + 900_001);
+  for (const malformed of [{ value: [{ slot: 7, confirmationStatus: "confirmed" }] }, { value: [{ err: null, confirmationStatus: "confirmed" }] }, { value: [] }, {},
+    { value: [null, null] }, { value: [{ slot: -1, err: null, confirmationStatus: "confirmed" }] }, 
+    ...[false, "", [], {}].map((err) => ({ value: [{ slot: 7, err, confirmationStatus: "confirmed" }] }))]) {
+    answer = malformed;
+    assert.equal(await look(), "submitted", JSON.stringify(malformed));
+  }
+  answer = { value: [null] };
+  assert.equal(await look(), "failed", "Solana does not know it, and it is no longer valid");
+});
+
+test("A tap signed with a quoted fee stays payable when somebody else creates the recipient's account first", async () => {
+  const missing = new Set();
+  const inspector = rentInspector({ async accountExists(address) { return !missing.has(address); } });
+  const gw = routedGateway({
+    pricingMode: "cost-recovery", policy: { inspector },
+    executor: { async findMissingAccounts(addresses) { return addresses.filter((a) => missing.has(a)); } },
+  });
+  const card = usdcCard(gw.op, { nextTap: 3 });
+  const feeAccount = usdcAta(gw.op.publicKey);
+  missing.add(card.recipientAta).add(feeAccount);
+  const quote = await (await gw.handler(post("/v1/quote", { operation: "card_pay", mint: USDC, createRecipientAta: true }))).json();
+  const tap = (extra) => relayCard(gw.handler, card.tap({ fee: BigInt(quote.totalFeeAtomic) }), { ensureAtas: [card.recipientHint], ...extra });
+  missing.delete(card.recipientAta);
+  assert.equal((await (await tap({ quoteId: "expired" })).json()).error, "QUOTE_EXPIRED", "a quoteId is never ignored");
+  const free = routedGateway();
+  const freeTap = await relayCard(free.handler, usdcCard(free.op, { nextTap: 3 }).tap(), { quoteId: "expired" });
+  assert.equal((await freeTap.json()).error, "QUOTE_EXPIRED", "nor on a tap that pays no fee");
+  const res = await tap({ quoteId: quote.quoteId });
+  assert.equal(res.status, 200, JSON.stringify(await res.json()));
+  assert.deepEqual(gw.calls.cardParams.at(-1).createAtas.map((a) => a.owner), [gw.op.publicKey], "the fee account it pays is created");
+  assert.equal(await gw.policy.getDailySponsoredLamports("card"), 0n, "and it is no free tap");
+});
+
+test("No fee is quoted into an account that does not exist and that the gateway cannot create", async () => {
+  const [feeOwner, feeAccount] = [newKey(), newKey()];
+  const quoteWith = async (policy, body, exists) => {
+    const gw = routedGateway({ pricingMode: "cost-recovery", policy: { inspector: rentInspector({ async accountExists() { return exists; } }), ...policy } });
+    const res = await gw.handler(post("/v1/quote", { operation: "exit", ...body }));
+    return [res.status, (await res.json()).error];
+  };
+  for (const [policy, body] of [[{ feeAtas: { [USDC]: feeAccount } }, { mint: USDC }], [{ feeOwner }, { mint: SYSTEM_PROGRAM_ID }]]) {
+    assert.deepEqual(await quoteWith(policy, body, false), [503, "FEE_ACCOUNT_MISSING"]);
+    assert.deepEqual(await quoteWith(policy, body, true), [200, undefined]);
+  }
+  assert.deepEqual(await quoteWith({ feeOwner }, { mint: USDC }, false), [200, undefined], "an associated token account is created");
+  const priced = routedGateway({ pricingMode: "cost-recovery", policy: { feeOwner, inspector: rentInspector({ async accountExists() { return false; } }) } });
+  const { ataCreationRentLamports } = await priced.policy.quoteAsync({ operation: "exit", mint: USDC, nOut: 0 });
+  assert.equal(ataCreationRentLamports, String(rentOf(165)), "and its rent is part of the fee");
 });

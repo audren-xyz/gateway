@@ -1,57 +1,39 @@
 // Harness shared by the relay tests: SDK-built instructions, a mock Solana RPC that records every
 // broadcast transaction, and gateways wired over the real executor or a recording stand-in.
-import assert from "node:assert/strict";
 import {
   base58Decode,
   createGatewayHandler,
   DEFAULT_PROGRAM_ID,
   deriveAssociatedTokenAddress,
   GatewayPolicyEngine,
-  ImtClient,
   InMemoryOperationStore,
   inspectSerializedTransaction,
-  MAX_IMT_WITNESS_BYTES,
-  MAX_INSTRUCTION_ACCOUNT_REFERENCES,
-  measureSpendRelay,
   parseOperatorSecretKey,
-  parseSettlementPlan,
   ProofBufSlotAllocator,
-  SOLANA_TX_SIZE_SIMD_0742,
   SOLANA_TX_V1_MAX_SIZE,
   SolanaRpcRelayExecutor,
   SPL_TOKEN_PROGRAM_ID,
   SUITE_1IN_UNION,
-  SUITE_2IN_UNION,
-  SYSTEM_PROGRAM_ID,
-  TOKEN_2022_PROGRAM_ID,
   USDC_MINT_MAINNET,
   WSOL_MINT,
 } from "../dist/index.js";
 import {
   ASSET_KIND,
   CARD_PROOF_LEN,
-  CARD_RECLAIM_SIG_LEN,
   DEFI_TICKET_SIZE,
-  defiTicketPda,
   deriveAssetId,
   deriveNativeSolAssetId,
   escrowAuthPda,
   generateEd25519Signer,
   hashRouterSpec,
-  imtActiveDepth,
   ixCardPay,
-  ixCardReclaim,
-  ixCardSwap,
-  ixExecViaEscrowMasp,
-  ixFinishResumableSpend,
   ixOpenDefiEscrow,
   ixSettleDefiEscrow,
   ixSpendMasp,
-  ixStartResumableSpend,
   MAGIC,
   STEALTH_XWING_MAIL_LEN,
 } from "@audren-xyz/sdk";
-import { b64, cardAccountData, CHAIN_ACCOUNTS, ledgerSync, post, relayExecutorMock, rentInspector, rpcFetch, signCardIx, usedLedger } from "./fixtures.mjs";
+import { b64, cardAccountData, CHAIN_ACCOUNTS, post, relayExecutorMock, rentInspector, rpcFetch, signCardIx, usedLedger } from "./fixtures.mjs";
 
 export const PID = DEFAULT_PROGRAM_ID;
 export const USDC = USDC_MINT_MAINNET;
@@ -78,7 +60,7 @@ export function mockChain({ missing = new Set(), accounts = new Map() } = {}) {
     holdBack: () => false,
   };
   chain.fetch = rpcFetch({
-    getLatestBlockhash: () => ({ value: { blockhash: WSOL_MINT, lastValidBlockHeight: 1 } }),
+    getLatestBlockhash: () => ({ context: { slot: 70 }, value: { blockhash: WSOL_MINT, lastValidBlockHeight: 1 } }),
     getSlot: () => 1_000,
     getBalance: () => ({ value: 5_000_000_000 }),
     sendTransaction: (params) => {
@@ -273,6 +255,15 @@ export function usdcCard(op, state = {}) {
 /** Sends a Card instruction signed by the Card's holder. */
 export const relayCard = (handler, ix, extra = {}) =>
   handler(post("/v1/relay/card", { instructionBase64: b64(signCardIx(ix.data, ix.keys)), accounts: ix.keys, ...extra }));
+
+/** Waits until `ready()` holds, and fails when it never does. */
+export async function until(ready) {
+  for (let turn = 0; turn < 100_000; turn++) {
+    if (ready()) return;
+    await new Promise((r) => setImmediate(r));
+  }
+  throw new Error("What this test waits for never happened");
+}
 
 let holds = 0;
 /** Takes a plain hold of `lamports` on one part of a gateway's daily budget. */

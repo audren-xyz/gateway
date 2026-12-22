@@ -74,25 +74,12 @@ export {
 
 export const USDC_MINT_MAINNET = USDC_MINT;
 
-export const deriveMaspPoolPda = (programId: string, epoch = 0): string => maspPoolPda(programId, epoch).address;
-export const derivePoolConfigPda = (programId: string, epoch = 0): string => poolConfigPda(programId, epoch).address;
-export const deriveRootHistPda = (programId: string, epoch = 0): string => rootHistPda(programId, epoch).address;
-export const deriveCheckpointRingPda = (programId: string, epoch = 0): string =>
-  checkpointRingPda(programId, epoch).address;
-export const deriveImtShardPda = (programId: string, epoch: number, shard: number): string =>
-  imtShardPda(programId, epoch, shard).address;
-export const deriveLeafPagePda = (programId: string, epoch: number, pageId: number): string =>
-  leafPagePda(programId, epoch, pageId).address;
-export const deriveNfPagePda = (programId: string, epoch: number, pageId: number): string =>
-  nfPagePda(programId, epoch, pageId).address;
-export const deriveMemoPagePda = (programId: string, epoch: number, pageId: number): string =>
-  memoPagePda(programId, epoch, pageId).address;
-export const deriveCtPagePda = (programId: string, epoch: number, pageId: number): string =>
-  ctPagePda(programId, epoch, pageId).address;
-export const deriveProofBufPda = (programId: string, authority: string, nonce: bigint): { address: string; bump: number } =>
-  proofBufPda(programId, authority, nonce);
-export const deriveProofStatePda = (programId: string, authority: string, nonce: bigint): { address: string; bump: number } =>
-  proofStatePda(programId, authority, nonce);
+/** A random non-zero u64 for the seeds of a new `ProofBuf` or `ProofState` address. */
+export function randomPdaNonce(): bigint {
+  const nonce = new BigUint64Array(1);
+  crypto.getRandomValues(nonce);
+  return nonce[0] | 1n;
+}
 
 export const deriveAssociatedTokenAddress = (
   owner: string,

@@ -8,6 +8,7 @@ import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import http from "node:http";
 import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
 import { AudrenWasmProver } from "@audren-xyz/sdk/prover";
 import {
   buildCorsHeaders,
@@ -63,14 +64,14 @@ const SWAP_REFUND_INTERVAL_MS = 2 * 60_000;
 /** How often stale operator `ProofBuf` / `ProofState` accounts are swept. */
 const PROOF_ACCOUNT_SWEEP_INTERVAL_MS = 10 * 60_000;
 
-export type NodeGatewayDeps = GatewayRouterDeps & {
+type NodeGatewayDeps = GatewayRouterDeps & {
   /** Where the client address used for rate limiting comes from (the TCP peer by default). */
   clientAddressSource: ClientAddressSource;
   /** Ledger upkeep to run on a timer (an operator-signed gateway only). */
   maintenance?: GatewayMaintenance;
 };
 
-export interface GatewayMaintenance {
+interface GatewayMaintenance {
   /** Opens the ledger pages the next relays need and pins checkpoints. */
   ledger: () => Promise<unknown>;
   /** Returns the funds of swaps that expired unsettled to their owners. */
@@ -79,7 +80,7 @@ export interface GatewayMaintenance {
   proofAccounts: () => Promise<unknown>;
 }
 
-export function createNodeGatewayDeps(opts: {
+function createNodeGatewayDeps(opts: {
   rpcUrl: string;
   cluster?: "mainnet-beta" | "devnet" | "localnet";
   programId?: string;
@@ -411,7 +412,7 @@ export function createNodeGatewayDepsFromEnv(env: NodeJS.ProcessEnv, fetchImpl?:
   const mintPolicy = envMintPolicy(env.MINT_POLICY, supportedMints.length, configBlockers);
   const maxDailySol = envNumber(env.MAX_DAILY_SPONSORED_SOL, "MAX_DAILY_SPONSORED_SOL", { fallback: 0.25, min: 0, max: 1000 }, configBlockers);
   const maxDailySponsoredLamports = BigInt(Math.max(0, Math.round(maxDailySol * 1e9)));
-  let solPriceUsd = envPositiveNumber(env.SOL_PRICE_USD, "SOL_PRICE_USD", configBlockers);
+  const solPriceUsd = envPositiveNumber(env.SOL_PRICE_USD, "SOL_PRICE_USD", configBlockers);
   const marginBps = envNumber(env.MARGIN_BPS, "MARGIN_BPS", { fallback: 500, min: 0, max: 5000, integer: true }, configBlockers);
   const maxConcurrentProofs = envNumber(env.MAX_CONCURRENT_PROOFS, "MAX_CONCURRENT_PROOFS", { fallback: 4, min: 1, max: 32, integer: true }, configBlockers);
   const rawScheme = env.RELAYER_SIGNER_SCHEME?.trim().toLowerCase();
@@ -491,9 +492,18 @@ export function createNodeGatewayDepsFromEnv(env: NodeJS.ProcessEnv, fetchImpl?:
   });
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+/** Whether Node was started with this module: `argv[1]` is a path as typed, or not a module at all. */
+function isMainModule(): boolean {
+  try {
+    return import.meta.url === pathToFileURL(nodeRequire.resolve(process.argv[1])).href;
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) {
   const deps = createNodeGatewayDepsFromEnv(process.env);
-  const port = Number(process.env.PORT ?? "8787");
+  const port = Number(process.env.PORT?.trim() || "8787");
   const host = process.env.HOST?.trim() || "0.0.0.0";
   startNodeGatewayServer(deps, port, {
     host,

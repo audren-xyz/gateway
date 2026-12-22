@@ -20,7 +20,7 @@ export class GatewayHttpError extends Error {
 }
 
 export type UpstreamName = "rpc" | "price-oracle";
-export type UpstreamFailureKind = "timeout" | "too_large" | "http" | "network" | "malformed" | "redirect" | "rpc" | "budget";
+export type UpstreamFailureKind = "timeout" | "too_large" | "http" | "network" | "malformed" | "redirect" | "rpc";
 
 /** Lowest and highest custom error codes the Audren program returns (`program/src/helpers.rs`). */
 export const AUDREN_PROGRAM_ERROR_MIN = 7_100;
@@ -133,14 +133,7 @@ export function programErrorCodeOf(err: unknown): number | undefined {
   return undefined;
 }
 
-/** Number of transactions the executor had already broadcast when an error was thrown. */
-export function broadcastCountOf(err: unknown): number {
-  const n = (err as { broadcastCount?: unknown } | null)?.broadcastCount;
-  return typeof n === "number" && Number.isInteger(n) && n > 0 ? n : 0;
-}
-
-export function markBroadcast(err: unknown, count: number): void {
-  if (err && typeof err === "object" && count > 0) {
-    (err as { broadcastCount?: number }).broadcastCount = Math.max(count, broadcastCountOf(err));
-  }
+/** The transaction a failure is about, when that transaction was sent. */
+export function signatureOf(err: unknown): string | undefined {
+  return err instanceof ConfirmationTimeoutError || err instanceof OnChainFailureError ? err.signature : undefined;
 }
