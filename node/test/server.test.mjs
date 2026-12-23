@@ -6,6 +6,21 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createNodeGatewayDepsFromEnv, startNodeGatewayServer } from "../dist/server.js";
+import { CANONICAL_WASM_BYTES, CANONICAL_WASM_SHA256 } from "@audren-xyz/sdk";
+import { AudrenWasmProver } from "@audren-xyz/sdk/prover";
+import { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+
+test("Node Gateway resolved SDK WASM artifact matches canonical digest and loads with verifyDigest=true", async () => {
+  const req = createRequire(import.meta.url);
+  const wasmPath = req.resolve("@audren-xyz/sdk/wasm/audren_prover.wasm");
+  const wasmBytes = new Uint8Array(readFileSync(wasmPath));
+  assert.equal(wasmBytes.byteLength, CANONICAL_WASM_BYTES);
+  assert.equal(createHash("sha256").update(wasmBytes).digest("hex"), CANONICAL_WASM_SHA256);
+  const prover = await AudrenWasmProver.fromBytes(wasmBytes, true);
+  assert.ok(prover);
+});
 
 const rpcDown = async () =>
   new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: "mock rpc down" } }), {

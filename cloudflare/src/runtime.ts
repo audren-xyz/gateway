@@ -251,7 +251,7 @@ export function createCloudflareGatewayRuntime(
 
   const addrs = createGmaAddressDeriver(programId, { epoch, poolPdaOverride: env.POOL_PDA?.trim() || undefined });
   const rpcBudget = new UpstreamBudget({ name: "rpc", callsPerMinute: maxRpcCallsPerMinute });
-  const provider = new SolanaRpcGmaProvider(rpcUrl, fetchImpl, { budget: rpcBudget });
+  const provider = new SolanaRpcGmaProvider(rpcUrl, fetchImpl, { budget: rpcBudget, expectedOwner: programId });
   const sync = new GmaSyncEngine(provider, addrs);
   const pool = new ProofBufSlotAllocator({ programId, feePayer, maxConcurrent: maxConcurrentProofs });
 

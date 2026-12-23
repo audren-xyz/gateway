@@ -133,7 +133,10 @@ function createNodeGatewayDeps(opts: {
   const feeOwner = opts.feeOwner?.trim() || feePayer;
   const addrs = createGmaAddressDeriver(programId, { epoch, poolPdaOverride: opts.poolPda });
   const rpcBudget = new UpstreamBudget({ name: "rpc", callsPerMinute: opts.maxRpcCallsPerMinute ?? 600 });
-  const sync = new GmaSyncEngine(new SolanaRpcGmaProvider(opts.rpcUrl, opts.fetch, { budget: rpcBudget }), addrs);
+  const sync = new GmaSyncEngine(
+    new SolanaRpcGmaProvider(opts.rpcUrl, opts.fetch, { budget: rpcBudget, expectedOwner: programId }),
+    addrs,
+  );
   const pool = new ProofBufSlotAllocator({ programId, feePayer, maxConcurrent: opts.maxConcurrentProofs ?? 4 });
 
   const inspector = new SolanaRpcMintInspector(opts.rpcUrl, opts.fetch, { budget: rpcBudget });

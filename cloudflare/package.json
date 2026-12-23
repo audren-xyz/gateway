@@ -8,14 +8,14 @@
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "deploy:prod": "wrangler deploy --config wrangler.prod.jsonc",
-    "deploy:dry-run": "wrangler deploy --dry-run --outdir dist-worker",
+    "deploy:dry-run": "node -e \"import('node:fs').then(f=>f.rmSync('dist-worker',{recursive:true,force:true}))\" && wrangler deploy --dry-run --outdir dist-worker && node -e \"import('node:fs').then(async fs=>{const {createHash}=await import('node:crypto');const {CANONICAL_WASM_BYTES,CANONICAL_WASM_SHA256}=await import('@audren-xyz/sdk');const files=fs.readdirSync('dist-worker').filter(n=>n.endsWith('.wasm'));if(files.length!==1)throw new Error('Expected 1 bundled wasm, found '+files.length);const b=fs.readFileSync('dist-worker/'+files[0]);const h=createHash('sha256').update(b).digest('hex');if(b.byteLength!==CANONICAL_WASM_BYTES||h!==CANONICAL_WASM_SHA256)throw new Error('Bundled CF WASM mismatch: '+b.byteLength+'B '+h);console.log('Verified Cloudflare bundled WASM:',files[0],b.byteLength,'B',h);})\"",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit",
     "test": "pnpm build && pnpm typecheck && node --test test/*.test.mjs"
   },
   "dependencies": {
-    "@audren-xyz/gateway-core": "^1.14.0",
-    "@audren-xyz/sdk": "^1.23.0"
+    "@audren-xyz/gateway-core": "^1.15.0",
+    "@audren-xyz/sdk": "^1.24.0"
   },
   "cloudflare": {
     "bindings": {

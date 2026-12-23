@@ -907,6 +907,13 @@ export function createGatewayHandler(
         const snapParam = url.searchParams.get("snapshotNextSeq");
         const requestedSnapSeq =
           snapParam === null || snapParam === "" ? undefined : parseNonNegInt(snapParam, -1);
+        const snapIdParam = url.searchParams.get("snapshotId");
+        const requestedSnapId =
+          snapIdParam === null || snapIdParam === ""
+            ? undefined
+            : /^[0-9a-f]{64}$/i.test(snapIdParam)
+              ? snapIdParam.toLowerCase()
+              : null;
         if (
           fromLeafPage === null ||
           fromNfPage === null ||
@@ -915,32 +922,43 @@ export function createGatewayHandler(
           limitRaw === null ||
           limitRaw < 1 ||
           limitRaw > 100 ||
-          requestedSnapSeq === null
+          requestedSnapSeq === null ||
+          requestedSnapId === null
         ) {
           return json(
             {
               error: "INVALID_REQUEST",
               message:
-                "fromLeafPage, fromNfPage, fromMemoPage, fromCtPage, and optional snapshotNextSeq must be >= 0; limit must be 1..100.",
+                "fromLeafPage, fromNfPage, fromMemoPage, fromCtPage, and optional snapshotNextSeq must be >= 0; optional snapshotId must be 64 hex chars; limit must be 1..100.",
             },
             400,
           );
         }
         const limit = limitRaw;
         const snap = await requireFreshLedger();
+        const raw = deps.sync.getRawPages();
+        if (!raw) {
+          return json({ error: "RPC_UNAVAILABLE", message: "Ledger pages cache unavailable." }, 503);
+        }
         if (requestedSnapSeq !== undefined && snap.nextSeq !== requestedSnapSeq) {
           return json(
             {
               error: "SNAPSHOT_CHANGED",
               message: `Ledger snapshot advanced from nextSeq=${requestedSnapSeq} to nextSeq=${snap.nextSeq}; restart pagination from page 0.`,
-              details: { snapshotNextSeq: snap.nextSeq },
+              details: { snapshotNextSeq: snap.nextSeq, snapshotId: raw.snapshotId },
             },
             409,
           );
         }
-        const raw = deps.sync.getRawPages();
-        if (!raw) {
-          return json({ error: "RPC_UNAVAILABLE", message: "Ledger pages cache unavailable." }, 503);
+        if (requestedSnapId !== undefined && raw.snapshotId !== requestedSnapId) {
+          return json(
+            {
+              error: "SNAPSHOT_CHANGED",
+              message: `Ledger snapshot changed from snapshotId=${requestedSnapId.slice(0, 16)}... to ${raw.snapshotId.slice(0, 16)}...; restart pagination from page 0.`,
+              details: { snapshotNextSeq: snap.nextSeq, snapshotId: raw.snapshotId },
+            },
+            409,
+          );
         }
         const sliceLeafEnd = Math.min(raw.leafPages.length, fromLeafPage + limit);
         const sliceNfEnd = Math.min(raw.nfPages.length, fromNfPage + limit);
@@ -985,6 +1003,7 @@ export function createGatewayHandler(
             programId: deps.policy.config.programId,
             cluster: deps.policy.config.cluster,
             snapshotNextSeq: snap.nextSeq,
+            snapshotId: raw.snapshotId,
             nextSeq: snap.nextSeq,
             nfCount: snap.nfCount,
             leafPageCount: raw.leafPages.length,

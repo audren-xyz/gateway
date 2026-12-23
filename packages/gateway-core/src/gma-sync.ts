@@ -14,6 +14,7 @@ import {
   bytesToHex,
   COMPACT_MEMO_CAP,
   COMPACT_MEMO_PAGE_SIZE,
+  computeLedgerSnapshotId,
   CT_PAGE_HDR,
   CT_PAGE_SIZE,
   CT_REC_HDR,
@@ -22,13 +23,16 @@ import {
   ImtShardClient,
   LEAF_PAGE_CAP,
   LEAF_PAGE_SIZE,
+  NF_PAGE_CAP,
   parseCheckpointRing,
   parseImtShard,
   parseMaspPool,
   parsePoolConfig,
+  POOL_CFG_AUTH_VERSION_V1,
   RedundantForestClient,
   sha256Slices,
   STEALTH_XWING_MAIL_LEN,
+  VerifiedLedgerPageCache,
   type DigestKb,
   type PdaResult,
 } from "@audren-xyz/sdk";
@@ -51,6 +55,16 @@ export type LedgerReadPriority = "public" | "relay";
 
 export interface GmaAccountProvider {
   getMultipleAccounts(addresses: string[], opts?: { priority?: LedgerReadPriority }): Promise<Array<Uint8Array | null>>;
+  /**
+   * Optional program-owner-verified batch read: returns account data only when `acc.owner === expectedOwner`
+   * (or `null` when absent; throws if a populated account is owned by another program).
+   * Required before `GmaSyncEngine` looks up or promotes completed pages in its session page cache.
+   */
+  getMultipleAccountsOwned?(
+    addresses: string[],
+    expectedOwner: string,
+    opts?: { priority?: LedgerReadPriority },
+  ): Promise<Array<Uint8Array | null>>;
 }
 
 /**
@@ -96,6 +110,8 @@ export interface GmaSyncSnapshot {
   pages: LedgerPageState;
   /** Pages the next settlements need that do not exist: a missing active page, or the page after one that is almost full. */
   pagesToOpen: LedgerPageRef[];
+  /** Versioned snapshot digest binding program, epoch, nextSeq, nfCount, active page cursors, authVersion, auth counts, and rolling chain heads. */
+  snapshotId: string;
 }
 
 function hashAllImtRoots(imt: ImtClient): Uint8Array {
@@ -105,6 +121,7 @@ function hashAllImtRoots(imt: ImtClient): Uint8Array {
 
 export interface RawLedgerPagesCache {
   epoch: number;
+  snapshotId: string;
   poolData: Uint8Array;
   cfgData: Uint8Array;
   ckptData: Uint8Array | null;
@@ -157,10 +174,17 @@ export class GmaSyncEngine {
   );
   private inflightSync: Promise<GmaSyncSnapshot> | null = null;
   private inflightStartedAtMs = 0;
+  private snapshotId = "";
+  private readonly pageCache = new VerifiedLedgerPageCache();
 
   constructor(provider: GmaAccountProvider, addrs: GmaAddressDeriver) {
     this.provider = provider;
     this.addrs = addrs;
+  }
+
+  /** Clears the session-only verified completed-page cache (e.g. on operator reset or tests). */
+  clearPageCache(): void {
+    this.pageCache.clear();
   }
 
   getImt(): ImtClient {
@@ -313,15 +337,23 @@ export class GmaSyncEngine {
       minCkptIntervalSlots: this.minCkptIntervalSlots.toString(),
       pages: { ...this.pages },
       pagesToOpen: this.pagesToOpen(),
+      snapshotId: this.snapshotId,
     };
   }
 
-  private async fetchBatched(keys: string[], priority: LedgerReadPriority): Promise<Array<Uint8Array | null>> {
+  private async fetchBatched(
+    keys: string[],
+    priority: LedgerReadPriority,
+    expectedOwner?: string,
+  ): Promise<Array<Uint8Array | null>> {
     if (keys.length === 0) return [];
     const out: Array<Uint8Array | null> = [];
     for (let i = 0; i < keys.length; i += 100) {
       const batch = keys.slice(i, i + 100);
-      const res = await this.provider.getMultipleAccounts(batch, { priority });
+      const res =
+        expectedOwner && typeof this.provider.getMultipleAccountsOwned === "function"
+          ? await this.provider.getMultipleAccountsOwned(batch, expectedOwner, { priority })
+          : await this.provider.getMultipleAccounts(batch, { priority });
       if (res.length !== batch.length) {
         throw new Error(`Truncated RPC getMultipleAccounts response (expected ${batch.length}, got ${res.length})`);
       }
@@ -391,148 +423,306 @@ export class GmaSyncEngine {
   }
 
   private async runSync(priority: LedgerReadPriority): Promise<GmaSyncSnapshot> {
-    const startedAtMs = Date.now();
-    const headerKeys = this.addrs.checkpointRingPda
-      ? [this.addrs.maspPoolPda, this.addrs.poolConfigPda, this.addrs.checkpointRingPda]
-      : [this.addrs.maspPoolPda, this.addrs.poolConfigPda];
-    const [poolRaw, cfgRaw, ckptRaw] = await this.fetchBatched(headerKeys, priority);
-    if (!poolRaw) throw new Error(`MaspPool (${this.addrs.maspPoolPda}) missing on RPC`);
-    if (!cfgRaw) throw new Error(`PoolConfig (${this.addrs.poolConfigPda}) missing on RPC`);
+    const ownerVerified = typeof this.provider.getMultipleAccountsOwned === "function";
+    const expectedOwner = ownerVerified ? this.addrs.programId : undefined;
+    const cacheScope = this.addrs.maspPoolPda;
+    const u16At = (raw: Uint8Array, at: number): number =>
+      new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getUint16(at, true);
 
-    const pool = parseMaspPool(poolRaw);
-    const config = parsePoolConfig(cfgRaw);
-    if (pool.epoch !== this.addrs.epoch || config.epoch !== this.addrs.epoch) {
-      throw new Error(`Epoch mismatch on RPC: pool=${pool.epoch}, cfg=${config.epoch}, expected=${this.addrs.epoch}`);
-    }
+    // Allow at most ONE cold retry inside the shared in-flight sync if a cache-backed verification fails,
+    // preserving priority and RPC budgets before propagating to `SYNC_FAILURE_BACKOFF_MS`.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const allowCache = ownerVerified && attempt === 0;
+      let usedCachedPages = false;
 
-    const pageCounts = [pool.leafPageCount, pool.nfPageCount, config.activeMemoPage + 1, config.activeCtPage + 1];
-    if (pageCounts.some((n) => !Number.isSafeInteger(n) || n < 0) || pageCounts.reduce((a, n) => a + n, 0) > MAX_SYNCED_LEDGER_PAGES) {
-      throw new Error(`Ledger page counts reported on RPC exceed this gateway's sync limit of ${MAX_SYNCED_LEDGER_PAGES} pages`);
-    }
-    const leafKeys = Array.from({ length: pool.leafPageCount }, (_, i) => this.addrs.leafPagePda(i).address);
-    const nfKeys = Array.from({ length: pool.nfPageCount }, (_, i) => this.addrs.nfPagePda(i).address);
-    const memoKeys = Array.from({ length: config.activeMemoPage + 1 }, (_, i) => this.addrs.memoPagePda(i).address);
-    const ctKeys = Array.from({ length: config.activeCtPage + 1 }, (_, i) => this.addrs.ctPagePda(i).address);
+      const startedAtMs = Date.now();
+      const headerKeys = this.addrs.checkpointRingPda
+        ? [this.addrs.maspPoolPda, this.addrs.poolConfigPda, this.addrs.checkpointRingPda]
+        : [this.addrs.maspPoolPda, this.addrs.poolConfigPda];
+      const [poolRaw, cfgRaw, ckptRaw] = await this.fetchBatched(headerKeys, priority, expectedOwner);
+      if (!poolRaw) throw new Error(`MaspPool (${this.addrs.maspPoolPda}) missing on RPC`);
+      if (!cfgRaw) throw new Error(`PoolConfig (${this.addrs.poolConfigPda}) missing on RPC`);
 
-    // The pages just past the cursor are read too: whether they exist decides who has to open them.
-    const nextKeys = [
-      this.addrs.leafPagePda(pool.leafPageCount).address,
-      this.addrs.memoPagePda(config.activeMemoPage + 1).address,
-      this.addrs.ctPagePda(config.activeCtPage + 1).address,
-    ];
-    const allData = await this.fetchBatched([...leafKeys, ...nfKeys, ...memoKeys, ...ctKeys, ...nextKeys], priority);
-    let off = 0;
-    const leafPagesRaw = allData.slice(off, off + leafKeys.length);
-    off += leafKeys.length;
-    for (let i = 0; i < leafPagesRaw.length; i++) {
-      if (!leafPagesRaw[i]) throw new Error(`Missing LeafPage #${i} from RPC response`);
-    }
-    const nfPagesRaw = allData.slice(off, off + nfKeys.length);
-    off += nfKeys.length;
-    for (let i = 0; i < nfPagesRaw.length; i++) {
-      if (!nfPagesRaw[i]) throw new Error(`Missing NullifierPage #${i} from RPC response`);
-    }
-    const memoPages = allData.slice(off, off + memoKeys.length);
-    off += memoKeys.length;
-    const ctPages = allData.slice(off, off + ctKeys.length);
-    off += ctKeys.length;
-    const [nextLeafRaw, nextMemoRaw, nextCtRaw] = allData.slice(off);
-
-    const ledger = AudrenLedgerState.fromGmaVerified({
-      poolData: poolRaw,
-      cfgData: cfgRaw,
-      leafPages: leafPagesRaw as Uint8Array[],
-      nfPages: nfPagesRaw as Uint8Array[],
-      memoPages,
-      ctPages,
-    });
-
-    // Verify EVERY touched `ImtShard` root directly against on-chain `ImtShard` accounts via `gMA`!
-    if (ledger.spentNullifiers.length > 0) {
-      const touched = Array.from(new Set(ledger.spentNullifiers.map((nf) => nf[0])));
-      const shardAccs = await this.fetchBatched(touched.map((s) => this.addrs.imtShardPda(s).address), priority);
-      for (let i = 0; i < touched.length; i++) {
-        const s = touched[i];
-        const raw = shardAccs[i];
-        if (!raw) throw new Error(`Missing on-chain ImtShard #${s} referenced by NullifierPage`);
-        const onchain = parseImtShard(raw);
-        const local = ledger.imt.shards[s];
-        if (onchain.epoch !== this.addrs.epoch || onchain.shard !== s) {
-          throw new Error(`ImtShard #${s} epoch/shard mismatch`);
-        }
-        if (onchain.nextIdx !== local.nextIdx() || !bytesEqual(onchain.root, local.root())) {
-          throw new Error(
-            `ImtShard #${s} root mismatch: local=${bytesToHex(local.root())} != onchain=${bytesToHex(onchain.root)}`,
-          );
-        }
-        ledger.imtShards.set(s, onchain);
+      const pool = parseMaspPool(poolRaw);
+      const config = parsePoolConfig(cfgRaw);
+      if (pool.epoch !== this.addrs.epoch || config.epoch !== this.addrs.epoch) {
+        throw new Error(`Epoch mismatch on RPC: pool=${pool.epoch}, cfg=${config.epoch}, expected=${this.addrs.epoch}`);
       }
-    }
 
-    const nextForestRootHex = bytesToHex(ledger.forestSnapshotHash());
-    if (nextForestRootHex !== this.forestRootHex) this.forestSnapshots.clear();
-    this.spentNullifierHex = new Set(ledger.spentNullifiers.map((nf) => bytesToHex(nf)));
-    this.ledger = ledger;
-    this.rawPages = {
-      epoch: this.addrs.epoch,
-      poolData: poolRaw,
-      cfgData: cfgRaw,
-      ckptData: ckptRaw ?? null,
-      leafPages: leafPagesRaw as Uint8Array[],
-      nfPages: nfPagesRaw as Uint8Array[],
-      memoPages,
-      ctPages,
-    };
-    this.forest = ledger.forest;
-    this.imt = ledger.imt;
-    this.forestRootHex = nextForestRootHex;
-    this.nfRootHex = bytesToHex(hashAllImtRoots(ledger.imt));
-    this.nextSeq = pool.nextSeq;
-    this.nfCount = pool.nfCount;
-    this.leafPageSeq = pool.leafPageCount > 0 ? pool.leafPageCount - 1 : 0;
-    this.nfPageSeq = pool.nfPageCount > 0 ? pool.nfPageCount - 1 : 0;
-    this.memoPageSeq = config.activeMemoPage;
-    this.ctPageSeq = config.activeCtPage;
-    this.paused = config.paused;
-    this.minCkptIntervalSlots = config.minCkptIntervalSlots;
-    if (ckptRaw) {
+      const pageCounts = [pool.leafPageCount, pool.nfPageCount, config.activeMemoPage + 1, config.activeCtPage + 1];
+      if (pageCounts.some((n) => !Number.isSafeInteger(n) || n < 0) || pageCounts.reduce((a, n) => a + n, 0) > MAX_SYNCED_LEDGER_PAGES) {
+        throw new Error(`Ledger page counts reported on RPC exceed this gateway's sync limit of ${MAX_SYNCED_LEDGER_PAGES} pages`);
+      }
+
+      const leafPagesRaw: Array<Uint8Array | null> = new Array(pool.leafPageCount).fill(null);
+      const nfPagesRaw: Array<Uint8Array | null> = new Array(pool.nfPageCount).fill(null);
+      const memoPages: Array<Uint8Array | null> = new Array(config.activeMemoPage + 1).fill(null);
+      const ctPages: Array<Uint8Array | null> = new Array(config.activeCtPage + 1).fill(null);
+
+      const verifiedMemoHeads = new Map<number, { startHead: Uint8Array; endHead: Uint8Array }>();
+      const verifiedCtHeads = new Map<number, { startHead: Uint8Array; endHead: Uint8Array }>();
+
+      const keysToFetch: string[] = [];
+      const fetchTargets: Array<{ kind: "leaf" | "nf" | "memo" | "ct" | "next"; idx: number }> = [];
+
+      // Phase 1: LeafPage reuse (completed pages < leafPageCount - 1 only)
+      for (let i = 0; i < pool.leafPageCount; i++) {
+        const hit =
+          allowCache && i + 1 < pool.leafPageCount
+            ? this.pageCache.get(cacheScope, this.addrs.programId, this.addrs.epoch, "leaf", i)
+            : null;
+        if (hit) {
+          leafPagesRaw[i] = hit.data;
+          usedCachedPages = true;
+        } else {
+          keysToFetch.push(this.addrs.leafPagePda(i).address);
+          fetchTargets.push({ kind: "leaf", idx: i });
+        }
+      }
+
+      // Phase 1: NullifierPage reuse (completed pages < nfPageCount - 1 only; shards are always verified below!)
+      for (let i = 0; i < pool.nfPageCount; i++) {
+        const hit =
+          allowCache && i + 1 < pool.nfPageCount
+            ? this.pageCache.get(cacheScope, this.addrs.programId, this.addrs.epoch, "nf", i)
+            : null;
+        if (hit) {
+          nfPagesRaw[i] = hit.data;
+          usedCachedPages = true;
+        } else {
+          keysToFetch.push(this.addrs.nfPagePda(i).address);
+          fetchTargets.push({ kind: "nf", idx: i });
+        }
+      }
+
+      // Phase 2: Chain-authenticated CompactMemoPage reuse (completed pages covered by authMemoCount with contiguous boundary heads)
+      let memoExpectedHead: Uint8Array = new Uint8Array(32);
+      let memoContiguous = allowCache && config.authVersion === POOL_CFG_AUTH_VERSION_V1 && config.authMemoCount > 0;
+      for (let i = 0; i <= config.activeMemoPage; i++) {
+        const eligible =
+          memoContiguous && i < config.activeMemoPage && (i + 1) * COMPACT_MEMO_CAP <= config.authMemoCount;
+        const hit = eligible
+          ? this.pageCache.get(cacheScope, this.addrs.programId, this.addrs.epoch, "memo", i)
+          : null;
+        if (hit && hit.startHead && hit.endHead && bytesEqual(hit.startHead, memoExpectedHead)) {
+          memoPages[i] = hit.data;
+          verifiedMemoHeads.set(i, { startHead: hit.startHead, endHead: hit.endHead });
+          memoExpectedHead = hit.endHead;
+          usedCachedPages = true;
+        } else {
+          memoContiguous = false;
+          keysToFetch.push(this.addrs.memoPagePda(i).address);
+          fetchTargets.push({ kind: "memo", idx: i });
+        }
+      }
+
+      // Phase 2: Chain-authenticated CiphertextPage reuse (completed pages covered by authCtCount with contiguous boundary heads)
+      let ctExpectedHead: Uint8Array = new Uint8Array(32);
+      let ctContiguous = allowCache && config.authVersion === POOL_CFG_AUTH_VERSION_V1 && config.authCtCount > 0;
+      for (let i = 0; i <= config.activeCtPage; i++) {
+        const eligible = ctContiguous && i < config.activeCtPage && (i + 1) * CT_PAGE_MAILS <= config.authCtCount;
+        const hit = eligible
+          ? this.pageCache.get(cacheScope, this.addrs.programId, this.addrs.epoch, "ct", i)
+          : null;
+        if (hit && hit.startHead && hit.endHead && bytesEqual(hit.startHead, ctExpectedHead)) {
+          ctPages[i] = hit.data;
+          verifiedCtHeads.set(i, { startHead: hit.startHead, endHead: hit.endHead });
+          ctExpectedHead = hit.endHead;
+          usedCachedPages = true;
+        } else {
+          ctContiguous = false;
+          keysToFetch.push(this.addrs.ctPagePda(i).address);
+          fetchTargets.push({ kind: "ct", idx: i });
+        }
+      }
+
+      // The pages just past the cursor are always fetched fresh: whether they exist decides who has to open them.
+      const nextKeys = [
+        this.addrs.leafPagePda(pool.leafPageCount).address,
+        this.addrs.memoPagePda(config.activeMemoPage + 1).address,
+        this.addrs.ctPagePda(config.activeCtPage + 1).address,
+      ];
+      for (let i = 0; i < nextKeys.length; i++) {
+        keysToFetch.push(nextKeys[i]);
+        fetchTargets.push({ kind: "next", idx: i });
+      }
+
+      const fetched = await this.fetchBatched(keysToFetch, priority, expectedOwner);
+      const nextRaw: Array<Uint8Array | null> = [null, null, null];
+      for (let i = 0; i < fetchTargets.length; i++) {
+        const t = fetchTargets[i];
+        const data = fetched[i];
+        if (t.kind === "leaf") leafPagesRaw[t.idx] = data;
+        else if (t.kind === "nf") nfPagesRaw[t.idx] = data;
+        else if (t.kind === "memo") memoPages[t.idx] = data;
+        else if (t.kind === "ct") ctPages[t.idx] = data;
+        else nextRaw[t.idx] = data;
+      }
+      const [nextLeafRaw, nextMemoRaw, nextCtRaw] = nextRaw;
+
       try {
-        const ring = parseCheckpointRing(ckptRaw);
-        this.checkpointSeqs = ring.entries.map((e) => e.seq).sort((a, b) => a - b);
-        this.lastCheckpointSlot = ring.lastPinSlot;
-      } catch {
-        this.checkpointSeqs = [];
-        this.lastCheckpointSlot = 0n;
+        for (let i = 0; i < leafPagesRaw.length; i++) {
+          if (!leafPagesRaw[i]) throw new Error(`Missing LeafPage #${i} from RPC response`);
+        }
+        for (let i = 0; i < nfPagesRaw.length; i++) {
+          if (!nfPagesRaw[i]) throw new Error(`Missing NullifierPage #${i} from RPC response`);
+        }
+
+        const outBoundaryHeads = {
+          memo: new Map<number, { startHead: Uint8Array; endHead: Uint8Array }>(),
+          ct: new Map<number, { startHead: Uint8Array; endHead: Uint8Array }>(),
+        };
+        const ledger = AudrenLedgerState.fromGmaVerified({
+          poolData: poolRaw,
+          cfgData: cfgRaw,
+          leafPages: leafPagesRaw as Uint8Array[],
+          nfPages: nfPagesRaw as Uint8Array[],
+          memoPages,
+          ctPages,
+          programId: this.addrs.programId,
+          verifiedBoundaryHeads:
+            verifiedMemoHeads.size > 0 || verifiedCtHeads.size > 0
+              ? { memo: verifiedMemoHeads, ct: verifiedCtHeads }
+              : undefined,
+          outBoundaryHeads,
+        });
+
+        // Verify EVERY touched `ImtShard` root directly against on-chain `ImtShard` accounts via `gMA`!
+        if (ledger.spentNullifiers.length > 0) {
+          const touched = Array.from(new Set(ledger.spentNullifiers.map((nf) => nf[0])));
+          const shardAccs = await this.fetchBatched(
+            touched.map((s) => this.addrs.imtShardPda(s).address),
+            priority,
+            expectedOwner,
+          );
+          for (let i = 0; i < touched.length; i++) {
+            const s = touched[i];
+            const raw = shardAccs[i];
+            if (!raw) throw new Error(`Missing on-chain ImtShard #${s} referenced by NullifierPage`);
+            const onchain = parseImtShard(raw);
+            const local = ledger.imt.shards[s];
+            if (onchain.epoch !== this.addrs.epoch || onchain.shard !== s) {
+              throw new Error(`ImtShard #${s} epoch/shard mismatch`);
+            }
+            if (onchain.nextIdx !== local.nextIdx() || !bytesEqual(onchain.root, local.root())) {
+              throw new Error(
+                `ImtShard #${s} root mismatch: local=${bytesToHex(local.root())} != onchain=${bytesToHex(onchain.root)}`,
+              );
+            }
+            ledger.imtShards.set(s, onchain);
+          }
+        }
+
+        // Verification succeeded across MaspPool, PoolConfig rolling chains, AND every touched ImtShard:
+        // promote completed owner-verified pages into the session page cache!
+        if (ownerVerified) {
+          for (let i = 0; i + 1 < pool.leafPageCount; i++) {
+            const raw = leafPagesRaw[i]!;
+            if (u16At(raw, 16) === LEAF_PAGE_CAP) {
+              this.pageCache.set(cacheScope, this.addrs.programId, this.addrs.epoch, "leaf", i, raw);
+            }
+          }
+          for (let i = 0; i + 1 < pool.nfPageCount; i++) {
+            const raw = nfPagesRaw[i]!;
+            if (u16At(raw, 16) === NF_PAGE_CAP) {
+              this.pageCache.set(cacheScope, this.addrs.programId, this.addrs.epoch, "nf", i, raw);
+            }
+          }
+          if (config.authVersion === POOL_CFG_AUTH_VERSION_V1 && config.authMemoCount > 0) {
+            for (let i = 0; i < config.activeMemoPage; i++) {
+              const raw = memoPages[i];
+              const heads = outBoundaryHeads.memo.get(i);
+              if (raw && heads && u16At(raw, 16) === COMPACT_MEMO_CAP && (i + 1) * COMPACT_MEMO_CAP <= config.authMemoCount) {
+                this.pageCache.set(cacheScope, this.addrs.programId, this.addrs.epoch, "memo", i, raw, heads);
+              }
+            }
+          }
+          if (config.authVersion === POOL_CFG_AUTH_VERSION_V1 && config.authCtCount > 0) {
+            for (let i = 0; i < config.activeCtPage; i++) {
+              const raw = ctPages[i];
+              const heads = outBoundaryHeads.ct.get(i);
+              if (raw && heads && u16At(raw, 18) === CT_PAGE_MAILS && (i + 1) * CT_PAGE_MAILS <= config.authCtCount) {
+                this.pageCache.set(cacheScope, this.addrs.programId, this.addrs.epoch, "ct", i, raw, heads);
+              }
+            }
+          }
+        }
+
+        const snapshotId = computeLedgerSnapshotId(this.addrs.programId, pool, config);
+        const nextForestRootHex = bytesToHex(ledger.forestSnapshotHash());
+        if (nextForestRootHex !== this.forestRootHex) this.forestSnapshots.clear();
+        this.spentNullifierHex = new Set(ledger.spentNullifiers.map((nf) => bytesToHex(nf)));
+        this.ledger = ledger;
+        this.snapshotId = snapshotId;
+        this.rawPages = {
+          epoch: this.addrs.epoch,
+          snapshotId,
+          poolData: poolRaw,
+          cfgData: cfgRaw,
+          ckptData: ckptRaw ?? null,
+          leafPages: leafPagesRaw as Uint8Array[],
+          nfPages: nfPagesRaw as Uint8Array[],
+          memoPages,
+          ctPages,
+        };
+        this.forest = ledger.forest;
+        this.imt = ledger.imt;
+        this.forestRootHex = nextForestRootHex;
+        this.nfRootHex = bytesToHex(hashAllImtRoots(ledger.imt));
+        this.nextSeq = pool.nextSeq;
+        this.nfCount = pool.nfCount;
+        this.leafPageSeq = pool.leafPageCount > 0 ? pool.leafPageCount - 1 : 0;
+        this.nfPageSeq = pool.nfPageCount > 0 ? pool.nfPageCount - 1 : 0;
+        this.memoPageSeq = config.activeMemoPage;
+        this.ctPageSeq = config.activeCtPage;
+        this.paused = config.paused;
+        this.minCkptIntervalSlots = config.minCkptIntervalSlots;
+        if (ckptRaw) {
+          try {
+            const ring = parseCheckpointRing(ckptRaw);
+            this.checkpointSeqs = ring.entries.map((e) => e.seq).sort((a, b) => a - b);
+            this.lastCheckpointSlot = ring.lastPinSlot;
+          } catch {
+            this.checkpointSeqs = [];
+            this.lastCheckpointSlot = 0n;
+          }
+        } else {
+          this.checkpointSeqs = [];
+          this.lastCheckpointSlot = 0n;
+        }
+
+        const pct = (used: number, cap: number): number => Math.round((used / cap) * 1000) / 10;
+        const lastLeafRaw = leafPagesRaw.at(-1);
+        const activeMemoRaw = memoPages.at(-1);
+        const activeCtRaw = ctPages.at(-1);
+        const memoPageExists = activeMemoRaw?.length === COMPACT_MEMO_PAGE_SIZE;
+        const ctPageExists = activeCtRaw?.length === CT_PAGE_SIZE;
+        const memoCount = memoPageExists ? u16At(activeMemoRaw, 16) : 0;
+        this.leafFillPct = lastLeafRaw ? pct(u16At(lastLeafRaw, 16), LEAF_PAGE_CAP) : 0;
+        this.memoFillPct = pct(memoCount, COMPACT_MEMO_CAP);
+        this.ctFillPct = ctPageExists ? pct(u16At(activeCtRaw, 18), CT_PAGE_MAILS) : 0;
+        this.pages = {
+          leafPages: pool.leafPageCount,
+          nextLeafPageExists: nextLeafRaw?.length === LEAF_PAGE_SIZE,
+          activeMemoPageExists: memoPageExists,
+          nextMemoPageExists: nextMemoRaw?.length === COMPACT_MEMO_PAGE_SIZE,
+          activeMemoCount: memoCount,
+          activeCtPageExists: ctPageExists,
+          nextCtPageExists: nextCtRaw?.length === CT_PAGE_SIZE,
+        };
+
+        this.lastSyncedAtMs = Date.now();
+        this.readStartedAtMs = startedAtMs;
+        return this.snapshot();
+      } catch (err) {
+        if (usedCachedPages && attempt === 0) {
+          this.pageCache.evictEpoch(cacheScope, this.addrs.programId, this.addrs.epoch);
+          continue;
+        }
+        throw err;
       }
-    } else {
-      this.checkpointSeqs = [];
-      this.lastCheckpointSlot = 0n;
     }
-
-    const u16At = (raw: Uint8Array, at: number): number => new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getUint16(at, true);
-    const pct = (used: number, cap: number): number => Math.round((used / cap) * 1000) / 10;
-    const lastLeafRaw = leafPagesRaw.at(-1);
-    const activeMemoRaw = memoPages.at(-1);
-    const activeCtRaw = ctPages.at(-1);
-    const memoPageExists = activeMemoRaw?.length === COMPACT_MEMO_PAGE_SIZE;
-    const ctPageExists = activeCtRaw?.length === CT_PAGE_SIZE;
-    const memoCount = memoPageExists ? u16At(activeMemoRaw, 16) : 0;
-    this.leafFillPct = lastLeafRaw ? pct(u16At(lastLeafRaw, 16), LEAF_PAGE_CAP) : 0;
-    this.memoFillPct = pct(memoCount, COMPACT_MEMO_CAP);
-    this.ctFillPct = ctPageExists ? pct(u16At(activeCtRaw, 18), CT_PAGE_MAILS) : 0;
-    this.pages = {
-      leafPages: pool.leafPageCount,
-      nextLeafPageExists: nextLeafRaw?.length === LEAF_PAGE_SIZE,
-      activeMemoPageExists: memoPageExists,
-      nextMemoPageExists: nextMemoRaw?.length === COMPACT_MEMO_PAGE_SIZE,
-      activeMemoCount: memoCount,
-      activeCtPageExists: ctPageExists,
-      nextCtPageExists: nextCtRaw?.length === CT_PAGE_SIZE,
-    };
-
-    this.lastSyncedAtMs = Date.now();
-    this.readStartedAtMs = startedAtMs;
-    return this.snapshot();
+    throw new Error("Unreachable: sync retry loop exhausted");
   }
 }
 
@@ -542,12 +732,18 @@ export class GmaSyncEngine {
  */
 export class SolanaRpcGmaProvider implements GmaAccountProvider {
   private readonly rpc: JsonRpcClient;
+  private readonly expectedOwner?: string;
 
-  constructor(rpcUrl: string, fetchImpl?: typeof fetch, opts?: { budget?: UpstreamBudget }) {
+  constructor(rpcUrl: string, fetchImpl?: typeof fetch, opts?: { budget?: UpstreamBudget; expectedOwner?: string }) {
     this.rpc = new JsonRpcClient({ url: rpcUrl, fetch: fetchImpl, budget: opts?.budget });
+    this.expectedOwner = opts?.expectedOwner;
   }
 
-  async getMultipleAccounts(addresses: string[], opts?: { priority?: LedgerReadPriority }): Promise<Array<Uint8Array | null>> {
+  private async fetchAccountsInternal(
+    addresses: string[],
+    expectedOwner: string | undefined,
+    opts?: { priority?: LedgerReadPriority },
+  ): Promise<Array<Uint8Array | null>> {
     if (addresses.length === 0) return [];
     const r = await this.rpc.call<{ value?: unknown }>(
       "getMultipleAccounts",
@@ -558,11 +754,32 @@ export class SolanaRpcGmaProvider implements GmaAccountProvider {
     if (!Array.isArray(vals)) {
       throw new UpstreamError({ upstream: "rpc", method: "getMultipleAccounts", kind: "malformed" });
     }
-    return vals.map((acc) => {
-      const b64 = (acc as { data?: unknown } | null)?.data;
+    return vals.map((acc, idx) => {
+      if (!acc) return null;
+      const entry = acc as { data?: unknown; owner?: unknown };
+      const b64 = entry.data;
       const first = Array.isArray(b64) ? b64[0] : undefined;
       if (typeof first !== "string" || first.length === 0) return null;
+      if (expectedOwner !== undefined) {
+        if (typeof entry.owner !== "string" || entry.owner !== expectedOwner) {
+          throw new Error(
+            `Account ${addresses[idx]} owner mismatch (got ${String(entry.owner ?? "missing")}, expected ${expectedOwner})`,
+          );
+        }
+      }
       return base64ToBytes(first);
     });
+  }
+
+  async getMultipleAccounts(addresses: string[], opts?: { priority?: LedgerReadPriority }): Promise<Array<Uint8Array | null>> {
+    return this.fetchAccountsInternal(addresses, this.expectedOwner, opts);
+  }
+
+  async getMultipleAccountsOwned(
+    addresses: string[],
+    expectedOwner: string,
+    opts?: { priority?: LedgerReadPriority },
+  ): Promise<Array<Uint8Array | null>> {
+    return this.fetchAccountsInternal(addresses, expectedOwner, opts);
   }
 }

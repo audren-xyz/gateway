@@ -20,6 +20,7 @@ import {
   MAX_INSPECTED_MINT_BYTES,
   rateLimitKeyForAddress,
   resolveClientAddress,
+  SolanaRpcGmaProvider,
   SolanaRpcMintInspector,
   UpstreamBudget,
   UpstreamError,
@@ -60,10 +61,15 @@ import {
   buildSetComputeUnitLimitIx,
   buildSystemTransferIx,
   CHECKPOINT_RING_SIZE,
+  COMPACT_MEMO_CAP,
+  COMPACT_MEMO_ENTRY,
+  COMPACT_MEMO_HDR,
   COMPACT_MEMO_PAGE_SIZE,
+  computeHistoryChainStep,
   CT_PAGE_HDR,
   CT_PAGE_SIZE,
   digestToBytes,
+  DOM_MEMO_CHAIN,
   generateEd25519Signer,
   IMT_SHARD_SIZE,
   ixExecViaEscrowMasp,
@@ -77,9 +83,14 @@ import {
   MASP_ACT_BP_OFF,
   MASP_POOL_SIZE,
   MASP_ROOTS_OFF,
+  MEMO_FLAG,
   NF_PAGE_HDR,
   NF_PAGE_SIZE,
   nfPagePda,
+  POOL_CFG_AUTH_MEMO_COUNT_OFF,
+  POOL_CFG_AUTH_VERSION_OFF,
+  POOL_CFG_AUTH_VERSION_V1,
+  POOL_CFG_MEMO_HEAD_OFF,
   POOL_CONFIG_SIZE,
   ASSET_KIND,
   deriveNativeSolAssetId,
@@ -3342,4 +3353,305 @@ test("Caller-keyed maps are bounded, in-flight operation records survive evictio
   const badEscape = await handler(new Request("https://gw.test/v1/operations/%E0%A4%A"));
   assert.equal(badEscape.status, 400);
   assert.equal((await badEscape.json()).error, "INVALID_OPERATION_ID");
+});
+
+test("Item 3.5: Whole-card lock contention (maxConcurrentCard >= 2), in-flight operationId 202, assertCardAccepts before lock/budget, and unresolved settlement", async () => {
+  const op = parseOperatorSecretKey("6d".repeat(32));
+  const nativeCard = generateEd25519Signer().signer.publicKey;
+  let releaseFirst;
+  let relayCalls = 0;
+  let nextOutcome = { status: "confirmed", signatures: ["cardSig1"], finalSignature: "cardSig1", slot: 100 };
+  const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+  const { executor } = relayExecutorMock({
+    async getAccountInfo(addr) { return addr === nativeCard ? cardAccountData({ assetKind: 0 }) : null; },
+    async relayCard({ onBroadcast }) {
+      relayCalls += 1;
+      onBroadcast?.(nextOutcome.finalSignature, true);
+      if (relayCalls === 1) await firstGate;
+      return nextOutcome;
+    },
+  });
+  const policy = new GatewayPolicyEngine({
+    programId: DEFAULT_PROGRAM_ID,
+    cluster: "devnet",
+    feePayer: op.publicKey,
+    pricingMode: "subsidized",
+    maxRequestsPerMinute: 1_000,
+  });
+  const handler = createGatewayHandler({
+    sync: ledgerSync(),
+    // maxConcurrentCard >= 2 so the whole-card lock fires (409 RELAY_IN_FLIGHT) instead of global 503 SLOTS_BUSY!
+    pool: new ProofBufSlotAllocator({ programId: DEFAULT_PROGRAM_ID, feePayer: op.publicKey, maxConcurrentCard: 2 }),
+    policy,
+    executor,
+    logger: () => {},
+  });
+
+  const makeCardBody = (extra = {}) =>
+    signedCardBody({
+      instructionBase64: b64(cardPayIx()),
+      accounts: [
+        { pubkey: op.publicKey, isSigner: true, isWritable: true },
+        { pubkey: nativeCard, isSigner: false, isWritable: true },
+        { pubkey: op.publicKey, isSigner: false, isWritable: true },
+      ],
+      ...extra,
+    });
+
+  // 1. Invalid card signature fails via assertCardAccepts BEFORE whole-card lock or budget hold,
+  //    and releases its optional operationId claim so a valid retry with the same operationId succeeds!
+  const badBody = makeCardBody({ operationId: "op_card_retry_clean_1" });
+  const badBytes = Buffer.from(badBody.instructionBase64, "base64");
+  badBytes[badBytes.length - 1] ^= 0xff; // corrupt WOTS+ signature byte
+  badBody.instructionBase64 = badBytes.toString("base64");
+  const badRes = await handler(post("/v1/relay/card", badBody));
+  assert.equal(badRes.status, 400);
+  assert.equal((await badRes.json()).error, "INVALID_CARD_SIGNATURE");
+  assert.equal(await policy.getDailySponsoredLamports(), 0n, "invalid card sig must hold zero daily budget");
+
+  // 2. Start a valid relay using that same operationId -> succeeds past beginOperation and acquires whole-card lock
+  const validWithOp = makeCardBody({ operationId: "op_card_retry_clean_1" });
+  const inFlightP = handler(post("/v1/relay/card", validWithOp));
+  await new Promise((r) => setTimeout(r, 25));
+
+  // 3. Identical in-flight retry with the SAME operationId answers 202 status='in_progress'
+  const dupOpRes = await handler(post("/v1/relay/card", validWithOp));
+  assert.equal(dupOpRes.status, 202);
+  const dupOpJson = await dupOpRes.json();
+  assert.equal(dupOpJson.status, "in_progress");
+  assert.equal(dupOpJson.operationId, "op_card_retry_clean_1");
+
+  // 4. Concurrent request to the SAME card WITHOUT operationId reaches the held whole-card lock -> 409 RELAY_IN_FLIGHT (not 503!)
+  const concurrentNoOp = await handler(post("/v1/relay/card", makeCardBody()));
+  assert.equal(concurrentNoOp.status, 409);
+  assert.equal((await concurrentNoOp.json()).error, "RELAY_IN_FLIGHT");
+
+  // Release first relay and confirm it settled cleanly
+  releaseFirst();
+  const firstDone = await inFlightP;
+  assert.equal(firstDone.status, 200);
+  const firstJson = await firstDone.json();
+  assert.equal(firstJson.status, "confirmed");
+  assert.equal(firstJson.operationId, "op_card_retry_clean_1");
+
+  // Exact replay after completion replays the stored confirmed outcome without invoking relayCard again
+  const replayDone = await handler(post("/v1/relay/card", validWithOp));
+  assert.equal(replayDone.status, 200);
+  assert.equal((await replayDone.json()).finalSignature, "cardSig1");
+  assert.equal(relayCalls, 1);
+
+  // 5. Unresolved ("submitted") settlement retains operation record and serves it on GET /v1/operations/:id
+  nextOutcome = { status: "submitted", signatures: ["cardSigUnresolved"], finalSignature: "cardSigUnresolved" };
+  const unresolvedBody = makeCardBody({ operationId: "op_card_unresolved_1" });
+  const unresolvedRes = await handler(post("/v1/relay/card", unresolvedBody));
+  assert.equal(unresolvedRes.status, 200);
+  assert.equal((await unresolvedRes.json()).status, "submitted");
+  const polled = await handler(new Request("https://gw.test/v1/operations/op_card_unresolved_1"));
+  assert.equal(polled.status, 200);
+  assert.equal((await polled.json()).status, "submitted");
+});
+
+test("Item 4: Owner-verified session page cache, single cold retry on corruption, SolanaRpcGmaProvider owner check, and /v1/ledger/pages snapshotId interop", async () => {
+  const addrs = createGmaAddressDeriver(DEFAULT_PROGRAM_ID, { epoch: 0 });
+  const forest = new RedundantForestClient();
+
+  // Build 260 leaves (LeafPage #0 full [256], LeafPage #1 active [4]) and 130 authenticated memos (MemoPage #0 full [128], MemoPage #1 active [2])
+  const leafPages = [new Uint8Array(LEAF_PAGE_SIZE), new Uint8Array(LEAF_PAGE_SIZE)];
+  for (let p = 0; p < 2; p++) {
+    leafPages[p].set(TE.encode(MAGIC.LEAF), 0);
+    const dv = new DataView(leafPages[p].buffer);
+    dv.setUint32(8, 0, true);
+    dv.setUint32(12, p, true);
+    dv.setUint16(16, p === 0 ? 256 : 4, true);
+  }
+  for (let i = 0; i < 260; i++) {
+    const cm = [i + 1, 11, 22, 33, 44, 55, 66, 77];
+    forest.append(cm);
+    const p = Math.floor(i / 256);
+    const slot = i % 256;
+    leafPages[p].set(digestToBytes(cm), LEAF_PAGE_HDR + slot * 32);
+  }
+
+  const memoPages = [new Uint8Array(COMPACT_MEMO_PAGE_SIZE), new Uint8Array(COMPACT_MEMO_PAGE_SIZE)];
+  let memoHead = new Uint8Array(32);
+  for (let p = 0; p < 2; p++) {
+    memoPages[p].set(TE.encode(MAGIC.CMP), 0);
+    const dv = new DataView(memoPages[p].buffer);
+    dv.setUint32(8, 0, true);
+    dv.setUint32(12, p, true);
+    const count = p === 0 ? COMPACT_MEMO_CAP : 2;
+    dv.setUint16(16, count, true);
+    for (let i = 0; i < count; i++) {
+      const ord = p * COMPACT_MEMO_CAP + i;
+      const off = COMPACT_MEMO_HDR + i * COMPACT_MEMO_ENTRY;
+      memoPages[p][off] = 0; // canonical tree_idx = 0
+      dv.setUint32(off + 1, ord, true);
+      memoPages[p][off + 5] = MEMO_FLAG.DEPOSIT_SB;
+      memoPages[p][off + 6] = ord & 0xff;
+      memoPages[p][off + 9] = (ord * 7) & 0xff;
+      memoHead = computeHistoryChainStep(
+        DOM_MEMO_CHAIN,
+        DEFAULT_PROGRAM_ID,
+        0,
+        ord,
+        memoHead,
+        memoPages[p].subarray(off, off + COMPACT_MEMO_ENTRY),
+      );
+    }
+  }
+
+  const ctPage0 = new Uint8Array(CT_PAGE_SIZE);
+  ctPage0.set(TE.encode(MAGIC.CTP), 0);
+  new DataView(ctPage0.buffer).setUint16(16, CT_PAGE_HDR, true);
+
+  const pool = new Uint8Array(MASP_POOL_SIZE);
+  pool.set(TE.encode(MAGIC.POOL), 0);
+  const pdv = new DataView(pool.buffer);
+  pool[14] = forest.sealedCount;
+  pdv.setUint32(16, forest.nextSeq, true);
+  pool.set(forest.digits, 20);
+  for (let i = 0; i < 44; i++) pdv.setUint32(MASP_ACT_BP_OFF + i * 4, forest.activeBasePos[i], true);
+  for (let i = 0; i < 256; i++) pool.set(digestToBytes(forest.roots[i]), MASP_ROOTS_OFF + i * 32);
+
+  const mkCfg = (authMemoCount, headBytes, authVer = POOL_CFG_AUTH_VERSION_V1) => {
+    const cfg = new Uint8Array(POOL_CONFIG_SIZE);
+    cfg.set(TE.encode(MAGIC.CFG), 0);
+    const cdv = new DataView(cfg.buffer);
+    cdv.setUint32(160, 1, true); // activeMemoPage = 1
+    cdv.setUint32(164, 0, true); // activeCtPage = 0
+    if (authVer === POOL_CFG_AUTH_VERSION_V1) {
+      cfg.set(headBytes, POOL_CFG_MEMO_HEAD_OFF);
+      cdv.setUint32(POOL_CFG_AUTH_MEMO_COUNT_OFF, authMemoCount, true);
+      cfg[POOL_CFG_AUTH_VERSION_OFF] = POOL_CFG_AUTH_VERSION_V1;
+    }
+    return cfg;
+  };
+  let currentCfg = mkCfg(130, memoHead, POOL_CFG_AUTH_VERSION_V1);
+
+  const store = () =>
+    new Map([
+      [addrs.maspPoolPda, pool],
+      [addrs.poolConfigPda, currentCfg],
+      [addrs.leafPagePda(0).address, leafPages[0]],
+      [addrs.leafPagePda(1).address, leafPages[1]],
+      [addrs.memoPagePda(0).address, memoPages[0]],
+      [addrs.memoPagePda(1).address, memoPages[1]],
+      [addrs.ctPagePda(0).address, ctPage0],
+    ]);
+
+  // 1. Owner-verified provider caches completed LeafPage #0 & MemoPage #0 on sync 1 and skips fetching them on sync 2!
+  const fetchedHistory = [];
+  const ownedProvider = {
+    async getMultipleAccounts(keys) { return keys.map((k) => store().get(k) ?? null); },
+    async getMultipleAccountsOwned(keys, expectedOwner) {
+      assert.equal(expectedOwner, DEFAULT_PROGRAM_ID);
+      fetchedHistory.push([...keys]);
+      return keys.map((k) => store().get(k) ?? null);
+    },
+  };
+  const cachedSync = new GmaSyncEngine(ownedProvider, addrs);
+  const snap1 = await cachedSync.sync();
+  assert.match(snap1.snapshotId, /^[0-9a-f]{64}$/);
+  assert.ok(fetchedHistory.flat().includes(addrs.leafPagePda(0).address), "cold sync 1 fetches completed LeafPage #0");
+  assert.ok(fetchedHistory.flat().includes(addrs.memoPagePda(0).address), "cold sync 1 fetches completed MemoPage #0");
+
+  fetchedHistory.length = 0;
+  const snap2 = await cachedSync.sync();
+  assert.equal(snap2.snapshotId, snap1.snapshotId);
+  assert.equal(fetchedHistory.flat().includes(addrs.leafPagePda(0).address), false, "warm sync 2 reuses cached LeafPage #0");
+  assert.equal(fetchedHistory.flat().includes(addrs.memoPagePda(0).address), false, "warm sync 2 reuses cached MemoPage #0");
+  assert.ok(fetchedHistory.flat().includes(addrs.leafPagePda(1).address), "warm sync 2 ALWAYS fetches active LeafPage #1");
+  assert.ok(fetchedHistory.flat().includes(addrs.memoPagePda(1).address), "warm sync 2 ALWAYS fetches active MemoPage #1");
+
+  // 2. Raw-only provider (no getMultipleAccountsOwned) NEVER caches completed pages!
+  const rawFetched = [];
+  const rawSync = new GmaSyncEngine(
+    {
+      async getMultipleAccounts(keys) {
+        rawFetched.push([...keys]);
+        return keys.map((k) => store().get(k) ?? null);
+      },
+    },
+    addrs,
+  );
+  await rawSync.sync();
+  rawFetched.length = 0;
+  await rawSync.sync();
+  assert.ok(rawFetched.flat().includes(addrs.leafPagePda(0).address), "raw-only provider stays on fresh reads");
+  assert.ok(rawFetched.flat().includes(addrs.memoPagePda(0).address), "raw-only provider stays on fresh reads");
+
+  // 3. Stale/corrupted cache entry triggers at most ONE cold retry inside runSync and recovers cleanly!
+  // Simulate cached page mismatch by flipping a byte inside the private cache entry via a second sync after corrupting the live cache
+  // (we verify by mutating a cached entry via an equivalent stale-chain swap: keep nextSeq identical, roll back authVersion to 0 and back, or tamper internal cache)
+  const internalMap = cachedSync["pageCache"]["entries"];
+  const leaf0Key = Array.from(internalMap.keys()).find((k) => k.endsWith("|leaf|0"));
+  assert.ok(leaf0Key);
+  internalMap.get(leaf0Key).data[LEAF_PAGE_HDR] ^= 0xff; // corrupt cached completed LeafPage #0
+  fetchedHistory.length = 0;
+  const recoveredSnap = await cachedSync.sync();
+  assert.equal(recoveredSnap.snapshotId, snap1.snapshotId, "bounded single cold retry evicted corrupt cache and recovered!");
+  assert.ok(fetchedHistory.flat().includes(addrs.leafPagePda(0).address), "cold retry re-fetched LeafPage #0 fresh");
+
+  // 4. SolanaRpcGmaProvider.getMultipleAccountsOwned rejects foreign owner!
+  const foreignRpcProvider = new SolanaRpcGmaProvider(
+    "https://rpc.test",
+    async () =>
+      Response.json({
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          value: [{ data: [Buffer.from(pool).toString("base64"), "base64"], owner: SYSTEM_PROGRAM_ID }],
+        },
+      }),
+  );
+  await assert.rejects(
+    () => foreignRpcProvider.getMultipleAccountsOwned([addrs.maspPoolPda], DEFAULT_PROGRAM_ID),
+    /owner mismatch/i,
+  );
+
+  // 5. GET /v1/ledger/pages snapshotId interop: omitted (old client) works, matching works, mismatched (even with same nextSeq!) returns 409 SNAPSHOT_CHANGED!
+  const op = parseOperatorSecretKey("6e".repeat(32));
+  const policy = new GatewayPolicyEngine({
+    programId: DEFAULT_PROGRAM_ID,
+    cluster: "devnet",
+    feePayer: op.publicKey,
+    pricingMode: "subsidized",
+    maxRequestsPerMinute: 1_000,
+  });
+  const { executor } = relayExecutorMock();
+  const handler = createGatewayHandler({
+    sync: cachedSync,
+    pool: new ProofBufSlotAllocator({ programId: DEFAULT_PROGRAM_ID, feePayer: op.publicKey }),
+    policy,
+    executor,
+    logger: () => {},
+  });
+
+  // Old client omitting snapshotId
+  const p0 = await handler(new Request("https://gw.test/v1/ledger/pages?limit=1"));
+  assert.equal(p0.status, 200);
+  const p0Json = await p0.json();
+  assert.equal(p0Json.snapshotNextSeq, 260);
+  assert.equal(p0Json.snapshotId, snap1.snapshotId);
+
+  // New client passing matching snapshotId
+  const p1 = await handler(new Request(`https://gw.test/v1/ledger/pages?fromLeafPage=1&snapshotNextSeq=260&snapshotId=${p0Json.snapshotId}`));
+  assert.equal(p1.status, 200);
+
+  // Malformed snapshotId -> 400 INVALID_REQUEST
+  const badSnapId = await handler(new Request("https://gw.test/v1/ledger/pages?snapshotId=not-a-hex-digest"));
+  assert.equal(badSnapId.status, 400);
+  assert.equal((await badSnapId.json()).error, "INVALID_REQUEST");
+
+  // Simulate history catch-up advancing PoolConfig (authVersion 0 -> 1 or authMemoCount change) WITHOUT changing nextSeq!
+  currentCfg = mkCfg(0, new Uint8Array(32), 0); // different snapshotId, identical nextSeq=260!
+  cachedSync.ledgerChanged();
+  const shifted = await handler(
+    new Request(`https://gw.test/v1/ledger/pages?fromLeafPage=1&snapshotNextSeq=260&snapshotId=${p0Json.snapshotId}`),
+  );
+  assert.equal(shifted.status, 409, "changed PoolConfig auth state with same nextSeq MUST return 409 SNAPSHOT_CHANGED");
+  const shiftedJson = await shifted.json();
+  assert.equal(shiftedJson.error, "SNAPSHOT_CHANGED");
+  assert.equal(shiftedJson.details.snapshotNextSeq, 260);
+  assert.notEqual(shiftedJson.details.snapshotId, p0Json.snapshotId);
 });

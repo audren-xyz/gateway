@@ -11,7 +11,7 @@
   },
   "dependencies": {
     "@audren-xyz/gateway-core": "workspace:*",
-    "@audren-xyz/sdk": "^1.23.0"
+    "@audren-xyz/sdk": "^1.24.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

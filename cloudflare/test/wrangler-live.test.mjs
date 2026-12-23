@@ -381,3 +381,20 @@ test("Cloudflare runtime: relay work is registered with waitUntil, the operator 
   assert.equal((await rt.handler(from("2001:db8:5:7::1"))).status, 200);
   assert.equal((await rt.handler(from("203.0.113.77"))).status, 200);
 });
+
+test("Cloudflare Worker resolved SDK WASM artifact matches canonical digest & compiles cleanly via WebAssembly.Module", async () => {
+  const { createRequire } = await import("node:module");
+  const { readFileSync } = await import("node:fs");
+  const { createHash } = await import("node:crypto");
+  const { CANONICAL_WASM_BYTES, CANONICAL_WASM_SHA256 } = await import("@audren-xyz/sdk");
+  const { AudrenWasmProver } = await import("@audren-xyz/sdk/prover");
+  const req = createRequire(import.meta.url);
+  const wasmPath = req.resolve("@audren-xyz/sdk/wasm/audren_prover.wasm");
+  const wasmBytes = readFileSync(wasmPath);
+  assert.equal(wasmBytes.byteLength, CANONICAL_WASM_BYTES, "resolved SDK WASM byte length must match CANONICAL_WASM_BYTES");
+  const actualSha = createHash("sha256").update(wasmBytes).digest("hex");
+  assert.equal(actualSha, CANONICAL_WASM_SHA256, "resolved SDK WASM SHA-256 must match CANONICAL_WASM_SHA256");
+  const mod = await WebAssembly.compile(wasmBytes);
+  const prover = await AudrenWasmProver.fromModule(mod);
+  assert.ok(prover, "AudrenWasmProver.fromModule must initialize from canonical compiled module");
+});

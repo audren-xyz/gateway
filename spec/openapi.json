@@ -47,6 +47,7 @@
           { "name": "fromMemoPage", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0, "default": 0 } },
           { "name": "fromCtPage", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0, "default": 0 } },
           { "name": "snapshotNextSeq", "in": "query", "required": false, "description": "Optional snapshot nextSeq pin returned by page 0; returns 409 SNAPSHOT_CHANGED if the ledger advances mid-pagination", "schema": { "type": "integer", "minimum": 0 } },
+          { "name": "snapshotId", "in": "query", "required": false, "description": "Optional 64-hex versioned snapshot identity (program, epoch, nextSeq, nfCount, active memo/ct page cursors, authVersion, authenticated counts, and rolling chain heads) returned by page 0; returns 409 SNAPSHOT_CHANGED if any bound field changes mid-pagination", "schema": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" } },
           { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 50 } }
         ],
         "responses": {
@@ -55,12 +56,12 @@
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/LedgerPagesResponse" } } }
           },
           "400": {
-            "description": "Invalid pagination cursor, snapshotNextSeq, or limit outside 1..100 (INVALID_REQUEST)",
+            "description": "Invalid pagination cursor, snapshotNextSeq, snapshotId, or limit outside 1..100 (INVALID_REQUEST)",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
           },
           "403": { "$ref": "#/components/responses/OriginNotAllowed" },
           "409": {
-            "description": "Requested snapshotNextSeq no longer matches current ledger snapshot (SNAPSHOT_CHANGED); the current value is in details.snapshotNextSeq",
+            "description": "Requested snapshotNextSeq or snapshotId no longer matches current ledger snapshot (SNAPSHOT_CHANGED); the current values are in details.snapshotNextSeq and details.snapshotId",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
           },
           "429": { "$ref": "#/components/responses/RateLimited" },
@@ -191,7 +192,7 @@
     "/v1/relay/card": {
       "post": {
         "summary": "Relay a single-transaction Spending Card instruction (0x0F CardPay, 0x11 CardReclaim, 0x12 CardSwap)",
-        "description": "On an operator-signed gateway send instructionBase64 with accounts: the gateway reads the on-chain CardAccount (accounts[1]) and takes the card's asset kind, mint and token program from it. It applies the mint allow-list to that mint, verifies the Card's signature over this instruction and its accounts before it locks or counts anything, requires the exact 0x0F account layout, and may create two token accounts, both for the card's own mint, and nothing else: the recipient's associated token account in the recipient slot of a token-card 0x0F CardPay (named in ensureAtas) and, in a relay whose fee pays for that account, the operator's own fee token account for the mint when it does not exist yet. On a cost-recovery gateway the recipient's account is created only by a tap whose fee covers it (quote with createRecipientAta=true); a subsidized gateway creates it from its daily budget. No token account is ever created for a native-SOL card, for 0x11 or 0x12, or under a token program other than SPL Token / Token-2022; other ensureAtas entries are ignored. A gateway with info.autoCreateAtas=false creates none and answers 422 ATA_REQUIRES_PRECREATION when the named recipient account does not exist. On a gateway without an operator key send serializedTxBase64: a complete client-signed transaction (legacy, v0, 0x81 or 0x82) that invokes the Audren program and otherwise only Compute Budget instructions and Associated Token Account creation. The gateway forwards it and reports confirmed only if it observed the confirmation.",
+        "description": "On an operator-signed gateway send instructionBase64 with accounts: if the caller supplies an optional operationId it is claimed first (an identical in-flight retry with the same operationId answers 202 with status='in_progress', and the claim is released if validation fails). Next the gateway reads the on-chain CardAccount (accounts[1]), takes the card's asset kind, mint and token program from it, applies the mint allow-list, and verifies the Card's signature over this instruction and its accounts before acquiring the per-Card concurrency/relay lock or holding operator budget. Without a matching operationId, a concurrent request that reaches a held Card lock answers 409 RELAY_IN_FLIGHT (whereas exhausted global card relay concurrency answers 503 SLOTS_BUSY first). Note that gateway locks only protect against accidental duplicate submissions to the same honest operator and do not establish cross-device WOTS+ signing exclusivity. The gateway requires the exact 0x0F account layout, and may create two token accounts, both for the card's own mint, and nothing else: the recipient's associated token account in the recipient slot of a token-card 0x0F CardPay (named in ensureAtas) and, in a relay whose fee pays for that account, the operator's own fee token account for the mint when it does not exist yet. On a cost-recovery gateway the recipient's account is created only by a tap whose fee covers it (quote with createRecipientAta=true); a subsidized gateway creates it from its daily budget. No token account is ever created for a native-SOL card, for 0x11 or 0x12, or under a token program other than SPL Token / Token-2022; other ensureAtas entries are ignored. A gateway with info.autoCreateAtas=false creates none and answers 422 ATA_REQUIRES_PRECREATION when the named recipient account does not exist. On a gateway without an operator key send serializedTxBase64: a complete client-signed transaction (legacy, v0, 0x81 or 0x82) that invokes the Audren program and otherwise only Compute Budget instructions and Associated Token Account creation. The gateway forwards it and reports confirmed only if it observed the confirmation.",
         "requestBody": {
           "required": true,
           "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RelayCardRequest" } } }
@@ -580,6 +581,7 @@
           "programId": { "type": "string" },
           "cluster": { "type": "string", "enum": ["mainnet-beta", "devnet", "localnet"] },
           "snapshotNextSeq": { "type": "integer" },
+          "snapshotId": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Versioned snapshot digest binding program, epoch, nextSeq, nfCount, active memo/ct page cursors, authVersion, authenticated counts, and rolling SHA-256 chain heads." },
           "nextSeq": { "type": "integer" },
           "nfCount": { "type": "integer" },
           "leafPageCount": { "type": "integer" },
