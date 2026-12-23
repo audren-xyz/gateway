@@ -75,7 +75,7 @@ async function runServerTest(handler) {
   }
 }
 
-test("Live HTTP Gateway v1 server passes 9/9 @audren-xyz/gateway-conformance", async () => {
+test("Live HTTP Gateway v1 server passes 10/10 @audren-xyz/gateway-conformance", async () => {
   const pid = DEFAULT_PROGRAM_ID;
   const addrs = createGmaAddressDeriver(pid);
   const accMap = makeEmptyEpochMap(addrs);
@@ -98,10 +98,10 @@ test("Live HTTP Gateway v1 server passes 9/9 @audren-xyz/gateway-conformance", a
   });
   const report = await runServerTest(handler);
   assert.equal(report.failed, 0, JSON.stringify(report.checks, null, 2));
-  assert.equal(report.passed, 9);
+  assert.equal(report.passed, 10);
 });
 
-test("Token-2022-only allowlist gateway passes 9/9 conformance (incl. 200 OK on Token-2022 card_pay)", async () => {
+test("Token-2022-only allowlist gateway passes 10/10 conformance (incl. 200 OK on Token-2022 card_pay)", async () => {
   const pid = DEFAULT_PROGRAM_ID;
   const t22Mint = "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo";
   const addrs = createGmaAddressDeriver(pid);
@@ -149,7 +149,7 @@ test("Token-2022-only allowlist gateway passes 9/9 conformance (incl. 200 OK on 
   });
   const report = await runServerTest(handler);
   assert.equal(report.failed, 0, JSON.stringify(report.checks, null, 2));
-  assert.equal(report.passed, 9);
+  assert.equal(report.passed, 10);
 });
 
 /** A cost-recovery gateway relaying WSOL plus one Token-2022 mint, with the given policy overrides. */
@@ -216,7 +216,7 @@ test("A relayable mint the operator does not price is conformant when it answers
 
   const report = await runServerTest(handler);
   assert.equal(report.failed, 0, JSON.stringify(report.checks, null, 2));
-  assert.equal(report.passed, 9);
+  assert.equal(report.passed, 10);
 });
 
 test("A mint the gateway publishes a fee account for must quote: an unpriced fee asset fails conformance", async () => {
@@ -271,7 +271,7 @@ test("An operator-signed gateway must reject malformed relays itself: 400 passes
   assert.equal(info.relayMode, "operator-signed");
   const report = await runServerTest(handler);
   assert.equal(report.failed, 0, JSON.stringify(report.checks, null, 2));
-  assert.equal(report.passed, 9);
+  assert.equal(report.passed, 10);
   assert.ok(!rpcMethods.includes("sendTransaction"), "a conformance run sends no transaction through the operator's key");
 
   // A gateway that claims to sign relays and still answers 503 to a malformed one fails the run.

@@ -17,6 +17,8 @@
  *    `/v1/ledger/pages` is cacheable for 2 s and is not part of this check)
  * 9. Relay routes bound their inputs before doing any work (oversized pubkeys, relays without accounts
  *    and malformed `operationId` escapes all answer `400`)
+ * 10. `GET /v1/ledger/pages` returns valid `snapshotNextSeq`, 64-hex `snapshotId`, `programId`, `epoch`,
+ *     and rejects a mismatched `snapshotId` with `409 SNAPSHOT_CHANGED`
  */
 
 export interface ConformanceReport {
@@ -323,6 +325,36 @@ export async function runGatewayConformance(
     if (Date.now() - started > 10_000) {
       throw new Error("input-bound checks took over 10 s; malformed input must be rejected without expensive work");
     }
+  });
+
+  await run("GET /v1/ledger/pages returns versioned snapshotId and enforces 409 SNAPSHOT_CHANGED", async () => {
+    const r = await fetch(`${url}/v1/ledger/pages?limit=1`);
+    if (r.status !== 200) throw new Error(`ledger/pages status ${r.status}`);
+    const j = (await r.json()) as Record<string, unknown>;
+    if (
+      j.protocol !== "audren-gateway/v1" ||
+      typeof j.programId !== "string" ||
+      !isAddress(j.programId) ||
+      typeof j.epoch !== "number" ||
+      !Number.isInteger(j.epoch) ||
+      typeof j.snapshotNextSeq !== "number" ||
+      !Number.isInteger(j.snapshotNextSeq) ||
+      typeof j.snapshotId !== "string" ||
+      !HEX_64_RE.test(j.snapshotId) ||
+      typeof j.poolBase64 !== "string" ||
+      typeof j.configBase64 !== "string"
+    ) {
+      throw new Error(`invalid /v1/ledger/pages payload: ${JSON.stringify(j).slice(0, 300)}`);
+    }
+    const mismatchedId = j.snapshotId.startsWith("0") ? `f${j.snapshotId.slice(1)}` : `0${j.snapshotId.slice(1)}`;
+    const r409 = await fetch(`${url}/v1/ledger/pages?limit=1&snapshotId=${mismatchedId}`);
+    if (r409.status !== 409) throw new Error(`expected 409 SNAPSHOT_CHANGED for mismatched snapshotId, got ${r409.status}`);
+    const e409 = (await r409.json()) as Record<string, unknown>;
+    if (e409.error !== "SNAPSHOT_CHANGED" || typeof e409.message !== "string") {
+      throw new Error(`expected SNAPSHOT_CHANGED envelope, got ${JSON.stringify(e409)}`);
+    }
+    const r400 = await fetch(`${url}/v1/ledger/pages?limit=1&snapshotId=not-hex`);
+    if (r400.status !== 400) throw new Error(`expected 400 INVALID_REQUEST for malformed snapshotId, got ${r400.status}`);
   });
 
   return {

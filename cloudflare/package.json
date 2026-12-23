@@ -15,7 +15,7 @@
   },
   "dependencies": {
     "@audren-xyz/gateway-core": "^1.15.0",
-    "@audren-xyz/sdk": "^1.24.0"
+    "@audren-xyz/sdk": "^1.24.1"
   },
   "cloudflare": {
     "bindings": {

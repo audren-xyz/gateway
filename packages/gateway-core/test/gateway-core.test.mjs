@@ -3655,3 +3655,34 @@ test("Item 4: Owner-verified session page cache, single cold retry on corruption
   assert.equal(shiftedJson.details.snapshotNextSeq, 260);
   assert.notEqual(shiftedJson.details.snapshotId, p0Json.snapshotId);
 });
+
+test("Hardening regression: GmaSyncEngine retries cold moving-ledger snapshot races when MaspPool advances mid-sync", async () => {
+  const addrs = createGmaAddressDeriver(DEFAULT_PROGRAM_ID);
+  const s1 = buildMockEpochAccounts({ leafCount: 1 });
+  const s2 = buildMockEpochAccounts({ leafCount: 2 });
+  const leaf0Key = addrs.leafPagePda(0).address;
+  const memo0Key = addrs.memoPagePda(0).address;
+  const ct0Key = addrs.ctPagePda(0).address;
+
+  let headerReads = 0;
+  const racingProvider = {
+    async getMultipleAccounts(keys) {
+      if (keys[0] === addrs.maspPoolPda) headerReads++;
+      // First header read returns s1 (nextSeq=1), while leaf fetch sees s2 (2 leaves -> mismatch!);
+      // subsequent header re-read & retry see s2 (nextSeq=2) and converge!
+      const cur = headerReads === 1 ? s1 : s2;
+      return keys.map((k) => {
+        if (k === addrs.maspPoolPda) return cur.pool;
+        if (k === addrs.poolConfigPda) return cur.cfg;
+        if (k === leaf0Key) return s2.leafPage;
+        if (k === memo0Key) return cur.memoPage;
+        if (k === ct0Key) return cur.ctPage;
+        return null;
+      });
+    },
+  };
+  const sync = new GmaSyncEngine(racingProvider, addrs);
+  const snap = await sync.sync({ force: true });
+  assert.equal(snap.nextSeq, 2, "cold moving-ledger race must converge to nextSeq=2 instead of failing 503");
+  assert.ok(headerReads >= 3, `expected header re-read + retry, got ${headerReads} header reads`);
+});

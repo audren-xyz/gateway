@@ -1,6 +1,6 @@
 {
   "name": "@audren-xyz/gateway-conformance",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "type": "module",
   "description": "Live HTTP conformance suite for any audren-gateway/v1 endpoint.",
   "publishConfig": {
@@ -21,12 +21,13 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json && node -e \"require('fs').chmodSync('dist/cli.js', 0o755)\"",
+    "prepack": "pnpm build",
     "typecheck": "tsc --noEmit",
     "test": "pnpm build && node --test test/*.test.mjs"
   },
   "devDependencies": {
     "@audren-xyz/gateway-core": "workspace:*",
-    "@audren-xyz/sdk": "^1.24.0",
+    "@audren-xyz/sdk": "^1.24.1",
     "@types/node": "^22.0.0",
     "typescript": "7.0.2"
   },

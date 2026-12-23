@@ -15,9 +15,8 @@ import {
   COMPACT_MEMO_CAP,
   COMPACT_MEMO_PAGE_SIZE,
   computeLedgerSnapshotId,
-  CT_PAGE_HDR,
+  CT_PAGE_CAP,
   CT_PAGE_SIZE,
-  CT_REC_HDR,
   ImtClient,
   imtActiveDepth,
   ImtShardClient,
@@ -31,7 +30,6 @@ import {
   POOL_CFG_AUTH_VERSION_V1,
   RedundantForestClient,
   sha256Slices,
-  STEALTH_XWING_MAIL_LEN,
   VerifiedLedgerPageCache,
   type DigestKb,
   type PdaResult,
@@ -48,7 +46,7 @@ export const PREOPEN_FILL_PCT = 85;
 const FOREST_SNAPSHOT_CACHE_SIZE = 8;
 const SYNC_FAILURE_BACKOFF_MS = 1_000;
 /** X-Wing mails one `CiphertextPage` holds (8). */
-export const CT_PAGE_MAILS = Math.floor((CT_PAGE_SIZE - CT_PAGE_HDR) / (CT_REC_HDR + STEALTH_XWING_MAIL_LEN));
+export const CT_PAGE_MAILS = CT_PAGE_CAP;
 
 /** Who a ledger read is for: a relay the operator will pay for, or a public read route. */
 export type LedgerReadPriority = "public" | "relay";
@@ -429,11 +427,15 @@ export class GmaSyncEngine {
     const u16At = (raw: Uint8Array, at: number): number =>
       new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getUint16(at, true);
 
-    // Allow at most ONE cold retry inside the shared in-flight sync if a cache-backed verification fails,
-    // preserving priority and RPC budgets before propagating to `SYNC_FAILURE_BACKOFF_MS`.
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const allowCache = ownerVerified && attempt === 0;
+    // Retry up to 4 attempts total inside the shared in-flight sync:
+    //  - if a cache-backed attempt fails verification, evict the epoch cache and retry cold;
+    //  - if a cold attempt fails verification, re-read `MaspPool` and `PoolConfig` and retry
+    //    when either header moved mid-sync (mirroring `AudrenLedgerState.syncFromRpc`).
+    let allowCache = ownerVerified;
+    for (let attempt = 0; attempt < 4; attempt++) {
       let usedCachedPages = false;
+      let seenPoolRaw: Uint8Array | null = null;
+      let seenCfgRaw: Uint8Array | null = null;
 
       const startedAtMs = Date.now();
       const headerKeys = this.addrs.checkpointRingPda
@@ -442,32 +444,34 @@ export class GmaSyncEngine {
       const [poolRaw, cfgRaw, ckptRaw] = await this.fetchBatched(headerKeys, priority, expectedOwner);
       if (!poolRaw) throw new Error(`MaspPool (${this.addrs.maspPoolPda}) missing on RPC`);
       if (!cfgRaw) throw new Error(`PoolConfig (${this.addrs.poolConfigPda}) missing on RPC`);
+      seenPoolRaw = poolRaw;
+      seenCfgRaw = cfgRaw;
 
-      const pool = parseMaspPool(poolRaw);
-      const config = parsePoolConfig(cfgRaw);
-      if (pool.epoch !== this.addrs.epoch || config.epoch !== this.addrs.epoch) {
-        throw new Error(`Epoch mismatch on RPC: pool=${pool.epoch}, cfg=${config.epoch}, expected=${this.addrs.epoch}`);
-      }
+        const pool = parseMaspPool(poolRaw);
+        const config = parsePoolConfig(cfgRaw);
+        if (pool.epoch !== this.addrs.epoch || config.epoch !== this.addrs.epoch) {
+          throw new Error(`Epoch mismatch on RPC: pool=${pool.epoch}, cfg=${config.epoch}, expected=${this.addrs.epoch}`);
+        }
 
-      const pageCounts = [pool.leafPageCount, pool.nfPageCount, config.activeMemoPage + 1, config.activeCtPage + 1];
-      if (pageCounts.some((n) => !Number.isSafeInteger(n) || n < 0) || pageCounts.reduce((a, n) => a + n, 0) > MAX_SYNCED_LEDGER_PAGES) {
-        throw new Error(`Ledger page counts reported on RPC exceed this gateway's sync limit of ${MAX_SYNCED_LEDGER_PAGES} pages`);
-      }
+        const pageCounts = [pool.leafPageCount, pool.nfPageCount, config.activeMemoPage + 1, config.activeCtPage + 1];
+        if (pageCounts.some((n) => !Number.isSafeInteger(n) || n < 0) || pageCounts.reduce((a, n) => a + n, 0) > MAX_SYNCED_LEDGER_PAGES) {
+          throw new Error(`Ledger page counts reported on RPC exceed this gateway's sync limit of ${MAX_SYNCED_LEDGER_PAGES} pages`);
+        }
 
-      const leafPagesRaw: Array<Uint8Array | null> = new Array(pool.leafPageCount).fill(null);
-      const nfPagesRaw: Array<Uint8Array | null> = new Array(pool.nfPageCount).fill(null);
-      const memoPages: Array<Uint8Array | null> = new Array(config.activeMemoPage + 1).fill(null);
-      const ctPages: Array<Uint8Array | null> = new Array(config.activeCtPage + 1).fill(null);
+        const leafPagesRaw: Array<Uint8Array | null> = new Array(pool.leafPageCount).fill(null);
+        const nfPagesRaw: Array<Uint8Array | null> = new Array(pool.nfPageCount).fill(null);
+        const memoPages: Array<Uint8Array | null> = new Array(config.activeMemoPage + 1).fill(null);
+        const ctPages: Array<Uint8Array | null> = new Array(config.activeCtPage + 1).fill(null);
 
-      const verifiedMemoHeads = new Map<number, { startHead: Uint8Array; endHead: Uint8Array }>();
-      const verifiedCtHeads = new Map<number, { startHead: Uint8Array; endHead: Uint8Array }>();
+        const verifiedMemoHeads = new Map<number, { startHead: Uint8Array; endHead: Uint8Array }>();
+        const verifiedCtHeads = new Map<number, { startHead: Uint8Array; endHead: Uint8Array }>();
 
-      const keysToFetch: string[] = [];
-      const fetchTargets: Array<{ kind: "leaf" | "nf" | "memo" | "ct" | "next"; idx: number }> = [];
+        const keysToFetch: string[] = [];
+        const fetchTargets: Array<{ kind: "leaf" | "nf" | "memo" | "ct" | "next"; idx: number }> = [];
 
-      // Phase 1: LeafPage reuse (completed pages < leafPageCount - 1 only)
-      for (let i = 0; i < pool.leafPageCount; i++) {
-        const hit =
+        // Phase 1: LeafPage reuse (completed pages < leafPageCount - 1 only)
+        for (let i = 0; i < pool.leafPageCount; i++) {
+          const hit =
           allowCache && i + 1 < pool.leafPageCount
             ? this.pageCache.get(cacheScope, this.addrs.programId, this.addrs.epoch, "leaf", i)
             : null;
@@ -715,11 +719,26 @@ export class GmaSyncEngine {
         this.readStartedAtMs = startedAtMs;
         return this.snapshot();
       } catch (err) {
-        if (usedCachedPages && attempt === 0) {
+        if (usedCachedPages) {
           this.pageCache.evictEpoch(cacheScope, this.addrs.programId, this.addrs.epoch);
-          continue;
+          allowCache = false;
+          if (attempt < 3) continue;
+          throw err;
         }
-        throw err;
+        if (attempt >= 3 || !seenPoolRaw || !seenCfgRaw) throw err;
+        let nowPool: Uint8Array | null = null;
+        let nowCfg: Uint8Array | null = null;
+        try {
+          [nowPool, nowCfg] = await this.fetchBatched(
+            [this.addrs.maspPoolPda, this.addrs.poolConfigPda],
+            priority,
+            expectedOwner,
+          );
+        } catch {
+          throw err;
+        }
+        if (!nowPool || !nowCfg) throw err;
+        if (bytesEqual(nowPool, seenPoolRaw) && bytesEqual(nowCfg, seenCfgRaw)) throw err;
       }
     }
     throw new Error("Unreachable: sync retry loop exhausted");

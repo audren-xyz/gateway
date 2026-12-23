@@ -97,7 +97,7 @@ async function waitForReady(url, timeoutMs = 25000) {
   throw new Error(`wrangler dev did not become ready at ${url} within ${timeoutMs}ms`);
 }
 
-test("The Worker boots under wrangler dev with no operator key, serves the read routes against a mock RPC and refuses malformed relays", async () => {
+test("The Worker boots under wrangler dev with a test operator key, serves the read routes against a mock RPC and refuses malformed relays", async () => {
   const { map } = buildMockSolanaAccounts();
   let rpcSendCount = 0;
 

@@ -1,4 +1,4 @@
-# `@audren-xyz/gateway-conformance` (`v1.5.1`)
+# `@audren-xyz/gateway-conformance` (`v1.6.1`)
 
 Black-box HTTP conformance runner for any live `audren-gateway/v1` deployment.
 
@@ -6,7 +6,7 @@ Black-box HTTP conformance runner for any live `audren-gateway/v1` deployment.
 npx --yes @audren-xyz/gateway-conformance --require-ready https://gateway.audren.xyz
 ```
 
-Nine checks, about 95 rate-limit units against the default budget of 120 a minute (a `429` is waited out for its `retry-after`, at most twice per request):
+Ten checks, about 97 rate-limit units against the default budget of 120 a minute (a `429` is waited out for its `retry-after`, at most twice per request):
 
 1. `/v1/info`: protocol, mint policy, pricing mode.
 2. `/v1/health`: 64-hex `forestRootHex`, `cmRootHex` and `nfRootHex`, a boolean `ready` and a `blockers` list; with `--require-ready`, `ready: true` and no blockers.
@@ -17,6 +17,7 @@ Nine checks, about 95 rate-limit units against the default budget of 120 a minut
 7. An unknown route and an unknown `operationId` answer `404` with the JSON error envelope.
 8. Error bodies are `{ error: UPPER_SNAKE_CODE, message, details? }`, and the info and error responses probed carry `nosniff` and `no-store` (`/v1/ledger/pages` is public and cacheable for 2 s; it is not part of this check).
 9. Relay routes bound their inputs (oversized pubkeys, relays without accounts, malformed `operationId` escapes) before doing any work. A gateway that reports `relayMode: "operator-signed"` must answer these with `400`; one without an operator key may answer `503`.
+10. `/v1/ledger/pages`: returns valid `snapshotNextSeq`, 64-hex `snapshotId`, `programId`, `epoch`, and base64 `poolBase64`/`configBase64`, and rejects a mismatched `snapshotId` with `409 SNAPSHOT_CHANGED`.
 
 The runner does not send a valid proof, so it does not show that a gateway can settle: use the SDK's end-to-end script against a funded gateway for that.
 
