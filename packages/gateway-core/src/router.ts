@@ -7,6 +7,7 @@
  */
 
 import {
+  ASSET_VAULT_SIZE,
   base58Encode,
   bytesToHex,
   CARD_ACCOUNT_SIZE,
@@ -16,6 +17,8 @@ import {
   hexToBytes,
   IX_TAG,
   maspPoolPda,
+  MAX_TICKET_EXPIRY_SLOTS,
+  parseAssetVault,
   parseCardState,
   parseDefiTicket,
   poolConfigPda,
@@ -52,6 +55,7 @@ import {
   type LedgerOpens,
   type LedgerPageRef,
 } from "./ledger-rent.js";
+import { computeToken2022TransferFee, type OnChainMintInfo } from "./mint-inspector.js";
 import { deriveAssociatedTokenAddress, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID } from "./pda.js";
 import {
   FREE_CARD_TAPS_PER_DAY,
@@ -130,8 +134,9 @@ export interface RelayResult {
 export interface RelayExecutor {
   readonly isOperatorSigned?: boolean;
   getOperatorBalanceLamports?(priority?: "public" | "relay"): Promise<bigint | undefined>;
+  /** Current Solana slot; required for operator-signed relays (unused by passthrough gateways). */
   getSlot?(priority?: "public" | "relay"): Promise<bigint>;
-  /** Reads at most `maxDataBytes` leading bytes of one account. */
+  /** Reads at most `maxDataBytes` leading bytes of one account; required for operator-signed relays (unused by passthrough gateways). */
   getAccountInfo?(
     address: string,
     opts?: { maxDataBytes?: number; priority?: "public" | "relay" },
@@ -441,6 +446,9 @@ const VALID_CARD_OPCODES = new Set<number>([IX_TAG.CardPay, IX_TAG.CardReclaim, 
 const CARD_MAGIC = "AUDRCRD1";
 /** A proof whose `validUntilSlot` is closer than this (about one minute) cannot finish a multi-transaction relay. */
 export const VALID_UNTIL_SAFETY_MARGIN_SLOTS = 150n;
+/** Maximum notes per epoch (`889,192,448`) and safety headroom before refusing new DeFi ticket opens. */
+const MAX_EPOCH_NOTES = 889_192_448;
+const DEFI_EPOCH_CAPACITY_HEADROOM = 256;
 /** After a relay fails with operator fees already spent, its note, ticket or Card waits this long. */
 export const FAILED_RELAY_COOLDOWN_MS = 60_000;
 /** Longest wait after repeated paid-for failures of one note, ticket, Card or client. */
@@ -1640,7 +1648,7 @@ export function createGatewayHandler(
         try {
           const programId = deps.policy.config.programId;
           const epoch = deps.policy.config.epoch;
-          const snap = await requireFreshLedger("relay");
+          let snap = await requireFreshLedger("relay");
 
           if (kind === "heavy_settle") {
             // `[0x0E, 1]` refunds an expired ticket; `[0x0E, 0, hasMemoPage2, ...router data]` executes the swap.
@@ -1654,6 +1662,13 @@ export function createGatewayHandler(
                 400,
                 "INVALID_SETTLEMENT_IX",
                 "heavy_settle requires a 0x0E SettleDefiEscrow instruction of the exact length its mode takes, with its 18 fixed accounts.",
+              );
+            }
+            if (settleMode === 0 && snap.paused !== 0) {
+              throw new GatewayHttpError(
+                503,
+                "POOL_PAUSED",
+                "Pool is currently paused; swap settlements are suspended, though expired tickets can still be refunded (mode=1).",
               );
             }
             verifyFixedAccounts(
@@ -1756,6 +1771,49 @@ export function createGatewayHandler(
               "Send the whole proof in proofBase64; the settlement instruction must carry no inline proof bytes (the gateway splices them).",
             );
           }
+          if (plan.boundRelayer !== undefined && plan.boundRelayer !== deps.policy.config.feePayer) {
+            throw new GatewayHttpError(
+              400,
+              "RELAYER_MISMATCH",
+              `Settlement instruction binds relayer ${plan.boundRelayer}, which does not match this gateway's fee payer (${deps.policy.config.feePayer}).`,
+            );
+          }
+          // If the settlement targets a newly pinned checkpoint not yet in the cached snapshot, refresh ONCE
+          // BEFORE pause/capacity checks, account verification, ledger-page planning, and fee quoting so all
+          // downstream checks and `openPages` reflect the exact refreshed chain state.
+          if (
+            plan.proofVerify?.useCheckpoint &&
+            !deps.sync.getForestSnapshotAt(plan.proofVerify.targetSeq, { useCheckpoint: true }) &&
+            typeof deps.sync.sync === "function"
+          ) {
+            snap = await viaRpc("refresh checkpoint ring state", () => deps.sync.sync({ priority: "relay" }));
+          }
+          // Mirror on-chain governance pause gates BEFORE uploading proof chunks:
+          // - PAUSE_HARD (2) blocks all Vault spends & swaps.
+          // - PAUSE_SOFT (1) blocks swaps and non-exit spends, keeping whole-note exits open.
+          const allowedUnderSoftPause =
+            (plan.discriminant === IX_TAG.SpendMasp || plan.discriminant === IX_TAG.FinishResumableSpend) &&
+            plan.nOut === 0 &&
+            plan.pubAmount + plan.feeAmount > 0n;
+          if (snap.paused === 2 || (snap.paused === 1 && !allowedUnderSoftPause)) {
+            throw new GatewayHttpError(
+              503,
+              "POOL_PAUSED",
+              snap.paused === 2
+                ? "Pool is in hard pause; Vault relays are suspended until unpaused."
+                : "Pool is in soft pause; only whole-note public exits remain open until unpaused.",
+            );
+          }
+          if (
+            plan.operation === "heavy_swap" &&
+            snap.nextSeq >= MAX_EPOCH_NOTES - DEFI_EPOCH_CAPACITY_HEADROOM
+          ) {
+            throw new GatewayHttpError(
+              503,
+              "EPOCH_NEAR_CAPACITY",
+              "This epoch is within 256 notes of capacity; refusing new 0x0D DeFi escrow opens so no ticket can become unsettleable.",
+            );
+          }
 
           // Every program-determined account is compared with the address the gateway derives itself,
           // before a single proof chunk is paid for.
@@ -1784,28 +1842,44 @@ export function createGatewayHandler(
           const subjects: RelaySubject[] = nullifierKeys.map((id) => ({ kind: "note", id }));
           await requireNoCooldown(subjects);
 
-          if (plan.validUntilSlot !== undefined) {
+          if (plan.validUntilSlot !== undefined || plan.ticketExpirySlot !== undefined) {
             const curSlot = await viaRpc("read the current slot", currentSlot);
-            if (curSlot > plan.validUntilSlot) {
-              throw new GatewayHttpError(
-                422,
-                "PROOF_EXPIRED",
-                `Proof validUntilSlot (${plan.validUntilSlot}) is already behind current Solana slot (${curSlot}); regenerate with a fresh deadline.`,
-              );
+            if (plan.validUntilSlot !== undefined) {
+              if (curSlot > plan.validUntilSlot) {
+                throw new GatewayHttpError(
+                  422,
+                  "PROOF_EXPIRED",
+                  `Proof validUntilSlot (${plan.validUntilSlot}) is already behind current Solana slot (${curSlot}); regenerate with a fresh deadline.`,
+                );
+              }
+              if (plan.validUntilSlot < curSlot + VALID_UNTIL_SAFETY_MARGIN_SLOTS) {
+                throw new GatewayHttpError(
+                  422,
+                  "PROOF_EXPIRES_TOO_SOON",
+                  `Proof validUntilSlot (${plan.validUntilSlot}) is less than ${VALID_UNTIL_SAFETY_MARGIN_SLOTS} slots ahead of current slot ${curSlot}; a multi-transaction relay cannot finish in time. Regenerate with a later deadline.`,
+                  { currentSlot: curSlot.toString(), minValidUntilSlot: (curSlot + VALID_UNTIL_SAFETY_MARGIN_SLOTS).toString() },
+                );
+              }
             }
-            if (plan.validUntilSlot < curSlot + VALID_UNTIL_SAFETY_MARGIN_SLOTS) {
-              throw new GatewayHttpError(
-                422,
-                "PROOF_EXPIRES_TOO_SOON",
-                `Proof validUntilSlot (${plan.validUntilSlot}) is less than ${VALID_UNTIL_SAFETY_MARGIN_SLOTS} slots ahead of current slot ${curSlot}; a multi-transaction relay cannot finish in time. Regenerate with a later deadline.`,
-                { currentSlot: curSlot.toString(), minValidUntilSlot: (curSlot + VALID_UNTIL_SAFETY_MARGIN_SLOTS).toString() },
-              );
+            if (plan.ticketExpirySlot !== undefined) {
+              if (curSlot >= plan.ticketExpirySlot) {
+                throw new GatewayHttpError(
+                  422,
+                  "TICKET_EXPIRED",
+                  `0x0D OpenDefiEscrow expirySlot (${plan.ticketExpirySlot}) is already at or behind current Solana slot (${curSlot}).`,
+                  { currentSlot: curSlot.toString(), expirySlot: plan.ticketExpirySlot.toString() },
+                );
+              }
+              if (plan.ticketExpirySlot > curSlot + MAX_TICKET_EXPIRY_SLOTS) {
+                throw new GatewayHttpError(
+                  422,
+                  "TICKET_EXPIRY_OUT_OF_RANGE",
+                  `0x0D OpenDefiEscrow expirySlot (${plan.ticketExpirySlot}) exceeds the on-chain maximum of ${MAX_TICKET_EXPIRY_SLOTS} slots ahead of current slot ${curSlot}.`,
+                  { currentSlot: curSlot.toString(), maxExpirySlot: (curSlot + MAX_TICKET_EXPIRY_SLOTS).toString() },
+                );
+              }
             }
           }
-
-          await viaRpc("inspect the relay's mints", async () => {
-            for (const m of plan.visibleMints) await deps.policy.assertRelayableMint(m.mint, m.tokenProgram);
-          });
 
           // Token accounts the settlement may need created: the escrow accounts the program derives,
           // and any account of the instruction that is the associated token account of an owner the
@@ -1818,6 +1892,117 @@ export function createGatewayHandler(
             if (!isTokenProgram(spec.tokenProgram)) continue;
             const ata = deriveAssociatedTokenAddress(spec.owner, spec.mint, spec.tokenProgram!);
             if (ata !== plan.feeDest && plan.allowedRecipientOrTokenAccounts.has(ata)) creatable.set(ata, spec);
+          }
+
+          const mintInfos = new Map<string, OnChainMintInfo | undefined>();
+          await viaRpc("inspect the relay's mints", async () => {
+            const inspected = new Set<string>();
+            for (const m of plan.visibleMints) {
+              const key = `${m.mint}|${m.tokenProgram}`;
+              if (inspected.has(key)) continue;
+              inspected.add(key);
+              mintInfos.set(key, await deps.policy.assertRelayableMint(m.mint, m.tokenProgram));
+            }
+            for (const spec of creatable.values()) {
+              const tp = spec.tokenProgram ?? SPL_TOKEN_PROGRAM_ID;
+              const key = `${spec.mint}|${tp}`;
+              if (inspected.has(key)) continue;
+              inspected.add(key);
+              mintInfos.set(key, await deps.policy.assertRelayableMint(spec.mint, tp));
+            }
+          });
+          if (plan.ticketSwapInAmount !== undefined && plan.visibleMints.length > 0) {
+            const src = plan.visibleMints[0];
+            const srcInfo = mintInfos.get(`${src.mint}|${src.tokenProgram}`);
+            if (srcInfo?.hasTransferFee) {
+              // Evaluate reachable 2-hop open + timeout-refund fee paths:
+              // 1. Open under active schedule, refund under active schedule.
+              // 2. If a future fee change is scheduled, open under active schedule and refund under scheduled schedule.
+              // 3. Only evaluate opening under the scheduled schedule when the current epoch is unknown or the
+              //    scheduled epoch is at most one epoch away (could activate on an epoch boundary during submission).
+              const activeHop1 =
+                plan.ticketSwapInAmount -
+                computeToken2022TransferFee(plan.ticketSwapInAmount, srcInfo.transferFeeBps, srcInfo.transferFeeMax);
+              const activeHop2 =
+                activeHop1 > 0n
+                  ? activeHop1 - computeToken2022TransferFee(activeHop1, srcInfo.transferFeeBps, srcInfo.transferFeeMax)
+                  : 0n;
+              if (activeHop1 <= 0n || activeHop2 <= 0n) {
+                throw new GatewayHttpError(
+                  422,
+                  "DUST_SWAP_AMOUNT",
+                  `0x0D OpenDefiEscrow swapInAmount (${plan.ticketSwapInAmount}) is too small to remain positive after Token-2022 transfer fees (${srcInfo.transferFeeBps} bps) on open and timeout refund.`,
+                );
+              }
+              if (srcInfo.scheduledTransferFeeBps !== undefined) {
+                const schedBps = srcInfo.scheduledTransferFeeBps;
+                const schedMax = srcInfo.scheduledTransferFeeMax;
+                const crossHop2 = activeHop1 - computeToken2022TransferFee(activeHop1, schedBps, schedMax);
+                const futureOpenReachable =
+                  Boolean(srcInfo.transferFeeEpochUnknown) ||
+                  srcInfo.transferFeeCurrentEpoch === undefined ||
+                  srcInfo.transferFeeNewerEpoch === undefined ||
+                  srcInfo.transferFeeNewerEpoch <= srcInfo.transferFeeCurrentEpoch ||
+                  (srcInfo.transferFeeNewerEpoch === srcInfo.transferFeeCurrentEpoch + 1n &&
+                    (srcInfo.transferFeeSlotsRemainingInEpoch === undefined ||
+                      srcInfo.transferFeeSlotsRemainingInEpoch <= 1_000n));
+                let futureOpenInsolvent = false;
+                if (futureOpenReachable) {
+                  const schedHop1 =
+                    plan.ticketSwapInAmount - computeToken2022TransferFee(plan.ticketSwapInAmount, schedBps, schedMax);
+                  const schedHop2 =
+                    schedHop1 > 0n ? schedHop1 - computeToken2022TransferFee(schedHop1, schedBps, schedMax) : 0n;
+                  futureOpenInsolvent = schedHop1 <= 0n || schedHop2 <= 0n;
+                }
+                if (crossHop2 <= 0n || futureOpenInsolvent) {
+                  throw new GatewayHttpError(
+                    422,
+                    "DUST_SWAP_AMOUNT",
+                    `0x0D OpenDefiEscrow swapInAmount (${plan.ticketSwapInAmount}) is too small to remain positive after Token-2022 transfer fees (${schedBps} bps scheduled) on open and timeout refund.`,
+                  );
+                }
+              }
+            }
+            if (plan.ticketSrcVault) {
+              const vaultInfo = await viaRpc("inspect the source AssetVault", () =>
+                readAccount(plan.ticketSrcVault!, ASSET_VAULT_SIZE),
+              );
+              if (!vaultInfo || vaultInfo.owner !== programId || vaultInfo.data.length !== ASSET_VAULT_SIZE) {
+                throw new GatewayHttpError(
+                  422,
+                  "INVALID_SOURCE_VAULT",
+                  "0x0D OpenDefiEscrow source AssetVault is missing or not a valid Audren AssetVault.",
+                  { srcVault: plan.ticketSrcVault },
+                );
+              }
+              let parsedVault: ReturnType<typeof parseAssetVault>;
+              try {
+                parsedVault = parseAssetVault(vaultInfo.data);
+              } catch {
+                throw new GatewayHttpError(
+                  422,
+                  "INVALID_SOURCE_VAULT",
+                  "0x0D OpenDefiEscrow source AssetVault account data is malformed.",
+                  { srcVault: plan.ticketSrcVault },
+                );
+              }
+              if (parsedVault.epoch !== epoch) {
+                throw new GatewayHttpError(
+                  422,
+                  "INVALID_SOURCE_VAULT",
+                  `0x0D OpenDefiEscrow source AssetVault epoch (${parsedVault.epoch}) does not match gateway epoch (${epoch}).`,
+                  { srcVault: plan.ticketSrcVault },
+                );
+              }
+              if (plan.ticketSwapInAmount < parsedVault.minDeposit) {
+                throw new GatewayHttpError(
+                  422,
+                  "SWAP_BELOW_VAULT_MINIMUM",
+                  `0x0D OpenDefiEscrow swapInAmount (${plan.ticketSwapInAmount}) is below the source AssetVault minimum (${parsedVault.minDeposit}).`,
+                  { swapInAmount: plan.ticketSwapInAmount.toString(), minDeposit: parsedVault.minDeposit.toString() },
+                );
+              }
+            }
           }
           // Everything the settlement cannot succeed without is looked up once, here, and the answer
           // is the one the fee is priced from and the one the executor acts on.
@@ -1890,7 +2075,7 @@ export function createGatewayHandler(
                 "Settlement instruction is missing a verifiable proof context; refusing to upload.",
               );
             }
-            const forestSnap = deps.sync.getForestSnapshotAt(pv.targetSeq);
+            const forestSnap = deps.sync.getForestSnapshotAt(pv.targetSeq, { useCheckpoint: pv.useCheckpoint });
             if (!forestSnap) {
               throw new GatewayHttpError(
                 422,
@@ -2194,6 +2379,24 @@ export function createGatewayHandler(
             }
           }
 
+          if (cardOpcode === IX_TAG.CardReclaim) {
+            const expectedLen = isNativeCard ? 3 : 6;
+            if (accounts.length < expectedLen) {
+              throw new GatewayHttpError(
+                400,
+                "INVALID_CARD_ACCOUNTS",
+                `0x11 CardReclaim (${isNativeCard ? "Native SOL" : "SPL/Token-2022"}) requires at least ${expectedLen} accounts; received ${accounts.length}.`,
+              );
+            }
+            if (!isNativeCard && (accounts[3].pubkey !== cardMint || accounts[4].pubkey !== cardTokenProgram)) {
+              throw new GatewayHttpError(
+                400,
+                "INVALID_CARD_ACCOUNTS",
+                "0x11 CardReclaim accounts #3 and #4 must be the card's own mint and token program.",
+              );
+            }
+          }
+
           if (cardOpcode === IX_TAG.CardSwap) {
             // 0x12 accounts: payer, card, card token account, destination token account, source mint,
             // source token program, destination mint, destination token program, router program, ...
@@ -2217,6 +2420,7 @@ export function createGatewayHandler(
             ix: cardBytes,
             accounts,
             feePayer: deps.policy.config.feePayer,
+            programId: deps.policy.config.programId,
             currentSlot: () => viaRpc("read the current slot", currentSlot),
           });
 

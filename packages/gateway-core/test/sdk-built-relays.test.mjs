@@ -58,6 +58,7 @@ import {
   liveGateway,
   mockChain,
   newKey,
+  vaultAccountData,
   nf,
   relayCard,
   relayVault,
@@ -672,7 +673,8 @@ test("An honest SDK client is not rejected by the account checks: every instruct
         const nf1 = nextNf();
         const routerAccs = routerAccounts(nf1, 10);
         const { routerIxHash, routerAccsHash } = hashRouterSpec(routerIxData, routerAccs);
-        const ix = ixOpenDefiEscrow({ ...escrowFields(gw.op, nf1), expirySlot: 900_000n, nRouter: routerAccs.length, routerIxHash, routerAccsHash, memoPage: 0 });
+        const ix = ixOpenDefiEscrow({ ...escrowFields(gw.op, nf1), expirySlot: 100_000n, nRouter: routerAccs.length, routerIxHash, routerAccsHash, memoPage: 0 });
+        if (!CHAIN_ACCOUNTS.has(ix.keys[7].pubkey)) CHAIN_ACCOUNTS.set(ix.keys[7].pubkey, vaultAccountData());
         const res = await relayVault(gw.handler, "heavy_open", ix);
         assert.equal(res.status, 402, `ixOpenDefiEscrow ${label} (${gw.policy.config.pricingMode})`);
         assert.equal((await res.json()).error, "FEE_REQUIRED");
@@ -683,9 +685,11 @@ test("An honest SDK client is not rejected by the account checks: every instruct
       const nf1 = nextNf();
       const routerAccs = routerAccounts(nf1, 10);
       const { routerIxHash, routerAccsHash } = hashRouterSpec(routerIxData, routerAccs);
+      const ix = ixOpenDefiEscrow({ ...escrowFields(op, nf1), expirySlot: 100_000n, nRouter: routerAccs.length, routerIxHash, routerAccsHash, memoPage: 0 });
+      if (!CHAIN_ACCOUNTS.has(ix.keys[7].pubkey)) CHAIN_ACCOUNTS.set(ix.keys[7].pubkey, vaultAccountData());
       return {
         paysFee: fee > 0n,
-        ix: ixOpenDefiEscrow({ ...escrowFields(op, nf1), expirySlot: 900_000n, nRouter: routerAccs.length, routerIxHash, routerAccsHash, memoPage: 0 }),
+        ix,
       };
     }, (gw, built) => relayVault(gw.handler, "heavy_open", built.ix));
   }
@@ -712,12 +716,13 @@ test("An honest SDK client is not rejected by the account checks: every instruct
   // 0x0F CardPay, 0x11 CardReclaim, 0x12 CardSwap.
   const cardCases = [];
   for (const token of [false, true]) {
+    const cardAta = token ? newKey() : undefined;
     const cardFields = (op, cardPdaAddress) =>
       token
-        ? { programId: PID, payer: op.publicKey, cardPda: cardPdaAddress, assetKind: ASSET_KIND.SPL_TOKEN, cardAta: newKey(), mint: USDC, tokenProg: SPL_TOKEN_PROGRAM_ID }
+        ? { programId: PID, payer: op.publicKey, cardPda: cardPdaAddress, assetKind: ASSET_KIND.SPL_TOKEN, cardAta, mint: USDC, tokenProg: SPL_TOKEN_PROGRAM_ID }
         : { programId: PID, payer: op.publicKey, cardPda: cardPdaAddress, assetKind: ASSET_KIND.NATIVE_SOL };
     const reclaimDest = token ? usdcAta(newKey()) : newKey();
-    const account = cardAccountData({ assetKind: token ? ASSET_KIND.SPL_TOKEN : ASSET_KIND.NATIVE_SOL, mint: USDC, reclaimDest });
+    const account = cardAccountData({ assetKind: token ? ASSET_KIND.SPL_TOKEN : ASSET_KIND.NATIVE_SOL, mint: USDC, cardAta, reclaimDest });
     for (const fee of [0n, 5_000n]) {
       cardCases.push(["ixCardPay", `${token ? "USDC" : "SOL"} fee=${fee}`, account, (op, cardPdaAddress) => ixCardPay({
         ...cardFields(op, cardPdaAddress), recipient: token ? usdcAta(newKey()) : newKey(),
@@ -731,8 +736,9 @@ test("An honest SDK client is not rejected by the account checks: every instruct
       })]);
     }
   }
-  cardCases.push(["ixCardSwap", "USDC -> WSOL", cardAccountData({ assetKind: ASSET_KIND.SPL_TOKEN, mint: USDC }), (op, cardPdaAddress) => ixCardSwap({
-    programId: PID, payer: op.publicKey, cardPda: cardPdaAddress, cardAta: newKey(), dstAta: newKey(), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
+  const swapCardAta = newKey();
+  cardCases.push(["ixCardSwap", "USDC -> WSOL", cardAccountData({ assetKind: ASSET_KIND.SPL_TOKEN, mint: USDC, cardAta: swapCardAta }), (op, cardPdaAddress) => ixCardSwap({
+    programId: PID, payer: op.publicKey, cardPda: cardPdaAddress, cardAta: swapCardAta, dstAta: newKey(), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
     dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID, routerProg: ROUTER_PROGRAM,
     routerAccs: Array.from({ length: 12 }, () => ({ pubkey: newKey(), isSigner: false, isWritable: true })), flags: 0, leafIdx: 2, maxIn: 1_000n,
     minOut: 1n, expirySlot: 900_000n, proof: new Uint8Array(CARD_PROOF_LEN).fill(5), routerIxData,

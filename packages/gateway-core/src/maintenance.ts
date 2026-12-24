@@ -136,6 +136,7 @@ async function runUpkeep(deps: MaintenanceDeps): Promise<MaintenanceResult> {
   if (pinIsDue(snap, await executor.getSlot("relay"))) {
     await spend("pinning a checkpoint", [], () => executor.pinCheckpoint(), (signature) => {
       result.pinned = signature;
+      deps.sync.ledgerChanged();
     });
   }
   return result;

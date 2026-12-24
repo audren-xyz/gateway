@@ -839,9 +839,9 @@ export class GatewayPolicyEngine {
    * on-chain Vault (no PermanentDelegate, TransferHook, NonTransferable, ...), and owned by
    * `tokenProgram` when one is given.
    */
-  async assertRelayableMint(mint: string, tokenProgram?: string): Promise<void> {
+  async assertRelayableMint(mint: string, tokenProgram?: string): Promise<OnChainMintInfo | undefined> {
     this.assertMintAllowed(mint);
-    if (mint === SYSTEM_PROGRAM_ID || !this.inspector) return;
+    if (mint === SYSTEM_PROGRAM_ID || !this.inspector) return undefined;
     const info = await this.inspector.inspectMint(mint, "relay");
     if (info.unsupportedReason) {
       throw new GatewayHttpError(422, "UNSUPPORTED_MINT", info.unsupportedReason, { mint, tokenProgram: info.tokenProgram });
@@ -854,6 +854,7 @@ export class GatewayPolicyEngine {
         { mint, tokenProgram: info.tokenProgram },
       );
     }
+    return info;
   }
 
   /** UTC date (`YYYY-MM-DD`) whose daily operator budget a reservation taken at `nowMs` belongs to. */

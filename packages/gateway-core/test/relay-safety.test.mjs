@@ -188,7 +188,7 @@ test("An instruction with bytes after its last field is refused for every relaya
   const swap = ixCardSwap({
     programId: PID, payer: gw.op.publicKey, cardPda: card.cardPdaAddress, cardAta: card.cardAta, dstAta: newKey(), srcMint: USDC,
     srcTokProg: SPL_TOKEN_PROGRAM_ID, dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID, routerProg: ROUTER_PROGRAM,
-    routerAccs: [{ pubkey: newKey(), isSigner: false, isWritable: true }], flags: 0, leafIdx: 1, maxIn: 5n, minOut: 1n, expirySlot: 9n,
+    routerAccs: [{ pubkey: newKey(), isSigner: false, isWritable: true }], flags: 0, leafIdx: 1, maxIn: 5n, minOut: 1n, expirySlot: 900_000n,
     proof: new Uint8Array(CARD_PROOF_LEN).fill(1), routerIxData,
   });
   const cardRes = async (data, keys) => {
@@ -773,7 +773,7 @@ test("A card swap's destination mint obeys the mint policy, and every 5xx error 
   const swapInto = (dstMint) => ixCardSwap({
     programId: PID, payer: op.publicKey, cardPda: card.cardPdaAddress, cardAta: card.cardAta, dstAta: newKey(), srcMint: USDC,
     srcTokProg: SPL_TOKEN_PROGRAM_ID, dstMint, dstTokProg: SPL_TOKEN_PROGRAM_ID, routerProg: ROUTER_PROGRAM,
-    routerAccs: [{ pubkey: newKey(), isSigner: false, isWritable: true }], flags: 0, leafIdx: 1, maxIn: 5n, minOut: 1n, expirySlot: 9n,
+    routerAccs: [{ pubkey: newKey(), isSigner: false, isWritable: true }], flags: 0, leafIdx: 1, maxIn: 5n, minOut: 1n, expirySlot: 900_000n,
     proof: new Uint8Array(CARD_PROOF_LEN).fill(1), routerIxData: new Uint8Array(8),
   });
   const denied = await relayCard(handler, swapInto(WSOL_MINT));

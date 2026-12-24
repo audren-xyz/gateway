@@ -44,6 +44,15 @@ export interface OnChainMintInfo {
   hasTransferFee: boolean;
   transferFeeBps: number;
   transferFeeMax: bigint;
+  /** Future scheduled fee rate when `TransferFeeConfig.newerTransferFee` differs and has not yet activated (or epoch is unknown). */
+  scheduledTransferFeeBps?: number;
+  scheduledTransferFeeMax?: bigint;
+  /** Solana epoch at which `scheduledTransferFeeBps` activates (`newerTransferFee.epoch`), when scheduled. */
+  transferFeeNewerEpoch?: bigint;
+  /** Solana epoch used to resolve the active fee schedule, when known. */
+  transferFeeCurrentEpoch?: bigint;
+  /** Remaining slots in `transferFeeCurrentEpoch` (`slotsInEpoch - slotIndex`), when reported by `getEpochInfo`. */
+  transferFeeSlotsRemainingInEpoch?: bigint;
   /** True iff `TransferFeeConfig` has distinct older/newer fees at `newerEpoch > 0` and no Solana epoch was supplied. */
   transferFeeEpochUnknown?: boolean;
   hasTransferHook: boolean;
@@ -69,6 +78,7 @@ export function parseOnChainMintData(
   owner: string,
   data: Uint8Array,
   currentEpoch?: number | bigint,
+  slotsRemainingInEpoch?: number | bigint,
 ): OnChainMintInfo {
   const isToken2022 = owner === TOKEN_2022_PROGRAM_ID;
   if (owner !== SPL_TOKEN_PROGRAM_ID && !isToken2022) {
@@ -117,6 +127,10 @@ export function parseOnChainMintData(
   let hasTransferFee = false;
   let transferFeeBps = 0;
   let transferFeeMax = 0n;
+  let scheduledTransferFeeBps: number | undefined;
+  let scheduledTransferFeeMax: bigint | undefined;
+  let transferFeeNewerEpoch: bigint | undefined;
+  let transferFeeCurrentEpoch: bigint | undefined;
   let transferFeeEpochUnknown = false;
   let hasTransferHook = false;
   let unsupportedExtType: number | null = null;
@@ -167,9 +181,15 @@ export function parseOnChainMintData(
             : typeof currentEpoch === "number" && Number.isInteger(currentEpoch) && currentEpoch >= 0;
         if (validEpoch) {
           const ep = typeof currentEpoch === "bigint" ? currentEpoch : BigInt(currentEpoch!);
+          transferFeeCurrentEpoch = ep;
           if (ep < newerEpoch) {
             transferFeeBps = olderBps;
             transferFeeMax = olderMax;
+            if (hasScheduledChange) {
+              scheduledTransferFeeBps = newerBps;
+              scheduledTransferFeeMax = newerMax;
+              transferFeeNewerEpoch = newerEpoch;
+            }
           } else {
             transferFeeBps = newerBps;
             transferFeeMax = newerMax;
@@ -182,6 +202,9 @@ export function parseOnChainMintData(
         } else {
           transferFeeBps = olderBps;
           transferFeeMax = olderMax;
+          scheduledTransferFeeBps = newerBps;
+          scheduledTransferFeeMax = newerMax;
+          transferFeeNewerEpoch = newerEpoch;
           transferFeeEpochUnknown = true;
         }
       }
@@ -211,6 +234,13 @@ export function parseOnChainMintData(
     unsupportedReason = `Token-2022 extension type ${unsupportedExtType} is outside the on-chain allowlist (TransferFeeConfig, MetadataPointer, TokenMetadata, GroupPointer, TokenGroup, GroupMemberPointer, TokenGroupMember).`;
   }
 
+  const transferFeeSlotsRemainingInEpoch =
+    typeof slotsRemainingInEpoch === "bigint" && slotsRemainingInEpoch >= 0n
+      ? slotsRemainingInEpoch
+      : typeof slotsRemainingInEpoch === "number" && Number.isInteger(slotsRemainingInEpoch) && slotsRemainingInEpoch >= 0
+        ? BigInt(slotsRemainingInEpoch)
+        : undefined;
+
   return {
     mint,
     tokenProgram: owner,
@@ -223,6 +253,9 @@ export function parseOnChainMintData(
     hasTransferFee,
     transferFeeBps,
     transferFeeMax,
+    ...(scheduledTransferFeeBps !== undefined ? { scheduledTransferFeeBps, scheduledTransferFeeMax, transferFeeNewerEpoch } : {}),
+    ...(transferFeeCurrentEpoch !== undefined ? { transferFeeCurrentEpoch } : {}),
+    ...(transferFeeSlotsRemainingInEpoch !== undefined ? { transferFeeSlotsRemainingInEpoch } : {}),
     transferFeeEpochUnknown,
     hasTransferHook,
     ataSpace,
@@ -383,10 +416,25 @@ export class SolanaRpcMintInspector implements MintAndAccountInspector {
     this.rpc = new JsonRpcClient({ url: rpcUrl, fetch: fetchImpl, budget: opts?.budget });
   }
 
-  private async requireCurrentEpoch(priority: "public" | "relay"): Promise<number> {
-    const r = await this.rpc.call<{ epoch?: unknown }>("getEpochInfo", [{ commitment: "confirmed" }], { priority });
+  private async requireCurrentEpoch(priority: "public" | "relay"): Promise<{ epoch: number; slotsRemainingInEpoch?: bigint }> {
+    const r = await this.rpc.call<{ epoch?: unknown; slotIndex?: unknown; slotsInEpoch?: unknown }>(
+      "getEpochInfo",
+      [{ commitment: "confirmed" }],
+      { priority },
+    );
     if (typeof r?.epoch === "number" && Number.isInteger(r.epoch) && r.epoch >= 0) {
-      return r.epoch;
+      let slotsRemainingInEpoch: bigint | undefined;
+      if (
+        typeof r.slotIndex === "number" &&
+        Number.isInteger(r.slotIndex) &&
+        r.slotIndex >= 0 &&
+        typeof r.slotsInEpoch === "number" &&
+        Number.isInteger(r.slotsInEpoch) &&
+        r.slotsInEpoch >= r.slotIndex
+      ) {
+        slotsRemainingInEpoch = BigInt(r.slotsInEpoch - r.slotIndex);
+      }
+      return { epoch: r.epoch, slotsRemainingInEpoch };
     }
     throw new UpstreamError({ upstream: "rpc", method: "getEpochInfo", kind: "malformed" });
   }
@@ -428,14 +476,14 @@ export class SolanaRpcMintInspector implements MintAndAccountInspector {
     } else {
       info = parseOnChainMintData(mint, raw.owner, raw.data, undefined);
       if (info.transferFeeEpochUnknown) {
-        let liveEpoch: number;
+        let liveEpochInfo: { epoch: number; slotsRemainingInEpoch?: bigint };
         try {
-          liveEpoch = await this.requireCurrentEpoch(priority);
+          liveEpochInfo = await this.requireCurrentEpoch(priority);
         } catch (err) {
           if (!(err instanceof UpstreamError)) throw err;
-          liveEpoch = await this.requireCurrentEpoch(priority);
+          liveEpochInfo = await this.requireCurrentEpoch(priority);
         }
-        info = parseOnChainMintData(mint, raw.owner, raw.data, liveEpoch);
+        info = parseOnChainMintData(mint, raw.owner, raw.data, liveEpochInfo.epoch, liveEpochInfo.slotsRemainingInEpoch);
       }
     }
     if (!info.hasTransferFee && !info.transferFeeEpochUnknown) {

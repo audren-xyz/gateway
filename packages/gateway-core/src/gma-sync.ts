@@ -45,6 +45,34 @@ export const PREOPEN_FILL_PCT = 85;
 /** Forest snapshots memoised per verified ledger state (each one costs a full replay of the leaf log). */
 const FOREST_SNAPSHOT_CACHE_SIZE = 8;
 const SYNC_FAILURE_BACKOFF_MS = 1_000;
+const HIST_OPS_CAP = 256;
+const HIST_MERGES_CAP = 64;
+const MERKLE_DEPTH_4ARY = 11;
+
+/**
+ * Computes exact cumulative `RootHistory` merge counts (`cumMerges[k]` = total carry merges executed
+ * across appends `0..k-1`), mirroring `program/src/helpers.rs::append_note_to_masp` 1-to-1.
+ */
+function computeCumulativeForestMerges(nextSeq: number): Uint32Array {
+  const cum = new Uint32Array(nextSeq + 1);
+  const digits = new Uint8Array(MERKLE_DEPTH_4ARY);
+  let totalMerges = 0;
+  for (let i = 0; i < nextSeq; i++) {
+    let merged = false;
+    for (let k = 0; k < MERKLE_DEPTH_4ARY; k++) {
+      if (digits[k] === 4) {
+        digits[k] = 0;
+        if (k + 1 < MERKLE_DEPTH_4ARY) digits[k + 1] += 1;
+        merged = true;
+        break;
+      }
+    }
+    if (merged) totalMerges += 1;
+    digits[0] += 1;
+    cum[i + 1] = totalMerges;
+  }
+  return cum;
+}
 /** X-Wing mails one `CiphertextPage` holds (8). */
 export const CT_PAGE_MAILS = CT_PAGE_CAP;
 
@@ -139,6 +167,7 @@ export class GmaSyncEngine {
   private forestRootHex = bytesToHex(this.forest.snapshotHash());
   private nfRootHex = bytesToHex(hashAllImtRoots(this.imt));
   private nextSeq = 0;
+  private cumMerges: Uint32Array = new Uint32Array(1);
   private nfCount = 0;
   private leafPageSeq = 0;
   private nfPageSeq = 0;
@@ -205,25 +234,51 @@ export class GmaSyncEngine {
    * Reconstruct the exact 256-slot Redundant Forest snapshot `(forestRoots, forestBasePos)`
    * at `targetSeq` (or the current live snapshot when `targetSeq === 0xffffffff` or `=== nextSeq`).
    * Used by pre-upload WASM proof verification so historical `RootHistory` / `CheckpointRing` proofs verify locally!
+   *
+   * When `opts.useCheckpoint` is supplied, mirrors on-chain `load_forest_from_checkpoint` vs
+   * `load_forest_at_target_seq` (`program/src/helpers.rs`) strictly:
+   * - `useCheckpoint === true`: requires an explicit `targetSeq !== 0xffffffff` present in `CheckpointRing`.
+   * - `useCheckpoint === false`: requires `targetSeq === 0xffffffff` or `nextSeq - targetSeq <= 256` (`RootHistory`).
    */
-  getForestSnapshotAt(targetSeq: number): { forestRoots: DigestKb[]; forestBasePos: Uint32Array } | null {
+  getForestSnapshotAt(
+    targetSeq: number,
+    opts?: { useCheckpoint?: boolean },
+  ): { forestRoots: DigestKb[]; forestBasePos: Uint32Array } | null {
     if (!this.ledger) return null;
-    if (targetSeq === 0xffff_ffff || targetSeq === this.nextSeq) {
-      return {
-        forestRoots: this.forest.forestRoots(),
-        forestBasePos: this.forest.forestBasePos(),
-      };
-    }
-    if (!Number.isInteger(targetSeq) || targetSeq < 0 || targetSeq > this.ledger.leaves.length || targetSeq > this.nextSeq) {
-      return null;
-    }
-    // Mirror on-chain `load_forest_at_target_seq` (`program/src/helpers.rs`):
-    // only accept roots within `HIST_OPS_CAP = 256` steps of `nextSeq` OR pinned in `CheckpointRing` (prevents arbitrary-seq rebuild DoS).
-    const HIST_OPS_CAP = 256;
-    const withinHistoryWindow = this.nextSeq - targetSeq <= HIST_OPS_CAP;
-    const isPinnedCheckpoint = this.checkpointSeqs.includes(targetSeq);
-    if (!withinHistoryWindow && !isPinnedCheckpoint) {
-      return null;
+    const useCheckpoint = opts?.useCheckpoint;
+    if (useCheckpoint === true) {
+      if (targetSeq === 0xffff_ffff) return null;
+      if (!Number.isInteger(targetSeq) || targetSeq < 0 || targetSeq > this.ledger.leaves.length || targetSeq > this.nextSeq) {
+        return null;
+      }
+      if (!this.checkpointSeqs.includes(targetSeq)) return null;
+      if (targetSeq === this.nextSeq) {
+        return {
+          forestRoots: this.forest.forestRoots(),
+          forestBasePos: this.forest.forestBasePos(),
+        };
+      }
+    } else {
+      if (targetSeq === 0xffff_ffff || targetSeq === this.nextSeq) {
+        return {
+          forestRoots: this.forest.forestRoots(),
+          forestBasePos: this.forest.forestBasePos(),
+        };
+      }
+      if (!Number.isInteger(targetSeq) || targetSeq < 0 || targetSeq > this.ledger.leaves.length || targetSeq > this.nextSeq) {
+        return null;
+      }
+      // Mirror on-chain `load_forest_at_target_seq` (`program/src/helpers.rs`):
+      // Dual-Ring `RootHistory` retains BOTH `HIST_OPS_CAP = 256` op entries AND `HIST_MERGES_CAP = 64` merge deltas
+      // (yielding 168 guaranteed minimum, 168–200 saturated appends depending on carry density).
+      const mergesNeeded =
+        (this.cumMerges[this.nextSeq] ?? 0) - (this.cumMerges[targetSeq] ?? 0);
+      const withinHistoryWindow =
+        this.nextSeq - targetSeq <= HIST_OPS_CAP && mergesNeeded <= HIST_MERGES_CAP;
+      const isPinnedCheckpoint = useCheckpoint === undefined && this.checkpointSeqs.includes(targetSeq);
+      if (!withinHistoryWindow && !isPinnedCheckpoint) {
+        return null;
+      }
     }
     const cached = this.forestSnapshots.get(targetSeq);
     if (cached) return cached;
@@ -674,6 +729,7 @@ export class GmaSyncEngine {
         this.forestRootHex = nextForestRootHex;
         this.nfRootHex = bytesToHex(hashAllImtRoots(ledger.imt));
         this.nextSeq = pool.nextSeq;
+        this.cumMerges = computeCumulativeForestMerges(pool.nextSeq);
         this.nfCount = pool.nfCount;
         this.leafPageSeq = pool.leafPageCount > 0 ? pool.leafPageCount - 1 : 0;
         this.nfPageSeq = pool.nfPageCount > 0 ? pool.nfPageCount - 1 : 0;

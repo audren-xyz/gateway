@@ -19,6 +19,7 @@ import {
 } from "../dist/index.js";
 import {
   ASSET_KIND,
+  ASSET_VAULT_SIZE,
   CARD_PROOF_LEN,
   DEFI_TICKET_SIZE,
   deriveAssetId,
@@ -156,21 +157,35 @@ export function directExit(op, { nfByte, token = false, recipient, pubAmount = 2
   });
 }
 
+/** Valid 288-byte on-chain `AssetVault` (`AUDRVLT1`) fixture for test chain mocks. */
+export function vaultAccountData({ epoch = 0, minDeposit = 0n } = {}) {
+  const data = new Uint8Array(ASSET_VAULT_SIZE);
+  data.set(new TextEncoder().encode(MAGIC.VAULT), 0);
+  const dv = new DataView(data.buffer);
+  dv.setUint32(8, epoch, true);
+  dv.setBigUint64(128, minDeposit, true);
+  return { owner: PID, lamports: 3_000_000n, data };
+}
+
 /** `0x0D OpenDefiEscrow` for a USDC -> WSOL swap whose router call takes `routerAccs`. */
-export function heavyOpen(op, nfByte, { relayerFee = 0n, routerAccs, routerIxData, liveNextSeq = 8 } = {}) {
+export function heavyOpen(op, nfByte, { swapInAmount = 1_000_000n, relayerFee = 0n, routerAccs, routerIxData, liveNextSeq = 8, expirySlot = 100_000n, seedSrcVault = true } = {}) {
   const nf1 = nf(nfByte);
   const escrowAuth = escrowAuthPda(PID, 0, nf1).address;
   const { routerIxHash, routerAccsHash } = hashRouterSpec(routerIxData, routerAccs);
-  return ixOpenDefiEscrow({
+  const ix = ixOpenDefiEscrow({
     programId: PID, payer: op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, targetSeq: liveNextSeq, liveNextSeq, liveNfCount: 0,
     nf1, imtWit1: new Uint8Array(72), cmChg: DIGEST, sb55: CHANGE_BACKUP,
-    swapInAmount: 1_000_000n, relayerFee, minOut: 1n, expirySlot: 900_000n, refundLeftover: true, nRouter: routerAccs.length,
+    swapInAmount, relayerFee, minOut: 1n, expirySlot, refundLeftover: true, nRouter: routerAccs.length,
     srcAssetId: deriveAssetId(USDC), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
     escrowSrcAta: usdcAta(escrowAuth), escrowDstAta: deriveAssociatedTokenAddress(escrowAuth, WSOL_MINT, SPL_TOKEN_PROGRAM_ID),
     dstAssetId: deriveAssetId(WSOL_MINT), routerProg: ROUTER_PROGRAM, routerIxHash, routerAccsHash,
     recBundle: new Uint8Array(146).fill(1), feeAta: relayerFee > 0n ? usdcAta(op.publicKey) : undefined, memoPage: 0,
     proofInline: new Uint8Array(0),
   });
+  if (seedSrcVault && !CHAIN_ACCOUNTS.has(ix.keys[7].pubkey)) {
+    CHAIN_ACCOUNTS.set(ix.keys[7].pubkey, vaultAccountData());
+  }
+  return ix;
 }
 
 /** The open `DefiTicket` that `ix` settles, as the program stores it. */
@@ -234,9 +249,9 @@ export const createdAtas = (entry) =>
 /** A USDC spending card on the test chain, and SDK-built taps against it. */
 export function usdcCard(op, state = {}) {
   const cardPdaAddress = newKey();
-  const account = cardAccountData({ assetKind: ASSET_KIND.SPL_TOKEN, mint: USDC, ...state });
+  const cardAta = state.cardAta ?? newKey();
+  const account = cardAccountData({ assetKind: ASSET_KIND.SPL_TOKEN, mint: USDC, cardAta, ...state });
   CHAIN_ACCOUNTS.set(cardPdaAddress, account);
-  const cardAta = newKey();
   const recipientOwner = newKey();
   const recipientAta = usdcAta(recipientOwner);
   const tap = ({ fee = 0n, recipient = recipientAta, leafIdx = 3 } = {}) =>

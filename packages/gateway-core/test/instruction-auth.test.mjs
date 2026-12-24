@@ -28,7 +28,7 @@ test("Only taps that the Card's holder signed for exactly this payment reach the
   assert.deepEqual(await sendCard(gw, withByte(signed, 4, signed[4] ^ 1), tap.keys), invalid, "another amount");
   assert.deepEqual(await sendCard(gw, withByte(signed, 20, signed[20] ^ 1), tap.keys), invalid, "another expiry");
   assert.deepEqual(await sendCard(gw, signed, withKey(tap.keys, 5, usdcAta(newKey()))), invalid, "another recipient");
-  const other = usdcCard(gw.op, { nextTap: 3 });
+  const other = usdcCard(gw.op, { nextTap: 3, cardAta: card.cardAta });
   assert.deepEqual(await sendCard(gw, signed, withKey(tap.keys, 1, other.cardPdaAddress)), invalid, "another Card with the same keys");
   const used = card.tap({ leafIdx: 2 });
   assert.deepEqual(await answer(await relayCard(gw.handler, used)), [409, "CARD_TAP_USED"]);

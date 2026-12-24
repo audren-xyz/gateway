@@ -26,6 +26,8 @@ import type { RelayAccountMeta } from "./router.js";
 const CARD_SWAP_ROUTE_START = 9;
 /** Fixed accounts of `0x0E SettleDefiEscrow` before its optional second pages. */
 const TICKET_FIXED_ACCOUNTS = 18;
+const U64_MAX = 0xffff_ffff_ffff_ffffn;
+const MAX_ROUTER_ACCOUNTS = 64;
 
 /**
  * The program's hash of a route's accounts: every address, then every writable flag as the runtime
@@ -54,12 +56,17 @@ export async function assertCardAccepts(p: {
   ix: Uint8Array;
   accounts: readonly RelayAccountMeta[];
   feePayer: string;
+  programId?: string;
   currentSlot: () => Promise<bigint>;
 }): Promise<void> {
   const { card, ix, accounts } = p;
   const view = new DataView(ix.buffer, ix.byteOffset, ix.byteLength);
   const cardPda = accounts[1].pubkey;
   const isNative = card.assetKind === 0;
+
+  if (!isNative && accounts[2]?.pubkey !== card.cardAtaKey) {
+    throw new GatewayHttpError(400, "INVALID_CARD_ACCOUNTS", "Account #2 must be the Card's canonical token account (card_ata).");
+  }
 
   if (ix[0] === IX_TAG.CardReclaim) {
     if (accounts[isNative ? 2 : 5]?.pubkey !== card.reclaimDest) {
@@ -71,18 +78,27 @@ export async function assertCardAccepts(p: {
       }
       return;
     }
-    if (card.inactivitySlots === 0n || (await p.currentSlot()) < card.reclaimAfterSlot) {
+    if (card.inactivitySlots === 0n) {
       throw new GatewayHttpError(
         409,
         "CARD_RECLAIM_TOO_EARLY",
-        card.inactivitySlots === 0n
-          ? "This Card has no inactivity timeout, so it can only be reclaimed with its recovery signature."
-          : `This Card can be reclaimed without a signature from slot ${card.reclaimAfterSlot}.`,
+        "This Card has no inactivity timeout, so it can only be reclaimed with its recovery signature.",
+      );
+    }
+    if ((await p.currentSlot()) < card.reclaimAfterSlot) {
+      throw new GatewayHttpError(
+        409,
+        "CARD_RECLAIM_TOO_EARLY",
+        `This Card can be reclaimed without a signature from slot ${card.reclaimAfterSlot}.`,
       );
     }
     return;
   }
 
+  const flags = ix[1];
+  if ((flags & ~0x03) !== 0) {
+    throw new GatewayHttpError(400, "INVALID_CARD_INSTRUCTION", `Unsupported Card instruction flags 0x${flags.toString(16)}.`);
+  }
   const leafIdx = view.getUint16(2, true);
   if (leafIdx < card.nextTap || leafIdx >= CARD_MAX_TAPS) {
     throw new GatewayHttpError(
@@ -92,8 +108,45 @@ export async function assertCardAccepts(p: {
       { nextTap: card.nextTap },
     );
   }
-  const flags = ix[1];
-  const common = { cardId: card.cardId, cardPda, expectedRoot: card.wotsRoot, leafIdx, expirySlot: view.getBigUint64(20, true), flags };
+  const expirySlot = view.getBigUint64(20, true);
+  if (ix[0] === IX_TAG.CardPay) {
+    const amount = view.getBigUint64(4, true);
+    const fee = view.getBigUint64(12, true);
+    const closeCard = (flags & CARD_FLAGS.CLOSE_CARD) !== 0;
+    const bindPayer = (flags & CARD_FLAGS.BIND_PAYER) !== 0;
+    if ((fee > 0n && bindPayer) || (amount === 0n && fee === 0n && !closeCard) || amount + fee > U64_MAX) {
+      throw new GatewayHttpError(
+        400,
+        "INVALID_CARD_INSTRUCTION",
+        "0x0F CardPay has invalid flags or amounts (bind_payer requires fee=0, amount+fee must not overflow u64, and non-closing taps must transfer > 0).",
+      );
+    }
+  } else {
+    const maxIn = view.getBigUint64(4, true);
+    const minOut = view.getBigUint64(12, true);
+    const nRouter = accounts.length - CARD_SWAP_ROUTE_START;
+    if (maxIn === 0n || minOut === 0n || nRouter < 1 || nRouter > MAX_ROUTER_ACCOUNTS) {
+      throw new GatewayHttpError(
+        400,
+        "INVALID_CARD_INSTRUCTION",
+        "0x12 CardSwap requires maxIn > 0, minOut > 0, and 1..64 router accounts.",
+      );
+    }
+    const routerProg = accounts[8]?.pubkey;
+    if (
+      !routerProg ||
+      routerProg === SYSTEM_PROGRAM_ID ||
+      (p.programId !== undefined && routerProg === p.programId) ||
+      accounts[2]?.pubkey === accounts[3]?.pubkey
+    ) {
+      throw new GatewayHttpError(
+        400,
+        "INVALID_CARD_ACCOUNTS",
+        "0x12 CardSwap router program or destination account violates the on-chain escrow firewall.",
+      );
+    }
+  }
+  const common = { cardId: card.cardId, cardPda, expectedRoot: card.wotsRoot, leafIdx, expirySlot, flags };
   const boundPayer = (flags & CARD_FLAGS.BIND_PAYER) !== 0 ? p.feePayer : SYSTEM_PROGRAM_ID;
   const signed =
     ix[0] === IX_TAG.CardPay
@@ -117,6 +170,15 @@ export async function assertCardAccepts(p: {
           proof: ix.subarray(30, 30 + CARD_PROOF_LEN),
         });
   if (!signed) throw invalidSignature();
+  const slot = await p.currentSlot();
+  if (slot > expirySlot) {
+    throw new GatewayHttpError(
+      422,
+      "CARD_TAP_EXPIRED",
+      `Card instruction expirySlot (${expirySlot}) is already behind current Solana slot (${slot}); sign a fresh tap.`,
+      { currentSlot: slot.toString(), expirySlot: expirySlot.toString() },
+    );
+  }
 }
 
 function invalidSignature(): GatewayHttpError {

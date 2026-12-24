@@ -12,6 +12,7 @@ import {
   PROOF_BUF_HDR,
   ASSET_KIND,
   assetVaultPda,
+  bytesEqual,
   checkpointRingPda,
   computeDefiCtx,
   computeSpendCtx,
@@ -27,6 +28,7 @@ import {
   ixStartResumableSpend,
   MAGIC,
   maspPoolPda,
+  MAX_PSTATE_TTL_SLOTS,
   poolConfigPda,
   PROOF_STATE_SIZE,
   rootHistPda,
@@ -692,6 +694,14 @@ export interface ParsedSettlementPlan {
   kemCount: number;
   /** Optional user-set on-chain proof expiry slot (`validUntilSlot`) parsed from `0x04`, `0x05`, or `0x13`. */
   validUntilSlot?: bigint;
+  /** On-chain ticket expiry slot parsed from `0x0D OpenDefiEscrow`. */
+  ticketExpirySlot?: bigint;
+  /** On-chain `swap_in_amount` parsed from `0x0D OpenDefiEscrow` (used for Token-2022 2-hop refund & vault min checks). */
+  ticketSwapInAmount?: bigint;
+  /** On-chain source `AssetVault` PDA (`accs[7]`) parsed from `0x0D OpenDefiEscrow`. */
+  ticketSrcVault?: string;
+  /** Optional relayer fee-payer pubkey cryptographically bound inside `0x04`, `0x05`, `0x0D`, or `0x13`. */
+  boundRelayer?: string;
   /** Exact public inputs extracted from the instruction + accounts for pre-upload local SmallWood+GKR verification. */
   proofVerify?: ParsedProofVerifyContext;
   /** Byte offsets inside `settlementIxBytes` for surgical live IMT witness + `proofInline` splicing. */
@@ -727,6 +737,12 @@ function isSupportedTokenProgram(pk?: string): boolean {
 
 const ZERO32 = new Uint8Array(32);
 const UTF8 = new TextEncoder();
+const U64_MAX = 0xffff_ffff_ffff_ffffn;
+const MAX_ROUTER_ACCOUNTS = 64;
+function isAllZeroBytes(b: Uint8Array): boolean {
+  for (let i = 0; i < b.length; i++) if (b[i] !== 0) return false;
+  return true;
+}
 /** Index of the `0x09 WriteProofChunk` after which a `ProofBuf` for `bytes` of proof has its full size, and its rent. */
 const lastProofBufGrowth = (bytes: number): number => Math.ceil((PROOF_BUF_HDR + bytes) / PROOF_BUF_GROWTH_BYTES) - 1;
 
@@ -827,8 +843,15 @@ export function parseSettlementPlan(params: {
     }
     const is2In = suiteId === SUITE_2IN_UNION;
     const flags = s[2];
+    if ((flags & (SPEND_FLAGS.PROOF_IN_ACC | SPEND_FLAGS.AUTO_CLOSE_PROOF)) !== 0) {
+      throw new GatewayHttpError(
+        400,
+        "INVALID_SETTLEMENT_IX",
+        `0x13 StartResumableSpend forbids PROOF_IN_ACC/AUTO_CLOSE_PROOF flags (got 0x${flags.toString(16)}).`,
+      );
+    }
     const extFlags = s[3];
-    if ((extFlags & ~0x3f) !== 0) {
+    if ((extFlags & ~0x37) !== 0) {
       throw new GatewayHttpError(
         400,
         "INVALID_SETTLEMENT_IX",
@@ -846,8 +869,27 @@ export function parseSettlementPlan(params: {
     const hasTargetSeq = (extFlags & SPEND_EXT_FLAGS.HAS_TARGET_SEQ) !== 0;
     const useCheckpoint = (extFlags & SPEND_EXT_FLAGS.USE_CHECKPOINT) !== 0;
     const hasValidUntil = (extFlags & SPEND_EXT_FLAGS.HAS_VALID_UNTIL) !== 0;
+    if (
+      (hasBobCh55 && hasBobXwing) ||
+      (hasSb55 && !hasChg) ||
+      ((hasBobCh55 || hasBobXwing) && !hasBob) ||
+      (useCheckpoint && !hasTargetSeq)
+    ) {
+      throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Invalid 0x13 StartResumableSpend flag combination.");
+    }
+    const ttlSlots = readU64Le(s, 13);
+    if (ttlSlots === 0n || ttlSlots > MAX_PSTATE_TTL_SLOTS) {
+      throw new GatewayHttpError(
+        400,
+        "INVALID_SETTLEMENT_IX",
+        `0x13 StartResumableSpend ttlSlots (${ttlSlots}) must be in 1..=${MAX_PSTATE_TTL_SLOTS}.`,
+      );
+    }
 
     const nf1 = s.slice(21, 53);
+    if (isAllZeroBytes(nf1)) {
+      throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x13 StartResumableSpend nf1 must not be all-zero.");
+    }
     let pos = 53;
     let targetSeq = 0xffff_ffff;
     if (hasTargetSeq) {
@@ -865,37 +907,51 @@ export function parseSettlementPlan(params: {
     if (hasPubAmount) {
       if (s.length < pos + 8) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x13 pubAmount.");
       pubAmount = readU64Le(s, pos);
+      if (pubAmount === 0n) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x13 pubAmount flag set with zero amount.");
       pos += 8;
     }
     let relayerFee = 0n;
     if (hasRelayerFee) {
       if (s.length < pos + 8) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x13 relayerFee.");
       relayerFee = readU64Le(s, pos);
+      if (relayerFee === 0n) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x13 relayerFee flag set with zero fee.");
       pos += 8;
+    }
+    if (pubAmount + relayerFee > U64_MAX) {
+      throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x13 pubAmount + relayerFee overflows u64.");
     }
     if (is2In && s.length < pos + 32) {
       throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x13 nf2.");
     }
     const nf2 = is2In ? s.slice(pos, pos + 32) : undefined;
-    if (is2In) pos += 32;
+    if (is2In) {
+      if (isAllZeroBytes(nf2!) || bytesEqual(nf1, nf2!)) {
+        throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x13 nf2 must be non-zero and distinct from nf1.");
+      }
+      pos += 32;
+    }
     const cmChg = hasChg && s.length >= pos + 32 ? s.slice(pos, pos + 32) : undefined;
     if (hasChg) {
       if (s.length < pos + 32) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x13 cmChg.");
+      if (isAllZeroBytes(cmChg!)) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x13 cmChg must not be all-zero.");
       pos += 32;
     }
     const cmBob = hasBob && s.length >= pos + 32 ? s.slice(pos, pos + 32) : undefined;
     if (hasBob) {
       if (s.length < pos + 32) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x13 cmBob.");
+      if (isAllZeroBytes(cmBob!)) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x13 cmBob must not be all-zero.");
       pos += 32;
     }
     const recipBytes = pubAmount > 0n ? (s.length >= pos + 32 ? s.slice(pos, pos + 32) : null) : ZERO32;
     if (pubAmount > 0n) {
       if (!recipBytes) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x13 recipient.");
+      if (isAllZeroBytes(recipBytes)) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x13 recipient must not be all-zero.");
       pos += 32;
     }
     const feeDestBytes = relayerFee > 0n ? (s.length >= pos + 32 ? s.slice(pos, pos + 32) : null) : ZERO32;
     if (relayerFee > 0n) {
       if (!feeDestBytes) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x13 feeDest.");
+      if (isAllZeroBytes(feeDestBytes)) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x13 feeDest must not be all-zero.");
       pos += 32;
     }
     const sbHash = hasSb55 ? (s.length >= pos + 32 ? s.slice(pos, pos + 32) : null) : ZERO32;
@@ -909,8 +965,13 @@ export function parseSettlementPlan(params: {
       pos += 32;
     }
     const boundRelayerBytes = hasBoundRelayer ? (s.length >= pos + 32 ? s.slice(pos, pos + 32) : null) : ZERO32;
+    let boundRelayer: string | undefined;
     if (hasBoundRelayer) {
       if (!boundRelayerBytes) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x13 boundRelayer.");
+      if (isAllZeroBytes(boundRelayerBytes)) {
+        throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x13 boundRelayer must not be all-zero.");
+      }
+      boundRelayer = base58Encode(boundRelayerBytes);
       pos += 32;
     }
     // The program rejects an instruction with bytes after its last field, so the gateway does too.
@@ -923,6 +984,13 @@ export function parseSettlementPlan(params: {
     }
 
     const finFlags = d[1];
+    if ((finFlags & ~0x03) !== 0) {
+      throw new GatewayHttpError(
+        400,
+        "INVALID_SETTLEMENT_IX",
+        `Unsupported 0x14 FinishResumableSpend flags 0x${finFlags.toString(16)}.`,
+      );
+    }
     const hasMemoPage2 = (finFlags & FINISH_FLAGS.HAS_MEMO_PAGE2) !== 0;
     const imtWit1Len = readU16Le(d, 2);
     const imtWit2Len = readU16Le(d, 4);
@@ -940,6 +1008,43 @@ export function parseSettlementPlan(params: {
         "INVALID_SETTLEMENT_IX",
         `Invalid 0x14 FinishResumableSpend length (its fields take ${finishLength} B, got ${d.length} B).`,
       );
+    }
+    // Verify 0x14 memo/mail payloads match the SHA-256 hashes committed in 0x13 before uploading a single chunk!
+    let finPos = 6 + imtWit1Len + imtWit2Len;
+    if (hasSb55) {
+      const vt = d.subarray(finPos, finPos + 3);
+      const sb = d.subarray(finPos + 3, finPos + 58);
+      finPos += 58;
+      if (!bytesEqual(sha256Slices(vt, sb), sbHash!)) {
+        throw new GatewayHttpError(
+          400,
+          "INVALID_SETTLEMENT_IX",
+          "0x14 FinishResumableSpend sb55 memo hash does not match 0x13 StartResumableSpend sbHash.",
+        );
+      }
+    }
+    if (hasBobCh55) {
+      const vt = d.subarray(finPos, finPos + 3);
+      const ch = d.subarray(finPos + 3, finPos + 58);
+      finPos += 58;
+      if (!bytesEqual(sha256Slices(UTF8.encode("CH|"), vt, ch), bobMailHash!)) {
+        throw new GatewayHttpError(
+          400,
+          "INVALID_SETTLEMENT_IX",
+          "0x14 FinishResumableSpend compact channel memo hash does not match 0x13 StartResumableSpend bobMailHash.",
+        );
+      }
+    }
+    if (hasBobXwing) {
+      const mail = d.subarray(finPos, finPos + STEALTH_XWING_MAIL_LEN);
+      finPos += STEALTH_XWING_MAIL_LEN;
+      if (!bytesEqual(sha256Slices(UTF8.encode("XW|"), mail), bobMailHash!)) {
+        throw new GatewayHttpError(
+          400,
+          "INVALID_SETTLEMENT_IX",
+          "0x14 FinishResumableSpend X-Wing mail hash does not match 0x13 StartResumableSpend bobMailHash.",
+        );
+      }
     }
 
     // 0x14 FinishResumableSpend account list:
@@ -971,13 +1076,27 @@ export function parseSettlementPlan(params: {
       }
       if (pubAmount > 0n) {
         recipientIdx = cur;
-        if (isSpl && accs[cur]) allowedTargets.add(accs[cur].pubkey);
+        if (!accs[cur] || !bytesEqual(base58Decode(accs[cur].pubkey), recipBytes!)) {
+          throw new GatewayHttpError(
+            400,
+            "INVALID_SETTLEMENT_IX",
+            "0x14 FinishResumableSpend recipient account does not match 0x13 StartResumableSpend recipient.",
+          );
+        }
+        if (isSpl) allowedTargets.add(accs[cur].pubkey);
         cur += 1;
       }
       if (relayerFee > 0n) {
         feeDestIdx = cur;
         feeDest = accs[cur]?.pubkey;
-        if (isSpl && feeDest) {
+        if (!feeDest || !bytesEqual(base58Decode(feeDest), feeDestBytes!)) {
+          throw new GatewayHttpError(
+            400,
+            "INVALID_SETTLEMENT_IX",
+            "0x14 FinishResumableSpend feeDest account does not match 0x13 StartResumableSpend feeDest.",
+          );
+        }
+        if (isSpl) {
           allowedTargets.add(feeDest);
           if (params.feeOwner && feeMint && feeTokenProgram) {
             const derived = deriveAssociatedTokenAddress(params.feeOwner, feeMint, feeTokenProgram);
@@ -1119,6 +1238,7 @@ export function parseSettlementPlan(params: {
       compactMemos: (hasSb55 ? 1 : 0) + (hasBobCh55 ? 1 : 0),
       kemCount: hasBobXwing ? 1 : 0,
       ...(validUntilSlot !== undefined ? { validUntilSlot } : {}),
+      ...(boundRelayer !== undefined ? { boundRelayer } : {}),
       proofVerify,
       offsets: {
         flagsOff: 1,
@@ -1171,9 +1291,21 @@ export function parseSettlementPlan(params: {
     const useCheckpoint = (extFlags & SPEND_EXT_FLAGS.USE_CHECKPOINT) !== 0;
     const hasValidUntil = (extFlags & SPEND_EXT_FLAGS.HAS_VALID_UNTIL) !== 0;
     const hasMemoPage2 = (extFlags & SPEND_EXT_FLAGS.HAS_MEMO_PAGE2) !== 0;
+    if (
+      (hasBobCh55 && hasBobXwing) ||
+      (hasSb55 && !hasChg) ||
+      ((hasBobCh55 || hasBobXwing) && !hasBob) ||
+      (hasMemoPage2 && !(hasSb55 && hasBobCh55)) ||
+      (useCheckpoint && !hasTargetSeq)
+    ) {
+      throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Invalid 0x04 SpendMasp flag combination.");
+    }
 
     const proofInlineLen = readU16Le(d, 4);
     const nf1 = d.slice(6, 38);
+    if (isAllZeroBytes(nf1)) {
+      throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x04 SpendMasp nf1 must not be all-zero.");
+    }
     const imtWit1Len = readU16Le(d, 38);
     let pos = 40;
     let targetSeq = 0xffff_ffff;
@@ -1192,18 +1324,31 @@ export function parseSettlementPlan(params: {
     if (hasPubAmount) {
       if (d.length < pos + 8) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x04 pubAmount.");
       pubAmount = readU64Le(d, pos);
+      if (pubAmount === 0n) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x04 pubAmount flag set with zero amount.");
       pos += 8;
     }
     let relayerFee = 0n;
     if (hasRelayerFee) {
       if (d.length < pos + 8) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x04 relayerFee.");
       relayerFee = readU64Le(d, pos);
+      if (relayerFee === 0n) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x04 relayerFee flag set with zero fee.");
       pos += 8;
     }
+    if (pubAmount + relayerFee > U64_MAX) {
+      throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x04 pubAmount + relayerFee overflows u64.");
+    }
     const cmChg = hasChg && d.length >= pos + 32 ? d.slice(pos, pos + 32) : undefined;
-    if (hasChg) pos += 32;
+    if (hasChg) {
+      if (!cmChg) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x04 cmChg.");
+      if (isAllZeroBytes(cmChg)) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x04 cmChg must not be all-zero.");
+      pos += 32;
+    }
     const cmBob = hasBob && d.length >= pos + 32 ? d.slice(pos, pos + 32) : undefined;
-    if (hasBob) pos += 32;
+    if (hasBob) {
+      if (!cmBob) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x04 cmBob.");
+      if (isAllZeroBytes(cmBob)) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x04 cmBob must not be all-zero.");
+      pos += 32;
+    }
     const imtWit1Start = pos;
     pos += imtWit1Len;
     const proofInlineStart = pos;
@@ -1234,7 +1379,9 @@ export function parseSettlementPlan(params: {
     let boundRelayer: string | undefined;
     if (hasBoundRelayer) {
       if (d.length < pos + 32) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x04 boundRelayer.");
-      boundRelayer = base58Encode(d.subarray(pos, pos + 32));
+      const brBytes = d.subarray(pos, pos + 32);
+      if (isAllZeroBytes(brBytes)) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x04 boundRelayer must not be all-zero.");
+      boundRelayer = base58Encode(brBytes);
       pos += 32;
     }
     if (pos !== d.length) {
@@ -1375,6 +1522,7 @@ export function parseSettlementPlan(params: {
       compactMemos: (hasSb55 ? 1 : 0) + (hasBobCh55 ? 1 : 0),
       kemCount: hasBobXwing ? 1 : 0,
       ...(validUntilSlot !== undefined ? { validUntilSlot } : {}),
+      ...(boundRelayer !== undefined ? { boundRelayer } : {}),
       proofVerify,
       offsets: {
         flagsOff: 2,
@@ -1415,19 +1563,41 @@ export function parseSettlementPlan(params: {
     const refundLeftover = (flags & EXEC_FLAGS.REFUND_LEFTOVER) !== 0;
     const useCheckpoint = (extFlags & EXEC_EXT_FLAGS.USE_CHECKPOINT) !== 0;
     const hasValidUntil = (extFlags & EXEC_EXT_FLAGS.HAS_VALID_UNTIL) !== 0;
+    if ((flags & EXEC_FLAGS.PRIVATE_OUT) === 0 || (hasSb55 && !hasChg)) {
+      throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Invalid 0x05 ExecViaEscrowMasp flags.");
+    }
     const nRouter = d[5];
+    if (nRouter < 1 || nRouter > MAX_ROUTER_ACCOUNTS) {
+      throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", `0x05 ExecViaEscrowMasp nRouter (${nRouter}) must be in 1..=${MAX_ROUTER_ACCOUNTS}.`);
+    }
     const swapInAmount = readU64Le(d, 6);
     const relayerFee = readU64Le(d, 14);
     const minOut = readU64Le(d, 22);
+    if (swapInAmount === 0n || minOut === 0n || swapInAmount + relayerFee > U64_MAX) {
+      throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x05 ExecViaEscrowMasp requires swapInAmount > 0, minOut > 0, and non-overflowing total.");
+    }
     const routerIxLen = readU16Le(d, 30);
     const proofInlineLen = readU16Le(d, 32);
     const targetSeq = readU32Le(d, 34);
+    if (useCheckpoint && targetSeq === 0xffff_ffff) {
+      throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x05 ExecViaEscrowMasp USE_CHECKPOINT requires explicit targetSeq.");
+    }
     const nf1 = d.slice(38, 70);
+    if (isAllZeroBytes(nf1)) {
+      throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x05 ExecViaEscrowMasp nf1 must not be all-zero.");
+    }
     const imtWit1Len = readU16Le(d, 70);
 
     let pos = 72;
     const cmChg = hasChg && d.length >= pos + 32 ? d.slice(pos, pos + 32) : undefined;
-    if (hasChg) pos += 32;
+    if (hasChg) {
+      if (!cmChg) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x05 cmChg.");
+      if (isAllZeroBytes(cmChg)) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x05 cmChg must not be all-zero.");
+      pos += 32;
+    }
+    if (d.length < pos + DEFI_REC_LEN + imtWit1Len + routerIxLen + proofInlineLen) {
+      throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x05 ExecViaEscrowMasp payload.");
+    }
     const recBundle = d.slice(pos, pos + DEFI_REC_LEN);
     pos += DEFI_REC_LEN;
     const imtWit1Start = pos;
@@ -1438,12 +1608,16 @@ export function parseSettlementPlan(params: {
     pos += proofInlineLen;
     let sb55: { viewTag: Uint8Array; backup55: Uint8Array } | undefined;
     if (hasSb55) {
+      if (d.length < pos + 58) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x05 sb55 memo.");
       sb55 = { viewTag: d.slice(pos, pos + 3), backup55: d.slice(pos + 3, pos + 58) };
       pos += 58;
     }
     let boundRelayer: string | undefined;
     if (hasBoundRelayer) {
-      boundRelayer = base58Encode(d.subarray(pos, pos + 32));
+      if (d.length < pos + 32) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x05 boundRelayer.");
+      const brBytes = d.subarray(pos, pos + 32);
+      if (isAllZeroBytes(brBytes)) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x05 boundRelayer must not be all-zero.");
+      boundRelayer = base58Encode(brBytes);
       pos += 32;
     }
     let validUntilSlot: bigint | undefined;
@@ -1506,6 +1680,13 @@ export function parseSettlementPlan(params: {
       );
     }
     const routerProg = accs[16].pubkey;
+    if (routerProg === pid || routerProg === SYSTEM_PROGRAM_ID || escSrcAta === escDstAta) {
+      throw new GatewayHttpError(
+        400,
+        "INVALID_SETTLEMENT_IX",
+        "0x05 ExecViaEscrowMasp router program or escrow accounts violate the on-chain escrow firewall.",
+      );
+    }
     const routerAccs = accs.slice(17, 17 + nRouter);
     const tailEnd = accs.length - (proofInAcc ? 1 : 0);
     const nfPage1AccIdx = Math.max(cur, tailEnd - 1);
@@ -1601,6 +1782,7 @@ export function parseSettlementPlan(params: {
       compactMemos: 1 + (hasSb55 ? 1 : 0) + (refundLeftover ? 1 : 0),
       kemCount: 0,
       ...(validUntilSlot !== undefined ? { validUntilSlot } : {}),
+      ...(boundRelayer !== undefined ? { boundRelayer } : {}),
       ...(proofVerify ? { proofVerify } : {}),
       offsets: {
         flagsOff: 2,
@@ -1626,21 +1808,47 @@ export function parseSettlementPlan(params: {
     }
     const is2In = false;
     const flags = d[2];
+    if ((flags & ~0x7f) !== 0) {
+      throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", `Unsupported 0x0D OpenDefiEscrow flags 0x${flags.toString(16)}.`);
+    }
     const proofInAcc = (flags & TKT_FLAGS.PROOF_IN_ACC) !== 0;
     const hasChg = (flags & TKT_FLAGS.HAS_CHG) !== 0;
     const hasSb55 = (flags & TKT_FLAGS.HAS_SB55) !== 0;
     const hasBoundRelayer = (flags & TKT_FLAGS.BOUND_RELAYER) !== 0;
     const useCheckpoint = (flags & TKT_FLAGS.USE_CHECKPOINT) !== 0;
+    if (hasSb55 && !hasChg) {
+      throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Invalid 0x0D OpenDefiEscrow flag combination (HAS_SB55 without HAS_CHG).");
+    }
     const nRouter = d[5];
+    if (nRouter < 1 || nRouter > MAX_ROUTER_ACCOUNTS) {
+      throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", `0x0D OpenDefiEscrow nRouter (${nRouter}) must be in 1..=${MAX_ROUTER_ACCOUNTS}.`);
+    }
     const targetSeq = readU32Le(d, 6);
+    if (useCheckpoint && targetSeq === 0xffff_ffff) {
+      throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x0D OpenDefiEscrow USE_CHECKPOINT requires explicit targetSeq.");
+    }
     const swapInAmount = readU64Le(d, 10);
     const relayerFee = readU64Le(d, 18);
     const minOut = readU64Le(d, 26);
+    if (swapInAmount === 0n || minOut === 0n || swapInAmount + relayerFee > U64_MAX) {
+      throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x0D OpenDefiEscrow requires swapInAmount > 0, minOut > 0, and non-overflowing total.");
+    }
     const expirySlot = readU64Le(d, 34);
     const proofInlineLen = readU16Le(d, 42);
     const imtWit1Len = readU16Le(d, 44);
     const nf1 = d.slice(46, 78);
-    const routerProg = base58Encode(d.subarray(78, 110));
+    if (isAllZeroBytes(nf1)) {
+      throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x0D OpenDefiEscrow nf1 must not be all-zero.");
+    }
+    const routerProgBytes = d.subarray(78, 110);
+    const routerProg = base58Encode(routerProgBytes);
+    if (routerProg === pid || routerProg === SYSTEM_PROGRAM_ID || isAllZeroBytes(routerProgBytes)) {
+      throw new GatewayHttpError(
+        400,
+        "INVALID_SETTLEMENT_IX",
+        "0x0D OpenDefiEscrow router program violates the on-chain escrow firewall.",
+      );
+    }
     const routerIxHash = d.slice(110, 142);
     const routerAccsHash = d.slice(142, 174);
     const recBundle = d.slice(174, 174 + DEFI_REC_LEN);
@@ -1656,7 +1864,10 @@ export function parseSettlementPlan(params: {
       );
     }
     const cmChg = hasChg ? d.slice(pos, pos + 32) : undefined;
-    if (hasChg) pos += 32;
+    if (hasChg) {
+      if (isAllZeroBytes(cmChg!)) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x0D cmChg must not be all-zero.");
+      pos += 32;
+    }
     const imtWit1Start = pos;
     pos += imtWit1Len;
     const proofInlineStart = pos;
@@ -1668,7 +1879,9 @@ export function parseSettlementPlan(params: {
     }
     let boundRelayer: string | undefined;
     if (hasBoundRelayer) {
-      boundRelayer = base58Encode(d.subarray(pos, pos + 32));
+      const brBytes = d.subarray(pos, pos + 32);
+      if (isAllZeroBytes(brBytes)) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x0D boundRelayer must not be all-zero.");
+      boundRelayer = base58Encode(brBytes);
       pos += 32;
     }
 
@@ -1677,6 +1890,9 @@ export function parseSettlementPlan(params: {
     const escAuth = accs[12].pubkey;
     const escSrcAta = accs[13].pubkey;
     const escDstAta = accs[14]?.pubkey;
+    if (escDstAta && escSrcAta === escDstAta) {
+      throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x0D OpenDefiEscrow escrow_src_ata and escrow_dst_ata must be distinct.");
+    }
     if (isSupportedTokenProgram(srcTokProg)) {
       allowedTargets.add(escSrcAta);
       if (deriveAssociatedTokenAddress(escAuth, srcMint, srcTokProg) === escSrcAta) {
@@ -1791,6 +2007,10 @@ export function parseSettlementPlan(params: {
       nOut: hasChg ? 1 : 0,
       compactMemos: hasSb55 ? 1 : 0,
       kemCount: 0,
+      ticketExpirySlot: expirySlot,
+      ticketSwapInAmount: swapInAmount,
+      ticketSrcVault: accs[7]?.pubkey,
+      ...(boundRelayer !== undefined ? { boundRelayer } : {}),
       ...(proofVerify ? { proofVerify } : {}),
       offsets: {
         flagsOff: 2,

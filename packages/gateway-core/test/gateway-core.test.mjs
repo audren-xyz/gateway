@@ -768,11 +768,11 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
     srcMint: USDC_MINT_MAINNET,
     srcTokProg: SPL_TOKEN_PROGRAM_ID,
     escrowSrcAta: op.publicKey,
-    escrowDstAta: op.publicKey,
+    escrowDstAta: WSOL_MINT,
     dstAssetId: deriveAssetId(WSOL_MINT),
     dstMint: WSOL_MINT,
     dstTokProg: SPL_TOKEN_PROGRAM_ID,
-    routerProg: pid,
+    routerProg: USDC_MINT_MAINNET,
     routerAccs: [{ pubkey: op.publicKey, isSigner: false, isWritable: false }],
     routerIxData: new Uint8Array([1]),
     recBundle: new Uint8Array(146).fill(1),
@@ -817,9 +817,9 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
     srcMint: USDC_MINT_MAINNET,
     srcTokProg: SPL_TOKEN_PROGRAM_ID,
     escrowSrcAta: op.publicKey,
-    escrowDstAta: op.publicKey,
+    escrowDstAta: WSOL_MINT,
     dstAssetId: deriveAssetId(WSOL_MINT),
-    routerProg: pid,
+    routerProg: USDC_MINT_MAINNET,
     routerIxHash: new Uint8Array(32),
     routerAccsHash: new Uint8Array(32),
     recBundle: new Uint8Array(146).fill(1),
@@ -1152,8 +1152,8 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
   const opFeeAta = deriveAssociatedTokenAddress(op.publicKey, usdcMint, SPL_TOKEN_PROGRAM_ID);
   const merchantAta = deriveAssociatedTokenAddress(merchant.publicKey, usdcMint, SPL_TOKEN_PROGRAM_ID);
 
-  // On-chain CardAccount layout: asset_kind at 72, mint at 80..112, token program at 112..144.
-  const mkCardAccount = (assetKind, mint = usdcMint) => cardAccountData({ assetKind, mint });
+  // On-chain CardAccount layout: asset_kind at 72, mint at 80..112, token program at 112..144, card_ata at 224..256.
+  const mkCardAccount = (assetKind, mint = usdcMint) => cardAccountData({ assetKind, mint, cardAta: cardAta.publicKey });
   const cardAccounts = new Map([
     [splCardPda.publicKey, mkCardAccount(1)],
     [solCardPda.publicKey, mkCardAccount(0)],
@@ -1216,6 +1216,7 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
       executor: {
         isOperatorSigned: true,
         relayMode: "operator-signed",
+        async getSlot() { return 1_000n; },
         async getOperatorBalanceLamports() { return 500_000_000n; },
         async getAccountInfo(addr) { return cardAccounts.get(addr) ?? null; },
         async findMissingAccounts(addrs) { return addrs; },
@@ -1269,9 +1270,7 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
     body: JSON.stringify({ operation: "card_pay", mint: usdcMint, createRecipientAta: true }),
   }))).json();
   assert.equal(q.feeAtaExists, false);
-  const cardData = new Uint8Array(924); // exact 0x0F CardPay length
-  cardData[0] = 0x0f; // IX_TAG.CardPay
-  new DataView(cardData.buffer).setBigUint64(12, BigInt(q.totalFeeAtomic), true);
+  const cardData = cardPayIx(BigInt(q.totalFeeAtomic)); // exact 0x0F CardPay length with valid amount & expirySlot
 
   // 1. Trailing dummy account attack: rejected 400
   const spoofAccounts = [
@@ -1351,9 +1350,7 @@ test("CardPay security & ATA accounting: native-vs-token spoof rejected, statele
   const junkMerchantAta = deriveAssociatedTokenAddress(merchant.publicKey, junkMint.publicKey, SPL_TOKEN_PROGRAM_ID);
   const { signer: junkCardPda } = generateEd25519Signer();
   cardAccounts.set(junkCardPda.publicKey, mkCardAccount(1, junkMint.publicKey));
-  const oneUnitCardData = new Uint8Array(924);
-  oneUnitCardData[0] = 0x0f;
-  new DataView(oneUnitCardData.buffer).setBigUint64(12, 1n, true);
+  const oneUnitCardData = cardPayIx(1n);
   capturedEnsureAtas = null;
   // On a gateway whose daily budget is zero, a tap that carries a fee but creates nothing is held like
   // any other transaction the operator fronts, and refused.
@@ -1554,9 +1551,9 @@ test("parseSettlementPlan validUntilSlot (0x04/0x05/0x13), strict wire guards, f
     programId: pid, payer: op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, targetSeq: 7, liveNextSeq: 7, liveNfCount: 0,
     nf1, imtWit1: new Uint8Array(72), swapInAmount: 100n, relayerFee: 5n, minOut: 50n, refundLeftover: true,
     srcAssetId: solAsset, srcMint: usdcMint, srcTokProg: SPL_TOKEN_PROGRAM_ID,
-    escrowSrcAta: op.publicKey, escrowDstAta: op.publicKey, dstAssetId: solAsset,
+    escrowSrcAta: op.publicKey, escrowDstAta: WSOL_MINT, dstAssetId: solAsset,
     dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID, routerProg: op.publicKey,
-    routerAccs: [], routerIxData: new Uint8Array([1, 2]), recBundle: new Uint8Array(146), memoPage1: 0,
+    routerAccs: [{ pubkey: WSOL_MINT, isSigner: false, isWritable: false }], routerIxData: new Uint8Array([1, 2]), recBundle: new Uint8Array(146), memoPage1: 0,
     proofInline: new Uint8Array(16), validUntilSlot: 482_700n,
   });
   const p05 = parseSettlementPlan({
@@ -1958,6 +1955,7 @@ test("A proof is verified before any upload, a card relay that never broadcast r
     verifyProof: (vreq) => prover.verifySpend(vreq),
     executor: {
       isOperatorSigned: true,
+      async getSlot() { return 1_000n; },
       async getAccountInfo(addr) {
         return addr === nativeCard ? cardAccountData({ assetKind: 0 }) : null;
       },
@@ -2023,8 +2021,7 @@ test("A proof is verified before any upload, a card relay that never broadcast r
   assert.equal(relayVaultCalls, 1);
 
   // 4. Failed CardPay relay MUST refund daily sponsorship reservation so repeated failures cannot drain budget!
-  const dummyCardIx = new Uint8Array(924);
-  dummyCardIx[0] = 0x0f; // CardPay
+  const dummyCardIx = cardPayIx();
   const beforeSpent = await policy.getDailySponsoredLamports();
   const failCardRes = await handler(
     new Request("https://gw.test/v1/relay/card", {
@@ -2728,7 +2725,7 @@ test("The mint allow-list applies on every relay path, 503 when the ledger canno
   const usdc = USDC_MINT_MAINNET;
   const splCard = generateEd25519Signer().signer.publicKey;
   const { executor, calls } = relayExecutorMock({
-    async getAccountInfo(addr) { return addr === splCard ? cardAccountData({ assetKind: 1, mint: usdc }) : null; },
+    async getAccountInfo(addr) { return addr === splCard ? cardAccountData({ assetKind: 1, mint: usdc, cardAta: op.publicKey }) : null; },
   });
   const allowlistPolicy = new GatewayPolicyEngine({
     programId: DEFAULT_PROGRAM_ID, cluster: "mainnet-beta", feePayer: op.publicKey, pricingMode: "subsidized",
@@ -2865,7 +2862,7 @@ test("A card relay creates no token account for a native-SOL card, for another m
   const { executor, calls } = relayExecutorMock({
     async getAccountInfo(addr) {
       if (addr === nativeCard) return cardAccountData({ assetKind: 0 });
-      if (addr === splCard) return cardAccountData({ assetKind: 1, mint: usdc });
+      if (addr === splCard) return cardAccountData({ assetKind: 1, mint: usdc, cardAta });
       return null;
     },
   });

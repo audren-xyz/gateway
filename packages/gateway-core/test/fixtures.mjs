@@ -149,7 +149,7 @@ export function vaultBody(ix, extra = {}) {
 /** The keys behind every Card in these tests. A signature names its Card's address, so one key tree serves them all. */
 const CARD_KEYS = PqSpendingCard.fromPersistedState(new Uint8Array(32).fill(0xc1), new Uint8Array(32).fill(0xc2), new Uint8Array(32).fill(0xc3));
 
-export function cardAccountData({ assetKind, mint, tokenProgram = SPL_TOKEN_PROGRAM_ID, nextTap = 0, reclaimDest = WSOL_MINT, inactivitySlots = 1n, reclaimAfterSlot = 0n }) {
+export function cardAccountData({ assetKind, mint, tokenProgram = SPL_TOKEN_PROGRAM_ID, cardAta = WSOL_MINT, nextTap = 0, reclaimDest = WSOL_MINT, inactivitySlots = 1n, reclaimAfterSlot = 0n }) {
   const buf = new Uint8Array(288);
   const view = new DataView(buf.buffer);
   buf.set(TE.encode("AUDRCRD1"), 0);
@@ -160,6 +160,7 @@ export function cardAccountData({ assetKind, mint, tokenProgram = SPL_TOKEN_PROG
   if (assetKind !== 0) {
     buf.set(base58Decode(mint), 80);
     buf.set(base58Decode(tokenProgram), 112);
+    buf.set(base58Decode(cardAta), 224);
   }
   buf.set(CARD_KEYS.recoveryRoot, 144);
   buf.set(base58Decode(reclaimDest), 176);
@@ -212,7 +213,10 @@ export const CHAIN_ACCOUNTS = new Map();
 export function cardPayIx(fee = 0n) {
   const data = new Uint8Array(924);
   data[0] = 0x0f;
-  new DataView(data.buffer).setBigUint64(12, fee, true);
+  const dv = new DataView(data.buffer);
+  dv.setBigUint64(4, 1_000_000n, true);
+  dv.setBigUint64(12, fee, true);
+  dv.setBigUint64(20, 900_000n, true);
   return data;
 }
 
