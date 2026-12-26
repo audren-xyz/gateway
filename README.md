@@ -138,8 +138,8 @@ A relay locks proof-account rent while it runs and gets it back when it settles:
 | `4096` (today) | `ed25519` | `5 TX` | `7 TX` |
 | `8192` (`SIMD-0742` planned) | `ed25519` | `2 TX` | `5 TX` |
 | `8192` (`SIMD-0742` planned) | `ml-dsa-44` | `4 TX` | `7 TX` |
-| `12288` (planned) | `ed25519` | `2 TX` | `4 TX` |
-| `12288` (planned) | `ml-dsa-44` | `2 TX` | `5 TX` |
+| `12288` (hypothetical) | `ed25519` | `2 TX` | `4 TX` |
+| `12288` (hypothetical) | `ml-dsa-44` | `2 TX` | `5 TX` |
 
 Generate custom policy configs at **https://audren.xyz/gateways/**.
 
