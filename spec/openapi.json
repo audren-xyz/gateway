@@ -207,7 +207,7 @@
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RelayResponse" } } }
           },
           "400": {
-            "description": "Invalid payload (INVALID_REQUEST, INVALID_JSON, INVALID_PUBKEY, INVALID_BASE64, FIELD_TOO_LARGE, INVALID_OPERATION_ID), a disallowed opcode or an instruction that is not the exact length the program accepts (INVALID_CARD_INSTRUCTION: 0x0F is 924 B; 0x11 is 2 B, or 578 B with a cold signature; 0x12 is 926 B plus its router data), a wrong account layout or CardAccount (INVALID_CARD_ACCOUNTS, INVALID_CARD_ACCOUNT), a signature that does not match the instruction and its accounts (INVALID_CARD_SIGNATURE), a token program that does not own the mint (INVALID_TOKEN_PROGRAM), serializedTxBase64 sent to an operator-signed gateway, or a malformed transaction (INVALID_TRANSACTION)",
+            "description": "Invalid payload (INVALID_REQUEST, INVALID_JSON, INVALID_PUBKEY, INVALID_BASE64, FIELD_TOO_LARGE, INVALID_OPERATION_ID), a disallowed opcode or an instruction that is not the exact length the program accepts (INVALID_CARD_INSTRUCTION: 0x0F is 924 B; 0x11 is 2 B, or 578 B with a cold signature; 0x12 is 926 B plus its router data, plus 100 B when CARD_FLAG_RE_SHIELD = 0x04 is set), a wrong account layout or CardAccount (INVALID_CARD_ACCOUNTS, INVALID_CARD_ACCOUNT), a signature that does not match the instruction and its accounts (INVALID_CARD_SIGNATURE), a token program that does not own the mint (INVALID_TOKEN_PROGRAM), serializedTxBase64 sent to an operator-signed gateway, or a malformed transaction (INVALID_TRANSACTION)",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
           },
           "402": {
@@ -504,10 +504,10 @@
         "properties": {
           "operationId": { "type": "string", "pattern": "^[A-Za-z0-9_.:-]{4,96}$" },
           "quoteId": { "type": "string", "maxLength": 128 },
-          "instructionBase64": { "type": "string", "description": "Operator-signed gateways: raw instruction bytes at the exact length the program accepts (0x0F CardPay: 924 B; 0x11 CardReclaim: 2 B, or 578 B with a cold signature; 0x12 CardSwap: 926 B plus its router data). Requires accounts[]." },
+          "instructionBase64": { "type": "string", "description": "Operator-signed gateways: raw instruction bytes at the exact length the program accepts (0x0F CardPay: 924 B; 0x11 CardReclaim: 2 B, or 578 B with a cold signature; 0x12 CardSwap: 926 B plus its router data, plus a 100 B trailer when CARD_FLAG_RE_SHIELD = 0x04 is set). Requires accounts[]." },
           "serializedTxBase64": { "type": "string", "description": "Gateways without an operator key (relayMode \"passthrough\"): a complete client-signed transaction that invokes the Audren program and otherwise only Compute Budget instructions and Associated Token Account creation. Rejected by operator-signed gateways." },
           "accounts": { "type": "array", "minItems": 3, "maxItems": 128, "items": { "$ref": "#/components/schemas/AccountMeta" } },
-          "computeUnitLimit": { "type": "integer", "minimum": 1, "maximum": 1400000, "description": "Raises the compute-unit limit of the settlement transaction. The gateway sets the limit each instruction kind needs; a lower value is ignored." },
+          "computeUnitLimit": { "type": "integer", "minimum": 1, "maximum": 1400000, "description": "Raises the compute-unit limit of the settlement transaction (defaults to 300,000 CU for card relays; pass a higher value such as 1,400,000 for multi-hop 0x12 CardSwap routes). A lower value than the gateway minimum is ignored." },
           "ensureAtas": {
             "type": "array",
             "maxItems": 2,

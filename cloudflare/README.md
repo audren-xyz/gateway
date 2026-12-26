@@ -11,6 +11,6 @@ pnpm test            # Boots the Worker under wrangler dev against a mock RPC: r
 pnpm deploy:dry-run  # Verifies production Cloudflare bundle size & bindings
 ```
 
-## Production Deploy (Only 1 Required Secret!)
+## Production Deploy
 
-Copy `wrangler.jsonc` to a gitignored `wrangler.prod.jsonc`, attach `RELAYER_SECRET_KEY` (and optional private `SOLANA_RPC_URL`) via `npx wrangler secret put`, fund the derived operator address (about 0.10 SOL; most of it is proof-account rent that comes back when a relay settles), and run `pnpm deploy:prod`. The deploy also creates the `GatewayState` Durable Object, which keeps budgets, relay locks and operation records for all isolates; there is no database to set up. `MaspPool`, `PoolConfig`, fee payer, and per-mint fee ATAs (Classic SPL & Token-2022) derive and create automatically on first use.
+Copy `wrangler.jsonc` to a gitignored `wrangler.prod.jsonc`, attach `RELAYER_SECRET_KEY` (and a dedicated Mainnet `SOLANA_RPC_URL`—public Solana RPC may rate-limit or 403 Cloudflare Workers IPs) via `npx wrangler secret put <NAME> --config wrangler.prod.jsonc`, fund the derived operator address (about 0.10 SOL; most of it is proof-account rent that comes back when a relay settles), and run `pnpm deploy:prod`. The deploy also creates the `GatewayState` Durable Object, which keeps budgets, relay locks and operation records for all isolates; there is no database to set up. `MaspPool`, `PoolConfig`, fee payer, and per-mint fee ATAs (Classic SPL & Token-2022) derive and create automatically on first use.

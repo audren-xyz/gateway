@@ -47,18 +47,18 @@ CI=1 npx --yes pnpm@10 --dir cloudflare deploy:dry-run
 ## Deploy to Cloudflare Workers in 3 Steps (Zero Manual ATAs or Buffers)
 
 1. Generate (or reuse) a dedicated Solana operator keypair and fund it with **about 0.10 SOL** (most of it is proof-account rent that comes back inside every settlement transaction).
-2. Clone this repository, install dependencies, and attach your secrets (never commit them):
+2. Clone this repository, install dependencies, copy `cloudflare/wrangler.jsonc` to a gitignored `cloudflare/wrangler.prod.jsonc`, and attach your secrets (never commit them):
    ```bash
    git clone https://github.com/audren-xyz/gateway.git && cd gateway
    pnpm install && pnpm -r build
-   cd cloudflare
-   npx wrangler secret put RELAYER_SECRET_KEY
-   npx wrangler secret put SOLANA_RPC_URL
+   cd cloudflare && cp wrangler.jsonc wrangler.prod.jsonc
+   npx wrangler secret put RELAYER_SECRET_KEY --config wrangler.prod.jsonc
+   npx wrangler secret put SOLANA_RPC_URL --config wrangler.prod.jsonc
    ```
-   > **Mainnet Cloudflare RPC tip:** Solana's public `api.mainnet-beta.solana.com` may rate-limit Cloudflare Workers IP ranges. Use a dedicated Mainnet RPC (e.g., QuickNode, Helius, Triton, or Alchemy).
+   > **Mainnet Cloudflare RPC tip:** Solana's public `api.mainnet-beta.solana.com` may rate-limit or 403 Cloudflare Workers IP ranges. Attach a dedicated Mainnet `SOLANA_RPC_URL` (e.g., QuickNode, Helius, Triton, or Alchemy).
 3. Deploy and run the live conformance check:
    ```bash
-   npx wrangler deploy
+   pnpm deploy:prod
    npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-ready
    ```
 
