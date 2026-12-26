@@ -15,6 +15,9 @@ import {
 import { createHash } from "node:crypto";
 import {
   ASSET_KIND,
+  CARD_FLAGS,
+  CARD_RESHIELD_TAIL_LEN,
+  computeCardSwapReshieldDst,
   deriveNativeSolAssetId,
   hashRouterSpec,
   ixSpendMasp,
@@ -185,10 +188,36 @@ export function signCardIx(ix, accounts) {
   const rand16 = new Uint8Array(16).fill(0x5c);
   const message = [TE.encode(swap ? "AUDR-CARD-SWP|" : "AUDR-CARD-MSG|"), key(1), signed.subarray(2, 4), signed.subarray(20, 28), rand16];
   if (swap) {
-    const outerWritablePubkeys = new Set(accounts.slice(0, 9).filter((a) => a.isWritable).map((a) => a.pubkey));
-    const route = normalizeRouterAccountsForHash(accounts.slice(9), { outerWritablePubkeys, demoteCardPda: accounts[1].pubkey });
-    const { routerIxHash, routerAccsHash } = hashRouterSpec(signed.subarray(30 + 896), route);
-    message.push(key(3), key(8), payer, signed.subarray(4, 20), signed.subarray(1, 2), routerIxHash, routerAccsHash);
+    const isReShield = (signed[1] & CARD_FLAGS.RE_SHIELD) !== 0;
+    const routerIxLen = view.getUint16(28, true);
+    const routerIxEnd = 30 + 896 + routerIxLen;
+    let routeEnd = accounts.length;
+    let dstCommitment = key(3);
+    if (isReShield && signed.length >= routerIxEnd + CARD_RESHIELD_TAIL_LEN) {
+      const tail = signed.subarray(routerIxEnd, routerIxEnd + CARD_RESHIELD_TAIL_LEN);
+      const tailView = new DataView(tail.buffer, tail.byteOffset, tail.byteLength);
+      const nRouter = tail[0];
+      const epoch = tailView.getUint32(1, true);
+      routeEnd = 9 + nRouter;
+      dstCommitment = computeCardSwapReshieldDst({
+        dstAta: accounts[3].pubkey,
+        epoch,
+        ownerPk: tail.subarray(5, 37),
+        rho: tail.subarray(37, 69),
+        defiNonce: tail.subarray(69, 81),
+        viewTag: tail.subarray(81, 84),
+        mask16: tail.subarray(84, 100),
+      });
+    }
+    const outerWritablePubkeys = new Set(
+      [...accounts.slice(0, 9), ...accounts.slice(routeEnd)].filter((a) => a.isWritable).map((a) => a.pubkey),
+    );
+    const route = normalizeRouterAccountsForHash(accounts.slice(9, routeEnd), {
+      outerWritablePubkeys,
+      demoteCardPda: accounts[1].pubkey,
+    });
+    const { routerIxHash, routerAccsHash } = hashRouterSpec(signed.subarray(30 + 896, routerIxEnd), route);
+    message.push(dstCommitment, key(8), payer, signed.subarray(4, 20), signed.subarray(1, 2), routerIxHash, routerAccsHash);
   } else {
     const paysFee = view.getBigUint64(12, true) > 0n;
     message.push(key(native ? 2 : 5), paysFee ? key(native ? 3 : 6) : payer, signed.subarray(4, 20), signed.subarray(1, 2));

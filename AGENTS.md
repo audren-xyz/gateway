@@ -1,6 +1,6 @@
 # Audren Gateway — Agent & Operator Handbook
 
-Standalone open-source reference implementation of **`audren-gateway/v1`** (`@audren-xyz/gateway-core@1.15.2`, `@audren-xyz/gateway-conformance@1.6.1`) for **Audren** (`v1.2.0`, `PROTOCOL_VERSION = 1`).
+Standalone open-source reference implementation of **`audren-gateway/v1`** (`@audren-xyz/gateway-core@1.16.0`, `@audren-xyz/gateway-conformance@1.6.1`, `@audren-xyz/sdk@1.25.0`) for **Audren** (`v1.2.0`, `PROTOCOL_VERSION = 1`).
 
 ## Core Invariants
 

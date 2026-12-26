@@ -5,12 +5,20 @@
  */
 
 import {
+  assetVaultPda,
   CARD_FLAGS,
   CARD_MAX_TAPS,
   CARD_PROOF_LEN,
+  CARD_RESHIELD_TAIL_LEN,
+  computeCardSwapReshieldDst,
+  deriveAssetId,
   IX_TAG,
+  maspPoolPda,
+  poolConfigPda,
   RESERVED_ACCOUNT_KEYS,
+  rootHistPda,
   SYSTEM_PROGRAM_ID,
+  vaultAtaPda,
   verifyCardReclaimSig,
   verifyCardSig,
   verifyCardSwapSig,
@@ -57,6 +65,7 @@ export async function assertCardAccepts(p: {
   accounts: readonly RelayAccountMeta[];
   feePayer: string;
   programId?: string;
+  expectedEpoch?: number;
   currentSlot: () => Promise<bigint>;
 }): Promise<void> {
   const { card, ix, accounts } = p;
@@ -96,7 +105,9 @@ export async function assertCardAccepts(p: {
   }
 
   const flags = ix[1];
-  if ((flags & ~0x03) !== 0) {
+  const isCardSwap = ix[0] === IX_TAG.CardSwap;
+  const allowedFlagsMask = isCardSwap ? 0x07 : 0x03;
+  if ((flags & ~allowedFlagsMask) !== 0) {
     throw new GatewayHttpError(400, "INVALID_CARD_INSTRUCTION", `Unsupported Card instruction flags 0x${flags.toString(16)}.`);
   }
   const leafIdx = view.getUint16(2, true);
@@ -109,6 +120,9 @@ export async function assertCardAccepts(p: {
     );
   }
   const expirySlot = view.getBigUint64(20, true);
+  let swapDstCommitment: string | Uint8Array = accounts[3]?.pubkey ?? "";
+  let swapRouterIxEnd = ix.length;
+  let swapRouterEnd = accounts.length;
   if (ix[0] === IX_TAG.CardPay) {
     const amount = view.getBigUint64(4, true);
     const fee = view.getBigUint64(12, true);
@@ -122,9 +136,91 @@ export async function assertCardAccepts(p: {
       );
     }
   } else {
+    const hdrLen = 30 + CARD_PROOF_LEN;
+    if (ix.length < hdrLen) {
+      throw new GatewayHttpError(400, "INVALID_CARD_INSTRUCTION", "0x12 CardSwap instruction is truncated.");
+    }
     const maxIn = view.getBigUint64(4, true);
     const minOut = view.getBigUint64(12, true);
-    const nRouter = accounts.length - CARD_SWAP_ROUTE_START;
+    const routerIxLen = view.getUint16(28, true);
+    const isReShield = (flags & CARD_FLAGS.RE_SHIELD) !== 0;
+    const expectedIxLen = hdrLen + routerIxLen + (isReShield ? CARD_RESHIELD_TAIL_LEN : 0);
+    if (ix.length !== expectedIxLen) {
+      throw new GatewayHttpError(
+        400,
+        "INVALID_CARD_INSTRUCTION",
+        `0x12 CardSwap byte length (${ix.length}) does not match header + routerIxLen (${routerIxLen})${isReShield ? ` + ${CARD_RESHIELD_TAIL_LEN} B reShield tail` : ""}.`,
+      );
+    }
+    swapRouterIxEnd = hdrLen + routerIxLen;
+    let nRouter: number;
+    if (isReShield) {
+      const tail = ix.subarray(swapRouterIxEnd);
+      const tailView = new DataView(tail.buffer, tail.byteOffset, tail.byteLength);
+      nRouter = tail[0];
+      const tailEpoch = tailView.getUint32(1, true);
+      if (p.expectedEpoch !== undefined && tailEpoch !== p.expectedEpoch) {
+        throw new GatewayHttpError(
+          400,
+          "INVALID_CARD_INSTRUCTION",
+          `0x12 CardSwap reShield targets epoch ${tailEpoch}, but this gateway serves epoch ${p.expectedEpoch}.`,
+        );
+      }
+      const tailStart = CARD_SWAP_ROUTE_START + nRouter;
+      if (accounts.length !== tailStart + 6 && accounts.length !== tailStart + 7) {
+        throw new GatewayHttpError(
+          400,
+          "INVALID_CARD_ACCOUNTS",
+          `0x12 CardSwap with CARD_FLAG_RE_SHIELD requires 9 + ${nRouter} router + 6 (or 7 with deposit_attester) MASP accounts; received ${accounts.length}.`,
+        );
+      }
+      for (let i = 0; i < 6; i++) {
+        if (!accounts[tailStart + i]?.isWritable) {
+          throw new GatewayHttpError(
+            400,
+            "INVALID_CARD_ACCOUNTS",
+            `0x12 CardSwap reShield MASP account #${tailStart + i} must be writable.`,
+          );
+        }
+      }
+      if (accounts.length === tailStart + 7 && !accounts[tailStart + 6]?.isSigner) {
+        throw new GatewayHttpError(
+          400,
+          "INVALID_CARD_ACCOUNTS",
+          "0x12 CardSwap reShield optional deposit_attester account must be a signer.",
+        );
+      }
+      if (p.programId !== undefined) {
+        const dstAssetId = deriveAssetId(base58Decode(accounts[6].pubkey));
+        const expectedVaultAta = vaultAtaPda(p.programId, tailEpoch, dstAssetId).address;
+        if (
+          accounts[3]?.pubkey !== expectedVaultAta ||
+          accounts[tailStart]?.pubkey !== maspPoolPda(p.programId, tailEpoch).address ||
+          accounts[tailStart + 1]?.pubkey !== rootHistPda(p.programId, tailEpoch).address ||
+          accounts[tailStart + 2]?.pubkey !== poolConfigPda(p.programId, tailEpoch).address ||
+          accounts[tailStart + 3]?.pubkey !== assetVaultPda(p.programId, tailEpoch, dstAssetId).address
+        ) {
+          throw new GatewayHttpError(
+            400,
+            "INVALID_CARD_ACCOUNTS",
+            "0x12 CardSwap reShield accounts do not match the canonical Audren MASP vault and pool PDAs for this epoch and destination mint.",
+          );
+        }
+      }
+      swapDstCommitment = computeCardSwapReshieldDst({
+        dstAta: accounts[3].pubkey,
+        epoch: tailEpoch,
+        ownerPk: tail.subarray(5, 37),
+        rho: tail.subarray(37, 69),
+        defiNonce: tail.subarray(69, 81),
+        viewTag: tail.subarray(81, 84),
+        mask16: tail.subarray(84, 100),
+      });
+    } else {
+      nRouter = accounts.length - CARD_SWAP_ROUTE_START;
+      swapDstCommitment = accounts[3].pubkey;
+    }
+    swapRouterEnd = CARD_SWAP_ROUTE_START + nRouter;
     if (maxIn === 0n || minOut === 0n || nRouter < 1 || nRouter > MAX_ROUTER_ACCOUNTS) {
       throw new GatewayHttpError(
         400,
@@ -160,13 +256,13 @@ export async function assertCardAccepts(p: {
         })
       : verifyCardSwapSig({
           ...common,
-          dstAta: accounts[3].pubkey,
+          dstAta: swapDstCommitment,
           routerProg: accounts[8].pubkey,
           boundPayer,
           maxIn: view.getBigUint64(4, true),
           minOut: view.getBigUint64(12, true),
-          routerIxHash: sha256(ix.subarray(30 + CARD_PROOF_LEN)),
-          routerAccsHash: routeAccountsHash(accounts, CARD_SWAP_ROUTE_START, accounts.length, cardPda),
+          routerIxHash: sha256(ix.subarray(30 + CARD_PROOF_LEN, swapRouterIxEnd)),
+          routerAccsHash: routeAccountsHash(accounts, CARD_SWAP_ROUTE_START, swapRouterEnd, cardPda),
           proof: ix.subarray(30, 30 + CARD_PROOF_LEN),
         });
   if (!signed) throw invalidSignature();

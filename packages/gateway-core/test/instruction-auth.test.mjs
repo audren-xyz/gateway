@@ -2,7 +2,14 @@
 // ticket or a note that is someone else's.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ixCardReclaim, ixCardSwap } from "@audren-xyz/sdk";
+import {
+  CARD_FLAGS,
+  deriveAssetId,
+  ixCardReclaim,
+  ixCardSwap,
+  pubkeyBytes,
+  vaultAtaPda,
+} from "@audren-xyz/sdk";
 import { FREE_CARD_TAPS_PER_DAY, InMemoryCounterStore, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, WSOL_MINT } from "../dist/index.js";
 import { b64, CHAIN_ACCOUNTS, post, signCardIx, signCardReclaim } from "./fixtures.mjs";
 import {
@@ -78,6 +85,48 @@ test("A Card swap is checked against the route the program hashes: writable flag
   assert.deepEqual(await sendCard(gw, withByte(signed, signed.length - 1, 9), swap.keys), invalid, "other router data");
   assert.deepEqual(await sendCard(gw, signed, withKey(swap.keys, 3, newKey())), invalid, "another destination");
   assert.equal(gw.calls.card, 1);
+
+  // Audren v1.2.0: 0x12 CardSwap with CARD_FLAGS.RE_SHIELD (0x04) atomic MASP re-shielding
+  const dstVaultAta = vaultAtaPda(PID, 0, deriveAssetId(pubkeyBytes(WSOL_MINT))).address;
+  const reShieldSwap = ixCardSwap({
+    programId: PID,
+    payer: gw.op.publicKey,
+    cardPda: card.cardPdaAddress,
+    cardAta: card.cardAta,
+    dstAta: dstVaultAta,
+    srcMint: USDC,
+    srcTokProg: SPL_TOKEN_PROGRAM_ID,
+    dstMint: WSOL_MINT,
+    dstTokProg: SPL_TOKEN_PROGRAM_ID,
+    routerProg: ROUTER_PROGRAM,
+    routerAccs: [meta(card.cardPdaAddress), meta(card.cardAta), meta(pool, true), meta(dstVaultAta, true)],
+    flags: CARD_FLAGS.RE_SHIELD,
+    leafIdx: 2,
+    maxIn: 5n,
+    minOut: 1n,
+    expirySlot: 900_000n,
+    proof: new Uint8Array(896),
+    routerIxData: new Uint8Array(24).fill(2),
+    reShield: {
+      epoch: 0,
+      ownerPk: [1, 2, 3, 4, 5, 6, 7, 8],
+      rho: [9, 10, 11, 12, 13, 14, 15, 16],
+      defiNonce: new Uint8Array(12).fill(0x21),
+      viewTag: new Uint8Array(3).fill(0x31),
+      mask16: new Uint8Array(16).fill(0x41),
+      leafPageId: 0,
+      memoPageId: 0,
+    },
+  });
+  const signedReShield = signCardIx(reShieldSwap.data, reShieldSwap.keys);
+  assert.deepEqual(await sendCard(gw, signedReShield, reShieldSwap.keys), [200, "confirmed"], "valid v1.2.0 CARD_FLAG_RE_SHIELD");
+  assert.deepEqual(await sendCard(gw, withByte(signedReShield, signedReShield.length - 1, 0xff), reShieldSwap.keys), invalid, "tampered reShield mask16");
+  assert.deepEqual(await sendCard(gw, signedReShield, withKey(reShieldSwap.keys, 3, newKey())), [400, "INVALID_CARD_ACCOUNTS"], "non-canonical dstVaultAta");
+  assert.deepEqual(await sendCard(gw, signedReShield, withKey(reShieldSwap.keys, 9 + 4, newKey())), [400, "INVALID_CARD_ACCOUNTS"], "wrong MaspPool PDA");
+  assert.deepEqual(await sendCard(gw, withByte(signedReShield, signedReShield.length - 99, 1), reShieldSwap.keys), [400, "INVALID_CARD_INSTRUCTION"], "wrong epoch in reShield tail");
+  const badCardPayFlag = withByte(card.tap().data, 1, CARD_FLAGS.RE_SHIELD);
+  assert.deepEqual(await sendCard(gw, badCardPayFlag, card.tap().keys), [400, "INVALID_CARD_INSTRUCTION"], "0x0F CardPay rejects CARD_FLAG_RE_SHIELD");
+  assert.equal(gw.calls.card, 2);
 });
 
 test("A Card is reclaimed only to its own reclaim address, with its recovery signature or after its inactivity timeout", async () => {

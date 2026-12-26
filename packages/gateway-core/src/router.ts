@@ -11,8 +11,10 @@ import {
   base58Encode,
   bytesToHex,
   CARD_ACCOUNT_SIZE,
+  CARD_FLAGS,
   CARD_PROOF_LEN,
   CARD_RECLAIM_SIG_LEN,
+  CARD_RESHIELD_TAIL_LEN,
   DEFI_TICKET_SIZE,
   hexToBytes,
   IX_TAG,
@@ -2269,12 +2271,15 @@ export function createGatewayHandler(
             : cardOpcode === IX_TAG.CardReclaim
               ? (cardBytes[1] === 0 && cardBytes.length === 2 + CARD_RECLAIM_SIG_LEN) || (cardBytes[1] === 1 && cardBytes.length === 2)
               : cardBytes.length >= CARD_SWAP_HEADER_LEN &&
-                cardBytes.length === CARD_SWAP_HEADER_LEN + (cardBytes[28] | (cardBytes[29] << 8));
+                cardBytes.length ===
+                  CARD_SWAP_HEADER_LEN +
+                    (cardBytes[28] | (cardBytes[29] << 8)) +
+                    ((cardBytes[1] & CARD_FLAGS.RE_SHIELD) !== 0 ? CARD_RESHIELD_TAIL_LEN : 0);
         if (!cardLengthOk) {
           throw new GatewayHttpError(
             400,
             "INVALID_CARD_INSTRUCTION",
-            `The card instruction is not the exact length the program accepts (0x0F: ${CARD_PAY_IX_LEN} B; 0x11: 2 B, or ${2 + CARD_RECLAIM_SIG_LEN} B with a cold signature; 0x12: ${CARD_SWAP_HEADER_LEN} B plus its router data).`,
+            `The card instruction is not the exact length the program accepts (0x0F: ${CARD_PAY_IX_LEN} B; 0x11: 2 B, or ${2 + CARD_RECLAIM_SIG_LEN} B with a cold signature; 0x12: ${CARD_SWAP_HEADER_LEN} B plus its router data, plus ${CARD_RESHIELD_TAIL_LEN} B when CARD_FLAG_RE_SHIELD is set).`,
           );
         }
         for (let i = 1; i < accounts.length; i++) {
@@ -2421,6 +2426,7 @@ export function createGatewayHandler(
             accounts,
             feePayer: deps.policy.config.feePayer,
             programId: deps.policy.config.programId,
+            expectedEpoch: deps.policy.config.epoch,
             currentSlot: () => viaRpc("read the current slot", currentSlot),
           });
 
