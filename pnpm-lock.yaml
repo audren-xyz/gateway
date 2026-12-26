@@ -68,8 +68,8 @@ importers:
         specifier: workspace:*
         version: link:../../packages/gateway-core
       '@audren-xyz/sdk':
-        specifier: ^1.24.2
-        version: 1.24.2
+        specifier: ^1.25.0
+        version: 1.25.0
       '@types/node':
         specifier: ^22.0.0
         version: 22.20.8
@@ -78,10 +78,6 @@ importers:
         version: 7.0.2
 
 packages:
-
-  '@audren-xyz/sdk@1.24.2':
-    resolution: {integrity: sha512-3IhRBOvjMeiSWgn6WVzWOtYauC7aZUCvYVU53S8ZtJwN63Tq/IJ2WUuOI4OGUmCdwhA48HtXeMAgmk9PcQ9JGg==}
-    engines: {node: '>=22'}
 
   '@audren-xyz/sdk@1.25.0':
     resolution: {integrity: sha512-JYxH+e0nE8dZq+b+PmW5RC9Zz6R8oi9mNB8BscT9qBiFO5icAAUMUoVjZEoM8+UCZ4CZhX/H4IEQQor52Jebug==}
@@ -909,12 +905,6 @@ packages:
     resolution: {integrity: sha512-4UmzQUF5fxvfcYHlbjBmejU+w+hbDnWFx4aS8kBx7nPBHcO2SqPbpAG8snbdg+Xse4pRefR98hgjFgIMCI/UhA==}
 
 snapshots:
-
-  '@audren-xyz/sdk@1.24.2':
-    dependencies:
-      '@noble/curves': 2.5.1
-      '@noble/hashes': 2.5.1
-      '@noble/post-quantum': 0.8.0
 
   '@audren-xyz/sdk@1.25.0':
     dependencies:

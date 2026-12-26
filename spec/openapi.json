@@ -472,7 +472,7 @@
           "settlementIxBase64": { "type": "string", "description": "Canonical base64 of the settlement instruction data, at most maxTxSize bytes, with a zero-length inline proof. The gateway replaces the payer (account 0), the nullifier page(s) and the proof buffer account, and splices fresh IMT witnesses and the proof tail." },
           "settlementAccounts": { "type": "array", "minItems": 1, "maxItems": 128, "items": { "$ref": "#/components/schemas/AccountMeta" } },
           "startIxBase64": { "type": "string", "description": "0x13 StartResumableSpend instruction data. The gateway fills its own ProofBuf (account 4) and ProofState (account 5), and the ProofState (account 4) and ProofBuf (account 5) of the 0x14 instruction." },
-          "startAccounts": { "type": "array", "minItems": 7, "maxItems": 128, "description": "Account list of the 0x13 StartResumableSpend instruction, as the SDK builds it (7 accounts, 8 with the checkpoint ring).", "items": { "$ref": "#/components/schemas/AccountMeta" } },
+          "startAccounts": { "type": "array", "minItems": 7, "maxItems": 128, "description": "Account list of the 0x13 StartResumableSpend instruction, as the SDK builds it (7 accounts, or 8 with asset_vault when pubAmount + relayerFee > 0; CheckpointRing replaces RootHistory at index 2 when useCheckpoint is set).", "items": { "$ref": "#/components/schemas/AccountMeta" } },
           "computeUnitLimit": { "type": "integer", "minimum": 1, "maximum": 1400000, "description": "Raises the compute-unit limit of the settlement transaction. The gateway sets the limit each instruction kind needs; a lower value is ignored." },
           "ensureAtas": {
             "type": "array",

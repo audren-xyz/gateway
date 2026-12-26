@@ -327,7 +327,7 @@ export interface GatewayPolicyConfig {
   quoteKey?: Uint8Array;
   corsOrigins?: string[];
   autoCreateAtas?: boolean;
-  /** Maximum Solana transaction wire size in bytes (`4096` today; `8192` SIMD-0742 Jan 2027; `12288` Feb 2027). */
+  /** Maximum Solana transaction wire size in bytes (`4096` today; `8192` planned SIMD-0742; `12288` hypothetical). */
   maxTxSize?: number;
   txVersion?: 1 | 2;
   signerScheme?: "ed25519" | "ml-dsa-44";

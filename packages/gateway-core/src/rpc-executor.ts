@@ -102,8 +102,8 @@ import { assertAudrenOnlyTransaction } from "./tx-inspect.js";
 export const SOLANA_TX_V1_PREFIX = 0x81;
 export const SOLANA_TX_V2_PREFIX = 0x82; // SIMD-0759 Typed Transaction Signers
 export const SOLANA_TX_V1_MAX_SIZE = 4_096;
-export const SOLANA_TX_SIZE_SIMD_0742 = 8_192; // Jan 2027 (SIMD-0742)
-export const SOLANA_TX_SIZE_12KB = 12_288; // Feb 2027 (Anza PQ expressivity target)
+export const SOLANA_TX_SIZE_SIMD_0742 = 8_192; // Planned SIMD-0742 (merged, pending activation)
+export const SOLANA_TX_SIZE_12KB = 12_288; // Hypothetical 12 kB ceiling (not an accepted SIMD)
 export const SOLANA_TX_V1_MAX_ACCOUNTS = 64;
 export const SOLANA_TX_MAX_ACCOUNTS_SIMD_0743 = 128;
 export const ED25519_TYPED_SIG_LEN = 65;
