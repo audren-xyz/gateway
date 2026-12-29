@@ -11,7 +11,7 @@ importers:
   cloudflare:
     dependencies:
       '@audren-xyz/gateway-core':
-        specifier: ^1.16.0
+        specifier: ^1.17.0
         version: link:../packages/gateway-core
       '@audren-xyz/sdk':
         specifier: ^1.25.0

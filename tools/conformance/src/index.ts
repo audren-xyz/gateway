@@ -42,12 +42,30 @@ function isAddress(v: unknown): v is string {
   return zeros + (n === 0n ? 0 : Math.ceil(n.toString(16).length / 2)) === 32;
 }
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
+/** Longest one request may take, and the largest answer that is read. A one-page ledger answer is about 60 kB. */
+const REQUEST_TIMEOUT_MS = 30_000;
+const MAX_ANSWER_BYTES = 4 * 1024 * 1024;
+/** Longest text of the gateway under test that the report repeats. */
+const MAX_DETAIL_CHARS = 300;
 /** Relayable mints the quote check probes (two quotes each); bounds what a long allow-list costs the run. */
 const MAX_PROBED_MINTS = 2;
 
 export interface ConformanceOptions {
   /** When true, fail if `/v1/health` reports `ready !== true` or non-empty `blockers[]`. */
   requireReady?: boolean;
+}
+
+/** The body of an answer, or an error once it is larger than `MAX_ANSWER_BYTES`. */
+async function readAnswer(res: Response, what: string): Promise<ArrayBuffer | null> {
+  if (!res.body) return null;
+  const parts: BlobPart[] = [];
+  let size = 0;
+  for await (const part of res.body as unknown as AsyncIterable<Uint8Array<ArrayBuffer>>) {
+    size += part.byteLength;
+    if (size > MAX_ANSWER_BYTES) throw new Error(`${what} answered with more than ${MAX_ANSWER_BYTES / 1_048_576} MB`);
+    parts.push(part);
+  }
+  return new Blob(parts).arrayBuffer();
 }
 
 function isValidImtWitnessLen(byteLen: number): boolean {
@@ -65,7 +83,7 @@ export async function runGatewayConformance(
       await fn();
       checks.push({ name, ok: true });
     } catch (e) {
-      checks.push({ name, ok: false, detail: e instanceof Error ? e.message : String(e) });
+      checks.push({ name, ok: false, detail: (e instanceof Error ? e.message : String(e)).slice(0, MAX_DETAIL_CHARS) });
     }
   };
 
@@ -73,14 +91,25 @@ export async function runGatewayConformance(
    * Every request goes through here. A `429` is waited out for its `retry-after` (at most twice), so
    * a run completes against a gateway whose rate limit is lower than the default; against the default
    * (120 units a minute) the whole run costs about 95 units and never needs to wait.
+   *
+   * The gateway under test can be anybody's, so a redirect is a failed check and is never followed: it
+   * could point at a service that only this machine can reach.
    */
+  let waitedMs = 0;
   const fetch = async (input: string, init?: RequestInit): Promise<Response> => {
+    const what = `${init?.method ?? "GET"} ${input.slice(url.length)}`;
     for (let attempt = 0; ; attempt++) {
-      const res = await globalThis.fetch(input, init);
-      if (res.status !== 429 || attempt >= 2) return res;
+      const res = await globalThis.fetch(input, { ...init, redirect: "manual", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+      if (res.status >= 300 && res.status < 400) {
+        await res.body?.cancel();
+        throw new Error(`${what} answered with a redirect (${res.status}), which is not followed. Pass the address the gateway itself answers at.`);
+      }
+      const body = await readAnswer(res, what);
+      if (res.status !== 429 || attempt >= 2) return new Response(body, { status: res.status, headers: res.headers });
       const seconds = Math.min(60, Math.max(1, Number(res.headers.get("retry-after") ?? "1") || 1));
-      await res.arrayBuffer().catch(() => undefined);
+      const from = Date.now();
       await new Promise((resolve) => setTimeout(resolve, seconds * 1_000));
+      waitedMs += Date.now() - from;
     }
   };
 
@@ -268,26 +297,26 @@ export async function runGatewayConformance(
   });
 
   await run("Error bodies are { error: UPPER_SNAKE_CODE, message } and these responses carry nosniff + no-store", async () => {
-    const responses = [
-      await fetch(`${url}/v1/info`),
-      await fetch(`${url}/v1/nonexistent`),
-      await fetch(`${url}/v1/quote`, { method: "POST", headers: { "content-type": "application/json" }, body: "{not-json" }),
-      await fetch(`${url}/v1/relay/card`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }),
+    const responses: Array<[string, Response]> = [
+      ["GET /v1/info", await fetch(`${url}/v1/info`)],
+      ["GET /v1/nonexistent", await fetch(`${url}/v1/nonexistent`)],
+      ["POST /v1/quote", await fetch(`${url}/v1/quote`, { method: "POST", headers: { "content-type": "application/json" }, body: "{not-json" })],
+      ["POST /v1/relay/card", await fetch(`${url}/v1/relay/card`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })],
     ];
-    for (const r of responses) {
+    for (const [what, r] of responses) {
       if (r.headers.get("x-content-type-options") !== "nosniff") {
-        throw new Error(`${r.url} is missing x-content-type-options: nosniff`);
+        throw new Error(`${what} is missing x-content-type-options: nosniff`);
       }
       if (r.headers.get("cache-control") !== "no-store") {
-        throw new Error(`${r.url} must be served with cache-control: no-store`);
+        throw new Error(`${what} must be served with cache-control: no-store`);
       }
       if (r.ok) continue;
       const j = (await r.json()) as Record<string, unknown>;
       if (typeof j.error !== "string" || !/^[A-Z][A-Z0-9_]*$/.test(j.error) || typeof j.message !== "string") {
-        throw new Error(`${r.url} error body is not { error: UPPER_SNAKE_CODE, message }: ${JSON.stringify(j)}`);
+        throw new Error(`${what} error body is not { error: UPPER_SNAKE_CODE, message }: ${JSON.stringify(j)}`);
       }
       if (j.details !== undefined && (j.details === null || typeof j.details !== "object")) {
-        throw new Error(`${r.url} error details must be an object when present`);
+        throw new Error(`${what} error details must be an object when present`);
       }
     }
   });
@@ -297,7 +326,9 @@ export async function runGatewayConformance(
       fetch(`${url}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     const hugeKey = "2".repeat(50_000);
     const meta = (pubkey: string) => ({ pubkey, isSigner: false, isWritable: true });
-    const started = Date.now();
+    // Time spent waiting out a rate limit is this client's, not the gateway's.
+    const working = () => Date.now() - waitedMs;
+    const started = working();
     const cases: Array<[string, Response]> = [
       [
         "oversized pubkey in settlementAccounts",
@@ -322,7 +353,7 @@ export async function runGatewayConformance(
         throw new Error(`${name}: expected 400, got ${r.status}`);
       }
     }
-    if (Date.now() - started > 10_000) {
+    if (working() - started > 10_000) {
       throw new Error("input-bound checks took over 10 s; malformed input must be rejected without expensive work");
     }
   });

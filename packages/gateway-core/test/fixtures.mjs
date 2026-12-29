@@ -73,6 +73,7 @@ export function ledgerSync(snapOverrides = {}) {
     isNullifierSpent: () => false,
     maxImtWitnessBytes: () => 72,
     ledgerAgeMs: () => 0,
+    lastReadAgeMs: () => 0,
     prepareWitnessPair: (a, b) => [new ImtClient().buildWitness(a), new ImtClient().buildWitness(b)],
   };
 }
@@ -150,7 +151,8 @@ export function vaultBody(ix, extra = {}) {
 }
 
 /** The keys behind every Card in these tests. A signature names its Card's address, so one key tree serves them all. */
-const CARD_KEYS = PqSpendingCard.fromPersistedState(new Uint8Array(32).fill(0xc1), new Uint8Array(32).fill(0xc2), new Uint8Array(32).fill(0xc3));
+const cardKeys = () => PqSpendingCard.fromPersistedState(new Uint8Array(32).fill(0xc1), new Uint8Array(32).fill(0xc2), new Uint8Array(32).fill(0xc3));
+const CARD_KEYS = cardKeys();
 
 export function cardAccountData({ assetKind, mint, tokenProgram = SPL_TOKEN_PROGRAM_ID, cardAta = WSOL_MINT, nextTap = 0, reclaimDest = WSOL_MINT, inactivitySlots = 1n, reclaimAfterSlot = 0n }) {
   const buf = new Uint8Array(288);
@@ -172,8 +174,8 @@ export function cardAccountData({ assetKind, mint, tokenProgram = SPL_TOKEN_PROG
   return { owner: DEFAULT_PROGRAM_ID, lamports: 3_000_000n, data: buf };
 }
 
-/** The Card's cold signature for reclaiming everything to `reclaimDest`. */
-export const signCardReclaim = (cardPda, reclaimDest) => CARD_KEYS.signReclaim(cardPda, reclaimDest);
+/** The Card's cold signature for reclaiming everything to `reclaimDest`. The SDK lets one signer reclaim one Card only, so each gets its own. */
+export const signCardReclaim = (cardPda, reclaimDest) => cardKeys().signReclaim(cardPda, reclaimDest);
 
 /** The instruction with its signature filled in by the Card's holder, for exactly these accounts. Anything but a complete tap or swap stays as it is. */
 export function signCardIx(ix, accounts) {

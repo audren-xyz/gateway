@@ -37,6 +37,12 @@ export interface GatewayCounterStore {
   subtract(key: string, amount: number): void | Promise<void>;
   /** Current value of a live counter, `0` when absent or expired. */
   get(key: string): number | Promise<number>;
+  /**
+   * What `get` answers for each of `keys`, all as of one moment. A store whose calls can interleave with
+   * those of other instances should have it: without it several counters are read one by one, and what
+   * moves from one to another in between is seen twice or not at all.
+   */
+  getAll?(keys: readonly string[]): number[] | Promise<number[]>;
   /** Stores `value` under `key` for `ttlMs`, replacing whatever is there. A store with no room for another key ignores it. */
   set(key: string, value: number, ttlMs: number): void | Promise<void>;
 }
@@ -112,7 +118,7 @@ export class InMemoryCounterStore implements GatewayCounterStore {
 
   apply(steps: readonly CounterStep[]): boolean {
     const nowMs = this.now();
-    const changed = resolveCounterSteps(steps, (key) => this.get(key));
+    const changed = resolveCounterSteps(steps, (key) => this.valueAt(key, nowMs));
     if (!changed) return false;
     const live = (key: string) => (this.entries.get(key)?.expiresAtMs ?? 0) > nowMs;
     let keys = 0;
@@ -138,11 +144,26 @@ export class InMemoryCounterStore implements GatewayCounterStore {
     if (this.entries.has(key) || this.hasRoom(nowMs, 1)) this.entries.set(key, { value, expiresAtMs: nowMs + ttlMs });
   }
 
-  get(key: string): number {
+  private valueAt(key: string, nowMs: number): number {
     const cur = this.entries.get(key);
-    if (!cur || cur.expiresAtMs <= this.now()) return 0;
-    return cur.value;
+    return cur && cur.expiresAtMs > nowMs ? cur.value : 0;
   }
+
+  get(key: string): number {
+    return this.valueAt(key, this.now());
+  }
+
+  getAll(keys: readonly string[]): number[] {
+    const nowMs = this.now();
+    return keys.map((key) => this.valueAt(key, nowMs));
+  }
+}
+
+/** Reads several counters, as of one moment where the store can. */
+export async function readCounters(store: GatewayCounterStore, keys: readonly string[]): Promise<number[]> {
+  if (keys.length === 0) return [];
+  if (keys.length === 1 || !store.getAll) return Promise.all(keys.map((key) => store.get(key)));
+  return store.getAll(keys);
 }
 
 const UTF8 = new TextEncoder();
@@ -208,6 +229,19 @@ export class UpstreamBudget {
   /** Takes one call from this minute's budget; `false` once the ceiling is reached. */
   async tryConsume(nowMs = Date.now()): Promise<boolean> {
     return this.store.add(this.key(nowMs), 1, this.callsPerMinute, 120_000);
+  }
+
+  /**
+   * Takes one call for something the caller picked. Those calls can use half of the ceiling, however
+   * many callers make them; the other half is only for calls that every user's request needs.
+   */
+  async tryConsumeLookup(nowMs = Date.now()): Promise<boolean> {
+    const key = this.key(nowMs);
+    const lookups = Math.max(1, Math.floor(this.callsPerMinute / 2));
+    return this.store.apply([
+      { op: "add", key, amount: 1, limit: this.callsPerMinute, ttlMs: 120_000 },
+      { op: "add", key: `${key}|lookup`, amount: 1, limit: lookups, ttlMs: 120_000 },
+    ]);
   }
 
   /**

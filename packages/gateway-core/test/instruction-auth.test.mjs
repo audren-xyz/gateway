@@ -10,12 +10,11 @@ import {
   pubkeyBytes,
   vaultAtaPda,
 } from "@audren-xyz/sdk";
-import { FREE_CARD_TAPS_PER_DAY, InMemoryCounterStore, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, WSOL_MINT } from "../dist/index.js";
+import { base58Decode, FREE_CARD_TAPS_PER_DAY, InMemoryCounterStore, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, WSOL_MINT } from "../dist/index.js";
 import { b64, CHAIN_ACCOUNTS, post, signCardIx, signCardReclaim } from "./fixtures.mjs";
 import {
-  BASE_FEE, directExit, heavySettle, liveGateway, mockChain, newKey, nf, PID, relayCard, relayVault, routedGateway, ROUTER_PROGRAM, routerAccounts,
-  ticketFor, USDC, usdcAta, usdcCard,
-  remoteStore,
+  BASE_FEE, directExit, heavyOpen, heavySettle, liveGateway, mockChain, newKey, nf, PID, relayCard, relayVault, remoteStore, routedGateway,
+  ROUTER_PROGRAM, routerAccounts, ticketFor, USDC, usdcAta, usdcCard, vaultAccountData,
 } from "./relay-harness.mjs";
 
 const answer = async (res) => { const body = await res.json(); return [res.status, body.error ?? body.status]; };
@@ -124,6 +123,23 @@ test("A Card swap is checked against the route the program hashes: writable flag
   assert.deepEqual(await sendCard(gw, signedReShield, withKey(reShieldSwap.keys, 3, newKey())), [400, "INVALID_CARD_ACCOUNTS"], "non-canonical dstVaultAta");
   assert.deepEqual(await sendCard(gw, signedReShield, withKey(reShieldSwap.keys, 9 + 4, newKey())), [400, "INVALID_CARD_ACCOUNTS"], "wrong MaspPool PDA");
   assert.deepEqual(await sendCard(gw, withByte(signedReShield, signedReShield.length - 99, 1), reShieldSwap.keys), [400, "INVALID_CARD_INSTRUCTION"], "wrong epoch in reShield tail");
+
+  // A Vault with a deposit attester takes nothing that key has not signed for, and a gateway signs with its operator's key alone.
+  const attester = newKey();
+  const attestedVault = vaultAccountData();
+  attestedVault.data.set(base58Decode(attester), 208);
+  const vault = reShieldSwap.keys.at(-3).pubkey;
+  const before = gw.calls.card;
+  CHAIN_ACCOUNTS.set(vault, attestedVault);
+  assert.deepEqual(await sendCard(gw, signedReShield, reShieldSwap.keys), [422, "DEPOSIT_ATTESTER_REQUIRED"]);
+  CHAIN_ACCOUNTS.set(vault, vaultAccountData());
+  for (const isSigner of [true, false]) {
+    const named = [...reShieldSwap.keys, { pubkey: attester, isSigner, isWritable: false }];
+    assert.deepEqual(await sendCard(gw, signCardIx(reShieldSwap.data, named), named), [422, "DEPOSIT_ATTESTER_REQUIRED"], "named as a signer or not");
+  }
+  CHAIN_ACCOUNTS.delete(vault);
+  assert.equal(gw.calls.card, before);
+  assert.deepEqual(await sendCard(gw, signed, [...swap.keys, { ...meta(attester), isSigner: true }]), [400, "INVALID_CARD_ACCOUNTS"], "a swap into a token account has no attester");
   const badCardPayFlag = withByte(card.tap().data, 1, CARD_FLAGS.RE_SHIELD);
   assert.deepEqual(await sendCard(gw, badCardPayFlag, card.tap().keys), [400, "INVALID_CARD_INSTRUCTION"], "0x0F CardPay rejects CARD_FLAG_RE_SHIELD");
   assert.equal(gw.calls.card, 2);
@@ -242,4 +258,34 @@ test("The operator's balance is claimed until a relay's rent is locked, also acr
   assert.equal(await gw.policy.claimedBalanceLamports(), 10n * BASE_FEE, "a relay that started in the last period still counts");
   await running.release();
   assert.equal(await gw.policy.claimedBalanceLamports(), 0n);
+});
+
+test("A swap into a Vault whose deposits need an attester is refused before anything is locked or sent, and its refund is not", async () => {
+  const gw = routedGateway();
+  const routerAccs = routerAccounts(nf(0xd7), 8);
+  const routerIxData = new Uint8Array(8).fill(1);
+  const settle = heavySettle(gw.op, 0xd7, { routerAccs, routerIxData });
+  const vault = settle.keys[12].pubkey;
+  const kept = CHAIN_ACCOUNTS.get(vault);
+  const attester = newKey();
+  const attested = vaultAccountData();
+  attested.data.set(base58Decode(attester), 208);
+  const send = async (kind, ix, extra) => { const res = await relayVault(gw.handler, kind, ix, extra); const { error, status, message, details } = await res.json(); return { got: [res.status, error ?? status], message, details }; };
+
+  CHAIN_ACCOUNTS.set(vault, attested);
+  const refused = await send("heavy_settle", settle, { proofBase64: "" });
+  assert.deepEqual([refused.got, refused.details], [[422, "DEPOSIT_ATTESTER_REQUIRED"], { depositAttester: attester }]);
+  assert.match(refused.message, /Nothing was sent.*submit the transaction directly on Solana/);
+  if (kept) CHAIN_ACCOUNTS.set(vault, kept);
+  else CHAIN_ACCOUNTS.delete(vault);
+
+  // Whoever adds the signer's account to the instruction hears the same, not that the accounts are wrong.
+  const signer = { pubkey: attester, isSigner: true, isWritable: false };
+  for (const [kind, ix, extra] of [["heavy_settle", settle, { proofBase64: "" }], ["heavy_open", heavyOpen(gw.op, 0xd8, { routerAccs, routerIxData })]]) {
+    assert.deepEqual((await send(kind, { ...ix, keys: [...ix.keys, signer] }, extra)).got, [422, "DEPOSIT_ATTESTER_REQUIRED"], kind);
+  }
+  const exit = directExit(gw.op, { nfByte: 0xd9, recipient: newKey() });
+  assert.deepEqual((await send("exit", { ...exit, keys: [...exit.keys, signer] })).got, [400, "INVALID_SETTLEMENT_ACCOUNTS"]);
+  assert.equal(gw.calls.vault, 0);
+  assert.deepEqual((await send("heavy_settle", settle, { proofBase64: "" })).got, [200, "confirmed"], "the ticket was never locked, and nobody has to wait");
 });

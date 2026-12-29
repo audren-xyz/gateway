@@ -6,14 +6,18 @@
 
 import {
   assetVaultPda,
+  CARD_ACCOUNT_SIZE,
   CARD_FLAGS,
   CARD_MAX_TAPS,
   CARD_PROOF_LEN,
   CARD_RESHIELD_TAIL_LEN,
   computeCardSwapReshieldDst,
   deriveAssetId,
+  escrowAuthPda,
   IX_TAG,
+  MAGIC,
   maspPoolPda,
+  parseCardState,
   poolConfigPda,
   RESERVED_ACCOUNT_KEYS,
   rootHistPda,
@@ -29,6 +33,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { base58Decode } from "./pda.js";
 import { GatewayHttpError } from "./errors.js";
 import type { RelayAccountMeta } from "./router.js";
+import type { SettlementAccountLayout } from "./settlement-accounts.js";
 
 /** Fixed accounts of `0x12 CardSwap` before its route. */
 const CARD_SWAP_ROUTE_START = 9;
@@ -171,9 +176,10 @@ export async function assertCardAccepts(p: {
         throw new GatewayHttpError(
           400,
           "INVALID_CARD_ACCOUNTS",
-          `0x12 CardSwap with CARD_FLAG_RE_SHIELD requires 9 + ${nRouter} router + 6 (or 7 with deposit_attester) MASP accounts; received ${accounts.length}.`,
+          `0x12 CardSwap with CARD_FLAG_RE_SHIELD requires 9 + ${nRouter} router + 6 MASP accounts; received ${accounts.length}.`,
         );
       }
+      if (accounts.length === tailStart + 7) throw attesterSignatureRequired(accounts[tailStart + 6].pubkey);
       for (let i = 0; i < 6; i++) {
         if (!accounts[tailStart + i]?.isWritable) {
           throw new GatewayHttpError(
@@ -182,13 +188,6 @@ export async function assertCardAccepts(p: {
             `0x12 CardSwap reShield MASP account #${tailStart + i} must be writable.`,
           );
         }
-      }
-      if (accounts.length === tailStart + 7 && !accounts[tailStart + 6]?.isSigner) {
-        throw new GatewayHttpError(
-          400,
-          "INVALID_CARD_ACCOUNTS",
-          "0x12 CardSwap reShield optional deposit_attester account must be a signer.",
-        );
       }
       if (p.programId !== undefined) {
         const dstAssetId = deriveAssetId(base58Decode(accounts[6].pubkey));
@@ -277,6 +276,16 @@ export async function assertCardAccepts(p: {
   }
 }
 
+/** A Vault can require its deposit attester to sign for everything that is paid into it. A gateway signs with its operator's key alone. */
+export function attesterSignatureRequired(depositAttester?: string): GatewayHttpError {
+  return new GatewayHttpError(
+    422,
+    "DEPOSIT_ATTESTER_REQUIRED",
+    "The Vault this swap pays into only accepts what its deposit attester has signed for, and a gateway cannot add that signature. Nothing was sent and no funds moved. Have the attester sign, and submit the transaction directly on Solana (Direct Self-Pay).",
+    depositAttester !== undefined ? { depositAttester } : undefined,
+  );
+}
+
 function invalidSignature(): GatewayHttpError {
   return new GatewayHttpError(
     400,
@@ -286,8 +295,96 @@ function invalidSignature(): GatewayHttpError {
 }
 
 /**
+ * The accounts of `0x0E SettleDefiEscrow` that follow from the ledger and from the two mints it names:
+ * the pool, both vaults with their token accounts, and the pages it writes to. The ticket, the escrow
+ * and the route behind them are what `assertTicketAccepts` compares with the ticket.
+ */
+export function ticketSettlementLayout(programId: string, epoch: number, accounts: readonly RelayAccountMeta[]): SettlementAccountLayout {
+  const vault = (index: number, side: string, mint: string) => {
+    const assetId = deriveAssetId(mint);
+    return [
+      { index, role: `${side} asset vault`, pubkey: assetVaultPda(programId, epoch, assetId).address, writable: true },
+      { index: index + 1, role: `${side} vault token account`, pubkey: vaultAtaPda(programId, epoch, assetId).address, writable: true },
+    ];
+  };
+  return {
+    fixed: [
+      { index: 1, role: "MaspPool", pubkey: maspPoolPda(programId, epoch).address, writable: true },
+      { index: 2, role: "RootHistory", pubkey: rootHistPda(programId, epoch).address, writable: true },
+      { index: 3, role: "PoolConfig", pubkey: poolConfigPda(programId, epoch).address, writable: true },
+      ...vault(5, "source", accounts[7].pubkey),
+      ...vault(12, "destination", accounts[14].pubkey),
+    ],
+    caller: [
+      { index: 4, role: "swap ticket", writable: true },
+      { index: 10, role: "escrow source token account", writable: true },
+      { index: 11, role: "escrow destination token account", writable: true },
+    ],
+    pagesStart: 16,
+    pagesEnd: TICKET_FIXED_ACCOUNTS,
+    leafPagesMax: 1,
+    memoPages: 1,
+    ctPages: 0,
+    nfPagesMin: 0,
+    nfPagesMax: 0,
+  };
+}
+
+/** Owners of accounts that hold code or cluster state. */
+const LOADER_AND_SYSVAR_OWNERS = new Set([
+  "NativeLoader1111111111111111111111111111111",
+  "BPFLoader1111111111111111111111111111111111",
+  "BPFLoader2111111111111111111111111111111111",
+  "BPFLoaderUpgradeab1e11111111111111111111111",
+  "LoaderV411111111111111111111111111111111111",
+  "Sysvar1111111111111111111111111111111111111",
+]);
+const TOKEN_ACCOUNT_SIZE = 165;
+/** Most of a token account the gateway reads: its extensions included, unless it has far more than any known one. */
+export const TOKEN_ACCOUNT_READ_BYTES = 1_024;
+const TOKEN_STATE = { INITIALIZED: 1, FROZEN: 2 } as const;
+const TOKEN_EXTENSION = { CONFIDENTIAL_TRANSFER_ACCOUNT: 5, MEMO_TRANSFER: 8 } as const;
+/** Offset of `allow_non_confidential_credits` in a `ConfidentialTransferAccount`. */
+const ALLOWS_PLAIN_CREDITS_OFFSET = 262;
+
+/** Why an existing account cannot take a transfer of `mint`, or `undefined` when it can. */
+export function tokenAccountRefusal(account: { owner: string; data: Uint8Array }, expected: { mint: string; tokenProgram: string }): string | undefined {
+  const { data } = account;
+  if (account.owner !== expected.tokenProgram || data.length < TOKEN_ACCOUNT_SIZE || (data.length > TOKEN_ACCOUNT_SIZE && data[TOKEN_ACCOUNT_SIZE] !== 2)) {
+    return "is not a token account of the token's program";
+  }
+  if (data[108] === TOKEN_STATE.FROZEN) return "is frozen by the token's issuer";
+  if (data[108] !== TOKEN_STATE.INITIALIZED) return "is not initialized";
+  if (!sameBytes(data.subarray(0, 32), base58Decode(expected.mint))) return "holds another token";
+  for (let at = TOKEN_ACCOUNT_SIZE + 1; at + 4 <= data.length; ) {
+    const type = data[at] | (data[at + 1] << 8);
+    const value = data.subarray(at + 4, at + 4 + (data[at + 2] | (data[at + 3] << 8)));
+    if (type === 0) break;
+    if (type === TOKEN_EXTENSION.MEMO_TRANSFER && value[0] === 1) return "accepts only transfers with a memo";
+    if (type === TOKEN_EXTENSION.CONFIDENTIAL_TRANSFER_ACCOUNT && value[ALLOWS_PLAIN_CREDITS_OFFSET] === 0) return "accepts only confidential transfers";
+    at += 4 + value.length;
+  }
+  return undefined;
+}
+
+/**
+ * Why a payout of SOL to `address` would fail or be lost, or `undefined` when it can be made. `account`
+ * is `null` for one that does not exist yet.
+ */
+export function solRecipientRefusal(address: string, account: { owner: string; data: Uint8Array } | null, programId: string): string | undefined {
+  if (address === programId || RESERVED_ACCOUNT_KEYS.has(address)) return "is an account of Solana itself or a program";
+  if (!account) return undefined;
+  if (LOADER_AND_SYSVAR_OWNERS.has(account.owner)) return "is a program or an account of Solana itself";
+  if (account.owner !== programId) return undefined;
+  const { data } = account;
+  const card = data.length === CARD_ACCOUNT_SIZE && new TextDecoder().decode(data.subarray(0, 8)) === MAGIC.CARD && !parseCardState(data).tombstone;
+  return card ? undefined : "belongs to the Audren program and is not an open Card, so nobody could spend what it receives";
+}
+
+/**
  * Throws unless the open ticket accepts this `0x0E SettleDefiEscrow`: the swap it was opened for
- * while it is valid, or its refund afterwards.
+ * while it is valid, or its refund afterwards. With `nextPages`, the ledger pages after the two that it
+ * names, any second page has to be the one of its kind.
  */
 export function assertTicketAccepts(p: {
   ticket: ParsedDefiTicket;
@@ -295,6 +392,8 @@ export function assertTicketAccepts(p: {
   ix: Uint8Array;
   accounts: readonly RelayAccountMeta[];
   slot: bigint;
+  programId?: string;
+  nextPages?: { leaf: string; memo: string };
 }): void {
   const { ticket, ix, accounts } = p;
   const mismatch = (what: string) =>
@@ -304,7 +403,8 @@ export function assertTicketAccepts(p: {
     accounts[5].pubkey !== ticket.srcVault ||
     accounts[10].pubkey !== ticket.escrowSrcAta ||
     accounts[11].pubkey !== ticket.escrowDstAta ||
-    accounts[12].pubkey !== ticket.dstVault
+    accounts[12].pubkey !== ticket.dstVault ||
+    (p.programId !== undefined && accounts[9].pubkey !== escrowAuthPda(p.programId, p.epoch, ticket.nf1).address)
   ) {
     throw mismatch("vault or escrow accounts");
   }
@@ -331,4 +431,15 @@ export function assertTicketAccepts(p: {
   ) {
     throw mismatch("a route");
   }
+  if (!p.nextPages) return;
+  const secondPages = [...(router > first ? [p.nextPages.leaf] : []), ...(ix[2] === 1 ? [p.nextPages.memo] : [])];
+  secondPages.forEach((page, i) => {
+    const index = TICKET_FIXED_ACCOUNTS + i;
+    if (accounts[index].pubkey === page && accounts[index].isWritable) return;
+    throw new GatewayHttpError(
+      409,
+      "STALE_LEDGER_ACCOUNTS",
+      `0x0E SettleDefiEscrow account #${index} must be the ledger page ${page}, writable. Refresh pool state (GET /v1/info) and rebuild the settlement instruction.`,
+    );
+  });
 }

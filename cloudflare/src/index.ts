@@ -13,7 +13,7 @@ import { createCloudflareGatewayHandler, createCloudflareGatewayRuntime, serveAn
 export { createCloudflareGatewayHandler, type Env };
 export { GatewayState } from "./gateway-state.js";
 
-/** Stale-proof-account sweep cadence: one cron tick in every 10 minutes. */
+/** Stale-proof-account sweep cadence: every 10 minutes, and at the next cron tick when a relay was refused because the operator's wallet was short. */
 const SWEEP_PERIOD_MINUTES = 10;
 
 export default {
@@ -22,7 +22,8 @@ export default {
   },
   async scheduled(controller: ScheduledController, env: Env): Promise<void> {
     const rt = createCloudflareGatewayRuntime(env, undefined, audrenProverWasm);
-    if (Math.floor(controller.scheduledTime / 60_000) % SWEEP_PERIOD_MINUTES < 2) await sweepProofAccounts(rt);
+    const due = Math.floor(controller.scheduledTime / 60_000) % SWEEP_PERIOD_MINUTES < 2;
+    if (due || (await rt.policy.takeSweepRequest().catch(() => false))) await sweepProofAccounts(rt);
     try {
       await maintainLedger(rt);
     } finally {

@@ -15,6 +15,7 @@ export default {
       add: counters.add,
       subtract: counters.subtract,
       get: counters.get,
+      getAll: counters.getAll!,
       set: counters.set,
       claim: (key: string, owner: string, ttlMs: number) => claimKey(counters, key, owner, ttlMs),
       release: (key: string, owner: string) => releaseKey(counters, key, owner),

@@ -13,10 +13,11 @@ import {
   USDT_MINT_MAINNET,
   WSOL_MINT,
 } from "./pda.js";
-import { fetchJsonBounded, JsonRpcClient, readAccountHeads } from "./bounded-fetch.js";
+import { fetchJsonBounded, JsonRpcClient, readAccountHeads, type RpcPriority } from "./bounded-fetch.js";
 import { isPubkeyString, LruMap } from "./bounds.js";
 import type { UpstreamBudget } from "./counter-store.js";
 import { GatewayHttpError, UpstreamError } from "./errors.js";
+import { TOKEN_ACCOUNT_READ_BYTES } from "./instruction-auth.js";
 
 /**
  * Largest mint account the inspector reads. A mint whose data does not fit is reported unsupported:
@@ -53,6 +54,8 @@ export interface OnChainMintInfo {
   transferFeeCurrentEpoch?: bigint;
   /** Remaining slots in `transferFeeCurrentEpoch` (`slotsInEpoch - slotIndex`), when reported by `getEpochInfo`. */
   transferFeeSlotsRemainingInEpoch?: bigint;
+  /** First slot of the epoch after `transferFeeCurrentEpoch`, when reported by `getEpochInfo`. */
+  transferFeeNextEpochSlot?: bigint;
   /** True iff `TransferFeeConfig` has distinct older/newer fees at `newerEpoch > 0` and no Solana epoch was supplied. */
   transferFeeEpochUnknown?: boolean;
   hasTransferHook: boolean;
@@ -273,20 +276,51 @@ export function computeToken2022TransferFee(gross: bigint, feeBps: number, maxFe
   return maxFee !== undefined && raw > maxFee ? maxFee : raw;
 }
 
-/** Gross-up helper so after a Token-2022 transfer fee, the recipient receives at least `desiredNet`. */
+/** What reaches the recipient of a transfer of `gross` after its Token-2022 transfer fee. */
+export function netOfToken2022Fee(gross: bigint, feeBps: number, maxFee?: bigint): bigint {
+  return gross - computeToken2022TransferFee(gross, feeBps, maxFee);
+}
+
+/** Slots before the end of an epoch in which a transaction that is prepared now may land in the next one. */
+const EPOCH_BOUNDARY_SLOTS = 1_000n;
+
+/** Whether a scheduled transfer fee can be in force by the time a transaction that is prepared now lands. */
+export function scheduledTransferFeeMayApply(info: OnChainMintInfo): boolean {
+  const { transferFeeCurrentEpoch: current, transferFeeNewerEpoch: newer, transferFeeSlotsRemainingInEpoch: slotsLeft } = info;
+  if (info.scheduledTransferFeeBps === undefined) return false;
+  if (info.transferFeeEpochUnknown || current === undefined || newer === undefined || newer <= current) return true;
+  return newer === current + 1n && (slotsLeft === undefined || slotsLeft <= EPOCH_BOUNDARY_SLOTS);
+}
+
+/**
+ * What reaches the recipient of a transfer of `gross` that is prepared now: `least`, also if a scheduled fee
+ * takes over before it lands, and, when it is known at which slot one does, what it is `before` and `after`.
+ */
+export function netAtLanding(gross: bigint, info: OnChainMintInfo): { least: bigint; change?: { slot: number; before: bigint; after: bigint } } {
+  const before = netOfToken2022Fee(gross, info.transferFeeBps, info.transferFeeMax);
+  if (!scheduledTransferFeeMayApply(info)) return { least: before };
+  const after = netOfToken2022Fee(gross, info.scheduledTransferFeeBps ?? 0, info.scheduledTransferFeeMax);
+  const { transferFeeNextEpochSlot: slot } = info;
+  return { least: after < before ? after : before, ...(slot === undefined ? {} : { change: { slot: Number(slot), before, after } }) };
+}
+
+/**
+ * The smallest amount to send so that the recipient gets at least `desiredNet` after the Token-2022
+ * transfer fee: whichever is less of paying the rate and paying the capped fee. A rate of 100% can only
+ * be covered by its cap, so a `maxFee` is required for it. The result can be above what a token amount holds
+ * (`u64`), which callers check.
+ */
 export function grossUpForToken2022Fee(desiredNet: bigint, feeBps: number, maxFee?: bigint): bigint {
   if (desiredNet <= 0n || feeBps <= 0) return desiredNet;
   if (maxFee !== undefined && maxFee <= 0n) return desiredNet;
-  const bps = BigInt(Math.min(9_999, Math.max(0, feeBps)));
-  const denom = 10_000n - bps;
-  let gross = (desiredNet * 10_000n + denom - 1n) / denom;
-  if (maxFee !== undefined && gross - desiredNet > maxFee) {
-    gross = desiredNet + maxFee;
+  const capped = maxFee === undefined ? undefined : desiredNet + maxFee;
+  const kept = 10_000n - BigInt(Math.min(10_000, feeBps));
+  if (kept === 0n) {
+    if (capped === undefined) throw new RangeError("A 100% transfer fee without a maximum leaves nothing for the recipient");
+    return capped;
   }
-  while (gross - computeToken2022TransferFee(gross, feeBps, maxFee) < desiredNet) {
-    gross += 1n;
-  }
-  return gross;
+  const byRate = (desiredNet * 10_000n + kept - 1n) / kept;
+  return capped !== undefined && capped < byRate ? capped : byRate;
 }
 
 /** Verified USD-pegged stablecoins WITHOUT PermanentDelegate on each cluster. */
@@ -374,10 +408,15 @@ export function offlineFallbackMintInfo(mint: string): OnChainMintInfo {
 
 /** Every lookup takes the priority of the request it is for (`"public"` unless stated): see `UpstreamBudget`. */
 export interface MintAndAccountInspector {
-  inspectMint(mint: string, priority?: "public" | "relay"): Promise<OnChainMintInfo>;
+  inspectMint(mint: string, priority?: RpcPriority): Promise<OnChainMintInfo>;
   /** Whether an account exists at `address` (lamports > 0) on the cluster. */
-  accountExists(address: string, priority?: "public" | "relay"): Promise<boolean>;
-  getMinimumBalanceForRentExemption(space: number, priority?: "public" | "relay"): Promise<bigint>;
+  accountExists(address: string, priority?: RpcPriority): Promise<boolean>;
+  /**
+   * The token account at `address`, extensions included, or `null` when nothing is there. Without it the
+   * gateway knows of its fee accounts only whether they exist, not whether they can be paid.
+   */
+  readTokenAccount?(address: string, priority?: RpcPriority): Promise<{ owner: string; data: Uint8Array } | null>;
+  getMinimumBalanceForRentExemption(space: number, priority?: RpcPriority): Promise<bigint>;
 }
 
 function unsupportedMint(mint: string, reason: string): OnChainMintInfo {
@@ -400,9 +439,19 @@ function unsupportedMint(mint: string, reason: string): OnChainMintInfo {
   };
 }
 
+const MINT_TTL_MS = 5 * 60_000;
 const ABSENT_MINT_TTL_MS = 60_000;
+/** How long a quote may use what was just read about a mint with a transfer fee, or about an account that did not exist. */
+const RECENT_READ_TTL_MS = 5_000;
 /** Rent is a parameter of the cluster that Solana changes from time to time, so it is read again this often. */
 const RENT_CACHE_TTL_MS = 10 * 60_000;
+
+/** The epoch Solana is in, and when it ends. */
+interface LiveEpoch {
+  epoch: number;
+  slotsRemainingInEpoch?: bigint;
+  nextEpochSlot?: bigint;
+}
 
 export class SolanaRpcMintInspector implements MintAndAccountInspector {
   private readonly rpc: JsonRpcClient;
@@ -411,19 +460,28 @@ export class SolanaRpcMintInspector implements MintAndAccountInspector {
   private rentRequests = 0;
   /** Addresses recently found not to exist, with when they were looked up. */
   private readonly absentMints = new LruMap<string, number>(MINT_CACHE_ENTRIES);
+  /** Whether an account existed when it was last looked up. */
+  private readonly accounts = new LruMap<string, { exists: boolean; fetchedAtMs: number }>(MINT_CACHE_ENTRIES);
+  private lastEpoch: (LiveEpoch & { fetchedAtMs: number }) | null = null;
+  private readonly knownMints: ReadonlySet<string>;
 
-  constructor(rpcUrl: string, fetchImpl?: typeof fetch, opts?: { budget?: UpstreamBudget }) {
+  /** `knownMints` are the mints the operator configured. Reads about any other mint can only use part of the RPC ceiling. */
+  constructor(rpcUrl: string, fetchImpl?: typeof fetch, opts?: { budget?: UpstreamBudget; knownMints?: Iterable<string> }) {
     this.rpc = new JsonRpcClient({ url: rpcUrl, fetch: fetchImpl, budget: opts?.budget });
+    this.knownMints = new Set([WSOL_MINT, USDC_MINT_MAINNET, USDT_MINT_MAINNET, USDS_MINT_MAINNET, USDC_MINT_DEVNET, ...(opts?.knownMints ?? [])]);
   }
 
-  private async requireCurrentEpoch(priority: "public" | "relay"): Promise<{ epoch: number; slotsRemainingInEpoch?: bigint }> {
-    const r = await this.rpc.call<{ epoch?: unknown; slotIndex?: unknown; slotsInEpoch?: unknown }>(
+  private async requireCurrentEpoch(priority: RpcPriority): Promise<LiveEpoch> {
+    const now = Date.now();
+    if (priority !== "relay" && this.lastEpoch && now - this.lastEpoch.fetchedAtMs < RECENT_READ_TTL_MS) return this.lastEpoch;
+    const r = await this.rpc.call<{ epoch?: unknown; slotIndex?: unknown; slotsInEpoch?: unknown; absoluteSlot?: unknown }>(
       "getEpochInfo",
       [{ commitment: "confirmed" }],
       { priority },
     );
     if (typeof r?.epoch === "number" && Number.isInteger(r.epoch) && r.epoch >= 0) {
       let slotsRemainingInEpoch: bigint | undefined;
+      let nextEpochSlot: bigint | undefined;
       if (
         typeof r.slotIndex === "number" &&
         Number.isInteger(r.slotIndex) &&
@@ -433,18 +491,37 @@ export class SolanaRpcMintInspector implements MintAndAccountInspector {
         r.slotsInEpoch >= r.slotIndex
       ) {
         slotsRemainingInEpoch = BigInt(r.slotsInEpoch - r.slotIndex);
+        if (typeof r.absoluteSlot === "number" && Number.isSafeInteger(r.absoluteSlot) && r.absoluteSlot >= 0) {
+          nextEpochSlot = BigInt(r.absoluteSlot) + slotsRemainingInEpoch;
+        }
       }
-      return { epoch: r.epoch, slotsRemainingInEpoch };
+      this.lastEpoch = { epoch: r.epoch, slotsRemainingInEpoch, nextEpochSlot, fetchedAtMs: now };
+      return this.lastEpoch;
     }
     throw new UpstreamError({ upstream: "rpc", method: "getEpochInfo", kind: "malformed" });
   }
 
-  async accountExists(address: string, priority: "public" | "relay" = "public"): Promise<boolean> {
-    const [head] = await readAccountHeads(this.rpc, [address], 0, { priority });
-    return head !== null;
+  async accountExists(address: string, priority: RpcPriority = "public"): Promise<boolean> {
+    const now = Date.now();
+    const known = priority === "relay" ? undefined : this.accounts.get(address);
+    if (known && !known.exists && now - known.fetchedAtMs < RECENT_READ_TTL_MS) return false;
+    try {
+      const [head] = await readAccountHeads(this.rpc, [address], 0, { priority });
+      this.accounts.set(address, { exists: head !== null, fetchedAtMs: now });
+      return head !== null;
+    } catch (err) {
+      // An account that existed is taken to exist still when Solana cannot be asked. A relay always asks.
+      if (known?.exists) return true;
+      throw err;
+    }
   }
 
-  async inspectMint(mint: string, priority: "public" | "relay" = "public"): Promise<OnChainMintInfo> {
+  async readTokenAccount(address: string, priority: RpcPriority = "public"): Promise<{ owner: string; data: Uint8Array } | null> {
+    const [head] = await readAccountHeads(this.rpc, [address], TOKEN_ACCOUNT_READ_BYTES, { priority });
+    return head;
+  }
+
+  async inspectMint(mint: string, priority: RpcPriority = "public"): Promise<OnChainMintInfo> {
     if (mint === SYSTEM_PROGRAM_ID) {
       return offlineFallbackMintInfo(SYSTEM_PROGRAM_ID);
     }
@@ -454,9 +531,10 @@ export class SolanaRpcMintInspector implements MintAndAccountInspector {
     const now = Date.now();
     const hit = this.mintCache.get(mint);
     // Mints without Token-2022 TransferFeeConfig have immutable decimals and extensions and are cached
-    // for 5 minutes. Transfer-fee mints are always read live, with a live epoch lookup when a fee
-    // change is scheduled, so epoch rollovers and `set_transfer_fee` updates apply immediately.
-    if (hit && !hit.info.hasTransferFee && now - hit.fetchedAtMs < 300_000) return hit.info;
+    // for 5 minutes. A transfer fee can change at any time and with the epoch, so a relay always reads
+    // such a mint live; quotes share one read for a few seconds.
+    const ttlMs = !hit?.info.hasTransferFee ? MINT_TTL_MS : priority === "relay" ? 0 : RECENT_READ_TTL_MS;
+    if (hit && now - hit.fetchedAtMs < ttlMs) return hit.info;
 
     // An address that is not a mint is remembered as such for a minute, so asking about nonexistent
     // mints costs one RPC call per address per minute, not one per request.
@@ -464,6 +542,16 @@ export class SolanaRpcMintInspector implements MintAndAccountInspector {
     if (absentAt !== undefined && now - absentAt < ABSENT_MINT_TTL_MS) {
       return unsupportedMint(mint, `Mint ${mint} does not exist on this cluster.`);
     }
+    try {
+      return await this.readMint(mint, priority === "public" && !this.knownMints.has(mint) ? "lookup" : priority, now);
+    } catch (err) {
+      // What cannot change is still true when Solana cannot be asked.
+      if (hit && !hit.info.hasTransferFee) return hit.info;
+      throw err;
+    }
+  }
+
+  private async readMint(mint: string, priority: RpcPriority, now: number): Promise<OnChainMintInfo> {
     const [raw] = await readAccountHeads(this.rpc, [mint], MAX_INSPECTED_MINT_BYTES + 1, { priority });
     if (!raw) {
       this.absentMints.set(mint, now);
@@ -476,7 +564,7 @@ export class SolanaRpcMintInspector implements MintAndAccountInspector {
     } else {
       info = parseOnChainMintData(mint, raw.owner, raw.data, undefined);
       if (info.transferFeeEpochUnknown) {
-        let liveEpochInfo: { epoch: number; slotsRemainingInEpoch?: bigint };
+        let liveEpochInfo: LiveEpoch;
         try {
           liveEpochInfo = await this.requireCurrentEpoch(priority);
         } catch (err) {
@@ -484,15 +572,14 @@ export class SolanaRpcMintInspector implements MintAndAccountInspector {
           liveEpochInfo = await this.requireCurrentEpoch(priority);
         }
         info = parseOnChainMintData(mint, raw.owner, raw.data, liveEpochInfo.epoch, liveEpochInfo.slotsRemainingInEpoch);
+        if (liveEpochInfo.nextEpochSlot !== undefined) info = { ...info, transferFeeNextEpochSlot: liveEpochInfo.nextEpochSlot };
       }
     }
-    if (!info.hasTransferFee && !info.transferFeeEpochUnknown) {
-      this.mintCache.set(mint, { info, fetchedAtMs: now });
-    }
+    this.mintCache.set(mint, { info, fetchedAtMs: now });
     return info;
   }
 
-  async getMinimumBalanceForRentExemption(space: number, priority: "public" | "relay" = "public"): Promise<bigint> {
+  async getMinimumBalanceForRentExemption(space: number, priority: RpcPriority = "public"): Promise<bigint> {
     if (!Number.isInteger(space) || space < 0 || space > 10 * 1024 * 1024) {
       throw new RangeError(`Invalid account space ${space}`);
     }

@@ -8,8 +8,9 @@
   //   - Attach `RELAYER_SECRET_KEY` (and an optional private `SOLANA_RPC_URL`) via `wrangler secret put`.
   //   - Generate custom policy configs at https://audren.xyz/gateways/
   //   - Budgets, relay locks and operation records live in the GatewayState Durable Object below,
-  //     which `wrangler deploy` creates. The per-client request rate limit is per isolate: put a zone
-  //     rate-limiting rule in front of this Worker (see "Limits, budgets, and shared state" in the README).
+  //     which `wrangler deploy` creates. The per-client request rate limit is per isolate: serve
+  //     production from a route on your own domain, with a zone rate-limiting rule in front of it
+  //     (see "Limits, budgets, and shared state" in the README).
   //   - The cron below opens ledger pages before they are needed, pins checkpoints, returns the
   //     funds of expired swaps to their owners, and every 10
   //     minutes closes stale ProofBuf / ProofState accounts so their rent returns to the operator.
@@ -17,7 +18,10 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
   "minify": true,
-  "workers_dev": true,
+  // `workers_dev` is left out on purpose. Without a route the Worker answers on its workers.dev address;
+  // once you add `routes`, wrangler turns that address off. A zone rate-limiting rule does not cover
+  // workers.dev or preview addresses, so either one left on would be a way around the rule.
+  "preview_urls": false,
   // Worker Logs: every 5xx and every refused settlement is logged with the `errorId` its response
   // carries, so the id a client reports can be looked up here. Invocation logs stay off: they would
   // store the address and headers of every client.

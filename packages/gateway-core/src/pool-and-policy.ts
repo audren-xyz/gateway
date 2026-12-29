@@ -8,6 +8,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import {
   bytesToHex,
   DEFI_TICKET_SIZE,
+  IMT_SHARD_SIZE,
   COMPACT_MEMO_CAP,
   COMPACT_MEMO_PAGE_SIZE,
   CT_PAGE_SIZE,
@@ -24,6 +25,8 @@ import {
 import {
   computeToken2022TransferFee,
   grossUpForToken2022Fee,
+  netAtLanding,
+  netOfToken2022Fee,
   offlineFallbackMintInfo,
   verifiedUsdStablecoinsForCluster,
   type MintAndAccountInspector,
@@ -42,19 +45,34 @@ import {
   USDT_MINT_MAINNET,
   WSOL_MINT,
 } from "./pda.js";
-import { isPubkeyString, LruMap, MAX_PROOF_CHUNK_BYTES } from "./bounds.js";
-import { claimKey, InMemoryCounterStore, type CounterStep, type GatewayCounterStore } from "./counter-store.js";
+import { clientNetworks, isPubkeyString, LruMap, MAX_PROOF_CHUNK_BYTES } from "./bounds.js";
+import { claimKey, InMemoryCounterStore, readCounters, type CounterStep, type GatewayCounterStore } from "./counter-store.js";
 import { GatewayHttpError } from "./errors.js";
+import { tokenAccountRefusal } from "./instruction-auth.js";
 import type { LedgerAccount, LedgerOpens } from "./ledger-rent.js";
 import { gatewayQuoteKey, openQuote, sealQuote, type OpenedQuote } from "./quote-token.js";
+import { renewWhileRunning, SLOT_LEASE_MS } from "./leases.js";
+import { feeAccountUnusable } from "./settlement-accounts.js";
+import { SharedReads } from "./shared-reads.js";
 
 /** Largest token account the gateway ever funds (Token-2022 with TransferFeeAmount and TransferHookAccount). */
 const MAX_SPONSORED_TOKEN_ACCOUNT_SPACE = 187;
 const RATE_LIMIT_WINDOW_MS = 60_000;
 /** A whole IPv6 /48 (65,536 /64 networks) may use this many times one client's per-minute units. */
 const RATE_LIMIT_SITE_FACTOR = 8;
-/** Units per minute shared by every client that arrives while the rate table is full. */
-const RATE_LIMIT_OVERFLOW_FACTOR = 10;
+/** Buckets the /64 networks of one /48 are spread over, so that one allocation cannot fill the rate table. */
+const RATE_LIMIT_SITE_BUCKETS = 32;
+/** Buckets for clients that arrive while the rate table is full, shared by the networks that fall in the same one. */
+const RATE_LIMIT_OVERFLOW_BUCKETS = 4_096;
+/**
+ * Mints a public quote may name that the gateway knows nothing about cost it Solana RPC calls. This is
+ * how many of them it looks up in a minute, for everyone and for one client network (narrowest first).
+ */
+const UNKNOWN_MINT_LOOKUPS_PER_MINUTE = 100;
+const UNKNOWN_MINT_LOOKUPS_PER_CLIENT = [20, 30, 40];
+const MINT_LOOKUP_BUCKETS = 1_024;
+/** How long a public quote reuses a mint it has just read, and an answer that a fee account does not exist. */
+const PUBLIC_READ_REUSE_MS = 5_000;
 /** How long a live price stays the reference that later prices of the same mint are compared with. */
 const PRICE_REFERENCE_MS = 6 * 3_600_000;
 /** The reference moves to a newer accepted price at most this often, so many small steps cannot walk it. */
@@ -63,21 +81,67 @@ const BUDGET_TTL_MS = 48 * 3_600_000;
 /** Left in the operator's wallet after a relay has everything it needs: its fees and those of maintenance. */
 const OPERATOR_BALANCE_FLOOR_LAMPORTS = 5_000_000n;
 /**
- * Claims on the operator's balance are counted per period and read for the current and the previous
- * one: long enough for any relay, and a claim whose instance died stops counting within two periods.
+ * Claims on the operator's balance are counted by the window of time in which they run out. A running relay
+ * keeps moving its claim on; that of one that was cut off is gone after one to two windows.
  */
-const BALANCE_CLAIM_PERIOD_MS = 900_000;
+const BALANCE_WINDOW_MS = 30_000;
+/** Windows after the current one in which a renewed claim runs out, and one of a payment that was sent and may still land. */
+const BALANCE_LEASE_WINDOWS = 1;
+const BALANCE_SENT_WINDOWS = 5;
+const BALANCE_CLAIMS = "balance-claims";
+/** Longer than any claim lasts without being renewed. */
+const BALANCE_CLAIM_TTL_MS = (BALANCE_SENT_WINDOWS + 5) * BALANCE_WINDOW_MS;
+/** A claim's own counter holds its amount and, in this many values, its window. */
+const BALANCE_WINDOW_TAGS = 64;
+/** What a look at one of the gateway's fee accounts finds, unless it is a reason why the account cannot be paid. */
+const FEE_ACCOUNT_USABLE = "usable";
+const FEE_ACCOUNT_ABSENT = "does not exist";
+/** Set when a relay was refused because rent the operator fronted is still locked on Solana. */
+const SWEEP_WANTED = "sweep-wanted";
 /** Added to the number of relays that need a ledger account once one of them has opened it: its rent is spent. */
 const LEDGER_ACCOUNT_OPENED = 2 ** 49;
 /** How often a change to the shared state is worked out again after another instance changed the same counters first. */
 const STATE_CHANGE_ATTEMPTS = 5;
+/** And how much more often one that counts failures is: as many as one network can have open relays. */
+const FAILURE_COUNT_ATTEMPTS = 24;
+const SHARE_ADVICE = "Submit directly on Solana (Direct Self-Pay) or retry after UTC midnight.";
 /**
- * Quotes promise free ledger accounts only while this much of the day's ledger budget is unused, in
- * quarters. The last quarter keeps the promises of quotes that were already given.
+ * Quotes promise free ledger accounts only up to this much, in quarters, of what relays may use of the day's
+ * ledger budget (`ledgerBudgetFor`). The last quarter of it keeps the promises of quotes that were already given.
  */
 const LEDGER_PROMISE_QUARTERS = 3n;
 /** Free taps one Spending Card gets per UTC day; beyond them the Card's holder pays the network fee. */
 export const FREE_CARD_TAPS_PER_DAY = 100;
+/** After a relay fails with operator fees already spent, its note, ticket or Card waits this long. */
+export const FAILED_RELAY_COOLDOWN_MS = 60_000;
+/** Longest wait after repeated paid-for failures of one note, ticket, Card or client. */
+export const MAX_FAILURE_COOLDOWN_MS = 3_600_000;
+/** Failures are forgotten together, once this long passed without another one: somebody who keeps failing now and then keeps waiting. */
+const FAILURE_MEMORY_MS = 6 * 3_600_000;
+/**
+ * Open relays are counted by the window of time they began in, and those of the last three windows are open. So
+ * one the gateway never learns the end of counts for 10 to 15 minutes: longer than a relay runs, or than its
+ * transactions stay valid.
+ */
+const OPEN_RELAY_WINDOW_MS = 300_000;
+const OPEN_RELAY_WINDOWS = 3;
+/**
+ * What the holder of one network may take of what everyone shares, narrowest network first (an IPv4
+ * address or an IPv6 /64, then its /56 and its /48). A wider network may belong to one customer or to many,
+ * so it gets more, but never everything.
+ */
+const NETWORK_LIMITS = [
+  /** `budgetShare`: divisor of each part of the daily budget. `openRelays`: relays running, or ended without the gateway learning how. */
+  { freeFailures: 2, budgetShare: 4n, openRelays: 8 },
+  { freeFailures: 6, budgetShare: 3n, openRelays: 12 },
+  { freeFailures: 16, budgetShare: 2n, openRelays: 24 },
+] as const;
+/**
+ * A sponsored token account can be closed by its owner, who keeps the rent. So the rent the operator gives
+ * away is held to this share of a part of the daily budget, and one client or Card to a share of that.
+ */
+const SPONSORED_RENT_SHARE = 4n;
+const SPONSORED_RENT_SHARE_PER_CARD = 4n;
 /** Transactions held for beyond the ones a successful relay sends: account cleanup after a failure and one settlement retry. */
 const DIRECT_RELAY_SPARE_TXS = 2;
 const RESUMABLE_RELAY_SPARE_TXS = 3;
@@ -142,7 +206,24 @@ export interface ProofBufLease {
   bufferBump: number;
   sessionId: number;
   expiresAtMs: number;
+  /** Whom the slot is lent to, when the gateway knows. */
+  client?: string;
 }
+
+/** A card relay's slot, to be given back with `releaseCard`. */
+export interface CardLease {
+  expiresAtMs: number;
+  client?: string;
+}
+
+/** Of several slots one client may hold three quarters, so that at least one is always left for others. */
+const slotsPerClient = (slots: number): number => Math.max(1, Math.floor((slots * 3) / 4));
+
+const heldBy = (leases: Iterable<{ client?: string }>, client: string): number => {
+  let held = 0;
+  for (const lease of leases) if (lease.client === client) held += 1;
+  return held;
+};
 
 function randomSessionId(): number {
   const arr = new Uint32Array(1);
@@ -164,7 +245,7 @@ export class ProofBufSlotAllocator {
   private readonly ttlMs: number;
   private readonly leases = new Map<number, ProofBufLease>();
   private readonly maxConcurrentCard: number;
-  private cardInFlight = 0;
+  private readonly cardLeases = new Set<CardLease>();
 
   constructor(opts: {
     programId: string;
@@ -178,20 +259,38 @@ export class ProofBufSlotAllocator {
     this.feePayer = opts.feePayer;
     this.maxConcurrent = Math.max(1, Math.min(32, Math.floor(opts.maxConcurrent ?? 4)));
     this.maxConcurrentCard = Math.max(1, Math.min(128, Math.floor(opts.maxConcurrentCard ?? this.maxConcurrent * 4)));
-    // A vault relay is at most 8 sequential transactions, each confirmed within 45 s, plus cleanup;
-    // the lease outlives that so a slot is never handed out twice while a relay is still running.
-    this.ttlMs = opts.ttlMs ?? 600_000;
+    // A running relay renews its slot, so a slot is never handed out twice, and one that was cut off gives it back soon.
+    this.ttlMs = opts.ttlMs ?? SLOT_LEASE_MS;
+  }
+
+  /**
+   * Lends a card relay slot, or answers `null` when all of them, or all that `client` may hold, are in
+   * use. Like a proof slot it comes back by itself unless it is renewed.
+   */
+  leaseCard(client?: string, nowMs = Date.now()): CardLease | null {
+    for (const lease of this.cardLeases) if (lease.expiresAtMs <= nowMs) this.cardLeases.delete(lease);
+    if (this.cardLeases.size >= this.maxConcurrentCard) return null;
+    if (client !== undefined && heldBy(this.cardLeases, client) >= slotsPerClient(this.maxConcurrentCard)) return null;
+    const lease: CardLease = { expiresAtMs: nowMs + this.ttlMs, ...(client !== undefined ? { client } : {}) };
+    this.cardLeases.add(lease);
+    return lease;
+  }
+
+  /** Lends a card slot for as long again, unless it was given back. */
+  renewCard(lease: CardLease, nowMs = Date.now()): void {
+    lease.expiresAtMs = nowMs + this.ttlMs;
   }
 
   /** Takes a card relay slot; `false` when `maxConcurrentCard` relays are already in flight. */
   acquireCard(): boolean {
-    if (this.cardInFlight >= this.maxConcurrentCard) return false;
-    this.cardInFlight += 1;
-    return true;
+    return this.leaseCard() !== null;
   }
 
-  releaseCard(): void {
-    if (this.cardInFlight > 0) this.cardInFlight -= 1;
+  /** Gives back a card relay slot: the one of `lease`, or the one lent first. */
+  releaseCard(lease?: CardLease): void {
+    const [first] = this.cardLeases;
+    const ended = lease ?? first;
+    if (ended) this.cardLeases.delete(ended);
   }
 
   totalCount(): number {
@@ -203,8 +302,9 @@ export class ProofBufSlotAllocator {
     return this.maxConcurrent - this.leases.size;
   }
 
-  acquire(nowMs = Date.now()): ProofBufLease | null {
+  acquire(nowMs = Date.now(), client?: string): ProofBufLease | null {
     this.evictExpired(nowMs);
+    if (client !== undefined && heldBy(this.leases.values(), client) >= slotsPerClient(this.maxConcurrent)) return null;
     for (let slot = 0; slot < this.maxConcurrent; slot++) {
       if (!this.leases.has(slot)) {
         const bufNonce = randomPdaNonce();
@@ -216,6 +316,7 @@ export class ProofBufSlotAllocator {
           bufferBump: pda.bump,
           sessionId: randomSessionId(),
           expiresAtMs: nowMs + this.ttlMs,
+          ...(client !== undefined ? { client } : {}),
         };
         this.leases.set(slot, lease);
         return lease;
@@ -462,6 +563,9 @@ interface NormalizedQuoteScope {
 
 /** What the fee of a relay was priced to cover. */
 interface PricedRelay {
+  /** What of the fee reaches the operator when the relay settles, and what of it did at the transfer fee the quote was worked out with. */
+  netFee: ReturnType<typeof netAtLanding>;
+  quotedNetFeeAtomic: bigint;
   quotedLamportsTotal: bigint;
   amortizedRent: bigint;
   ataRent: bigint;
@@ -495,10 +599,43 @@ export interface HoldTerms {
   ledgerOpens: LedgerRent[];
   /** Amortised page rent in the fee, returned to the `ledger` part on success. */
   ledgerCredit: bigint;
+  /**
+   * Set when the fee's token starts to keep another transfer fee about now: `repaid` and `ledgerCredit`, in
+   * lamports, of a payment that lands before the slot where that happens, and of one that lands from it on.
+   * The two above are what is certain either way.
+   */
+  feeChange?: { slot: number; before: FeeCredit; after: FeeCredit };
+}
+
+/** What a relay's fee brings in, in lamports. */
+export interface FeeCredit {
+  repaid: number;
+  ledgerCredit: number;
+}
+
+/** For whom a relay runs, as far as what it takes from everyone is counted. */
+export interface RelayedFor {
+  client?: RelayClient;
+  /** The route it came in by: failures and open relays of a client are counted for each. */
+  route: string;
+  /** Address of the Card that pays. */
+  card?: string;
+  /** The note, ticket or Card that has to wait if it fails. */
+  subjects: readonly string[];
 }
 
 /** What a relay may cost the operator, and what it needs while it runs. */
 export interface RelayTerms extends HoldTerms {
+  /** The part of `rent` the operator gives away: that of token accounts whose owner can close them and keep it. */
+  sponsoredRent?: bigint;
+  /**
+   * Rent of the ledger space this relay takes up and no fee pays for: its share of the pages it writes to, and
+   * all of `newShards`. The pages serve everyone, whoever has to open one; this is what the client itself uses
+   * of them.
+   */
+  ledgerUse?: bigint;
+  /** The shards among it that nobody has opened yet, and that this relay opens unless another one gets there first. */
+  newShards?: LedgerRent[];
   /** Most lamports the relay takes out of the operator's wallet at one moment, refunded rent included. */
   peakLamports: bigint;
   /** Parts of the peak that leave the wallet before the settlement and come back with it. */
@@ -509,14 +646,61 @@ export interface RelayTerms extends HoldTerms {
   quote?: { id: string; use: string; expiresAtMs: number };
 }
 
+/** How much of a counter that went up with a hold stays counted once the hold has ended. */
+type ChargeKept =
+  /** What the relay cost in the end. */
+  | "cost"
+  /** All of it if the relay confirmed, nothing otherwise. */
+  | "if_confirmed"
+  /** All of it unless nothing was sent. */
+  | "if_sent"
+  /** Nothing: it counts what is running. */
+  | "nothing";
+
+/** A counter that goes up and down with a hold, in the same step. */
+export interface HoldCharge {
+  key: string;
+  amount: number;
+  kept: ChargeKept;
+  /** The part of `amount` that is rent of ledger accounts, by address: it is only kept for those the relay itself opened. */
+  opens?: Record<string, number>;
+}
+
+/** A share of something that everyone uses, which one client or one Card may not exceed. */
+export interface HoldLimit extends HoldCharge {
+  /** How high the counter may go. When other counters decide that, it is worked out from what `given` reads. */
+  limit: number | ((given: readonly number[]) => number);
+  /** Those counters. None of them can go up between the look at them and the hold. */
+  given?: readonly string[];
+  ttlMs: number;
+  refusal: () => GatewayHttpError;
+}
+
+/** Who has to wait when a relay fails after the operator paid for it, and after how many failures. */
+export interface FailureWait {
+  key: string;
+  free: number;
+}
+
+/** A client's networks as the shared state knows them: by pseudonym, narrowest first. */
+export interface RelayClient {
+  networks: string[];
+}
+
 /** Lamports held against the daily budget of `budgetDay` until the outcome is known. */
 export interface BudgetHold extends HoldTerms {
   id: string;
   /** The most it can cost, whatever its outcome. */
   lamports: bigint;
   ledgerOpens: { address: string; lamports: bigint }[];
+  /** The ones among them that the settlement which confirmed opened itself, once that is known: only their rent was spent. Absent when nobody can tell. */
+  opened?: string[];
   /** UTC date of the budget everything about this hold is counted in. */
   budgetDay: string;
+  /** What else was counted with this hold and ends with it. */
+  charges?: HoldCharge[];
+  /** Who waits if the relay fails. */
+  waits?: FailureWait[];
 }
 
 /** `1 +` the number of a hold's ledger accounts that are counted; the first ones in its list are. */
@@ -536,24 +720,72 @@ function accountsPaidFor(opens: readonly LedgerRent[], due: ReadonlySet<LedgerRe
   }
   return new Set(best.rents);
 }
+/**
+ * Whether the token accounts a relay creates cost nothing: `0x05 ExecViaEscrowMasp` closes both escrow
+ * accounts in the transaction that opens them and pays their rent back to its payer, and if it fails they
+ * were never opened. The escrow and the ticket of a two-step swap are different: that rent goes to whoever
+ * settles the ticket, so the fee of the `0x0D` that opens it pays for it.
+ */
+const returnsEscrowRent = (operation: GatewayOperation): boolean => operation === "swap";
+const balanceWindow = (nowMs = Date.now()): number => Math.floor(nowMs / BALANCE_WINDOW_MS);
+/**
+ * The counters of `count` windows of time from `first` on, and of the one after them: the clock can move on
+ * by one before a shared store carries out what was worked out here. Everything that looks at several
+ * windows reads these, all in one call.
+ */
+const windowKeys = (prefix: string, first: number, count: number): string[] => Array.from({ length: count + 1 }, (_, i) => `${prefix}|${first + i}`);
+const balanceClaimsKey = (window: number): string => `${BALANCE_CLAIMS}|${window}`;
+const balanceClaimKey = (id: string): string => `balance-claim|${id}`;
+/** Replaces what a counter reads, and starts its lifetime again. */
+const replaceCounter = (key: string, from: number, to: number, ttlMs: number): CounterStep[] => [
+  { op: "expect", key, value: from },
+  { op: "subtract", key, amount: from },
+  { op: "add", key, amount: to, limit: to, ttlMs },
+];
+/** Holds only while a counter reads `value` or less. */
+const atMost = (key: string, value: number): CounterStep => ({ op: "add", key, amount: 0, limit: value, ttlMs: 1 });
+const waitKey = (key: string): string => `wait|${key}`;
+const failuresKey = (key: string): string => `fails|${key}`;
 const costIfFailed = (t: Pick<HoldTerms, "maxTxs" | "txFee">): bigint => BigInt(t.maxTxs) * t.txFee;
 function costIfConfirmed(t: Pick<HoldTerms, "txFee" | "rent" | "repaid">, txs: number): bigint {
   const spent = BigInt(txs) * t.txFee + t.rent;
   return spent > t.repaid ? spent - t.repaid : 0n;
 }
 /** The most something can cost, whatever its outcome. */
-function costAtMost(t: Omit<HoldTerms, "part" | "ledgerOpens" | "ledgerCredit">): bigint {
+function costAtMost(t: Pick<HoldTerms, "txFee" | "maxTxs" | "rent" | "repaid">): bigint {
   const failed = costIfFailed(t);
   const confirmed = costIfConfirmed(t, t.maxTxs);
   return failed > confirmed ? failed : confirmed;
+}
+
+/** `limits` with those that depend on other counters worked out from what these read now, in the same order. */
+function withLimits(limits: readonly HoldLimit[], given: readonly number[]): (HoldLimit & { limit: number })[] {
+  let at = 0;
+  return limits.map((l) => {
+    const own = given.slice(at, (at += l.given?.length ?? 0));
+    return { ...l, limit: typeof l.limit === "number" ? l.limit : l.limit(own) };
+  });
+}
+
+/** The hold of a payment that has confirmed, with what only that tells: the slot it landed in, and the ledger accounts it opened itself. */
+export function landedHold(h: BudgetHold, landed: { slot?: number; opens?: string[] }): BudgetHold {
+  const { slot, opens } = landed;
+  const credit = h.feeChange && slot !== undefined ? (slot < h.feeChange.slot ? h.feeChange.before : h.feeChange.after) : undefined;
+  return {
+    ...h,
+    ...(credit ? { repaid: BigInt(credit.repaid), ledgerCredit: BigInt(credit.ledgerCredit) } : {}),
+    ...(opens ? { opened: opens } : {}),
+  };
 }
 
 /** A claim on the operator's balance until what it stands for has left the wallet. */
 export interface WorkingBalanceClaim {
   /** `lamports` of the claim have left the wallet, so its balance now shows them. */
   locked(lamports: bigint): Promise<void>;
-  /** The relay needs `lamports` more than was claimed. */
+  /** The relay needs `lamports` more than was claimed. Throws, like the claim itself, when the wallet cannot carry it. */
   extend(lamports: bigint): Promise<void>;
+  /** The payment was sent and its outcome is not known: what is left stays claimed until it can no longer land. */
+  leave(): Promise<void>;
   release(): Promise<void>;
 }
 
@@ -597,10 +829,15 @@ export class GatewayPolicyEngine {
   /** Budgets, locks, quote use, failure waits and price references. */
   readonly state: GatewayCounterStore;
   private readonly quoteKey: Uint8Array;
-  /** Units used this minute by clients that arrived while the rate table was full. */
-  private rateOverflow = { window: -1, used: 0 };
-  /** Accounts seen to exist, by address, with the time of the lookup (existence is re-read after 60 s). */
+  /** Units used this minute, by bucket, by clients that arrived while the rate table was full. */
+  private readonly rateOverflow = { window: -1, used: new Float64Array(RATE_LIMIT_OVERFLOW_BUCKETS) };
+  /** Fee accounts that were found usable, by address, with the time of the lookup (they are read again after 60 s). */
   private readonly seenAccounts = new LruMap<string, number>(256);
+  /** Lookups of mints the gateway does not know, this minute. Its keys are few, so nobody can fill it. */
+  private readonly mintLookups = new InMemoryCounterStore({ maxKeys: 8 * MINT_LOOKUP_BUCKETS });
+  /** Reads for public quotes. A relay the operator pays for makes its own. */
+  private readonly publicAccounts = new SharedReads<string>({ capacity: 256, freshMs: (state) => (state === FEE_ACCOUNT_USABLE ? 0 : PUBLIC_READ_REUSE_MS), failureMs: 1_000 });
+  private readonly publicMints = new SharedReads<OnChainMintInfo>({ capacity: 512, freshMs: () => PUBLIC_READ_REUSE_MS, failureMs: 1_000 });
 
   constructor(cfg: GatewayPolicyConfig) {
     const feeOwner = cfg.feeOwner?.trim() || cfg.feePayer;
@@ -667,21 +904,28 @@ export class GatewayPolicyEngine {
       dailyBudgets: { relay: dailyTotal - 3n * fifth, ledger: 2n * fifth, card: fifth, ...cfg.dailyBudgets },
       livePriceMints: (cfg.livePriceMints ?? []).filter((m) => isPubkeyString(m)),
       solPriceBandBps: Math.max(0, Math.min(10_000, Math.floor(cfg.solPriceBandBps ?? 2_500))),
-      corsOrigins: cfg.corsOrigins && cfg.corsOrigins.length > 0 ? [...cfg.corsOrigins] : ["*"],
+      corsOrigins: [...(cfg.corsOrigins ?? ["*"])],
       autoCreateAtas: cfg.autoCreateAtas ?? true,
       maxTxSize: cfg.maxTxSize ?? 4_096,
       signerScheme: cfg.signerScheme ?? "ed25519",
       txVersion: cfg.txVersion ?? (cfg.signerScheme === "ml-dsa-44" ? 2 : 1),
-      configBlockers: [...(cfg.configBlockers ?? []), ...mintRates.problems],
+      configBlockers: [
+        ...(cfg.configBlockers ?? []),
+        ...mintRates.problems,
+        ...(cfg.corsOrigins?.length === 0 ? ["CORS_ORIGINS names no origin, so every browser is refused. List the origins to allow, or use * for all."] : []),
+      ],
     };
   }
 
   /**
    * Charges `cost` units to the client for the current minute. An IPv4 address has one bucket. An
-   * IPv6 client is charged twice: to its /64 and to its /48, which may use `RATE_LIMIT_SITE_FACTOR`
-   * times one client's units, so rotating through the /64s of one allocation is bounded. When the
-   * table cannot take another key, the client is charged to one overflow bucket shared by all such
-   * clients: a full table costs latecomers their own budget, never their access.
+   * IPv6 client is charged twice: to its /48, which may use `RATE_LIMIT_SITE_FACTOR` times one
+   * client's units, and to one of `RATE_LIMIT_SITE_BUCKETS` buckets its /64 falls in, so that neither the
+   * units nor the table entries of one allocation grow with the number of /64s it rotates through.
+   *
+   * When the table cannot take another key, the client is charged to a bucket picked by a keyed hash of its
+   * /48 or IPv4 /24 from a fixed number of them. A full table costs latecomers the room they would have had
+   * for themselves, never their access: one network can use up only its own bucket.
    */
   async checkRateLimit(clientKey: string, cost = 1, nowMs = Date.now()): Promise<boolean> {
     const window = Math.floor(nowMs / RATE_LIMIT_WINDOW_MS);
@@ -697,21 +941,31 @@ export class GatewayPolicyEngine {
       const siteKey = `rate48|${site}|${window}`;
       const siteResult = await charge(siteKey, perClient * RATE_LIMIT_SITE_FACTOR);
       if (siteResult === "over") return false;
-      const own = await charge(`rate|${clientKey}|${window}`, perClient);
+      const own = siteResult === "ok" ? await charge(`rate|${site}|${this.bucketOf(clientKey, RATE_LIMIT_SITE_BUCKETS)}|${window}`, perClient) : "full";
       if (own === "ok") return true;
       if (siteResult === "ok") await this.rateCounters.subtract(siteKey, units);
-      return own === "full" ? this.chargeRateOverflow(units, window) : false;
+      return own === "full" ? this.chargeRateOverflow(site, units, window) : false;
     }
     const own = await charge(`rate|${clientKey}|${window}`, perClient);
     if (own === "ok") return true;
-    return own === "full" ? this.chargeRateOverflow(units, window) : false;
+    return own === "full" ? this.chargeRateOverflow(clientKey.replace(/^(v4:\d+\.\d+\.\d+)\.\d+$/, "$1"), units, window) : false;
   }
 
-  private chargeRateOverflow(units: number, window: number): boolean {
-    if (this.rateOverflow.window !== window) this.rateOverflow = { window, used: 0 };
-    if (this.rateOverflow.used + units > this.config.maxRequestsPerMinute * RATE_LIMIT_OVERFLOW_FACTOR) return false;
-    this.rateOverflow.used += units;
+  private chargeRateOverflow(network: string, units: number, window: number): boolean {
+    const { rateOverflow } = this;
+    if (rateOverflow.window !== window) {
+      rateOverflow.window = window;
+      rateOverflow.used.fill(0);
+    }
+    const bucket = this.bucketOf(network, RATE_LIMIT_OVERFLOW_BUCKETS);
+    if (rateOverflow.used[bucket] + units > this.config.maxRequestsPerMinute) return false;
+    rateOverflow.used[bucket] += units;
     return true;
+  }
+
+  /** One of `buckets`, always the same for `value`, and which one only this gateway can tell. */
+  private bucketOf(value: string, buckets: number): number {
+    return Number.parseInt(this.pseudonym(value).slice(0, 8), 16) % buckets;
   }
 
   /** Derives or returns the exact fee settlement ATA for any mint (Classic SPL or Token-2022). */
@@ -881,14 +1135,25 @@ export class GatewayPolicyEngine {
    * count yet. Other relays may count or release an account between the two reads, so a "no" is given only
    * when the budget stood still meanwhile.
    */
-  private async ledgerBudgetCovers(opens: readonly LedgerRent[], lamports = 0n, day = this.budgetDay()): Promise<boolean> {
+  private async ledgerBudgetCovers(opens: readonly LedgerRent[], lamports = 0n, day = this.budgetDay(), part: BudgetPart = "relay"): Promise<boolean> {
     const key = `budget|ledger|${day}`;
     for (let attempt = 0; attempt < STATE_CHANGE_ATTEMPTS; attempt++) {
       const counted = await this.state.get(key);
-      if (await this.hasBudget("ledger", lamports + sumRent(await this.notCountedYet(opens, day)), day)) return true;
+      if (await this.hasBudget("ledger", lamports + sumRent((await this.ledgerStanding(opens, day)).due), day, this.ledgerBudgetFor(part))) return true;
       if ((await this.state.get(key)) === counted) return false;
     }
     return true;
+  }
+
+  /**
+   * How much of the day's ledger budget may be used by the accounts that a relay, or upkeep (whose holds are
+   * part of that budget themselves), needs opened. Relays leave the rent of one page: without it the refund
+   * of an expired swap would have to wait for the next day when the page it writes to does not exist.
+   */
+  private ledgerBudgetFor(part: BudgetPart): bigint {
+    const budget = this.config.dailyBudgets.ledger;
+    const quarter = budget / 4n;
+    return part === "ledger" || quarter < BigInt(LEAF_PAGE_SIZE + 128) * BigInt(this.config.lamportsPerByte) ? budget : budget - quarter;
   }
 
   private addToBudget(part: BudgetPart, lamports: bigint, budgetDay: string, limit = Number(this.config.dailyBudgets[part])): CounterStep {
@@ -897,12 +1162,21 @@ export class GatewayPolicyEngine {
 
   /**
    * Holds the most `terms` can cost against today's budget, and with it the rent of every ledger
-   * account it opens that no other hold counts yet. All of it is held in one step or none is: a part
-   * of the budget without room throws `429 DAILY_BUDGET_REACHED`.
+   * account it opens that no other hold counts yet, and what `counted.limits` say. All of it is held in
+   * one step or none is: a part of the budget without room throws `429 DAILY_BUDGET_REACHED`, a limit
+   * without room its own refusal. If the hold ends as `failed`, each of `counted.waits` has to wait.
+   * `counted.day` is the UTC date that `counted.limits` were worked out for. `counted.listed` is called with
+   * the hold before any of it is counted: whoever keeps a copy stores it then, because what is counted and
+   * recorded nowhere could never be given back.
    */
-  async hold(id: string, terms: HoldTerms): Promise<BudgetHold> {
-    const { part, txFee, maxTxs, rent, repaid, ledgerCredit } = terms;
-    const budgetDay = this.budgetDay();
+  async hold(
+    id: string,
+    terms: HoldTerms,
+    counted: { limits?: readonly HoldLimit[]; waits?: readonly FailureWait[]; day?: string; listed?: (held: BudgetHold) => Promise<void> } = {},
+  ): Promise<BudgetHold> {
+    const { part, txFee, maxTxs, rent, repaid, ledgerCredit, feeChange } = terms;
+    const limits = (counted.limits ?? []).filter((l) => l.amount > 0);
+    const budgetDay = counted.day ?? this.budgetDay();
     const held: BudgetHold = {
       id, part, txFee, maxTxs, rent, repaid, ledgerCredit, budgetDay,
       lamports: costAtMost(terms),
@@ -910,39 +1184,57 @@ export class GatewayPolicyEngine {
         if (address === null) throw new Error("A hold names every ledger account it opens.");
         return { address, lamports };
       }),
+      ...(limits.length > 0 ? { charges: limits.map(({ key, amount, kept, opens }) => ({ key, amount, kept, ...(opens ? { opens } : {}) })) } : {}),
+      ...(counted.waits?.length ? { waits: [...counted.waits] } : {}),
+      ...(feeChange ? { feeChange } : {}),
     };
     const key = holdKey(id);
-    const counted = 1 + held.ledgerOpens.length;
+    const opens = 1 + held.ledgerOpens.length;
+    const given = limits.flatMap((l) => l.given ?? []);
+    await counted.listed?.(held);
     try {
       for (let attempt = 0; attempt < STATE_CHANGE_ATTEMPTS; attempt++) {
+        const read = await readCounters(this.state, [...held.ledgerOpens.map((o) => opensKey(budgetDay, o.address)), ...given]);
+        const givenNow = read.slice(held.ledgerOpens.length);
         const applied = await this.state.apply([
           { op: "expect", key, value: 0 },
-          { op: "add", key, amount: counted, limit: counted, ttlMs: BUDGET_TTL_MS },
+          { op: "add", key, amount: opens, limit: opens, ttlMs: BUDGET_TTL_MS },
           this.addToBudget(part, held.lamports, budgetDay),
-          ...(await this.joinLedgerAccounts(held.ledgerOpens, budgetDay)),
+          ...given.map((other, i) => atMost(other, givenNow[i])),
+          ...withLimits(limits, givenNow).map((l): CounterStep => ({ op: "add", key: l.key, amount: l.amount, limit: l.limit, ttlMs: l.ttlMs })),
+          ...this.joinLedgerAccounts(held.ledgerOpens, read, budgetDay, part),
         ]);
         // A hold that is there already was taken by this very step, whose first answer was lost.
         if (applied || (await this.state.get(key)) !== 0) return held;
         if (!(await this.hasBudget(part, held.lamports, budgetDay))) throw this.dailyBudgetReached(part);
-        if (!(await this.ledgerBudgetCovers(held.ledgerOpens, part === "ledger" ? held.lamports : 0n, budgetDay))) throw this.dailyBudgetReached("ledger");
+        if (!(await this.ledgerBudgetCovers(held.ledgerOpens, part === "ledger" ? held.lamports : 0n, budgetDay, part))) throw this.dailyBudgetReached("ledger");
+        const refusal = await this.refusalOf(withLimits(limits, givenNow));
+        if (refusal) throw refusal;
       }
     } catch (err) {
       // Without an answer from the store the hold may have been taken after all.
-      if (!(err instanceof GatewayHttpError && err.code === "DAILY_BUDGET_REACHED")) await this.settleHold(held, "not_broadcast").catch(() => {});
+      if (!(err instanceof GatewayHttpError && err.status === 429)) await this.settleHold(held, "not_broadcast").catch(() => {});
       throw err;
     }
     throw stateUnavailable();
   }
 
-  /** The steps that count one more hold for each of `accounts`, and with it the rent of those nobody needed so far. */
-  private async joinLedgerAccounts(accounts: BudgetHold["ledgerOpens"], budgetDay: string): Promise<CounterStep[]> {
+  /** Why one of `limits` has no room, or `undefined` when all have. */
+  private async refusalOf(limits: readonly (Pick<HoldLimit, "key" | "amount" | "refusal"> & { limit: number })[]): Promise<GatewayHttpError | undefined> {
+    const asked = limits.filter((l) => l.amount > 0);
+    const used = await readCounters(this.state, asked.map((l) => l.key));
+    return asked.find((l, i) => used[i] + l.amount > l.limit)?.refusal();
+  }
+
+  /** The steps that count one more hold for each of `accounts`, and with it the rent of those nobody needed so far. `needed` is what their counters read now. */
+  private joinLedgerAccounts(accounts: BudgetHold["ledgerOpens"], needed: readonly number[], budgetDay: string, part: BudgetPart): CounterStep[] {
     const steps: CounterStep[] = [];
-    for (const { address, lamports } of accounts) {
+    for (const [i, { address, lamports }] of accounts.entries()) {
       const key = opensKey(budgetDay, address);
-      if ((await this.state.get(key)) === 0) {
+      if (needed[i] === 0) {
         steps.push(
           { op: "expect", key, value: 0 },
-          this.addToBudget("ledger", lamports, budgetDay),
+          this.addToBudget("ledger", lamports, budgetDay, Number(this.ledgerBudgetFor(part))),
           { op: "add", key: opensRentKey(budgetDay, address), amount: Number(lamports), limit: Number.MAX_SAFE_INTEGER, ttlMs: BUDGET_TTL_MS },
         );
       } else {
@@ -955,11 +1247,11 @@ export class GatewayPolicyEngine {
 
   /**
    * The steps that count one hold fewer for a ledger account. The last one to leave an account that nobody
-   * opened takes back the rent the first one added, which need not be the rent this hold read.
+   * opened takes back the rent the first one added, which need not be the rent this hold read. `holds` and
+   * `rent` are what the account's two counters read now.
    */
-  private async leaveLedgerAccount(address: string, opened: boolean, budgetDay: string): Promise<CounterStep[]> {
+  private leaveLedgerAccount(address: string, opened: boolean, budgetDay: string, holds: number, rent: number): CounterStep[] {
     const key = opensKey(budgetDay, address);
-    const holds = await this.state.get(key);
     if (holds === 0) return [];
     const leave: CounterStep = { op: "subtract", key, amount: 1 };
     if (opened && holds < LEDGER_ACCOUNT_OPENED) {
@@ -967,7 +1259,6 @@ export class GatewayPolicyEngine {
     }
     if (holds > 1) return [{ op: "atLeast", key, value: 2 }, leave];
     const rentKey = opensRentKey(budgetDay, address);
-    const rent = await this.state.get(rentKey);
     return [
       { op: "expect", key, value: 1 },
       leave,
@@ -980,9 +1271,11 @@ export class GatewayPolicyEngine {
   /**
    * Adds to a hold a ledger account that its settlement turned out to be the first to need, and
    * answers with the rent that adds. Throws when the ledger budget has no room for it, so that
-   * nothing is spent beyond that budget.
+   * nothing is spent beyond that budget. `listed` is called once the account is in the hold's list and
+   * before it is counted: whoever keeps a copy of the hold stores it then. A list may name an account that is not
+   * counted, but one that is counted and not listed could never be given back.
    */
-  async extendHold(h: BudgetHold, account: LedgerAccount): Promise<bigint> {
+  async extendHold(h: BudgetHold, account: LedgerAccount, listed?: () => Promise<void>): Promise<bigint> {
     const { address } = account;
     if (address === null || h.ledgerOpens.some((o) => o.address === address)) return 0n;
     const [{ lamports }] = await this.ledgerRents([account]);
@@ -990,16 +1283,18 @@ export class GatewayPolicyEngine {
     const counted = 1 + h.ledgerOpens.length;
     // Listed before it is counted: should the answer be lost, the hold itself tells whether it was.
     h.ledgerOpens.push({ address, lamports });
+    await listed?.();
     for (let attempt = 0; attempt < STATE_CHANGE_ATTEMPTS; attempt++) {
+      const needed = await this.state.get(opensKey(h.budgetDay, address));
       const applied = await this.state.apply([
         { op: "expect", key, value: counted },
         { op: "add", key, amount: 1, limit: counted + 1, ttlMs: BUDGET_TTL_MS },
-        ...(await this.joinLedgerAccounts([{ address, lamports }], h.budgetDay)),
+        ...this.joinLedgerAccounts([{ address, lamports }], [needed], h.budgetDay, h.part),
       ]);
       if (applied || (await this.state.get(key)) > counted) return lamports;
-      if (!(await this.ledgerBudgetCovers([{ address, lamports }], 0n, h.budgetDay))) {
+      if (!(await this.ledgerBudgetCovers([{ address, lamports }], 0n, h.budgetDay, h.part))) {
         h.ledgerOpens.pop();
-        throw this.ledgerAllowanceSpent();
+        throw this.ledgerRentNotCovered(h.ledgerCredit > 0n);
       }
     }
     throw stateUnavailable();
@@ -1008,30 +1303,182 @@ export class GatewayPolicyEngine {
   /**
    * Ends a hold: what its outcome shows it did not cost goes back to the budget it came from. `txs`
    * is how many transactions a success took. The rent of a ledger account stays counted, once, while
-   * any hold still needs the account and for the rest of the day once one of them has opened it. A
-   * hold ends once: settling it again changes nothing.
+   * any hold still needs the account and for the rest of the day once one of them has opened it
+   * (`BudgetHold.opened`). A failure is counted against whoever the hold says has to wait for it, in the same step. A hold ends
+   * once: settling it again changes nothing.
    */
   async settleHold(h: BudgetHold, outcome: "confirmed" | "failed" | "not_broadcast", txs = h.maxTxs): Promise<void> {
     const cost = outcome === "confirmed" ? costIfConfirmed(h, txs) : outcome === "failed" ? costIfFailed(h) : 0n;
     const key = holdKey(h.id);
+    const waits = outcome === "failed" ? (h.waits ?? []) : [];
+    // Relays of one client that fail together count on the same counters, and each try lets one of them through.
+    const attempts = STATE_CHANGE_ATTEMPTS + (waits.length > 0 ? FAILURE_COUNT_ATTEMPTS : 0);
     for (let attempt = 1; ; attempt++) {
       try {
-        const counted = await this.state.get(key);
+        const accounts = h.ledgerOpens.map((o) => o.address);
+        const [counted, ...state] = await readCounters(this.state, [
+          key,
+          ...accounts.map((address) => opensKey(h.budgetDay, address)),
+          ...accounts.map((address) => opensRentKey(h.budgetDay, address)),
+          ...waits.flatMap((w) => [failuresKey(w.key), waitKey(w.key)]),
+        ]);
         if (counted === 0) return;
         const steps: CounterStep[] = [
           { op: "expect", key, value: counted },
           { op: "subtract", key, amount: counted },
           { op: "subtract", key: `budget|${h.part}|${h.budgetDay}`, amount: Number(cost < h.lamports ? h.lamports - cost : 0n) },
         ];
-        for (const o of h.ledgerOpens.slice(0, counted - 1)) steps.push(...(await this.leaveLedgerAccount(o.address, outcome === "confirmed", h.budgetDay)));
+        accounts.slice(0, counted - 1).forEach((address, i) => {
+          const opened = outcome === "confirmed" && (h.opened === undefined || h.opened.includes(address));
+          steps.push(...this.leaveLedgerAccount(address, opened, h.budgetDay, state[i], state[accounts.length + i]));
+        });
         if (outcome === "confirmed") steps.push({ op: "subtract", key: `budget|ledger|${h.budgetDay}`, amount: Number(h.ledgerCredit) });
+        for (const c of h.charges ?? []) {
+          const openedByOthers = Object.entries(c.opens ?? {}).reduce((sum, [address, rent]) => (h.opened && !h.opened.includes(address) ? sum + rent : sum), 0);
+          const kept =
+            c.kept === "cost" ? Math.min(c.amount, Number(cost))
+            : c.kept === "if_confirmed" ? (outcome === "confirmed" ? c.amount - openedByOthers : 0)
+            : c.kept === "if_sent" ? (outcome === "not_broadcast" ? 0 : c.amount)
+            : 0;
+          steps.push({ op: "subtract", key: c.key, amount: c.amount - kept });
+        }
+        steps.push(...this.failureSteps(waits, state.slice(2 * accounts.length)));
         if (await this.state.apply(steps)) return;
-        if (attempt === STATE_CHANGE_ATTEMPTS) throw stateUnavailable();
+        if (attempt === attempts) throw stateUnavailable();
+        if (attempt >= STATE_CHANGE_ATTEMPTS) await new Promise((resolve) => setTimeout(resolve, Math.random() * 25 * attempt));
       } catch (err) {
-        if (attempt === STATE_CHANGE_ATTEMPTS) throw err;
+        if (attempt >= STATE_CHANGE_ATTEMPTS) throw err;
         await new Promise((resolve) => setTimeout(resolve, 25 * 2 ** attempt));
       }
     }
+  }
+
+  /**
+   * The steps that count one more failure for each of `waits`. From the first one past its `free` failures
+   * on, the wait doubles each time, up to an hour. They hold only while nobody else changed a count in
+   * between, so none is lost, and a wait that is there already is only ever made longer. `state` holds, for each
+   * of `waits`, its count and when its wait ends.
+   */
+  private failureSteps(waits: readonly FailureWait[], state: readonly number[]): CounterStep[] {
+    const now = Date.now();
+    return waits.flatMap(({ key, free }, i) => {
+      const [before, until] = [state[2 * i], state[2 * i + 1]];
+      const counted = replaceCounter(failuresKey(key), before, before + 1, FAILURE_MEMORY_MS);
+      if (before + 1 <= free) return counted;
+      const waitMs = Math.min(MAX_FAILURE_COOLDOWN_MS, FAILED_RELAY_COOLDOWN_MS * 2 ** Math.min(before - free, 10));
+      return until >= now + waitMs ? counted : [...counted, ...replaceCounter(waitKey(key), until, now + waitMs, waitMs)];
+    });
+  }
+
+  /** Counts a failure that no hold was taken for. */
+  async countFailure(waits: readonly FailureWait[]): Promise<void> {
+    for (let attempt = 1; attempt <= STATE_CHANGE_ATTEMPTS + FAILURE_COUNT_ATTEMPTS; attempt++) {
+      const state = await readCounters(this.state, waits.flatMap((w) => [failuresKey(w.key), waitKey(w.key)]));
+      if (await this.state.apply(this.failureSteps(waits, state))) return;
+      await new Promise((resolve) => setTimeout(resolve, Math.random() * 25 * attempt));
+    }
+    throw stateUnavailable();
+  }
+
+  /** How much longer whoever is counted under any of `keys` has to wait after a failure, in milliseconds. */
+  async waitLeftMs(...keys: string[]): Promise<number> {
+    const until = await readCounters(this.state, keys.map(waitKey));
+    return Math.max(0, ...until.map((ms) => ms - Date.now()));
+  }
+
+  /** The condition under which nothing is waiting under `key`, for a look at several keys in one call. */
+  notWaiting(key: string): CounterStep {
+    return { op: "expect", key: waitKey(key), value: 0 };
+  }
+
+  /** The client a rate-limit key stands for, under names that only this gateway can connect to its address. */
+  clientOf(clientKey: string): RelayClient {
+    return { networks: clientNetworks(clientKey).map((network) => this.pseudonym(network)) };
+  }
+
+  /** Who waits when a client's relay by `route` fails: a wider network only after more failures, since others may share it. */
+  clientWaits(client: RelayClient | undefined, route: string): FailureWait[] {
+    return (client?.networks ?? []).map((network, width) => ({ key: `client|${route}|${network}`, free: NETWORK_LIMITS[width].freeFailures }));
+  }
+
+  /**
+   * What one client, and one Card, may take of a part of the daily budget, of the rent the operator gives
+   * away in it, and of the ledger space the operator pays for (`RelayTerms.ledgerUse`). A single relay
+   * always fits, however small the operator made the budget.
+   */
+  private shares(
+    part: BudgetPart,
+    terms: { lamports: bigint; sponsoredRent?: bigint; ledgerUse?: bigint; newShards?: readonly LedgerRent[]; feeCoversRent: boolean },
+    who: Partial<RelayedFor>,
+    day: string,
+  ): (HoldLimit & { limit: number })[] {
+    const { lamports, sponsoredRent = 0n, ledgerUse = 0n, newShards = [], feeCoversRent } = terms;
+    const budget = this.config.dailyBudgets[part];
+    const limits: (HoldLimit & { limit: number })[] = [];
+    const share = (key: string, amount: bigint, most: bigint, kept: ChargeKept, refusal: () => GatewayHttpError, opens?: Record<string, number>) =>
+      limits.push({ key, amount: Number(amount), limit: Number(amount > most ? amount : most), ttlMs: BUDGET_TTL_MS, kept, refusal, ...(opens ? { opens } : {}) });
+    const networks = who.client?.networks ?? [];
+    const usedUp = (code: string, whose: string, what: string) => () =>
+      new GatewayHttpError(429, code, `${whose} used today's share of ${what}. ${SHARE_ADVICE}`, { budget: part });
+    networks.forEach((network, width) =>
+      share(`share|${part}|${day}|${network}`, lamports, budget / NETWORK_LIMITS[width].budgetShare, "cost",
+        usedUp("CLIENT_DAILY_LIMIT", "Relays from your network address have", "what this gateway spends on relays")),
+    );
+    if (ledgerUse > 0n) {
+      const ledger = this.config.dailyBudgets.ledger;
+      const opens = newShards.length > 0 ? Object.fromEntries(newShards.flatMap((o) => (o.address === null ? [] : [[o.address, Number(o.lamports)]]))) : undefined;
+      networks.forEach((network, width) =>
+        share(`share|ledger|${day}|${network}`, ledgerUse, ledger / NETWORK_LIMITS[width].budgetShare, "if_confirmed", () =>
+          feeCoversRent
+            ? this.ledgerRentNotCovered(true)
+            : new GatewayHttpError(429, "CLIENT_DAILY_LIMIT", `Relays from your network address have used today's share of the ledger space this gateway pays for. ${SHARE_ADVICE}`, { budget: "ledger" }), opens),
+      );
+    }
+    if (sponsoredRent > 0n) {
+      const allowance = budget / SPONSORED_RENT_SHARE;
+      const rentFor = "the rent this gateway pays for other people's token accounts";
+      share(`rent|${part}|${day}`, sponsoredRent, allowance, "if_confirmed", () =>
+        new GatewayHttpError(
+          429,
+          "DAILY_BUDGET_REACHED",
+          "This gateway has used its daily allowance for opening token accounts. Payments to a token account that exists are still relayed: open the recipient's account first, or retry after UTC midnight.",
+          { budget: part, allowance: "token_accounts" },
+        ));
+      networks.forEach((network, width) =>
+        share(`rent|${part}|${day}|${network}`, sponsoredRent, allowance / NETWORK_LIMITS[width].budgetShare, "if_confirmed",
+          usedUp("CLIENT_DAILY_LIMIT", "Relays from your network address have", rentFor)),
+      );
+      if (who.card) share(`rent|card|${day}|${who.card}`, sponsoredRent, allowance / SPONSORED_RENT_SHARE_PER_CARD, "if_confirmed", usedUp("CARD_DAILY_LIMIT", "This Card has", rentFor));
+    }
+    return limits;
+  }
+
+  /**
+   * How many relays of one client may be open at a time: running, or ended without the gateway learning how
+   * because their request was dropped or Solana gave no answer. Failures leave room for fewer, so that a
+   * batch sent before the first of them fails is bounded too.
+   */
+  private openRelayLimits(client: RelayClient | undefined, route: string): HoldLimit[] {
+    // Each relay counts under the time it began in, so that one which ends late only takes back what it added itself.
+    const window = Math.floor(Date.now() / OPEN_RELAY_WINDOW_MS);
+    return this.clientWaits(client, route).map(({ key }, width) => {
+      const own = `open|${key}|${window}`;
+      return {
+        key: own,
+        amount: 1,
+        given: [failuresKey(key), ...windowKeys(`open|${key}`, window - OPEN_RELAY_WINDOWS + 1, OPEN_RELAY_WINDOWS).filter((other) => other !== own)],
+        limit: ([failures, ...open]) =>
+          Math.max(0, open.reduce((left, n) => left - n, Math.max(1, NETWORK_LIMITS[width].openRelays - failures))),
+        ttlMs: (OPEN_RELAY_WINDOWS + 1) * OPEN_RELAY_WINDOW_MS,
+        kept: "nothing" as const,
+        refusal: () =>
+          new GatewayHttpError(
+            429,
+            "TOO_MANY_OPEN_RELAYS",
+            "Other relays from your network address have not finished yet, and this gateway runs only so many at a time for one address. Look them up with GET /v1/operations/:operationId and retry when they have ended, or submit directly on Solana (Direct Self-Pay).",
+          ),
+      };
+    });
   }
 
   /** Whether something that is running now is going to open this ledger account. */
@@ -1051,21 +1498,86 @@ export class GatewayPolicyEngine {
     return rents;
   }
 
-  /** Those of `opens` whose rent today's ledger budget does not count yet. */
-  private async notCountedYet(opens: readonly LedgerRent[], day = this.budgetDay()): Promise<LedgerRent[]> {
-    const due: LedgerRent[] = [];
-    for (const o of opens) if (o.address === null || (await this.state.get(opensKey(day, o.address))) === 0) due.push(o);
-    return due;
+  /** Those of `opens` whose rent the day's ledger budget does not count yet (`due`), and those that no relay of this gateway has opened today (`unopened`). */
+  private async ledgerStanding(opens: readonly LedgerRent[], day = this.budgetDay()): Promise<{ due: LedgerRent[]; unopened: LedgerRent[] }> {
+    const named = opens.flatMap((o) => (o.address === null ? [] : [o.address]));
+    const read = await readCounters(this.state, named.map((address) => opensKey(day, address)));
+    const holds = (o: LedgerRent): number => (o.address === null ? 0 : read[named.indexOf(o.address)]);
+    return { due: opens.filter((o) => holds(o) === 0), unopened: opens.filter((o) => holds(o) < LEDGER_ACCOUNT_OPENED) };
   }
 
-  /** Reads whether an account exists; a positive answer is reused for 60 s. `undefined` without an account reader. */
-  private async lookupAccountExists(address: string, nowMs: number, priority: LookupPriority): Promise<boolean | undefined> {
+  /**
+   * Whether a fee can be paid into `address`: `FEE_ACCOUNT_USABLE`, or what is wrong with it. That it can is
+   * reused for 60 s. For a token account `asset` says which token it has to hold; a wallet only has to exist.
+   * `undefined` without an account reader.
+   */
+  private async feeAccountState(address: string, asset: { mint: string; tokenProgram: string } | null, nowMs: number, priority: LookupPriority): Promise<string | undefined> {
     if (!this.inspector) return undefined;
+    const { inspector } = this;
     const seenAt = this.seenAccounts.get(address);
-    if (seenAt !== undefined && nowMs - seenAt < 60_000) return true;
-    const exists = await this.inspector.accountExists(address, priority);
-    if (exists) this.seenAccounts.set(address, nowMs);
-    return exists;
+    if (seenAt !== undefined && nowMs - seenAt < 60_000) return FEE_ACCOUNT_USABLE;
+    const read = async (): Promise<string> => {
+      let state: string;
+      if (asset && inspector.readTokenAccount) {
+        const account = await inspector.readTokenAccount(address, priority);
+        state = account === null ? FEE_ACCOUNT_ABSENT : (tokenAccountRefusal(account, asset) ?? FEE_ACCOUNT_USABLE);
+      } else {
+        state = (await inspector.accountExists(address, priority)) ? FEE_ACCOUNT_USABLE : FEE_ACCOUNT_ABSENT;
+      }
+      if (state === FEE_ACCOUNT_USABLE) this.seenAccounts.set(address, nowMs);
+      return state;
+    };
+    return priority === "public" ? this.publicAccounts.get(address, read) : read();
+  }
+
+  /** Whether a relay fee can be worked out in `mint`; known without asking Solana anything. */
+  private canPriceFeeIn(mint: string): boolean {
+    return (
+      mint === WSOL_MINT ||
+      this.config.mintRates[mint] !== undefined ||
+      this.config.livePriceMints.includes(mint) ||
+      verifiedUsdStablecoinsForCluster(this.config.cluster).has(mint)
+    );
+  }
+
+  /**
+   * Reads a mint for a quote. A public quote shares its read with others for a few seconds, and a mint
+   * that means nothing to this gateway is read only so often: whoever asks about made-up mints uses up that
+   * allowance, not the Solana RPC calls that everyone's quotes, witnesses and ledger pages depend on.
+   */
+  private async inspectForQuote(mint: string, priority: LookupPriority, client: RelayClient | undefined): Promise<OnChainMintInfo> {
+    const { inspector } = this;
+    if (!inspector) return offlineFallbackMintInfo(mint);
+    if (priority === "relay") return inspector.inspectMint(mint, priority);
+    const known = mint === SYSTEM_PROGRAM_ID || this.config.supportedMints.includes(mint) || this.canPriceFeeIn(mint);
+    if (!known && !this.publicMints.has(mint)) {
+      const minute = Math.floor(Date.now() / RATE_LIMIT_WINDOW_MS);
+      const mayLookUp = (key: string, limit: number) => this.mintLookups.add(`${key}|${minute}`, 1, limit, RATE_LIMIT_WINDOW_MS);
+      for (const [width, network] of (client?.networks ?? []).entries()) {
+        if (!mayLookUp(`${width}|${this.bucketOf(network, MINT_LOOKUP_BUCKETS)}`, UNKNOWN_MINT_LOOKUPS_PER_CLIENT[width])) {
+          throw new GatewayHttpError(429, "RATE_LIMITED", "Too many quotes for different tokens from your network address in the last minute; retry shortly.", {
+            retryAfterMs: (minute + 1) * RATE_LIMIT_WINDOW_MS - Date.now(),
+          });
+        }
+      }
+      if (!mayLookUp("all", UNKNOWN_MINT_LOOKUPS_PER_MINUTE)) {
+        throw new GatewayHttpError(
+          503,
+          "UPSTREAM_BUSY",
+          "This gateway has looked up as many tokens it does not list as it does in a minute. Retry shortly, or quote one of the supportedMints in GET /v1/info.",
+        );
+      }
+    }
+    return this.publicMints.get(mint, () => inspector.inspectMint(mint, priority));
+  }
+
+  private unpricedMint(mint: string): GatewayHttpError {
+    return new GatewayHttpError(
+      422,
+      "UNPRICED_MINT",
+      `This gateway does not collect relay fees in ${mint}. Fees are accepted in SOL, verified USD stablecoins, and mints the operator has priced (MINT_RATES_JSON) or opted into live pricing (LIVE_PRICE_MINTS). Submit directly on Solana (Direct Self-Pay, zero gateway needed) or use a subsidized gateway.`,
+      { mint, pricingMode: this.config.pricingMode },
+    );
   }
 
   private normalizeQuoteParams(params: QuoteRequestParams): NormalizedQuoteScope {
@@ -1142,14 +1654,16 @@ export class GatewayPolicyEngine {
   /**
    * Multi-asset quote with on-chain mint inspection (Classic SPL & Token-2022 for both Vault & Card),
    * PermanentDelegate/NonTransferable rejection, missing-ATA rent, `DefiTicket` rent and oracle pricing.
+   * A mint no fee can be taken in is refused before anything about it is read from Solana.
    */
-  async quoteAsync(params: QuoteRequestParams, nowMs = Date.now(), priority: LookupPriority = "public"): Promise<FeeQuoteResult> {
+  async quoteAsync(params: QuoteRequestParams, nowMs = Date.now(), priority: LookupPriority = "public", client?: RelayClient): Promise<FeeQuoteResult> {
     const norm = this.normalizeQuoteParams(params);
     this.assertMintAllowed(params.mint);
+    const isNativeSol = params.mint === SYSTEM_PROGRAM_ID || Boolean(params.isNativeSol);
+    const collectsTokenFee = this.chargesFee(params.operation, norm.extraAtaCount);
+    if (collectsTokenFee && !isNativeSol && !this.canPriceFeeIn(params.mint)) throw this.unpricedMint(params.mint);
 
-    const mintInfo: OnChainMintInfo = this.inspector
-      ? await this.inspector.inspectMint(params.mint, priority)
-      : offlineFallbackMintInfo(params.mint);
+    const mintInfo = await this.inspectForQuote(params.mint, priority, client);
 
     if (mintInfo.unsupportedReason) {
       throw new GatewayHttpError(422, "UNSUPPORTED_MINT", mintInfo.unsupportedReason, {
@@ -1160,34 +1674,29 @@ export class GatewayPolicyEngine {
       });
     }
 
-    const isNativeSol = params.mint === SYSTEM_PROGRAM_ID || Boolean(params.isNativeSol);
     const feeAta = isNativeSol ? this.config.feeOwner : this.resolveFeeAta(params.mint, mintInfo.tokenProgram);
     const isCardOp = isCardOperation(params.operation);
-    const collectsTokenFee = this.chargesFee(params.operation, norm.extraAtaCount);
 
     // A fee token account's existence is only ever reported from a lookup on Solana (a positive answer
     // is reused for 60 s). A quote that collects no fee, or collects it in native SOL to the operator's
     // wallet, has no token account to look up and reports nothing.
     let feeAtaExists: boolean | undefined;
     let missingAtaCount = norm.extraAtaCount;
-    const feeAccountMissing = (why: string) =>
-      new GatewayHttpError(
-        503,
-        "FEE_ACCOUNT_MISSING",
-        `This gateway's fee account for ${isNativeSol ? "SOL" : params.mint} does not exist${why}. Pay the fee in another asset or submit directly on Solana (Direct Self-Pay).`,
-        { mint: params.mint, feeAta },
-      );
+    const unusable = (why: string) => feeAccountUnusable({ mint: isNativeSol ? SYSTEM_PROGRAM_ID : params.mint, feeAccount: feeAta, why });
     if (collectsTokenFee && !isNativeSol) {
-      feeAtaExists = await this.lookupAccountExists(feeAta, nowMs, priority);
-      if (feeAtaExists === false) {
-        if (!this.config.autoCreateAtas) throw feeAccountMissing(" and it does not create token accounts (AUTO_CREATE_ATAS=false)");
+      const state = await this.feeAccountState(feeAta, { mint: params.mint, tokenProgram: mintInfo.tokenProgram }, nowMs, priority);
+      if (state !== undefined) feeAtaExists = state !== FEE_ACCOUNT_ABSENT;
+      if (state === FEE_ACCOUNT_ABSENT) {
+        if (!this.config.autoCreateAtas) throw unusable("does not exist and it does not create token accounts (AUTO_CREATE_ATAS=false)");
         // Only an associated token account can be created at a given address.
-        if (feeAta !== deriveAssociatedTokenAddress(this.config.feeOwner, params.mint, mintInfo.tokenProgram)) throw feeAccountMissing("");
+        if (feeAta !== deriveAssociatedTokenAddress(this.config.feeOwner, params.mint, mintInfo.tokenProgram)) throw unusable(state);
         missingAtaCount += 1;
+      } else if (state !== undefined && state !== FEE_ACCOUNT_USABLE) {
+        throw unusable(state);
       }
     } else if (collectsTokenFee && this.config.feeOwner !== this.config.feePayer) {
       // A fee below the rent of an empty account cannot open the fee owner's wallet.
-      if ((await this.lookupAccountExists(feeAta, nowMs, priority)) === false) throw feeAccountMissing("");
+      if ((await this.feeAccountState(feeAta, null, nowMs, priority)) === FEE_ACCOUNT_ABSENT) throw unusable(FEE_ACCOUNT_ABSENT);
     }
 
     let ataRentLamports = 0n;
@@ -1195,24 +1704,35 @@ export class GatewayPolicyEngine {
       if (mintInfo.ataSpace < 165) {
         throw new GatewayHttpError(400, "INVALID_REQUEST", "Token-account creation cannot be quoted for an asset without token accounts.");
       }
-      // The accounts a swap needs created can belong to its other mint, which a quote does not name,
+      // The accounts a two-step swap needs created can belong to its other mint, which a quote does not name,
       // so those are priced at the largest token account the gateway funds.
-      const isSwap = params.operation === "swap" || params.operation === "heavy_swap";
-      const extraSpace = isSwap ? Math.max(mintInfo.ataSpace, MAX_SPONSORED_TOKEN_ACCOUNT_SPACE) : mintInfo.ataSpace;
+      const extraSpace = params.operation === "heavy_swap" ? Math.max(mintInfo.ataSpace, MAX_SPONSORED_TOKEN_ACCOUNT_SPACE) : mintInfo.ataSpace;
       const feeAccounts = missingAtaCount - norm.extraAtaCount;
       ataRentLamports =
-        (norm.extraAtaCount > 0 ? (await this.rentFor(extraSpace, priority)) * BigInt(norm.extraAtaCount) : 0n) +
+        (norm.extraAtaCount > 0 && !returnsEscrowRent(params.operation) ? (await this.rentFor(extraSpace, priority)) * BigInt(norm.extraAtaCount) : 0n) +
         (feeAccounts > 0 ? await this.rentFor(mintInfo.ataSpace, priority) : 0n);
     }
     const ticketRentLamports = params.operation === "heavy_swap" ? await this.rentFor(DEFI_TICKET_SIZE, priority) : 0n;
 
+    // Everything below is about one day's budgets, also when midnight passes meanwhile.
+    const day = this.budgetDay(nowMs);
+    const who = { client };
+    const feeMint = isNativeSol ? SYSTEM_PROGRAM_ID : params.mint;
+    const feeCoversRent = this.feeCoversLedgerRent(feeMint);
     // Ledger accounts the settlement is the first to need are opened on the gateway's daily allowance
-    // while it lasts. After that the relay that needs them pays for them, or is refused where the fee
-    // does not follow the cost.
-    const dueRent = sumRent(await this.notCountedYet(await this.ledgerRents(params.ledgerOpens?.accounts ?? [], priority)));
-    const promised = (this.config.dailyBudgets.ledger * LEDGER_PROMISE_QUARTERS) / 4n;
-    const ledgerOpenRent = (await this.hasBudget("ledger", dueRent, this.budgetDay(), promised)) ? 0n : dueRent;
-    if (ledgerOpenRent > 0n && !this.feeCoversLedgerRent(params.mint)) throw this.ledgerAllowanceSpent();
+    // while it lasts, and while the client has not used up its share of it. After that the relay that needs
+    // them pays for them, or is refused where the fee does not follow the cost. A shard that another relay is
+    // about to open counts for the client too, until it is open: either of the two may be first.
+    const opens = await this.ledgerRents(params.ledgerOpens?.accounts ?? [], priority);
+    const { due, unopened } = await this.ledgerStanding(opens, day);
+    const newShards = this.shardsAmong(unopened, params.ledgerOpens, opens);
+    const shardRent = sumRent(newShards);
+    const promised = (this.ledgerBudgetFor("relay") * LEDGER_PROMISE_QUARTERS) / 4n;
+    const free =
+      (await this.hasBudget("ledger", sumRent(due), day, promised)) &&
+      (!feeCoversRent || !(await this.refusalOf(this.shares("relay", { lamports: 0n, ledgerUse: shardRent, feeCoversRent }, who, day))));
+    const ledgerOpenRent = free ? 0n : sumRent(opens.filter((o) => due.includes(o) || newShards.includes(o)));
+    if (ledgerOpenRent > 0n && !feeCoversRent) throw this.ledgerAllowanceSpent();
 
     let livePrices: Record<string, { priceUsd: number; timestampMs: number }> | null = null;
     const stableSet = verifiedUsdStablecoinsForCluster(this.config.cluster);
@@ -1240,14 +1760,30 @@ export class GatewayPolicyEngine {
     // Nobody is quoted, and left to prove, for a relay that today's budget no longer takes.
     const part: BudgetPart = isCardOp && !collectsTokenFee ? "card" : "relay";
     const { relayTxs, maxTxs } = this.relayTxCounts(params.operation, norm.suiteId, params.isResumable, typicalProofBytesForSuite(norm.suiteId));
-    const ataRent = collectsTokenFee || norm.extraAtaCount === 0 ? BigInt(quote.ataCreationRentLamports) : await this.unpaidAtaRent(norm.extraAtaCount, priority);
+    const ataRent =
+      collectsTokenFee || norm.extraAtaCount === 0 || returnsEscrowRent(params.operation)
+        ? BigInt(quote.ataCreationRentLamports)
+        : await this.unpaidAtaRent(norm.extraAtaCount, priority);
     const lockedRent = ataRent + BigInt(quote.escrowTicketRentLamports);
+    const amortized = BigInt(quote.amortizedLedgerRentLamports) + BigInt(quote.amortizedKemRentLamports);
     const repaid = collectsTokenFee
-      ? this.repaidByFee(params.isNativeSol ? SYSTEM_PROGRAM_ID : params.mint, relayTxs, lockedRent, BigInt(quote.quotedLamportsTotal) - BigInt(quote.amortizedLedgerRentLamports) - BigInt(quote.amortizedKemRentLamports))
+      ? this.repaidByFee(feeMint, relayTxs, lockedRent, BigInt(quote.quotedLamportsTotal) - amortized)
       : 0n;
     const cost = costAtMost({ txFee: this.config.baseTxFeeLamports, maxTxs, rent: lockedRent + ledgerOpenRent, repaid });
-    if (!(await this.hasBudget(part, cost))) throw this.dailyBudgetReached(part);
+    const sponsoredRent = this.sponsoredRent(params.operation, ataRent, collectsTokenFee, feeMint);
+    const ledgerUse = (feeCoversRent ? 0n : amortized) + (ledgerOpenRent > 0n ? 0n : shardRent);
+    // Nor by a client whose share of it is used up.
+    const refusal = await this.refusalOf([
+      { key: `budget|${part}|${day}`, amount: Number(cost), limit: Number(this.config.dailyBudgets[part]), refusal: () => this.dailyBudgetReached(part) },
+      ...this.shares(part, { lamports: cost, sponsoredRent, ledgerUse, feeCoversRent }, who, day),
+    ]);
+    if (refusal) throw refusal;
     return quote;
+  }
+
+  /** The `ImtShard`s in `some` of `opens`, which are the rents of `accounts`, in the same order. */
+  private shardsAmong(some: readonly LedgerRent[], accounts: LedgerOpens | undefined, opens: readonly LedgerRent[]): LedgerRent[] {
+    return opens.filter((o, i) => accounts?.accounts[i].space === IMT_SHARD_SIZE && some.includes(o));
   }
 
   /** Transactions a relay takes when all goes well, and the most it sends, retries and clean-up included. */
@@ -1277,6 +1813,15 @@ export class GatewayPolicyEngine {
     return subsidized ? lockedRent : quotedCost;
   }
 
+  /**
+   * The rent in `ataRent` that no fee pays back and that its recipient can take: whoever owns a token
+   * account may close it. The accounts a two-step swap opens belong to its escrow, and its fee pays for them.
+   */
+  private sponsoredRent(operation: GatewayOperation, ataRent: bigint, paysFee: boolean, feeMint: string | undefined): bigint {
+    if (operation === "heavy_swap") return 0n;
+    return paysFee && !(feeMint !== undefined && this.isFlatPriced(feeMint)) ? 0n : ataRent;
+  }
+
   /** Whether a fee in `mint` is worked out from what the relay costs. A subsidized relay and a flat fee do not pay for ledger rent. */
   private feeCoversLedgerRent(mint: string): boolean {
     return this.config.pricingMode !== "subsidized" && !this.isFlatPriced(mint);
@@ -1290,7 +1835,7 @@ export class GatewayPolicyEngine {
     return new GatewayHttpError(
       429,
       "DAILY_BUDGET_REACHED",
-      `This relay is the first to need a new ledger page, and this gateway has committed its daily budget for new ledger pages (${Number(this.config.dailyBudgets.ledger) / 1e9} SOL/day). Submit directly on Solana (Direct Self-Pay) or retry after UTC midnight.`,
+      `This relay is the first to need a new ledger page, and this gateway has committed its daily budget for new ledger pages (${Number(this.config.dailyBudgets.ledger) / 1e9} SOL/day). It was not sent, and your funds are safe. Submit directly on Solana (Direct Self-Pay) or retry after UTC midnight.`,
       { budget: "ledger" },
     );
   }
@@ -1299,7 +1844,8 @@ export class GatewayPolicyEngine {
    * SOL/USD used to convert a lamport cost into a USD-priced fee. The live oracle price is used when
    * available; when the operator also configured `solPriceUsd`, a live price further than
    * `solPriceBandBps` from it is refused, and `solPriceUsd` alone is used when the oracle has no answer.
-   * Without `solPriceUsd` the band is applied against the gateway's own reference (`acceptLivePrice`).
+   * Without `solPriceUsd` the band is applied against the gateway's own reference (`acceptLivePrice`), and
+   * with one that is not a positive number nothing is priced.
    */
   private async resolveSolUsd(livePrices: Record<string, { priceUsd: number; timestampMs: number }> | null): Promise<{
     solUsd: number;
@@ -1307,8 +1853,15 @@ export class GatewayPolicyEngine {
   }> {
     const live = livePrices?.[WSOL_MINT];
     const reference = this.config.solPriceUsd;
+    if (reference !== undefined && !(Number.isFinite(reference) && reference > 0)) {
+      throw new GatewayHttpError(
+        503,
+        "SOL_PRICE_UNAVAILABLE",
+        "This gateway's SOL/USD reference price is misconfigured, so fees in this mint are paused until its operator corrects it. Pay the fee in SOL, use another gateway, or submit directly on Solana (Direct Self-Pay).",
+      );
+    }
     if (live && Number.isFinite(live.priceUsd) && live.priceUsd > 0) {
-      if (reference !== undefined && reference > 0) {
+      if (reference !== undefined) {
         const deviationBps = (Math.abs(live.priceUsd - reference) / reference) * 10_000;
         if (deviationBps > this.config.solPriceBandBps) {
           throw new GatewayHttpError(
@@ -1322,7 +1875,7 @@ export class GatewayPolicyEngine {
       }
       return { solUsd: live.priceUsd, timestampMs: live.timestampMs };
     }
-    if (reference !== undefined && Number.isFinite(reference) && reference > 0) return { solUsd: reference };
+    if (reference !== undefined) return { solUsd: reference };
     throw new GatewayHttpError(
       503,
       "SOL_PRICE_UNAVAILABLE",
@@ -1411,6 +1964,7 @@ export class GatewayPolicyEngine {
         createsFeeAccount: feeAtaExists === false,
         expiresAtSec,
         totalFeeAtomic,
+        netFeeAtomic: netOfToken2022Fee(totalFeeAtomic, mintInfo.transferFeeBps, mintInfo.transferFeeMax),
         quotedLamportsTotal: totalLamports,
         amortizedRentLamports: ledgerAmort + kemAmort,
         ataCreationRentLamports: ataRent,
@@ -1495,12 +2049,7 @@ export class GatewayPolicyEngine {
       priceTimestampMs = Math.min(timestampMs ?? nowMs, livePrices[params.mint].timestampMs);
       netFeeAtomic = convertLamportsToTokenAtomic(chargedLamports, solUsd / tokUsd, mintInfo.decimals);
     } else {
-      throw new GatewayHttpError(
-        422,
-        "UNPRICED_MINT",
-        `This gateway does not collect relay fees in ${params.mint}. Fees are accepted in SOL, verified USD stablecoins, and mints the operator has priced (MINT_RATES_JSON) or opted into live pricing (LIVE_PRICE_MINTS). Submit directly on Solana (Direct Self-Pay, zero gateway needed) or use a subsidized gateway.`,
-        { mint: params.mint, pricingMode: this.config.pricingMode },
-      );
+      throw this.unpricedMint(params.mint);
     }
 
     const totalFeeAtomic =
@@ -1556,6 +2105,10 @@ export class GatewayPolicyEngine {
     proofBytes?: number;
     /** Ledger accounts the settlement creates. */
     ledgerOpens?: LedgerOpens;
+    /** The fee's mint as just read from Solana; read here when a token fee needs it and it is not given. */
+    feeMintInfo?: OnChainMintInfo;
+    /** Who sends it: without a `quoteId` it is priced as a quote for this client would be. */
+    client?: RelayClient;
   }): Promise<RelayTerms> {
     const scope = {
       kem: Math.max(0, Math.min(1, params.kemCount ?? 0)),
@@ -1590,17 +2143,35 @@ export class GatewayPolicyEngine {
     const baseFee = this.config.baseTxFeeLamports;
     const proofBytes = Math.max(0, Math.floor(params.proofBytes ?? 0));
     const { relayTxs, maxTxs, resumable } = this.relayTxCounts(params.operation, params.suiteId, params.isResumable, proofBytes);
-    const ataRent = priced?.ataRent ?? (await this.unpaidAtaRent(scope.extraAtas));
+    // An atomic swap needs this in the wallet while its transaction runs, and has it back at the end.
+    const returnedRent = returnsEscrowRent(params.operation) ? await this.unpaidAtaRent(scope.extraAtas) : 0n;
+    const ataRent = priced?.ataRent ?? (returnedRent > 0n ? 0n : await this.unpaidAtaRent(scope.extraAtas));
     const ticketRent = params.operation === "heavy_swap" ? await this.rentFor(DEFI_TICKET_SIZE) : 0n;
     const feeCoversRent = params.feeMint !== undefined && this.feeCoversLedgerRent(params.feeMint);
     // The rent in the fee pays for the accounts that leave the allowance the least to open.
     const opens = await this.ledgerRents(params.ledgerOpens?.accounts ?? []);
-    const due = new Set(await this.notCountedYet(opens));
-    const paidByFee = accountsPaidFor(opens, due, priced && feeCoversRent ? priced.ledgerOpenRent : 0n);
+    const { due, unopened } = await this.ledgerStanding(opens);
+    const paidByFee = accountsPaidFor(opens, new Set(due), priced && feeCoversRent ? priced.ledgerOpenRent : 0n);
     const openRentPaid = sumRent([...paidByFee]);
     const ledgerOpens = opens.filter((o) => !paidByFee.has(o));
     if (!(await this.ledgerBudgetCovers(ledgerOpens))) throw this.ledgerRentNotCovered(feeCoversRent);
-    const repaid = priced ? this.repaidByFee(params.feeMint!, relayTxs, ticketRent + ataRent, priced.quotedLamportsTotal - priced.amortizedRent) : 0n;
+    // A transfer fee that went up since the quote was given leaves the operator less than the quote says. The
+    // price stands; the books say what it brings in.
+    const credit = (netFeeAtomic: bigint): { repaid: bigint; ledgerCredit: bigint } => {
+      if (!priced) return { repaid: 0n, ledgerCredit: 0n };
+      const received = (lamports: bigint): bigint => (netFeeAtomic < priced.quotedNetFeeAtomic ? (lamports * netFeeAtomic) / priced.quotedNetFeeAtomic : lamports);
+      return {
+        repaid: received(this.repaidByFee(params.feeMint!, relayTxs, ticketRent + ataRent, priced.quotedLamportsTotal - priced.amortizedRent)),
+        ledgerCredit: feeCoversRent ? received(priced.amortizedRent) : 0n,
+      };
+    };
+    const creditAt = (netFeeAtomic: bigint): FeeCredit => {
+      const { repaid, ledgerCredit } = credit(netFeeAtomic);
+      return { repaid: Number(repaid), ledgerCredit: Number(ledgerCredit) };
+    };
+    const change = priced?.netFee.change;
+    const newShards = this.shardsAmong(unopened, params.ledgerOpens, opens).filter((o) => !paidByFee.has(o));
+    const amortized = isCard || feeCoversRent ? 0n : await this.amortizedLedgerRent(params.operation, params.suiteId, scope);
 
     const proofBufRent = proofBytes > 0 && !isCard ? await this.rentFor(PROOF_BUF_HDR + proofBytes) : 0n;
     const proofStateRent = resumable ? await this.rentFor(PROOF_STATE_SIZE) : 0n;
@@ -1609,16 +2180,27 @@ export class GatewayPolicyEngine {
       txFee: baseFee,
       maxTxs,
       rent: ataRent + ticketRent + openRentPaid,
-      repaid,
+      sponsoredRent: this.sponsoredRent(params.operation, ataRent, priced !== null, params.feeMint),
+      ledgerUse: amortized + sumRent(newShards),
+      newShards,
+      ...credit(priced?.netFee.least ?? 0n),
+      ...(change ? { feeChange: { slot: change.slot, before: creditAt(change.before), after: creditAt(change.after) } } : {}),
       ledgerOpens,
-      ledgerCredit: priced && feeCoversRent ? priced.amortizedRent : 0n,
       peakLamports:
-        proofBufRent + proofStateRent + ataRent + ticketRent + sumRent(opens) + BigInt(maxTxs) * baseFee,
+        proofBufRent + proofStateRent + ataRent + returnedRent + ticketRent + sumRent(opens) + BigInt(maxTxs) * baseFee,
       proofBufRent,
       proofStateRent,
       createsFeeAccount: priced?.createsFeeAccount ?? false,
       ...(priced?.quote ? { quote: priced.quote } : {}),
     };
+  }
+
+  /** The rent of the share of ledger pages that a relay's own nullifiers, notes, memos and mail take up. */
+  private async amortizedLedgerRent(operation: GatewayOperation, suiteId: number, scope: { kem: number; nOut: number }): Promise<bigint> {
+    const { ledgerAmort, kemAmort } = this.computeLamportComponents({
+      operation, suiteId, kemCount: scope.kem, nOut: scope.nOut, rentPerByte: await this.rentPerByte(), ataCreationRentLamports: 0n, ticketRentLamports: 0n,
+    });
+    return ledgerAmort + kemAmort;
   }
 
   /**
@@ -1651,15 +2233,17 @@ export class GatewayPolicyEngine {
       : new GatewayHttpError(
           422,
           "QUOTE_SCOPE_MISMATCH",
-          "This relay is the first to need a new ledger page, and its quote does not include that page's rent. Request a fresh quote and rebuild the settlement from it.",
+          "This relay is the first to need a new ledger page, and its quote does not include that page's rent. It was not sent, and your funds are safe. Request a fresh quote and rebuild the settlement from it.",
         );
   }
 
   /**
    * Takes a checked relay's hold on the daily budget, and claims the quote it names. A quote is used
-   * for one payment: the same payment may retry on it until it expires, another one may not.
+   * for one payment: the same payment may retry on it until it expires, another one may not. With `who`
+   * it runs for, the hold also counts against that client's and Card's shares, and a failure makes them wait.
+   * `listed` is called as by `hold`.
    */
-  async reserveRelay(terms: RelayTerms, id: string): Promise<BudgetHold> {
+  async reserveRelay(terms: RelayTerms, id: string, who?: RelayedFor, listed?: (held: BudgetHold) => Promise<void>): Promise<BudgetHold> {
     if (terms.quote) {
       const { id, use, expiresAtMs } = terms.quote;
       const claim = await claimKey(this.state, `quote|${id}`, use, Math.max(1_000, expiresAtMs - Date.now() + 60_000));
@@ -1672,11 +2256,32 @@ export class GatewayPolicyEngine {
       }
       if (claim === "unavailable") throw stateUnavailable();
     }
+    const feeCoversRent = terms.ledgerCredit > 0n;
     try {
-      return await this.hold(id, terms);
+      if (!who) return await this.hold(id, terms, { listed });
+      // The day is taken once, so that midnight cannot put a relay and its client's share of it on two days.
+      const day = this.budgetDay();
+      const { sponsoredRent, ledgerUse, newShards } = terms;
+      const limits: HoldLimit[] = [
+        ...this.openRelayLimits(who.client, who.route),
+        ...this.shares(terms.part, { lamports: costAtMost(terms), sponsoredRent, ledgerUse, newShards, feeCoversRent }, who, day),
+      ];
+      if (who.card && terms.part === "card") {
+        limits.push({
+          key: `taps|${who.card}|${day}`, amount: 1, limit: FREE_CARD_TAPS_PER_DAY, ttlMs: BUDGET_TTL_MS, kept: "if_sent",
+          refusal: () =>
+            new GatewayHttpError(
+              429,
+              "CARD_DAILY_LIMIT",
+              `This gateway relays ${FREE_CARD_TAPS_PER_DAY} payments a day per Card for free. Send the payment from your own wallet or retry after UTC midnight.`,
+            ),
+        });
+      }
+      const waits = [...who.subjects.map((key) => ({ key, free: 0 })), ...this.clientWaits(who.client, who.route)];
+      return await this.hold(id, terms, { limits, waits, day, listed });
     } catch (err) {
       const ledgerSpent = err instanceof GatewayHttpError && err.code === "DAILY_BUDGET_REACHED" && err.details?.budget === "ledger";
-      throw ledgerSpent ? this.ledgerRentNotCovered(terms.ledgerCredit > 0n) : err;
+      throw ledgerSpent ? this.ledgerRentNotCovered(feeCoversRent) : err;
     }
   }
 
@@ -1690,80 +2295,141 @@ export class GatewayPolicyEngine {
   /**
    * Refuses what the operator's wallet cannot carry to the end, before its first transaction. The
    * balance must cover `peakLamports`, everything else that has started but not yet left the wallet,
-   * and `spare` on top; rent that is locked already is missing from the balance itself.
+   * and `spare` on top; rent that is locked already is missing from the balance itself. The claim renews
+   * itself while whoever took it runs, and otherwise lapses within a minute. Under its `id`, one that was left
+   * (`leave`) can be released by whoever learns the outcome.
    */
   async claimWorkingBalance(
     peakLamports: bigint,
     readBalance: () => Promise<bigint | undefined>,
     spare = OPERATOR_BALANCE_FLOOR_LAMPORTS,
+    id = bytesToHex(crypto.getRandomValues(new Uint8Array(8))),
   ): Promise<WorkingBalanceClaim> {
-    const period = Math.floor(Date.now() / BALANCE_CLAIM_PERIOD_MS);
-    const total = `balance-claims|${period}`;
-    const own = `balance-claim|${bytesToHex(crypto.getRandomValues(new Uint8Array(8)))}`;
-    const ttlMs = 2 * BALANCE_CLAIM_PERIOD_MS;
-    // The claim's own counter reads 1 + what is left of the claim, and changes together with the total.
-    // It tells whether a change whose answer was lost was made, so none is made twice or left undone.
-    let counted: number | null = 0;
-    let left = 0n;
-    const claim = async (lamports: bigint | null): Promise<void> => {
-      const target = lamports === null ? 0 : 1 + Number(lamports);
-      const move = (key: string, by: number): CounterStep =>
-        by < 0 ? { op: "subtract", key, amount: -by } : { op: "add", key, amount: by, limit: Number.MAX_SAFE_INTEGER, ttlMs };
+    const own = balanceClaimKey(id);
+    type Placed = { lamports: bigint; window: number } | null;
+    const encoded = (c: Placed): number => (c === null ? 0 : (1 + Number(c.lamports)) * BALANCE_WINDOW_TAGS + (c.window % BALANCE_WINDOW_TAGS));
+    /** The claim as the store has it. Its own counter tells whether a change whose answer was lost was made, so none is made twice or left undone. */
+    let placed: Placed = null;
+    let unsure = false;
+    const place = async (next: Placed): Promise<void> => {
       for (let attempt = 1; ; attempt++) {
         try {
-          const now: number = counted ?? (await this.state.get(own));
-          // Reached, or lapsed with nothing left to give back.
-          if (now === target || (now === 0 && left > 0n)) {
-            counted = now;
-            break;
+          if (unsure) {
+            const now = await this.state.get(own);
+            if (now === encoded(next)) placed = next;
+            // Neither as it was nor as it should be: it lapsed.
+            else if (now !== encoded(placed)) placed = null;
+            unsure = false;
           }
-          counted = null;
-          const moved = await this.state.apply([
-            { op: "expect", key: own, value: now },
-            move(own, target - now),
-            move(total, Math.max(0, target - 1) - Math.max(0, now - 1)),
-          ]);
-          if (moved) counted = target;
-          else if (attempt >= STATE_CHANGE_ATTEMPTS) throw stateUnavailable();
+          if (encoded(placed) === encoded(next)) return;
+          unsure = true;
+          const steps: CounterStep[] = [{ op: "expect", key: own, value: encoded(placed) }];
+          if (placed) steps.push({ op: "subtract", key: own, amount: encoded(placed) }, { op: "subtract", key: balanceClaimsKey(placed.window), amount: Number(placed.lamports) });
+          if (next) {
+            const add = (key: string, amount: number): CounterStep => ({ op: "add", key, amount, limit: Number.MAX_SAFE_INTEGER, ttlMs: BALANCE_CLAIM_TTL_MS });
+            steps.push(add(own, encoded(next)), add(balanceClaimsKey(next.window), Number(next.lamports)));
+          }
+          if (await this.state.apply(steps)) {
+            placed = next;
+            unsure = false;
+            return;
+          }
+          if (attempt >= STATE_CHANGE_ATTEMPTS) throw stateUnavailable();
         } catch (err) {
           if (attempt >= STATE_CHANGE_ATTEMPTS) throw err;
           await new Promise((resolve) => setTimeout(resolve, 25 * 2 ** attempt));
         }
       }
-      left = lamports ?? 0n;
+    };
+    /** What is still claimed; `null` once nothing is. One change is made after the other. */
+    let left: bigint | null = null;
+    let last: Promise<unknown> = Promise.resolve();
+    const change = (to: (before: bigint) => bigint | null, windows = BALANCE_LEASE_WINDOWS): Promise<void> => {
+      const run = async (): Promise<void> => {
+        const target = to(left ?? 0n);
+        await place(target === null ? null : { lamports: target, window: balanceWindow() + windows });
+        left = target;
+      };
+      const done = last.then(run, run);
+      last = done.catch(() => {});
+      return done;
+    };
+    /** Throws unless the wallet holds what is still claimed here, what everyone else claims, and `spare`. */
+    const requireBalance = async (): Promise<void> => {
+      // Read in this order, rent that another relay locks in between is missing from the balance or counted twice, never overlooked.
+      const claimed = await this.claimedBalanceLamports();
+      const balance = await readBalance();
+      if (balance === undefined) return;
+      if (balance < (left ?? 0n) + spare) {
+        // Some of it may be rent of proof accounts that relays left behind when they were cut off.
+        await this.state.set(SWEEP_WANTED, 1, 1_800_000);
+        throw new GatewayHttpError(
+          503,
+          "OPERATOR_BALANCE_LOW",
+          "This gateway's operator wallet does not hold enough SOL to carry this relay right now, so the payment was not sent. Your funds are safe. Retry shortly, use another gateway, or submit directly on Solana (Direct Self-Pay).",
+        );
+      }
+      if (balance < claimed + spare) {
+        throw new GatewayHttpError(503, "SLOTS_BUSY", "Other relays are using this gateway's working balance, so the payment was not sent. Your funds are safe; retry in a few seconds.");
+      }
     };
     try {
-      await claim(peakLamports);
-      // Read in this order, rent that another relay locks in between is missing from the balance or counted twice, never overlooked.
-      const claimed = await this.claimedBalanceLamports(period);
-      const balance = await readBalance();
-      if (balance !== undefined) {
-        if (balance < peakLamports + spare) {
-          throw new GatewayHttpError(
-            503,
-            "OPERATOR_BALANCE_LOW",
-            "This gateway's operator wallet does not hold enough SOL to carry this relay right now. Retry shortly, use another gateway, or submit directly on Solana (Direct Self-Pay).",
-          );
-        }
-        if (balance < claimed + spare) {
-          throw new GatewayHttpError(503, "SLOTS_BUSY", "Other relays are using this gateway's working balance; retry in a few seconds.");
-        }
-      }
+      await change(() => peakLamports);
+      await requireBalance();
     } catch (err) {
-      await claim(null).catch(() => {});
+      await change(() => null).catch(() => {});
       throw err;
     }
+    const stopRenewing = renewWhileRunning(() => change((before) => (left === null ? null : before)));
     return {
-      locked: (lamports) => claim(lamports < left ? left - lamports : 0n),
-      extend: (lamports) => claim(left + lamports),
-      release: () => claim(null),
+      locked: (lamports) => change((before) => (lamports < before ? before - lamports : 0n)),
+      extend: async (lamports) => {
+        if (lamports <= 0n) return;
+        await change((before) => before + lamports);
+        await requireBalance();
+      },
+      leave: () => {
+        stopRenewing();
+        return change((before) => before, BALANCE_SENT_WINDOWS);
+      },
+      release: () => {
+        stopRenewing();
+        return change(() => null);
+      },
     };
   }
 
   /** What running relays and upkeep still have to take out of the operator's wallet. */
-  async claimedBalanceLamports(period = Math.floor(Date.now() / BALANCE_CLAIM_PERIOD_MS)): Promise<bigint> {
-    const claimed = (await this.state.get(`balance-claims|${period}`)) + (await this.state.get(`balance-claims|${period - 1}`));
-    return BigInt(Math.trunc(claimed));
+  async claimedBalanceLamports(nowMs = Date.now()): Promise<bigint> {
+    // Read as of one moment: a claim that moves from one window to another counts once.
+    const windows = await readCounters(this.state, windowKeys(BALANCE_CLAIMS, balanceWindow(nowMs), BALANCE_SENT_WINDOWS + 1));
+    return BigInt(Math.trunc(windows.reduce((sum, claimed) => sum + claimed, 0)));
+  }
+
+  /** Releases the claim that a relay left under `id`, now that the outcome of its settlement is known. */
+  async releaseWorkingBalance(id: string): Promise<void> {
+    const own = balanceClaimKey(id);
+    for (let attempt = 0; attempt < STATE_CHANGE_ATTEMPTS; attempt++) {
+      const claimed = await this.state.get(own);
+      if (claimed === 0) return;
+      // No claim runs out later than this, and the last windows before it have different tags.
+      let window = balanceWindow() + BALANCE_SENT_WINDOWS;
+      while (window % BALANCE_WINDOW_TAGS !== claimed % BALANCE_WINDOW_TAGS) window -= 1;
+      const released = await this.state.apply([
+        { op: "expect", key: own, value: claimed },
+        { op: "subtract", key: own, amount: claimed },
+        { op: "subtract", key: balanceClaimsKey(window), amount: Math.floor(claimed / BALANCE_WINDOW_TAGS) - 1 },
+      ]);
+      if (released) return;
+    }
+    throw stateUnavailable();
+  }
+
+  /** Whether a relay had to be refused since the last call because the operator's wallet was short, so that left-behind proof accounts should be closed now. */
+  async takeSweepRequest(): Promise<boolean> {
+    if ((await this.state.get(SWEEP_WANTED)) === 0) return false;
+    await this.state.subtract(SWEEP_WANTED, 1);
+    return true;
   }
 
   /** A stable name for `value` that only this gateway can connect to it, for keys in shared state. */
@@ -1797,6 +2463,8 @@ export class GatewayPolicyEngine {
       feeTokenProgram?: string;
       feeAmount: bigint;
       ledgerOpens?: LedgerOpens;
+      feeMintInfo?: OnChainMintInfo;
+      client?: RelayClient;
     },
     scope: { kem: number; nOut: number; extraAtas: number },
   ): Promise<PricedRelay> {
@@ -1809,6 +2477,10 @@ export class GatewayPolicyEngine {
         "INVALID_FEE_ACCOUNT",
         `Fee destination ${feeDest} does not match this gateway's fee account ${expected} for ${feeMint}.`,
       );
+    const netFee = async (): Promise<PricedRelay["netFee"]> => {
+      if (isNativeSolFee || !this.inspector) return { least: params.feeAmount };
+      return netAtLanding(params.feeAmount, params.feeMintInfo ?? (await this.inspector.inspectMint(feeMint, "relay")));
+    };
 
     if (params.quoteId !== undefined) {
       const terms = this.requireQuote(params.quoteId);
@@ -1831,7 +2503,7 @@ export class GatewayPolicyEngine {
       if (!terms.isForMint(feeMint)) {
         throw new GatewayHttpError(422, "QUOTE_MINT_MISMATCH", `This quote was not issued for a fee in ${feeMint}. Request a fresh quote.`);
       }
-      if (terms.kemCount < scope.kem || terms.nOut < scope.nOut || terms.extraAtaCount < scope.extraAtas) {
+      if (terms.kemCount < scope.kem || terms.nOut < scope.nOut || (terms.extraAtaCount < scope.extraAtas && !returnsEscrowRent(params.operation))) {
         throw new GatewayHttpError(
           422,
           "QUOTE_SCOPE_MISMATCH",
@@ -1854,7 +2526,16 @@ export class GatewayPolicyEngine {
           `Settlement fee ${params.feeAmount} is below quoted minimum ${terms.totalFeeAtomic} for ${feeMint}.`,
         );
       }
+      if (!isNativeSolFee && this.inspector) {
+        // The account may have been frozen or closed since the quote was given, or opened and then frozen.
+        const tokenProgram = params.feeTokenProgram ?? params.feeMintInfo?.tokenProgram ?? SPL_TOKEN_PROGRAM_ID;
+        const state = await this.feeAccountState(feeDest, { mint: feeMint, tokenProgram }, Date.now(), "relay");
+        const isCreated = state === FEE_ACCOUNT_ABSENT && terms.createsFeeAccount;
+        if (state !== undefined && state !== FEE_ACCOUNT_USABLE && !isCreated) throw feeAccountUnusable({ mint: feeMint, feeAccount: feeDest, why: state });
+      }
       return {
+        netFee: await netFee(),
+        quotedNetFeeAtomic: terms.netFeeAtomic,
         quotedLamportsTotal: terms.quotedLamportsTotal,
         amortizedRent: terms.amortizedRentLamports,
         ataRent: terms.ataCreationRentLamports,
@@ -1881,6 +2562,7 @@ export class GatewayPolicyEngine {
       },
       Date.now(),
       "relay",
+      params.client,
     );
     if (feeDest !== live.feeAta) throw wrongFeeAccount(live.feeAta);
     const minRequired = BigInt(live.totalFeeAtomic);
@@ -1892,6 +2574,8 @@ export class GatewayPolicyEngine {
       );
     }
     return {
+      netFee: await netFee(),
+      quotedNetFeeAtomic: this.requireQuote(live.quoteId).netFeeAtomic,
       quotedLamportsTotal: BigInt(live.quotedLamportsTotal),
       amortizedRent: BigInt(live.amortizedLedgerRentLamports) + BigInt(live.amortizedKemRentLamports),
       ataRent: BigInt(live.ataCreationRentLamports),

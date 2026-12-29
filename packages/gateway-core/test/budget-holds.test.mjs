@@ -6,6 +6,7 @@ import {
   claimKey,
   GatewayPolicyEngine,
   GmaSyncEngine,
+  ImtClient,
   InMemoryCounterStore,
   InMemoryOperationStore,
   ledgerPageRef,
@@ -16,10 +17,12 @@ import {
   SYSTEM_PROGRAM_ID,
 } from "../dist/index.js";
 import { ixSpendMasp, SUITE_1IN_UNION, WSOL_MINT } from "@audren-xyz/sdk";
-import { ledgerSync, post, rentInspector, rpcFetch, usedLedger } from "./fixtures.mjs";
+import { b64, ledgerSync, post, rentInspector, rpcFetch, usedLedger } from "./fixtures.mjs";
 import {
-  assetOf, BASE_FEE, CHANGE_BACKUP, DIGEST, directExit, holdLamports, liveGateway, mockChain, newKey, nf, PID, relayVault, remoteStore, routedGateway, until, USDC, usdcAta,
+  assetOf, audrenIx, BASE_FEE, CHANGE_BACKUP, DIGEST, directExit, holdLamports, liveGateway, mockChain, newKey, nf, PID, relayCard, relayVault, remoteStore, routedGateway,
+  until, USDC, usdcAta, usdcCard,
 } from "./relay-harness.mjs";
+import { SimulatedLedger } from "./simulated-ledger.mjs";
 
 const rentOf = (space) => BigInt(space + 128) * 2575n;
 const PAGE_RENT = rentOf(8_256);
@@ -523,7 +526,8 @@ test("A quote charges for a new ledger account only while no other relay is payi
   await gw.policy.settleHold(other, "failed");
 });
 
-test("A lagging answer about an operation never replaces what a newer attempt recorded", async () => {
+test("A lagging answer about an operation never replaces what a newer attempt recorded", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
   const operations = new InMemoryOperationStore();
   const gates = [];
   const gw = routedGateway({
@@ -542,6 +546,8 @@ test("A lagging answer about an operation never replaces what a newer attempt re
   gates[1].resolve({ status: "failed", slot: 5 });
   assert.equal((await quick).status, "failed");
   gw.executor.relayVault = async () => ({ ...LANDED, signatures: ["s2"], finalSignature: "s2" });
+  assert.equal((await (await send()).json()).error, "NULLIFIER_COOLDOWN", "a failure learned late makes its note wait like any other");
+  t.mock.timers.setTime(Date.now() + 60_000);
   assert.equal((await (await send()).json()).status, "confirmed", "a failed operation may be sent again");
   gates[0].resolve({ status: "failed", slot: 5 });
   assert.equal((await slow).status, "confirmed", "the slow look reports the newer attempt");
@@ -553,7 +559,7 @@ test("An operation whose outcome could not be recorded is not sent again while i
   const { set } = operations;
   let relays = 0;
   let failing = false;
-  operations.set = (record) => { if (failing && record.status !== "in_progress") throw new Error("the store is away"); return set.call(operations, record); };
+  operations.set = (record) => { if (failing && record.operationId === "op_lost" && record.status !== "in_progress") throw new Error("the store is away"); return set.call(operations, record); };
   const gw = routedGateway({ operations, executor: { async relayVault() { relays++; return { ...LANDED, status: "submitted", slot: undefined }; } } });
   const exit = directExit(gw.op, { nfByte: 0x52, recipient: newKey() });
   const send = async (ix = exit) => { const res = await relayVault(gw.handler, "exit", ix, { operationId: "op_lost" }); return [res.status, (await res.json()).status]; };
@@ -726,6 +732,8 @@ test("An operation nobody is running any more is reported as ended and can be se
   answer = { status: "submitted", slot: 7 };
   assert.deepEqual(await look("op_gone"), ["submitted", undefined], "it is on Solana, not confirmed yet");
   answer = { status: "not_found" };
+  assert.equal((await (await send("op_gone", 0x56)).json()).error, "NULLIFIER_COOLDOWN", "the operator paid for the try that never landed");
+  t.mock.timers.setTime(Date.now() + 60_000);
   assert.equal((await (await send("op_gone", 0x56)).json()).status, "submitted");
   assert.equal(relays, 2, "a repeated request looks first, and is relayed again because the first try is over");
   t.mock.timers.setTime(Date.now() + 900_000);
@@ -801,4 +809,230 @@ test("A proof account that cannot be closed is tried again after a wait, not at 
   assert.deepEqual([await sweep(), await sweep(), await sweep()], [8, 4, 0], "eight at a time, each once");
   t.mock.timers.setTime(Date.now() + 900_000);
   assert.equal(await sweep(), 8);
+});
+
+test("What a payment that may still land keeps of the operator's balance is free again as soon as somebody learns that it landed", async () => {
+  const chain = mockChain();
+  chain.holdBack = (tx) => audrenIx({ tx }, 0x04) !== undefined;
+  let wallet = 70_000_000n;
+  const sync = usedLedger({ nfCount: 256 }); // the next spend opens a page
+  const gw = liveGateway({ chain, sync, confirmTimeoutMs: 25 });
+  gw.executor.getOperatorBalanceLamports = async () => wallet;
+  const send = async (nfByte) => {
+    const ix = directExit(gw.op, { nfByte, recipient: newKey(), extra: { liveNfCount: sync.snapshot().nfCount } });
+    const body = await (await relayVault(gw.handler, "exit", ix, { operationId: `op_wallet_${nfByte}`, proofBase64: b64(new Uint8Array(15_103).fill(7)) })).json();
+    return body.status ?? body.error;
+  };
+  assert.equal(await send(0x61), "submitted");
+  assert.ok(await gw.policy.claimedBalanceLamports() >= PAGE_RENT);
+  chain.pending.clear();
+  chain.holdBack = () => false;
+  wallet -= PAGE_RENT + BASE_FEE * BigInt(chain.sent.length);
+  sync.snapshot().nfCount = 257;
+  assert.equal((await (await gw.handler(new Request("https://gw.test/v1/operations/op_wallet_97"))).json()).status, "confirmed");
+  assert.equal(await gw.policy.claimedBalanceLamports(), 0n);
+  assert.equal(await send(0x62), "confirmed", "the wallet has room for the next one at once");
+});
+
+test("A claim that moves on while the claims are added up is counted once", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
+  const claims = (keys) => keys.filter((k) => typeof k === "string" && k.startsWith("balance-claims|"));
+  let meanwhile = null;
+  let reads = 0;
+  // After any number of the counters that make up the sum were read, the first claim is moved to a later one.
+  const store = remoteStore(new InMemoryCounterStore(), {
+    before: async (m, args) => {
+      if (!m.startsWith("get") || claims(args.flat()).length === 0 || !meanwhile) return;
+      if (reads++ === meanwhile.after) { const { run } = meanwhile; meanwhile = null; await run(); }
+    },
+  });
+  const engine = () => new GatewayPolicyEngine({ programId: PID, cluster: "devnet", feePayer: newKey(), pricingMode: "subsidized", inspector: rentInspector(), stateStore: store });
+  const [a, b] = [engine(), engine()];
+  for (let after = 0; after < 12; after++) {
+    const first = await a.claimWorkingBalance(30_000_000n, async () => 70_000_000n);
+    reads = 0;
+    meanwhile = { after, run: () => first.leave() };
+    const second = await b.claimWorkingBalance(30_000_000n, async () => 70_000_000n).catch((err) => assert.fail(`moved after ${after} reads: ${err.code}`));
+    meanwhile = null;
+    await first.release();
+    await second.release();
+    assert.equal(await a.claimedBalanceLamports(), 0n);
+  }
+});
+
+test("Everybody who reads how a payment ended does the same about it: nobody waits for one that lost to other payments", async (t) => {
+  /** A payment that was sent, and failed because the ledger had moved on. */
+  const world = async () => {
+    const gw = routedGateway({
+      executor: {
+        async relayVault() { return { ...LANDED, status: "submitted", slot: undefined }; },
+        async checkSignatureStatus() { return { status: "failed", slot: 44, programErrorCode: 7_141, ledgerMoved: true }; },
+      },
+    });
+    const send = async () => { const body = await (await relayVault(gw.handler, "exit", directExit(gw.op, { nfByte: 0x63, recipient: gw.op.publicKey }), { operationId: "op_waiver" })).json(); return body.status ?? body.error; };
+    const look = async () => (await (await gw.handler(new Request("https://gw.test/v1/operations/op_waiver"))).json()).status;
+    assert.equal(await send(), "submitted");
+    return { gw, send, look, set: gw.operations.set.bind(gw.operations) };
+  };
+  const decided = (record) => record.status === "failed" && record.budget?.state === "held";
+  await t.test("a second reader comes between the outcome and the settling of its budget", async () => {
+    const { gw, send, look, set } = await world();
+    let second;
+    gw.operations.set = async (record) => { const ok = set(record); if (ok && decided(record) && !second) second = await look(); return ok; };
+    assert.deepEqual([await look(), second], ["failed", "failed"]);
+    assert.equal(await send(), "submitted");
+  });
+  await t.test("the outcome is stored, and the answer to that is lost", async () => {
+    const { gw, send, look, set } = await world();
+    gw.operations.set = async (record) => { const ok = set(record); if (decided(record)) throw new Error("no answer"); return ok; };
+    await look();
+    gw.operations.set = set;
+    assert.equal(await look(), "failed");
+    assert.equal(await send(), "submitted");
+  });
+});
+
+test("Everything a tap counts against is of one day, whenever midnight comes", async (t) => {
+  const midnight = Date.UTC(2026, 11, 30);
+  let now = midnight;
+  t.mock.method(Date, "now", () => now++); // every look at the clock takes a millisecond
+  const gw = routedGateway({ policy: { dailyBudgets: { card: 1_000n * BASE_FEE } } });
+  const days = new Set();
+  for (let before = 1; before <= 80; before++) {
+    now = midnight - before;
+    const res = await relayCard((req) => gw.handler(req, { clientAddress: `203.0.113.${before}` }), usdcCard(gw.op).tap(), { operationId: `op_midnight_${before}` });
+    assert.equal(res.status, 200);
+    const { budgetDay, charges } = gw.operations.get(`op_midnight_${before}`).budget;
+    const counted = charges.map((c) => c.key.split("|").find((part) => /^\d{4}-\d\d-\d\d$/.test(part))).filter(Boolean);
+    assert.ok(counted.length >= 2, "a share of the client and the taps of the Card");
+    assert.deepEqual(new Set(counted), new Set([budgetDay]), `${before} ms before midnight`);
+    days.add(budgetDay);
+  }
+  assert.equal(days.size, 2, "midnight passed before the hold, and after it");
+});
+
+test("A quote is refused for a page or for a pause only as the ledger is now", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
+  const ledger = new SimulatedLedger().addNotes(550).spendMany(256);
+  const sync = new GmaSyncEngine(ledger.provider(), ledger.addrs);
+  await sync.sync();
+  const gw = routedGateway({ sync, policy: { dailyBudgets: { ledger: 0n } } });
+  const ask = () => quote(gw, { operation: "exit", newImtShards: 0 });
+  assert.equal((await ask()).error, "DAILY_BUDGET_REACHED", "the next nullifier needs a page");
+  ledger.spendMany(1); // somebody else opens it
+  t.mock.timers.setTime(Date.now() + 3_000);
+  assert.equal((await ask()).http, 200);
+
+  // Paused: 1 leaves whole-note exits open, 2 leaves nothing.
+  for (const [paused, exit, spend] of [[0, 200, 200], [1, 200, 503], [2, 503, 503]]) {
+    const on = routedGateway({ sync: usedLedger({ paused }) });
+    const answers = [await quote(on, { operation: "exit" }), await quote(on, { operation: "spend" })];
+    assert.deepEqual(answers.map((a) => a.http), [exit, spend], `paused ${paused}`);
+    for (const a of answers) if (a.http === 503) assert.equal(a.error, "POOL_PAUSED");
+    assert.equal((await quote(on, { operation: "card_pay", mint: USDC })).http, 200, "a Card does not use the pool");
+  }
+  // A pause that ended is not held against anybody.
+  const state = usedLedger({ paused: 2 });
+  const over = { ...state, ledgerAgeMs: () => 3_000, lastReadAgeMs: () => 3_000, async syncWithTtl(ttl) { if (ttl < 3_000) state.snapshot().paused = 0; return state.snapshot(); } };
+  assert.equal((await quote(routedGateway({ sync: over }), { operation: "exit" })).http, 200);
+});
+
+test("A claim that moves on to a later window while others are added up is counted", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 29, 10, 0, 29, 999) });
+  const store = new InMemoryCounterStore();
+  let crossing = async () => {};
+  // The clock passes into the next half minute between working out what to read and the store reading it.
+  const stateStore = remoteStore(store, { before: async (m, [keys]) => { if (m === "getAll" && keys[0].startsWith("balance-claims|")) await crossing(); } });
+  const [first, second] = [routedGateway({ policy: { stateStore } }).policy, routedGateway({ policy: { stateStore } }).policy];
+  const wallet = async () => 50_000_000n;
+  const claim = await first.claimWorkingBalance(30_000_000n, wallet);
+  crossing = async () => { crossing = async () => {}; t.mock.timers.setTime(Date.now() + 1); await claim.leave(); };
+  await assert.rejects(second.claimWorkingBalance(30_000_000n, wallet), (e) => e.code === "SLOTS_BUSY");
+  assert.equal(await second.claimedBalanceLamports(), 30_000_000n);
+  await claim.release();
+});
+
+test("One client has no more relays open at a time when a window of time ends while two of them are being counted", async (t) => {
+  for (const late of ["the one from before", "the one from after"]) {
+    await t.test(`${late} is counted last`, async (t2) => {
+      t2.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 29, 10, 4, 59, 999) });
+      const gates = [];
+      let holding = false;
+      const stateStore = remoteStore(new InMemoryCounterStore(), {
+        before: async (m, [steps]) => { if (holding && m === "apply" && steps.some((s) => s.key.startsWith("open|"))) { const gate = Promise.withResolvers(); gates.push(gate); await gate.promise; } },
+      });
+      const engine = () => routedGateway({ policy: { stateStore, quoteKey: new Uint8Array(32) } }).policy;
+      const [first, second] = [engine(), engine()];
+      const terms = { part: "card", txFee: BASE_FEE, maxTxs: 1, rent: 0n, repaid: 0n, ledgerOpens: [], ledgerCredit: 0n };
+      const open = (policy, i) => policy.reserveRelay(terms, `relay${i}`, { client: policy.clientOf("192.0.2.40"), route: "/v1/relay/card", subjects: [`card|${i}`], card: `card${i}` }).then(() => "open", (e) => e.code);
+      for (let i = 1; i <= 7; i++) assert.equal(await open(first, i), "open");
+      holding = true;
+      const before = open(first, 8);
+      await until(() => gates.length === 1);
+      t2.mock.timers.setTime(Date.now() + 1);
+      const after = open(second, 9);
+      await until(() => gates.length === 2);
+      holding = false;
+      const [a, b] = late === "the one from before" ? [1, 0] : [0, 1];
+      gates[a].resolve();
+      await (a === 0 ? before : after);
+      gates[b].resolve();
+      assert.deepEqual([await before, await after].sort(), ["TOO_MANY_OPEN_RELAYS", "open"]);
+      assert.equal(await open(second, 10), "TOO_MANY_OPEN_RELAYS");
+    });
+  }
+});
+
+test("A client's share of the ledger budget pays for the shard its own relay opened, not for one that somebody else opened first", async () => {
+  const imt = new ImtClient();
+  imt.insert(nf(10));
+  const sync = ledgerSync({ nfCount: 1 });
+  sync.getImt = () => imt;
+  // A share has room for one shard.
+  const shared = { sync, operations: new InMemoryOperationStore(), policy: { stateStore: new InMemoryCounterStore(), quoteKey: new Uint8Array(32), dailyBudgets: { ledger: 16_000_000n } } };
+  const gw = liveGateway(shared);
+  const inShard = (shard, last) => { const key = nf(shard); key[31] = last; return key; };
+  const send = async (client, key) => {
+    const ix = directExit(gw.op, { nfByte: key[0], recipient: newKey(), extra: { nf1: key, imtWit1: imt.buildWitness(key) } });
+    const body = await (await relayVault((req) => gw.handler(req, { clientAddress: `192.0.2.${client}` }), "exit", ix)).json();
+    if (body.status === "confirmed" && !imt.contains(key)) { imt.insert(key); sync.snapshot().nfCount += 1; }
+    return body.status ?? body.error;
+  };
+  const { relayVault: run } = gw.executor;
+  const [waits, goesOn] = [Promise.withResolvers(), Promise.withResolvers()];
+  gw.executor.relayVault = async (p) => { gw.executor.relayVault = run; waits.resolve(); await goesOn.promise; return run.call(gw.executor, p); };
+  const slow = send(1, inShard(45, 1));
+  await waits.promise;
+  assert.equal(await send(2, inShard(45, 2)), "confirmed", "it gets there first, and opens the shard");
+  goesOn.resolve();
+  assert.equal(await slow, "confirmed");
+  assert.equal(await gw.policy.getDailySponsoredLamports("ledger"), SHARD_RENT, "opened once");
+  assert.equal(await send(2, inShard(60, 1)), "CLIENT_DAILY_LIMIT", "the one that opened it has used its share");
+  assert.equal(await send(1, inShard(60, 1)), "confirmed", "the other one has not");
+});
+
+test("Two relays of one shard at a time cannot open more shards for a client than its share pays for", async () => {
+  const policy = routedGateway({ policy: { dailyBudgets: { ledger: 16_000_000n } } }).policy;
+  const terms = async (ledgerOpens, client) => policy.checkRelay({ operation: "exit", suiteId: SUITE_1IN_UNION, feeAmount: 0n, proofBytes: 12_000, nOut: 0, client, ledgerOpens });
+  const shard = () => ({ pages: [], accounts: [{ address: newKey(), space: 1_056 }] });
+  const [one, two] = [policy.clientOf("192.0.2.1"), policy.clientOf("192.0.2.2")];
+  const reserve = async (id, opens, client) => policy.reserveRelay(await terms(opens, client), id, { client, route: "/v1/relay/vault", subjects: [id] });
+  const [first, second] = [shard(), shard()];
+  await policy.settleHold({ ...(await reserve("a", first, two)), opened: [first.accounts[0].address] }, "confirmed", 2);
+  await reserve("b", second, one);
+  await assert.rejects(reserve("c", second, two), (e) => e.code === "CLIENT_DAILY_LIMIT", "that somebody else may open it first is no reason to let it through");
+});
+
+test("A relay that pays what a quote just asked is accepted without naming the quote, also once its client's share is used up", async () => {
+  const gw = liveGateway({ sync: ledgerSync({ nfCount: 1 }), pricingMode: "cost-recovery", policy: { dailyBudgets: { ledger: 16_000_000n } } });
+  const handler = (req) => gw.handler(req, { clientAddress: "192.0.2.40" });
+  const rents = [];
+  for (const nfByte of [0x21, 0x22]) {
+    const asked = await quote({ handler }, { operation: "exit", nOut: 0, newImtShards: 1 });
+    rents.push(BigInt(asked.ledgerOpenRentLamports));
+    const ix = directExit(gw.op, { nfByte, recipient: newKey(), fee: BigInt(asked.totalFeeAtomic), extra: { imtWit1: new Uint8Array(72) } });
+    const body = await (await relayVault(handler, "exit", ix)).json();
+    assert.equal(body.status, "confirmed", JSON.stringify(body));
+  }
+  assert.deepEqual(rents, [0n, SHARD_RENT], "the second quote included the shard");
 });

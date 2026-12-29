@@ -14,9 +14,11 @@ import {
   assetVaultPda,
   bytesEqual,
   checkpointRingPda,
+  COMPACT_MEMO_CAP,
   computeDefiCtx,
   computeSpendCtx,
   computeTicketOpenCtx,
+  ctPagePda,
   DEFAULT_PROGRAM_ID,
   ASSET_VAULT_SIZE,
   DEFI_TICKET_SIZE,
@@ -26,9 +28,12 @@ import {
   ixFinishResumableSpend,
   ixSpendMasp,
   ixStartResumableSpend,
+  LEAF_PAGE_CAP,
+  leafPagePda,
   MAGIC,
   maspPoolPda,
   MAX_PSTATE_TTL_SLOTS,
+  memoPagePda,
   poolConfigPda,
   PROOF_STATE_SIZE,
   rootHistPda,
@@ -36,6 +41,7 @@ import {
   vaultAuthPda,
   DEFI_REC_LEN,
   deriveAssetId,
+  digestFromBytes,
   EXEC_EXT_FLAGS,
   EXEC_FLAGS,
   FINISH_FLAGS,
@@ -51,6 +57,7 @@ import {
   nfPagePda,
   planProofChunks,
   PROOF_ASM_CAP,
+  proofBufPda,
   proofStatePda,
   sha256Slices,
   SPEND_EXT_FLAGS,
@@ -66,9 +73,13 @@ const CU_LIMIT_START_RESUMABLE = 1_300_000;
 /** `0x13 StartResumableSpend` account slots the gateway fills with its own `ProofBuf` and `ProofState`. */
 const START_PROOF_BUF_ACCOUNT_INDEX = 4;
 const START_PROOF_STATE_ACCOUNT_INDEX = 5;
+/** Where `0x13 StartResumableSpend` says how many slots its `ProofState` lives. */
+const START_TTL_OFFSET = 13;
 /** `0x14 FinishResumableSpend` account slots the gateway fills with its own `ProofState` and `ProofBuf`. */
 const FINISH_PROOF_STATE_ACCOUNT_INDEX = 4;
 const FINISH_PROOF_BUF_ACCOUNT_INDEX = 5;
+/** `0x0E SettleDefiEscrow` names its active leaf page here, and its active memo page right after it. */
+const SETTLE_LEAF_PAGE_ACCOUNT_INDEX = 16;
 const CU_LIMIT_FINISH_RESUMABLE = 950_000;
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
@@ -79,12 +90,21 @@ import {
   SPL_TOKEN_PROGRAM_ID,
   SYSTEM_PROGRAM_ID,
   TOKEN_2022_PROGRAM_ID,
-  randomPdaNonce,
 } from "./pda.js";
 import { base64ToBytes, JsonRpcClient, readAccountHeads, type RpcAccountHead } from "./bounded-fetch.js";
 import { MAX_PROOF_CHUNK_BYTES, PROOF_BUF_GROWTH_BYTES } from "./bounds.js";
 import type { GatewayCounterStore, UpstreamBudget } from "./counter-store.js";
-import { openPageInstruction, type LedgerPageRef } from "./ledger-rent.js";
+import { TOKEN_ACCOUNT_READ_BYTES, tokenAccountRefusal } from "./instruction-auth.js";
+import {
+  ledgerOpensFor,
+  ledgerPageAccount,
+  ledgerPageRef,
+  nullifierPageOpened,
+  openPageInstruction,
+  type LedgerAccount,
+  type LedgerCursorState,
+  type LedgerPageRef,
+} from "./ledger-rent.js";
 import { deriveQuoteKey } from "./quote-token.js";
 import {
   ConfirmationTimeoutError,
@@ -95,8 +115,16 @@ import {
   signatureOf,
   UpstreamError,
 } from "./errors.js";
-import type { BroadcastListener, EnsureAtaSpec, RelayAccountMeta, RelayExecutor, RelayResult, RelayVaultParams } from "./router.js";
-import type { SettlementAccountLayout } from "./settlement-accounts.js";
+import type { BroadcastListener, EnsureAtaSpec, RelayAccountMeta, RelayExecutor, RelayResult, RelayVaultParams, SettlementRecorder } from "./router.js";
+import {
+  feeAccountUnusable,
+  refuseExpiredProof,
+  VAULT_FLOW_READ_BYTES,
+  vaultFlowAccounts,
+  verifyVaultFlow,
+  type SettlementAccountLayout,
+  type VaultFlow,
+} from "./settlement-accounts.js";
 import { assertAudrenOnlyTransaction } from "./tx-inspect.js";
 
 export const SOLANA_TX_V1_PREFIX = 0x81;
@@ -129,8 +157,12 @@ const OPEN_PAGE_COMPUTE_UNITS = 30_000;
 export const MAX_COMPUTE_UNIT_LIMIT = 1_400_000;
 /** Longest IMT non-membership witness (`72 + 30 x 32` bytes at full Depth-30). */
 export const MAX_IMT_WITNESS_BYTES = 72 + 30 * 32;
+/** Where a `CompactMemoPage` keeps the number of its memos (u16). */
+const MEMO_PAGE_COUNT_OFFSET = 16;
 /** One more IMT level: the most a shard's witness can grow from one insertion to the next. */
 const IMT_LEVEL_BYTES = 32;
+/** The witness of an `ImtShard` nobody has used yet: it is not on Solana, and the settlement opens it. */
+const UNUSED_SHARD_WITNESS_BYTES = 72;
 const NF_PAGE_ENTRIES = 256;
 
 /** A witness one level deeper than `witness`: the size it can reach before settlement. */
@@ -310,16 +342,116 @@ export function measureSpendRelay(shape: SpendRelayShape): ReturnType<typeof mea
   return measure([...setupIxs, spend]);
 }
 /** Audren program errors the executor reacts to. */
+const ERR_BAD_IX = 7_101;
+const ERR_BAD_PDA = 7_103;
+const ERR_BAD_MAGIC = 7_104;
+const ERR_MEMO_FULL = 7_126;
+const ERR_LEAF_PAGE = 7_134;
+const ERR_EXPIRED = 7_136;
 const ERR_BAD_IMT_WITNESS = 7_141;
+const ERR_BAD_MEMO_PAGE = 7_142;
 const ERR_CHECKPOINT_TOO_SOON = 7_146;
+const ERR_ATTESTER_REQUIRED = 7_148;
+/** What the program answers when other settlements moved the ledger on after this one was built. */
+const LEDGER_RACE_ERRORS: ReadonlySet<number> = new Set([ERR_BAD_IMT_WITNESS, ERR_MEMO_FULL, ERR_LEAF_PAGE, ERR_BAD_MEMO_PAGE]);
+/** What it can also answer to a page that is no longer the active one, though it says the same to a malformed instruction. */
+const POSSIBLE_LEDGER_RACE_ERRORS: ReadonlySet<number> = new Set([...LEDGER_RACE_ERRORS, ERR_BAD_IX, ERR_BAD_PDA, ERR_BAD_MAGIC]);
+
+/** Times one settlement is sent at most. Solana's preflight refuses most of the stale ones, which costs nothing. */
+const SETTLE_SENDS = 8;
+/** Of those, how many may land and fail, each at the cost of a fee, unless the relay's budget has room for more. */
+const SETTLE_PAID_SENDS = 2;
+/** No settlement is sent again after this long: the client is waiting, and the relay's locks and proof accounts are not kept for ever. */
+const SETTLE_RETRY_MS = 90_000;
+/** Pauses in a row for a node that does not show yet why a settlement was refused: 0.4 s, then twice as long each time. */
+const LEDGER_LAG_WAITS = 3;
+const LEDGER_LAG_PAUSE_MS = 400;
+/** Slots a transaction sent now may need to land. */
+const LANDING_SLOTS = 32n;
+/** A `ProofState` lives at least this long (five minutes or more), whatever the client asked for: the time a relay may need to settle it. */
+const MIN_PROOF_STATE_TTL_SLOTS = 1_500n;
+/**
+ * Slots a swap ticket must have left when its relay starts: a minute at 200 ms a slot. The first 150 are for
+ * the upload and the opening, the margin every proof deadline must leave: usually five or six transactions
+ * that confirm within 10 to 20 seconds. The other 150 are for the settlement that has to follow before the
+ * ticket expires, as long as one transaction stays valid. A ticket that expires sooner would most likely be
+ * paid for by the operator only to be refunded.
+ */
+const MIN_TICKET_LIFE_SLOTS = 300n;
+/** Bytes a settlement grows by when a page fills up during the upload: one more page account, or one instruction that opens a page. */
+const PAGE_ACCOUNT_BYTES = 33;
+const OPEN_PAGE_BYTES = 18;
+
+/**
+ * A relay that was not completed because other settlements kept changing the ledger under it, or needed
+ * a new ledger page nobody told the executor how to count. It is thrown only when a settlement built again from the
+ * ledger came out different from the one the program refused, or when Solana accepted the settlement and
+ * the ledger moved before it landed, so no request can bring it about by itself. It is nobody's fault:
+ * `ledgerMoved` tells the caller to put neither the note nor the client on a cooldown for it.
+ */
+export class LedgerContentionError extends GatewayHttpError {
+  readonly ledgerMoved = true;
+
+  constructor(
+    cause?: unknown,
+    message = "Other payments kept changing the ledger while this one was being settled, so it was not completed. Your notes were not spent and your funds are safe. Refresh pool state (GET /v1/info), rebuild the settlement instruction and send it again; the proof stays valid and there is no need to wait.",
+  ) {
+    super(409, "LEDGER_CONTENTION", message, { retryable: true });
+    this.name = "LedgerContentionError";
+    this.cause = cause;
+  }
+}
+
 /** A `ProofBuf` or `ProofState` still there this long after a sweep first met it belongs to no live relay: none runs half as long. */
 export const STALE_PROOF_ACCOUNT_MS = 900_000;
-/** Where a `DefiTicket` keeps its expiry slot. */
+/** Where a `DefiTicket` keeps its expiry slot, and the nullifier of the note that paid for it. */
 const TICKET_EXPIRY_OFFSET = 32;
+const TICKET_NULLIFIER_OFFSET = 56;
+/** Most calls, time and tickets one look for expired swaps takes; the next look goes on where it stopped. */
+const TICKET_LIST_CALLS = 64;
+const TICKET_LIST_MS = 40_000;
+const TICKET_LIST_MAX = 5_000;
+/**
+ * The tickets are listed in parts by the leading bytes of their nullifier: `[]` is all of them, `[7]`
+ * those that start with 7. This many bytes at most, so that a part fits one integer: its bytes as a
+ * number, and how many of them count.
+ */
+const TICKET_PART_BYTES = 5;
+const encodeTicketPart = (part: readonly number[]): number =>
+  Array.from({ length: TICKET_PART_BYTES }, (_, i) => part[i] ?? 0).reduce((n, byte) => n * 256 + byte, 0) * 8 + part.length;
+/** The part a number stands for; all of them for a number that stands for none. */
+function decodeTicketPart(value: number): number[] {
+  const length = value % 8;
+  if (!Number.isSafeInteger(value) || value <= 0 || length > TICKET_PART_BYTES) return [];
+  const bytes = Math.floor(value / 8);
+  return Array.from({ length }, (_, i) => Math.floor(bytes / 256 ** (TICKET_PART_BYTES - 1 - i)) % 256);
+}
+/** The part that starts where `part` ends, or `null` after the last one. */
+function ticketPartAfter(part: readonly number[]): number[] | null {
+  let last = part.length - 1;
+  while (last >= 0 && part[last] === 255) last -= 1;
+  return last < 0 ? null : [...part.slice(0, last), part[last] + 1];
+}
+/** Whether a node could not give one answer to a listing, but may well give a shorter one. */
+function answerTooLarge(err: unknown): boolean {
+  if (!(err instanceof UpstreamError)) return false;
+  if (err.kind === "http") return err.httpStatus === 413 || (err.httpStatus ?? 0) >= 500;
+  return err.kind === "too_large" || err.kind === "timeout" || err.kind === "rpc";
+}
 /** `0x0E` mode 1 takes about 55,000 units for SPL tokens, and more when both sides are Token-2022 with a transfer fee. */
 const REFUND_COMPUTE_UNITS = 400_000;
+/** Times a refund is built again when the ledger moved on before it was sent. */
+const REFUND_SENDS = 3;
 /** How long a sweep remembers a proof account it has met. */
 const PROOF_ACCOUNT_MEMORY_MS = 24 * 3_600_000;
+/**
+ * When a sweep first met a proof account, in ms. A relay may write it for its `ProofBuf` before a sweep
+ * does, and again while it runs: its proof accounts are closed `STALE_PROOF_ACCOUNT_MS` after the last time
+ * it wrote. With a time in the past they are closed that much sooner once the relay has stopped.
+ */
+const proofMetKey = (address: string): string => `proof-account|${address}`;
+/** Where a `ProofState` keeps the nonce of its own address. */
+const PROOF_STATE_NONCE_OFFSET = 4_272;
 
 /**
  * Compute-unit limit for one transaction. The gateway decides it: `required` is what the instruction
@@ -725,6 +857,8 @@ export interface ParsedSettlementPlan {
   allowedRecipientOrTokenAccounts: Set<string>;
   /** Every `(mint, tokenProgram)` the instruction names in its accounts (public asset, swap source and destination). */
   visibleMints: Array<{ mint: string; tokenProgram: string }>;
+  /** What the settlement moves through the pool's vaults; absent when it moves nothing. */
+  vaultFlow?: VaultFlow;
   /** Program-determined accounts of the settlement instruction. */
   layout: SettlementAccountLayout;
   /** Program-determined accounts of `0x13 StartResumableSpend` (resumable relays only). */
@@ -739,6 +873,24 @@ const ZERO32 = new Uint8Array(32);
 const UTF8 = new TextEncoder();
 const U64_MAX = 0xffff_ffff_ffff_ffffn;
 const MAX_ROUTER_ACCOUNTS = 64;
+/**
+ * Refuses a swap's recovery bundle that the program would: its ephemeral key and both note randomizers
+ * must be digests in canonical form, and not zero (`DefiRecBundle::parse`). The proof commits to the
+ * bundle's bytes only, so a valid proof does not show this.
+ */
+function assertRecoveryBundle(label: string, bundle: Uint8Array): void {
+  for (const [i, field] of ["ephemeral key", "output note randomizer", "refund note randomizer"].entries()) {
+    const value = bundle.subarray(32 * i, 32 * (i + 1));
+    if (isAllZeroBytes(value) || digestFromBytes(value) === null) {
+      throw new GatewayHttpError(
+        400,
+        "INVALID_SETTLEMENT_IX",
+        `${label} recovery bundle: the ${field} is ${isAllZeroBytes(value) ? "all zero" : "not a canonical digest"}, which the program refuses. Nothing was sent and your funds are safe. Build the swap again with a new recovery bundle.`,
+      );
+    }
+  }
+}
+
 function isAllZeroBytes(b: Uint8Array): boolean {
   for (let i = 0; i < b.length; i++) if (b[i] !== 0) return false;
   return true;
@@ -761,6 +913,7 @@ function spendAccountLayout(p: {
   hasChg: boolean;
   hasBob: boolean;
   memoPages: number;
+  compactMemos: number;
   ctPages: number;
   nfPagesMax: number;
   invalidReason?: string;
@@ -788,7 +941,9 @@ function spendAccountLayout(p: {
     pagesStart: p.pagesStart,
     pagesEnd: p.pagesEnd,
     leafPagesMax: p.hasChg || p.hasBob ? (p.hasChg && p.hasBob ? 2 : 1) : 0,
+    notes: (p.hasChg ? 1 : 0) + (p.hasBob ? 1 : 0),
     memoPages: p.memoPages,
+    compactMemos: p.compactMemos,
     ctPages: p.ctPages,
     nfPagesMin: 1,
     nfPagesMax: p.nfPagesMax,
@@ -1183,6 +1338,7 @@ export function parseSettlementPlan(params: {
       hasChg,
       hasBob,
       memoPages: memoPagesExpected,
+      compactMemos: (hasSb55 ? 1 : 0) + (hasBobCh55 ? 1 : 0),
       ctPages: hasBobXwing ? 1 : 0,
       nfPagesMax: is2In ? 2 : 1,
       invalidReason: hasMemoPage2 && memoPagesExpected === 0 ? "a second memo page was flagged without any memo" : undefined,
@@ -1222,6 +1378,9 @@ export function parseSettlementPlan(params: {
       visibleMints: pubTotal > 0n ? [{ mint: feeMint ?? SYSTEM_PROGRAM_ID, tokenProgram: feeTokenProgram ?? SYSTEM_PROGRAM_ID }] : [],
       layout,
       startLayout,
+      ...(vaultIdx >= 0
+        ? { vaultFlow: { outflow: pubTotal, srcVault: accs[vaultIdx].pubkey, ...(vaultIsSpl ? { srcVaultToken: accs[vaultIdx + 2].pubkey } : {}) } }
+        : {}),
       operation: isExit ? "exit" : "spend",
       discriminant: IX_TAG.FinishResumableSpend,
       suiteId,
@@ -1500,6 +1659,7 @@ export function parseSettlementPlan(params: {
       hasChg,
       hasBob,
       memoPages: spendMemoPages,
+      compactMemos: (hasSb55 ? 1 : 0) + (hasBobCh55 ? 1 : 0),
       ctPages: hasBobXwing ? 1 : 0,
       nfPagesMax: 1,
       invalidReason: hasMemoPage2 && spendMemoPages === 0 ? "a second memo page was flagged without any memo" : undefined,
@@ -1507,6 +1667,9 @@ export function parseSettlementPlan(params: {
     return {
       visibleMints: pubTotal > 0n ? [{ mint: feeMint ?? SYSTEM_PROGRAM_ID, tokenProgram: feeTokenProgram ?? SYSTEM_PROGRAM_ID }] : [],
       layout,
+      ...(vaultIdx >= 0
+        ? { vaultFlow: { outflow: pubTotal, srcVault: accs[vaultIdx].pubkey, ...(vaultIsSpl ? { srcVaultToken: accs[vaultIdx + 2].pubkey } : {}) } }
+        : {}),
       operation: isExit ? "exit" : "spend",
       discriminant: IX_TAG.SpendMasp,
       suiteId,
@@ -1599,6 +1762,7 @@ export function parseSettlementPlan(params: {
       throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x05 ExecViaEscrowMasp payload.");
     }
     const recBundle = d.slice(pos, pos + DEFI_REC_LEN);
+    assertRecoveryBundle("0x05 ExecViaEscrowMasp", recBundle);
     pos += DEFI_REC_LEN;
     const imtWit1Start = pos;
     pos += imtWit1Len;
@@ -1721,7 +1885,9 @@ export function parseSettlementPlan(params: {
       pagesStart: cur + 2,
       pagesEnd: tailEnd,
       leafPagesMax: 2,
+      notes: 1 + (hasChg ? 1 : 0) + (refundLeftover ? 1 : 0),
       memoPages: 1 + ((flags & EXEC_FLAGS.MEMO_PAGE2) !== 0 ? 1 : 0),
+      compactMemos: 1 + (hasSb55 ? 1 : 0) + (refundLeftover ? 1 : 0),
       ctPages: 0,
       nfPagesMin: 1,
       nfPagesMax: 1,
@@ -1768,6 +1934,28 @@ export function parseSettlementPlan(params: {
         { mint: dstMint, tokenProgram: dstTokProg },
       ],
       layout,
+      vaultFlow: {
+        outflow: swapInAmount + relayerFee,
+        srcVault: accs[6].pubkey,
+        srcVaultToken: accs[8].pubkey,
+        swap: {
+          srcMint,
+          srcTokenProgram: srcTokProg,
+          dstVault,
+          escrowAuthority: escAuth,
+          escrowSrc: escSrcAta,
+          escrowDst: escDstAta,
+          settles: {
+            minOut,
+            dstMint,
+            dstTokenProgram: dstTokProg,
+            dstVaultToken: vaultAtaPda(pid, epoch, dstAssetId).address,
+            ...(feeDest !== undefined ? { feeDest } : {}),
+            routerProgram: routerProg,
+            routerAccounts: routerAccs,
+          },
+        },
+      },
       operation: "swap",
       discriminant: IX_TAG.ExecViaEscrowMasp,
       suiteId,
@@ -1852,6 +2040,7 @@ export function parseSettlementPlan(params: {
     const routerIxHash = d.slice(110, 142);
     const routerAccsHash = d.slice(142, 174);
     const recBundle = d.slice(174, 174 + DEFI_REC_LEN);
+    assertRecoveryBundle("0x0D OpenDefiEscrow", recBundle);
 
     let pos = 174 + DEFI_REC_LEN;
     const openLength =
@@ -1948,7 +2137,9 @@ export function parseSettlementPlan(params: {
       pagesStart: cur,
       pagesEnd: tailEnd,
       leafPagesMax: hasChg ? 1 : 0,
+      notes: hasChg ? 1 : 0,
       memoPages: hasSb55 ? 1 : 0,
+      compactMemos: hasSb55 ? 1 : 0,
       ctPages: 0,
       nfPagesMin: 1,
       nfPagesMax: 1,
@@ -1994,6 +2185,19 @@ export function parseSettlementPlan(params: {
     return {
       visibleMints: [{ mint: srcMint, tokenProgram: srcTokProg }],
       layout,
+      vaultFlow: {
+        outflow: swapInAmount + relayerFee,
+        srcVault: accs[7].pubkey,
+        srcVaultToken: accs[9].pubkey,
+        swap: {
+          srcMint,
+          srcTokenProgram: srcTokProg,
+          dstVault: accs[15].pubkey,
+          escrowAuthority: escAuth,
+          escrowSrc: escSrcAta,
+          escrowDst: escDstAta,
+        },
+      },
       operation: "heavy_swap",
       discriminant: IX_TAG.OpenDefiEscrow,
       suiteId,
@@ -2036,10 +2240,84 @@ export function parseSettlementPlan(params: {
   );
 }
 
+/** The leaf, memo and mail pages a settlement names, in the order the program reads them, for one state of the ledger. */
+export interface SettlementPages {
+  accounts: string[];
+  /** Whether a second memo page is among them; the instruction says so in a flag. */
+  secondMemoPage: boolean;
+}
+
+/**
+ * Exactly the pages the program accepts for `plan` when the ledger is at `ledger`. No proof and no
+ * `ProofState` commits to them, so they can be worked out again whenever other settlements move the ledger on.
+ */
+export function settlementPagesAt(
+  plan: Pick<ParsedSettlementPlan, "nOut" | "compactMemos" | "kemCount">,
+  programId: string,
+  epoch: number,
+  ledger: Pick<LedgerCursorState, "nextSeq" | "memoPageSeq" | "ctPageSeq" | "pages">,
+): SettlementPages {
+  const accounts: string[] = [];
+  if (plan.nOut > 0) {
+    const page = Math.floor(ledger.nextSeq / LEAF_PAGE_CAP);
+    accounts.push(leafPagePda(programId, epoch, page).address);
+    if ((ledger.nextSeq % LEAF_PAGE_CAP) + plan.nOut > LEAF_PAGE_CAP) accounts.push(leafPagePda(programId, epoch, page + 1).address);
+  }
+  const secondMemoPage = plan.compactMemos > 1 && ledger.pages.activeMemoCount + plan.compactMemos > COMPACT_MEMO_CAP;
+  if (plan.compactMemos > 0) {
+    accounts.push(memoPagePda(programId, epoch, ledger.memoPageSeq).address);
+    if (secondMemoPage) accounts.push(memoPagePda(programId, epoch, ledger.memoPageSeq + 1).address);
+  }
+  if (plan.kemCount > 0) accounts.push(ctPagePda(programId, epoch, ledger.ctPageSeq).address);
+  return { accounts, secondMemoPage };
+}
+
+/** The accounts of a settlement up to its first `NullifierPage`: with `pages` in place of the ledger pages it came with, if given. */
+function accountsBeforeNullifierPages(params: {
+  plan: ParsedSettlementPlan;
+  programId: string;
+  epoch: number;
+  baseAccounts: RelayAccountMeta[];
+  operator: string;
+  freshNfCount: number;
+  pages?: SettlementPages;
+}): RelayAccountMeta[] {
+  const { plan, baseAccounts, pages } = params;
+  let head: RelayAccountMeta[];
+  if (pages) {
+    head = [
+      ...baseAccounts.slice(0, plan.layout.pagesStart).map((a) => ({ ...a })),
+      ...pages.accounts.map((pubkey) => ({ pubkey, isSigner: false, isWritable: true })),
+    ];
+  } else {
+    // Resolve the rare 2-in + `leaf_page2`-possible + `rem === 2` case cryptographically via `nfPagePda`!
+    const nfp1 = params.freshNfCount >>> 8;
+    let nfStartIdx = plan.nfPage1AccIdx;
+    const tailEnd = baseAccounts.length - (plan.hasProofBufAcc ? 1 : 0);
+    if (plan.ambiguousLeaf2OrNf2 && nfStartIdx >= 1 && tailEnd >= 2) {
+      const cand1 = baseAccounts[tailEnd - 2]?.pubkey;
+      const cand2 = baseAccounts[tailEnd - 1]?.pubkey;
+      for (let p = Math.max(0, nfp1 - 8); p <= nfp1 + 8; p++) {
+        if (
+          cand1 === nfPagePda(params.programId, params.epoch, p).address &&
+          cand2 === nfPagePda(params.programId, params.epoch, p + 1).address
+        ) {
+          nfStartIdx = tailEnd - 2;
+          break;
+        }
+      }
+    }
+    head = baseAccounts.slice(0, nfStartIdx).map((a) => ({ ...a }));
+  }
+  head[0] = { pubkey: params.operator, isSigner: true, isWritable: true };
+  return head;
+}
+
 /**
  * Surgically splices fresh Depth-30 IMT witness(es) AND `proofInline` tail bytes into a settlement
  * instruction (`0x04` / `0x05` / `0x0D`), updating `flags`, `proofInlineLen`, `imtWit1Len`, `imtWit2Len`,
- * `nf_page` PDAs, and optional `proof_buf` account in one pure, zero-reprove operation!
+ * `nf_page` PDAs, and optional `proof_buf` account in one pure, zero-reprove operation! With `pages`,
+ * the leaf, memo and mail pages (and the flag that announces a second memo page) are replaced as well.
  */
 export function spliceFreshSettlementIx(params: {
   plan: ParsedSettlementPlan;
@@ -2053,6 +2331,7 @@ export function spliceFreshSettlementIx(params: {
   freshNfCount: number;
   proofInlineTail: Uint8Array;
   proofBuf?: { address: string; autoClose: boolean };
+  pages?: SettlementPages;
 }): { data: Uint8Array; accounts: RelayAccountMeta[] } {
   const { plan, baseIxBytes } = params;
   const o = plan.offsets;
@@ -2083,6 +2362,12 @@ export function spliceFreshSettlementIx(params: {
   } else {
     prefix[o.flagsOff] &= ~(proofInAccBit | autoCloseBit);
   }
+  // `0x0D OpenDefiEscrow` writes one memo at most, which never needs a second page, and has no such flag.
+  if (params.pages && plan.discriminant !== IX_TAG.OpenDefiEscrow) {
+    const [at, bit] =
+      plan.discriminant === IX_TAG.SpendMasp ? [3, SPEND_EXT_FLAGS.HAS_MEMO_PAGE2] : [2, EXEC_FLAGS.MEMO_PAGE2];
+    prefix[at] = params.pages.secondMemoPage ? prefix[at] | bit : prefix[at] & ~bit;
+  }
   const pdv = new DataView(prefix.buffer, prefix.byteOffset, prefix.byteLength);
   pdv.setUint16(o.proofInlineLenOff, params.proofInlineTail.length, true);
   pdv.setUint16(o.imtWit1LenOff, w1.length, true);
@@ -2093,29 +2378,8 @@ export function spliceFreshSettlementIx(params: {
   const data = concat(prefix, w1, w2, middleGap, params.proofInlineTail, trailing);
 
   // Update accounts: payer=[0], fresh `nf_page1` (+ optional `nf_page2`), and optional `proof_buf` at the tail!
-  // Resolve the rare 2-in + `leaf_page2`-possible + `rem === 2` case cryptographically via `nfPagePda`!
   const nfp1 = params.freshNfCount >>> 8;
-  let nfStartIdx = plan.nfPage1AccIdx;
-  if (plan.ambiguousLeaf2OrNf2 && nfStartIdx >= 1) {
-    const tailEnd = params.baseAccounts.length - (plan.hasProofBufAcc ? 1 : 0);
-    if (tailEnd >= 2) {
-      const cand1 = params.baseAccounts[tailEnd - 2]?.pubkey;
-      const cand2 = params.baseAccounts[tailEnd - 1]?.pubkey;
-      const minPage = Math.max(0, nfp1 - 8);
-      const maxPage = nfp1 + 8;
-      for (let p = minPage; p <= maxPage; p++) {
-        if (
-          cand1 === nfPagePda(params.programId, params.epoch, p).address &&
-          cand2 === nfPagePda(params.programId, params.epoch, p + 1).address
-        ) {
-          nfStartIdx = tailEnd - 2;
-          break;
-        }
-      }
-    }
-  }
-  const beforeNf = params.baseAccounts.slice(0, nfStartIdx).map((a) => ({ ...a }));
-  beforeNf[0] = { pubkey: params.operator, isSigner: true, isWritable: true };
+  const beforeNf = accountsBeforeNullifierPages(params);
   const accounts: RelayAccountMeta[] = [
     ...beforeNf,
     { pubkey: nfPagePda(params.programId, params.epoch, nfp1).address, isSigner: false, isWritable: true },
@@ -2131,7 +2395,8 @@ export function spliceFreshSettlementIx(params: {
 
 /**
  * Surgically splices fresh Depth-30 IMT witness(es), operator `ProofState` & `ProofBuf`, and fresh
- * `NullifierPage` PDA(s) into `0x14 FinishResumableSpend` right after TX A (`0x13`) confirms!
+ * `NullifierPage` PDA(s) into `0x14 FinishResumableSpend` right after TX A (`0x13`) confirms! With `pages`,
+ * the leaf, memo and mail pages it came with are replaced as well.
  */
 export function spliceFreshFinishResumableIx(params: {
   plan: ParsedSettlementPlan;
@@ -2145,13 +2410,17 @@ export function spliceFreshFinishResumableIx(params: {
   freshWit1: Uint8Array;
   freshWit2?: Uint8Array;
   freshNfCount: number;
+  pages?: SettlementPages;
 }): { data: Uint8Array; accounts: RelayAccountMeta[] } {
   const { plan, baseIxBytes } = params;
   const o = plan.offsets;
   const w1 = params.freshWit1;
   const w2 = plan.is2In ? (params.freshWit2 ?? new Uint8Array(0)) : new Uint8Array(0);
   const trailingMemos = baseIxBytes.subarray(o.imtWit1Start + o.imtWit1Len + o.imtWit2Len);
-  const finFlags = (baseIxBytes[1] ?? 0) | FINISH_FLAGS.AUTO_CLOSE_PROOF;
+  let finFlags = (baseIxBytes[1] ?? 0) | FINISH_FLAGS.AUTO_CLOSE_PROOF;
+  if (params.pages) {
+    finFlags = params.pages.secondMemoPage ? finFlags | FINISH_FLAGS.HAS_MEMO_PAGE2 : finFlags & ~FINISH_FLAGS.HAS_MEMO_PAGE2;
+  }
   const data = concat(
     new Uint8Array([IX_TAG.FinishResumableSpend, finFlags]),
     u16le(w1.length),
@@ -2162,27 +2431,7 @@ export function spliceFreshFinishResumableIx(params: {
   );
 
   const nfp1 = params.freshNfCount >>> 8;
-  let nfStartIdx = plan.nfPage1AccIdx;
-  if (plan.ambiguousLeaf2OrNf2 && nfStartIdx >= 1) {
-    const tailEnd = params.baseAccounts.length;
-    if (tailEnd >= 2) {
-      const cand1 = params.baseAccounts[tailEnd - 2]?.pubkey;
-      const cand2 = params.baseAccounts[tailEnd - 1]?.pubkey;
-      const minPage = Math.max(0, nfp1 - 8);
-      const maxPage = nfp1 + 8;
-      for (let p = minPage; p <= maxPage; p++) {
-        if (
-          cand1 === nfPagePda(params.programId, params.epoch, p).address &&
-          cand2 === nfPagePda(params.programId, params.epoch, p + 1).address
-        ) {
-          nfStartIdx = tailEnd - 2;
-          break;
-        }
-      }
-    }
-  }
-  const beforeNf = params.baseAccounts.slice(0, nfStartIdx).map((a) => ({ ...a }));
-  beforeNf[0] = { pubkey: params.operator, isSigner: true, isWritable: true };
+  const beforeNf = accountsBeforeNullifierPages(params);
   beforeNf[FINISH_PROOF_STATE_ACCOUNT_INDEX] = { pubkey: params.proofStateAddress, isSigner: false, isWritable: true };
   beforeNf[FINISH_PROOF_BUF_ACCOUNT_INDEX] = { pubkey: params.proofBufAddress, isSigner: false, isWritable: true };
   const accounts: RelayAccountMeta[] = [
@@ -2195,19 +2444,59 @@ export function spliceFreshFinishResumableIx(params: {
   return { data, accounts };
 }
 
-export type LiveWitnessRefresher = (
-  nf1: Uint8Array,
-  nf2?: Uint8Array,
-) => Promise<{ wit1: Uint8Array; wit2?: Uint8Array; nfCount: number }>;
+interface LiveWitness {
+  wit1: Uint8Array;
+  wit2?: Uint8Array;
+  nfCount: number;
+}
+
+export type LiveWitnessRefresher = (nf1: Uint8Array, nf2?: Uint8Array) => Promise<LiveWitness>;
+
+/** What a settlement is built against. */
+interface SettlementLedger extends LiveWitness {
+  /** `undefined` when the ledger's cursor could not be read: the settlement then keeps the pages it came with, which were checked when the relay was accepted. */
+  pages?: SettlementPages;
+  /** Pages it is the first to need, opened in the settlement's own transaction. */
+  opens: readonly LedgerPageRef[];
+}
+
+/** `RelayVaultParams`, with what lets the executor do more about a ledger that moves on during a relay. */
+export type VaultRelayParams = RelayVaultParams & {
+  /** Transactions the relay's budget hold covers. Without it a settlement may land and fail twice. */
+  maxTxs?: number;
+  /**
+   * Counts one more ledger page in the relay's budget hold, or throws when the budget or the operator's wallet has
+   * no room for it, which ends the relay with that error. Without it a page nobody counted is left to the
+   * gateway's upkeep, and the relay ends.
+   */
+  reserveLedgerAccount?: (account: LedgerAccount) => Promise<void>;
+};
 
 /** What Solana knows about a transaction. `not_found` proves nothing until its blockhash has expired. */
-export type SignatureOutcome = { status: "confirmed" | "failed" | "submitted" | "not_found"; slot?: number; programErrorCode?: number };
+export type SignatureOutcome = {
+  status: "confirmed" | "failed" | "submitted" | "not_found";
+  slot?: number;
+  programErrorCode?: number;
+  /** Of one that is `not_found`: whether it can no longer land. Absent when that is not known. */
+  expired?: boolean;
+  /** The transaction failed only because another settlement changed the ledger first, as in `LedgerContentionError`. */
+  ledgerMoved?: true;
+};
+
+/** Whether an RPC answer holds a slot or a block height here. */
+const isCount = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
 /** A swap ticket that expired before its swap settled. */
 export interface ExpiredSwapTicket {
   address: string;
   expirySlot: bigint;
 }
+
+/** Pause between two looks at a signature: this long at first, then a sixth of the time waited so far, up to the maximum. */
+const CONFIRM_POLL_MS = 700;
+const CONFIRM_POLL_MAX_MS = 4_000;
+/** How long a gateway waits for a transaction that its client signed; `GET /v1/operations/:operationId` reports it after that. */
+const PASSTHROUGH_CONFIRM_MS = 10_000;
 
 export interface ProofAccountSweepResult {
   /** Signatures of the close transactions that confirmed. */
@@ -2316,15 +2605,33 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
   }
 
   async getLatestBlockhash(): Promise<string> {
-    const r = await this.rpc.call<{ context?: { slot?: unknown }; value?: { blockhash?: unknown } }>(
+    return (await this.readLatestBlockhash()).blockhash;
+  }
+
+  /** The newest blockhash, the last block height at which a transaction with it can be in a block, and the slot of the answer. */
+  private async readLatestBlockhash(): Promise<{ blockhash: string; lastValidBlockHeight?: number; slot?: number }> {
+    const r = await this.rpc.call<{ context?: { slot?: unknown }; value?: { blockhash?: unknown; lastValidBlockHeight?: unknown } }>(
       "getLatestBlockhash",
       [{ commitment: "confirmed" }],
       { priority: "relay" },
     );
     const bh = r?.value?.blockhash;
     if (typeof bh !== "string") throw new UpstreamError({ upstream: "rpc", method: "getLatestBlockhash", kind: "malformed" });
-    this.restsOn(r.context?.slot);
-    return bh;
+    const slot = r.context?.slot;
+    this.restsOn(slot);
+    const lastValidBlockHeight = r.value?.lastValidBlockHeight;
+    return {
+      blockhash: bh,
+      ...(isCount(lastValidBlockHeight) ? { lastValidBlockHeight } : {}),
+      ...(isCount(slot) ? { slot } : {}),
+    };
+  }
+
+  /** The blockhash a proof is uploaded with. Refuses when the node that gives it out is at a slot too late for the proof, whatever another one said before. */
+  private async blockhashForUpload(plan: ParsedSettlementPlan): Promise<string> {
+    const { blockhash, slot } = await this.readLatestBlockhash();
+    if (slot !== undefined) this.refuseTooLate(plan, BigInt(slot));
+    return blockhash;
   }
 
   async getSlot(priority: "public" | "relay" = "public"): Promise<bigint> {
@@ -2395,55 +2702,96 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
   private async readSignatureStatus(
     signature: string,
     priority: "public" | "relay",
-  ): Promise<{ slot: number; err: unknown; confirmed: boolean } | null> {
-    const r = await this.rpc.call<{ value?: unknown }>(
+    timeoutMs = 5_000,
+  ): Promise<{ asOfSlot: unknown; seen: { slot: number; err: unknown; confirmed: boolean } | null }> {
+    const r = await this.rpc.call<{ context?: { slot?: unknown }; value?: unknown }>(
       "getSignatureStatuses",
       [[signature], { searchTransactionHistory: true }],
-      { priority, timeoutMs: 5_000 },
+      { priority, timeoutMs },
     );
     // Only an explicit `null` says that Solana does not know the signature, and only an explicit `err` how it ended.
     const st = Array.isArray(r?.value) && r.value.length === 1 ? (r.value[0] as { slot?: unknown; err?: unknown; confirmationStatus?: unknown } | null) : undefined;
-    if (st === null) return null;
+    const asOfSlot = r?.context?.slot;
+    if (st === null) return { asOfSlot, seen: null };
     if (typeof st !== "object" || !Number.isSafeInteger(st.slot) || (st.slot as number) < 0 || !(st.err === null || isTransactionError(st.err))) {
       throw new UpstreamError({ upstream: "rpc", method: "getSignatureStatuses", kind: "malformed" });
     }
     return {
-      slot: st.slot as number,
-      err: st.err,
-      confirmed: st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized",
+      asOfSlot,
+      seen: {
+        slot: st.slot as number,
+        err: st.err,
+        confirmed: st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized",
+      },
     };
+  }
+
+  /** How far the chain is that can no longer change: its block height, and the slot of that block. */
+  private async readFinalizedHeight(): Promise<{ blockHeight: number; slot: number }> {
+    const r = await this.rpc.call<{ blockHeight?: unknown; absoluteSlot?: unknown }>("getEpochInfo", [{ commitment: "finalized" }], { priority: "public" });
+    if (!isCount(r?.blockHeight) || !isCount(r.absoluteSlot)) throw new UpstreamError({ upstream: "rpc", method: "getEpochInfo", kind: "malformed" });
+    return { blockHeight: r.blockHeight, slot: r.absoluteSlot };
   }
 
   /**
    * Polls until `signature` is confirmed and returns its slot. Returns `undefined` only when on-chain
    * confirmation is disabled. Throws `OnChainFailureError` when the transaction landed and failed,
-   * and `ConfirmationTimeoutError` when no confirmation was observed in time.
+   * and `ConfirmationTimeoutError` when no confirmation was observed in time. It asks often at first,
+   * when most transactions confirm, and then less and less. With `priority` `"public"` it stops as soon
+   * as the gateway's RPC ceiling has no room for another look, and does not wait for an answer, or take one,
+   * after `timeoutMs`.
    */
-  async confirmSignature(signature: string, timeoutMs = this.confirmTimeoutMs): Promise<number | undefined> {
+  async confirmSignature(
+    signature: string,
+    timeoutMs = this.confirmTimeoutMs,
+    priority: "public" | "relay" = "relay",
+  ): Promise<number | undefined> {
     if (!this.confirmOnChain) return undefined;
-    const deadline = Date.now() + timeoutMs;
+    const startedAt = Date.now();
+    const deadline = startedAt + timeoutMs;
     while (Date.now() < deadline) {
-      let st: Awaited<ReturnType<SolanaRpcRelayExecutor["readSignatureStatus"]>> = null;
+      let st: Awaited<ReturnType<SolanaRpcRelayExecutor["readSignatureStatus"]>>["seen"] = null;
       try {
-        st = await this.readSignatureStatus(signature, "relay");
-      } catch {
-        // A lookup that failed says nothing about the transaction.
+        ({ seen: st } = await this.readSignatureStatus(signature, priority, priority === "public" ? Math.max(1, Math.min(5_000, deadline - Date.now())) : undefined));
+      } catch (err) {
+        if (priority === "public" && err instanceof GatewayHttpError) break;
+        // Any other lookup that failed says nothing about the transaction.
       }
+      if (priority === "public" && Date.now() > deadline) break;
       // Only a confirmed outcome counts, good or bad: a block that is merely processed can still be dropped.
       if (st?.confirmed) {
         if (st.err !== null) throw new OnChainFailureError(signature, extractProgramErrorCode(st.err));
         this.restsOn(st.slot);
         return st.slot;
       }
-      await new Promise((res) => setTimeout(res, 700));
+      const now = Date.now();
+      const pause = Math.min(CONFIRM_POLL_MAX_MS, Math.max(CONFIRM_POLL_MS, (now - startedAt) / 6));
+      await new Promise((res) => setTimeout(res, Math.max(0, Math.min(pause, deadline - now))));
     }
     throw new ConfirmationTimeoutError(signature);
   }
 
-  async checkSignatureStatus(signature: string): Promise<SignatureOutcome> {
-    const st = await this.readSignatureStatus(signature, "public");
-    if (!st) return { status: "not_found" };
-    if (st.confirmed && st.err !== null) return { status: "failed", slot: st.slot, programErrorCode: extractProgramErrorCode(st.err) };
+  /**
+   * What Solana says about a transaction. Of one it does not know, `expired` tells whether it can still land,
+   * when its `lastValidBlockHeight` is given: it cannot once the chain has finalized a later block. Slots do
+   * not tell, because not every slot has a block.
+   */
+  async checkSignatureStatus(signature: string, lastValidBlockHeight?: number): Promise<SignatureOutcome> {
+    let { seen: st } = await this.readSignatureStatus(signature, "public");
+    if (!st) {
+      if (lastValidBlockHeight === undefined) return { status: "not_found" };
+      const finalized = await this.readFinalizedHeight();
+      if (finalized.blockHeight <= lastValidBlockHeight) return { status: "not_found", expired: false };
+      // It may have landed since the first look, but not after that block. A node that has yet to see the block cannot tell.
+      const last = await this.readSignatureStatus(signature, "public");
+      if (!last.seen) return { status: "not_found", expired: isCount(last.asOfSlot) && last.asOfSlot >= finalized.slot };
+      st = last.seen;
+    }
+    if (st.confirmed && st.err !== null) {
+      const programErrorCode = extractProgramErrorCode(st.err);
+      // Solana's preflight had accepted it, with a witness and pages read from the ledger just before.
+      return { status: "failed", slot: st.slot, programErrorCode, ...(LEDGER_RACE_ERRORS.has(programErrorCode ?? 0) ? { ledgerMoved: true } : {}) };
+    }
     if (st.confirmed) return { status: "confirmed", slot: st.slot };
     return { status: "submitted", slot: st.slot };
   }
@@ -2458,15 +2806,17 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     onSent?.(signature);
   }
 
+  /** `onSigned` is waited for before the first byte is sent; when it throws, nothing is. */
   private async sendAndConfirm(
     instructions: CompiledIx[],
     computeUnitLimit: number,
     blockhash?: string,
     heapSize?: number,
     onSent?: (signature: string) => void,
+    onSigned?: (signature: string, lastValidBlockHeight?: number) => Promise<void>,
   ): Promise<{ signature: string; slot?: number }> {
     if (!this.signer) throw new Error("Operator signer not configured");
-    const bh = blockhash ?? (await this.getLatestBlockhash());
+    const { blockhash: bh, lastValidBlockHeight } = blockhash !== undefined ? { blockhash, lastValidBlockHeight: undefined } : await this.readLatestBlockhash();
     const { wire, signature } = compileAndSignV1Tx({
       signer: this.signer,
       recentBlockhash: bh,
@@ -2478,6 +2828,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       maxAccountLocks: this.maxAccountLocks,
       txVersion: this.txVersion,
     });
+    await onSigned?.(signature, lastValidBlockHeight);
     await this.broadcast(wire, signature, onSent);
     return { signature, slot: await this.confirmSignature(signature) };
   }
@@ -2555,7 +2906,274 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     return [...ixs.values()];
   }
 
-  async relayVault(params: RelayVaultParams): Promise<RelayResult> {
+  /** The leading `size` bytes of accounts of the Audren program; `null` for one that does not exist or is not the program's. */
+  private async readProgramAccounts(addresses: string[], size: number): Promise<(Uint8Array | null)[]> {
+    const heads = await readAccountHeads(this.rpc, addresses, size, { priority: "relay" });
+    return heads.map((a) => (a && a.owner === this.programId ? a.data : null));
+  }
+
+  /** Where the ledger's next notes, memos and mails go, or `null` when that cannot be read. */
+  private async readLedgerCursor(): Promise<LedgerCursorState | null> {
+    const programId = this.programId!;
+    const { epoch } = this;
+    try {
+      const [poolData, configData] = await this.readProgramAccounts(
+        [maspPoolPda(programId, epoch).address, poolConfigPda(programId, epoch).address],
+        Math.max(MASP_POOL_SIZE, POOL_CONFIG_SIZE),
+      );
+      if (!poolData || !configData) return null;
+      const { nextSeq, nfCount, leafPageCount: leafPages } = parseMaspPool(poolData);
+      const { activeMemoPage: memoPageSeq, activeCtPage: ctPageSeq } = parsePoolConfig(configData);
+      const [nextLeaf, memo, nextMemo, ct, nextCt] = await this.readProgramAccounts(
+        [
+          ledgerPageRef(programId, epoch, "leaf", leafPages).address,
+          ledgerPageRef(programId, epoch, "memo", memoPageSeq).address,
+          ledgerPageRef(programId, epoch, "memo", memoPageSeq + 1).address,
+          ledgerPageRef(programId, epoch, "ct", ctPageSeq).address,
+          ledgerPageRef(programId, epoch, "ct", ctPageSeq + 1).address,
+        ],
+        MEMO_PAGE_COUNT_OFFSET + 2,
+      );
+      return {
+        nextSeq,
+        nfCount,
+        memoPageSeq,
+        ctPageSeq,
+        pages: {
+          leafPages,
+          nextLeafPageExists: nextLeaf !== null,
+          activeMemoPageExists: memo !== null,
+          nextMemoPageExists: nextMemo !== null,
+          activeMemoCount: memo ? readU16Le(memo, MEMO_PAGE_COUNT_OFFSET) : 0,
+          activeCtPageExists: ct !== null,
+          nextCtPageExists: nextCt !== null,
+        },
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /** The ledger as it is now, as far as the settlement `plan` depends on it. `planned` are the pages the router counted for it. */
+  private async readSettlementLedger(
+    plan: ParsedSettlementPlan,
+    settlementIxBytes: Uint8Array,
+    planned: readonly LedgerPageRef[],
+  ): Promise<SettlementLedger> {
+    if (!this.refreshWitness) {
+      const { imtWit1Start, imtWit1Len, imtWit2Len } = plan.offsets;
+      const wit2Start = imtWit1Start + imtWit1Len;
+      return {
+        wit1: settlementIxBytes.subarray(imtWit1Start, wit2Start),
+        wit2: plan.is2In ? settlementIxBytes.subarray(wit2Start, wit2Start + imtWit2Len) : undefined,
+        nfCount: 0,
+        opens: planned,
+      };
+    }
+    const appends = { nullifiers: 0, notes: plan.nOut, compactMemos: plan.compactMemos, mails: plan.kemCount, newShards: [] };
+    const [witness, cursor] = await Promise.all([
+      this.refreshWitness(plan.nf1, plan.nf2),
+      plan.nOut + plan.compactMemos + plan.kemCount > 0 ? this.readLedgerCursor() : null,
+    ]);
+    if (!cursor) return { ...witness, opens: planned };
+    return {
+      ...witness,
+      pages: settlementPagesAt(plan, this.programId!, this.epoch, cursor),
+      opens: ledgerOpensFor(this.programId!, this.epoch, appends, cursor).pages,
+    };
+  }
+
+  /**
+   * Has every ledger account that a settlement built against `ledger` is the first to need counted in the
+   * relay's hold. What the callbacks throw, when the budget or the wallet has no room for one, is the answer
+   * to the client. `counted` holds the addresses of the pages that are.
+   */
+  private async reserveOpens(params: VaultRelayParams, ledger: SettlementLedger, counted: Set<string>, cause?: unknown): Promise<void> {
+    for (const page of ledger.opens) {
+      if (counted.has(page.address)) continue;
+      if (!params.reserveLedgerAccount) throw new LedgerContentionError(cause);
+      await params.reserveLedgerAccount(ledgerPageAccount(page));
+      counted.add(page.address);
+    }
+    if (this.refreshWitness) await params.onSettlementBuilt?.(ledger.nfCount);
+  }
+
+  /** The ledger accounts that a settlement built against `ledger` opens, or `undefined` when it was not read. */
+  private accountsOpened(plan: ParsedSettlementPlan, ledger: SettlementLedger): string[] | undefined {
+    if (!this.refreshWitness) return undefined;
+    const nullifiers = [{ nf: plan.nf1, wit: ledger.wit1 }, ...(plan.nf2 && ledger.wit2 ? [{ nf: plan.nf2, wit: ledger.wit2 }] : [])];
+    const nfPage = nullifierPageOpened(this.programId!, this.epoch, ledger.nfCount, plan.nf2 ? 2 : 1)?.address;
+    return [
+      ...ledger.opens.map((page) => page.address),
+      ...(nfPage ? [nfPage] : []),
+      ...nullifiers.filter(({ wit }) => wit.length === UNUSED_SHARD_WITNESS_BYTES).map(({ nf }) => imtShardPda(this.programId!, this.epoch, nf[0]).address),
+    ];
+  }
+
+  /** Refuses a relay whose proof or swap ticket has expired at `slot`, or will have before the relay can finish. */
+  private refuseTooLate(plan: ParsedSettlementPlan, slot: bigint): void {
+    refuseExpiredProof(plan.validUntilSlot, slot);
+    if (plan.ticketExpirySlot !== undefined && plan.ticketExpirySlot < slot + MIN_TICKET_LIFE_SLOTS) {
+      throw new GatewayHttpError(
+        422,
+        "TICKET_EXPIRES_TOO_SOON",
+        `This swap ticket expires at slot ${plan.ticketExpirySlot}, less than ${MIN_TICKET_LIFE_SLOTS} slots from now (${slot}), which is too short to upload its proof, open it and settle the swap. Nothing was sent and your funds are safe. Prepare the swap again with a later expiry.`,
+        { currentSlot: slot.toString(), minExpirySlot: (slot + MIN_TICKET_LIFE_SLOTS).toString() },
+      );
+    }
+  }
+
+  /**
+   * Refuses a settlement that is certain to fail for a reason its proof does not show: the limits and
+   * the state of the vaults it goes through, the accounts of a swap, a proof or a swap ticket about to
+   * expire, a fee account of this gateway that cannot be paid. Called before the first transaction, because
+   * everything after that is paid for by the operator.
+   */
+  private async verifyCanSettle(
+    label: string,
+    plan: ParsedSettlementPlan,
+    settlement: CompiledIx,
+    createAtas: EnsureAtaSpec[] | undefined,
+  ): Promise<void> {
+    const flow = plan.vaultFlow;
+    const { feeDest, feeMint, feeTokenProgram = SPL_TOKEN_PROGRAM_ID } = plan;
+    const feeAccount = feeDest && feeMint && feeMint !== SYSTEM_PROGRAM_ID ? feeDest : undefined;
+    const created = new Map(
+      (createAtas ?? []).map(({ owner, mint, tokenProgram = SPL_TOKEN_PROGRAM_ID }) => [
+        deriveAssociatedTokenAddress(owner, mint, tokenProgram),
+        { owner, mint, tokenProgram },
+      ]),
+    );
+    const addresses = [...new Set([...(flow ? vaultFlowAccounts(flow) : []), ...(feeAccount ? [feeAccount] : [])])];
+    if (addresses.length === 0 && plan.validUntilSlot === undefined) return;
+    const [slot, heads] = await Promise.all([
+      this.getSlot("relay"),
+      addresses.length > 0 ? readAccountHeads(this.rpc, addresses, Math.max(VAULT_FLOW_READ_BYTES, TOKEN_ACCOUNT_READ_BYTES), { priority: "relay" }) : [],
+    ]);
+    const accounts = new Map(addresses.map((address, i) => [address, heads[i]]));
+    this.refuseTooLate(plan, slot);
+    if (feeAccount) {
+      const account = accounts.get(feeAccount);
+      // One that the settlement was to create may be there by now, and then it is as it is.
+      const absent = created.has(feeAccount) ? undefined : "does not exist";
+      const why = account ? tokenAccountRefusal(account, { mint: feeMint!, tokenProgram: feeTokenProgram }) : absent;
+      if (why !== undefined) throw feeAccountUnusable({ mint: feeMint!, feeAccount, why });
+    }
+    if (!flow) return;
+    verifyVaultFlow({
+      label,
+      flow,
+      programId: this.programId!,
+      epoch: this.epoch,
+      operator: this.signer!.publicKey,
+      slot,
+      accounts,
+      named: settlement.keys.map((k) => k.pubkey),
+      created,
+    });
+  }
+
+  /** Whether the ledger has gone on to other pages than the leaf and memo page a `0x0E SettleDefiEscrow` names. */
+  private async settlePagesMoved(accounts: readonly RelayAccountMeta[]): Promise<boolean> {
+    const cursor = await this.readLedgerCursor();
+    if (!cursor) return false;
+    const now = settlementPagesAt({ nOut: 1, compactMemos: 1, kemCount: 0 }, this.programId!, this.epoch, cursor).accounts;
+    return now.some((page, i) => accounts[SETTLE_LEAF_PAGE_ACCOUNT_INDEX + i]?.pubkey !== page);
+  }
+
+  /**
+   * Sends the settlement of a relay whose proof is on Solana, and sends it again, built anew from the
+   * ledger, while other settlements get there first: a spend in the same `ImtShard` makes its witness
+   * stale, and one that fills a leaf, memo, mail or nullifier page moves its outputs to the next page.
+   * It gives up when the program would no longer accept it, after `SETTLE_SENDS` sends or
+   * `SETTLE_RETRY_MS`, or when one more that lands and fails would cost more than the relay's budget holds.
+   */
+  private async settle(p: {
+    label: string;
+    plan: ParsedSettlementPlan;
+    params: VaultRelayParams;
+    /** What the settlement is built against at first; read now when it is not given. */
+    ledger?: SettlementLedger;
+    /** Addresses of the ledger pages whose rent the relay's hold counts. */
+    counted: Set<string>;
+    build: (ledger: SettlementLedger) => CompiledIx;
+    createAtaIxs: readonly CompiledIx[];
+    computeUnits: (openPages: number) => number;
+    /** Last slot at which the program accepts it, if there is one. */
+    validUntil?: bigint;
+    /** Transactions the relay sends to close its proof accounts when it fails. */
+    closes: number;
+    /** The transactions of the relay so far. */
+    signatures: readonly string[];
+    onSent: (signature: string) => void;
+  }): Promise<{ signature: string; slot?: number }> {
+    const { label, plan, params } = p;
+    const planned = params.openPages ?? [];
+    const paidLimit = Math.max(SETTLE_PAID_SENDS, (params.maxTxs ?? 0) - p.signatures.length - p.closes);
+    const startedAt = Date.now();
+    let ledger = p.ledger;
+    /** The last send the program refused in a way that a change of the ledger explains. */
+    let refused: { error: unknown; code: number; ledger: SettlementLedger; accounts: string; waited: boolean } | undefined;
+    let sends = 0;
+    let paid = 0;
+    let lags = 0;
+
+    for (;;) {
+      ledger ??= await this.readSettlementLedger(plan, params.settlementIxBytes, planned);
+      const ix = p.build(ledger);
+      const accounts = ix.keys.map((k) => k.pubkey).join();
+      if (refused && !refused.waited) {
+        const witnessChanged =
+          !bytesEqual(ledger.wit1, refused.ledger.wit1) || !bytesEqual(ledger.wit2 ?? ZERO32, refused.ledger.wit2 ?? ZERO32);
+        const differs = refused.code === ERR_BAD_IMT_WITNESS ? witnessChanged : accounts !== refused.accounts;
+        // Only a settlement that comes out different now is known to have been refused because the ledger moved,
+        // or one that Solana's preflight had accepted before it landed.
+        const moved = differs || (LEDGER_RACE_ERRORS.has(refused.code) && signatureOf(refused.error) !== undefined);
+        if (!differs && (!LEDGER_RACE_ERRORS.has(refused.code) || lags >= LEDGER_LAG_WAITS)) {
+          throw moved ? new LedgerContentionError(refused.error) : refused.error;
+        }
+        const expired = async () => p.validUntil !== undefined && (await this.getSlot("relay").catch(() => 0n)) + LANDING_SLOTS > p.validUntil;
+        if (sends >= SETTLE_SENDS || paid >= paidLimit || Date.now() - startedAt > SETTLE_RETRY_MS || (await expired())) {
+          throw moved ? new LedgerContentionError(refused.error) : refused.error;
+        }
+        if (!differs) {
+          // The node that answered does not show the change yet.
+          await new Promise((res) => setTimeout(res, LEDGER_LAG_PAUSE_MS * 2 ** lags));
+          lags += 1;
+          refused.waited = true;
+          ledger = undefined;
+          continue;
+        }
+        lags = 0;
+      }
+
+      // One that became necessary while the operator was already paying for the relay has to fit too, or nothing more is sent.
+      await this.reserveOpens(params, ledger, p.counted, refused?.error);
+      // Pages and token accounts are created in the settlement itself or not at all: their rent is never
+      // spent on a settlement that then fails, and never in a transaction of its own.
+      const ixs = [...this.openPageIxs(ledger.opens), ...p.createAtaIxs, ix];
+      if (refused && !this.measure(ixs, SOLANA_TX_V1_ZK_HEAP_SIZE).fits) throw new LedgerContentionError(refused.error);
+      this.assertFits(label, ixs, SOLANA_TX_V1_ZK_HEAP_SIZE);
+
+      const opens = this.accountsOpened(plan, ledger);
+      try {
+        sends += 1;
+        return await this.sendAndConfirm(ixs, p.computeUnits(ledger.opens.length), undefined, SOLANA_TX_V1_ZK_HEAP_SIZE, p.onSent, async (signature, lastValidBlockHeight) =>
+          params.onSettlementSigned?.({ signature, lastValidBlockHeight, opens }),
+        );
+      } catch (error) {
+        const code = programErrorCodeOf(error);
+        if (signatureOf(error) !== undefined) paid += 1;
+        // Its deadline passed while it was being sent again.
+        if (refused && code === ERR_EXPIRED) throw new LedgerContentionError(error);
+        if (!this.refreshWitness || code === undefined || !POSSIBLE_LEDGER_RACE_ERRORS.has(code)) throw error;
+        refused = { error, code, ledger, accounts, waited: false };
+        ledger = undefined;
+      }
+    }
+  }
+
+  async relayVault(params: VaultRelayParams): Promise<RelayResult> {
     if (!this.signer || !this.programId) {
       throw new GatewayHttpError(
         503,
@@ -2589,6 +3207,8 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
           undefined,
           undefined,
           (signature) => params.onBroadcast?.(signature, true),
+          async (signature, lastValidBlockHeight) =>
+            params.onSettlementSigned?.({ signature, lastValidBlockHeight, opens: (params.openPages ?? []).map((page) => page.address) }),
         );
         return {
           status: res.slot !== undefined ? "confirmed" : "submitted",
@@ -2605,6 +3225,21 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
             finalSignature: err.signature,
             uploadTxCount: 0,
           };
+        }
+        const code = programErrorCodeOf(err);
+        if (code === ERR_ATTESTER_REQUIRED) {
+          throw new GatewayHttpError(
+            422,
+            "DEPOSIT_ATTESTER_REQUIRED",
+            "This swap cannot be settled through a gateway: every deposit of the token it pays out needs the signature of that vault's deposit attester. Your funds are safe in the swap's escrow. Send the settlement yourself with the attester's signature, or wait until the ticket expires, when the amount returns to your Vault.",
+          );
+        }
+        const landed = signatureOf(err) !== undefined && LEDGER_RACE_ERRORS.has(code ?? 0);
+        if (landed || (code !== undefined && POSSIBLE_LEDGER_RACE_ERRORS.has(code) && (await this.settlePagesMoved(accs)))) {
+          throw new LedgerContentionError(
+            err,
+            "Other payments moved the ledger on to a new page before this swap settled, so it was not completed. Your funds are safe in the swap's escrow. Refresh pool state (GET /v1/info), rebuild the settlement with the current pages and send it again; there is no need to wait.",
+          );
         }
         throw err;
       }
@@ -2641,14 +3276,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         epoch: this.epoch,
       });
       const missingAtaIxs = this.pricedAtaIxs(plan, params.createAtas);
-      const openPageIxs = this.openPageIxs(params.openPages);
-      const setupIxs = [...openPageIxs, ...missingAtaIxs];
-      const finishCu = Math.min(
-        MAX_COMPUTE_UNIT_LIMIT,
-        resolveComputeUnitLimit(params.computeUnitLimit, CU_LIMIT_FINISH_RESUMABLE) +
-          missingAtaIxs.length * ATA_CREATE_COMPUTE_UNITS +
-          openPageIxs.length * OPEN_PAGE_COMPUTE_UNITS,
-      );
+      const finishCu = resolveComputeUnitLimit(params.computeUnitLimit, CU_LIMIT_FINISH_RESUMABLE);
       const chunkBase = this.measure([
         {
           programId: pid,
@@ -2664,48 +3292,53 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       const { chunks } = planProofChunks(params.proofBytes, maxChunk, 0);
       const bufTotalLen = params.proofBytes.length;
 
-      const pstateNonce = randomPdaNonce();
-      const pstate = proofStatePda(pid, op, pstateNonce);
+      // The nonce of the `ProofBuf`, which is as random: so a sweep can tell which relay this account belongs to.
+      const pstate = proofStatePda(pid, op, params.bufNonce);
 
       // TX A and TX B are sized before chunk 0 against the ledger as it is now: each witness at its
       // shard's current depth plus the one level it can gain before settlement, and a second
       // `NullifierPage` only when the active page is within this settlement's own appends of its
       // boundary. TX B is sized with every page and token account it creates, because those are only
       // ever sent inside TX B. A settlement that cannot fit is refused while refusing is still free.
-      const sizingWitness = this.refreshWitness
-        ? await this.refreshWitness(plan.nf1, plan.nf2)
-        : {
-            wit1: params.settlementIxBytes.subarray(plan.offsets.imtWit1Start, plan.offsets.imtWit1Start + plan.offsets.imtWit1Len),
-            wit2: plan.is2In
-              ? params.settlementIxBytes.subarray(
-                  plan.offsets.imtWit1Start + plan.offsets.imtWit1Len,
-                  plan.offsets.imtWit1Start + plan.offsets.imtWit1Len + plan.offsets.imtWit2Len,
-                )
-              : undefined,
-            nfCount: 0,
-          };
+      const sizing = await this.readSettlementLedger(plan, params.settlementIxBytes, params.openPages ?? []);
+      const openPageIxs = this.openPageIxs(sizing.opens);
+      const setupIxs = [...openPageIxs, ...missingAtaIxs];
       const startData = params.startIxBytes.slice();
-      new DataView(startData.buffer, startData.byteOffset, startData.byteLength).setBigUint64(4, pstateNonce, true);
+      new DataView(startData.buffer, startData.byteOffset, startData.byteLength).setBigUint64(4, params.bufNonce, true);
       startData[12] = pstate.bump;
+      // How long the `ProofState` lives is not part of the proof. The client's figure would let it expire
+      // before the settlement, with the whole upload paid for; the user's own deadline is `validUntilSlot`.
+      const clientTtl = readU64Le(startData, START_TTL_OFFSET);
+      const ttlSlots = clientTtl > MIN_PROOF_STATE_TTL_SLOTS ? clientTtl : MIN_PROOF_STATE_TTL_SLOTS;
+      new DataView(startData.buffer, startData.byteOffset, startData.byteLength).setBigUint64(START_TTL_OFFSET, ttlSlots, true);
       const startKeys = params.startAccounts.map((a) => ({ ...a }));
       startKeys[0] = { pubkey: op, isSigner: true, isWritable: true };
       startKeys[START_PROOF_BUF_ACCOUNT_INDEX] = { pubkey: params.bufferAddress, isSigner: false, isWritable: false };
       startKeys[START_PROOF_STATE_ACCOUNT_INDEX] = { pubkey: pstate.address, isSigner: false, isWritable: true };
-      const worstFinish = spliceFreshFinishResumableIx({
-        plan,
-        programId: pid,
-        epoch: this.epoch,
-        baseIxBytes: params.settlementIxBytes,
-        baseAccounts: params.settlementAccounts,
-        operator: op,
-        proofStateAddress: pstate.address,
-        proofBufAddress: params.bufferAddress,
-        freshWit1: grownWitness(sizingWitness.wit1),
-        freshWit2: plan.is2In ? grownWitness(sizingWitness.wit2 ?? sizingWitness.wit1) : undefined,
-        freshNfCount: nfCountForSizing(sizingWitness.nfCount, plan.is2In ? 2 : 1),
+      const buildFinish = (ledger: SettlementLedger): CompiledIx => {
+        const { accounts, data } = spliceFreshFinishResumableIx({
+          plan,
+          programId: pid,
+          epoch: this.epoch,
+          baseIxBytes: params.settlementIxBytes,
+          baseAccounts: params.settlementAccounts!,
+          operator: op,
+          proofStateAddress: pstate.address,
+          proofBufAddress: params.bufferAddress,
+          freshWit1: ledger.wit1,
+          freshWit2: ledger.wit2,
+          freshNfCount: ledger.nfCount,
+          pages: ledger.pages,
+        });
+        return { programId: pid, keys: accounts, data };
+      };
+      const worstFinishIx = buildFinish({
+        ...sizing,
+        wit1: grownWitness(sizing.wit1),
+        wit2: plan.is2In ? grownWitness(sizing.wit2 ?? sizing.wit1) : undefined,
+        nfCount: nfCountForSizing(sizing.nfCount, plan.is2In ? 2 : 1),
       });
       const startFit = this.measure([{ programId: pid, keys: startKeys, data: startData }], SOLANA_TX_V1_ZK_HEAP_SIZE);
-      const worstFinishIx: CompiledIx = { programId: pid, keys: worstFinish.accounts, data: worstFinish.data };
       const finishAloneFit = this.measure([worstFinishIx], SOLANA_TX_V1_ZK_HEAP_SIZE);
       const finishFit = this.measure([...setupIxs, worstFinishIx], SOLANA_TX_V1_ZK_HEAP_SIZE);
       if (!startFit.fits || !finishAloneFit.fits) {
@@ -2718,6 +3351,9 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         );
       }
       if (!finishFit.fits) throw this.setupDoesNotFit(finishFit, openPageIxs.length, missingAtaIxs.length);
+      await this.verifyCanSettle("0x14 FinishResumableSpend", plan, worstFinishIx, params.createAtas);
+      const counted = new Set((params.openPages ?? []).map((page) => page.address));
+      await this.reserveOpens(params, sizing, counted);
 
       const signatures: string[] = [];
       const sent = (settles: boolean) => (signature: string) => {
@@ -2730,7 +3366,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
 
       try {
         // Upload 100% of proof bytes to transient operator `ProofBuf` PDA
-        const bhUpload = await this.getLatestBlockhash();
+        const bhUpload = await this.blockhashForUpload(plan);
         for (let idx = 0; idx < chunks.length; idx++) {
           const ch = chunks[idx];
           const data09 = concat(
@@ -2762,7 +3398,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         }
 
         // TX A: `0x13 StartResumableSpend` (verifies proof stage 1/2 up to checkpoint & writes `ProofState` PDA)
-        await this.sendAndConfirm(
+        const start = await this.sendAndConfirm(
           [{ programId: pid, keys: startKeys, data: startData }],
           CU_LIMIT_START_RESUMABLE,
           undefined,
@@ -2771,63 +3407,32 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         );
         await params.onRentLocked?.("proof_state");
 
-        // Refresh live IMT witnesses & `nfCount` AFTER TX A confirms, with bounded retry on concurrent IMT shard race.
-        // (If an output Leaf/Memo/Ciphertext page rolls over mid-upload, caller retries with refreshed page accounts.)
-        let finRes: { signature: string; slot?: number } | undefined;
-        for (let attempt = 0; attempt < 2; attempt++) {
-          const finalWitness = this.refreshWitness
-            ? await this.refreshWitness(plan.nf1, plan.nf2)
-            : {
-                wit1: params.settlementIxBytes.subarray(plan.offsets.imtWit1Start, plan.offsets.imtWit1Start + plan.offsets.imtWit1Len),
-                wit2: plan.is2In
-                  ? params.settlementIxBytes.subarray(
-                      plan.offsets.imtWit1Start + plan.offsets.imtWit1Len,
-                      plan.offsets.imtWit1Start + plan.offsets.imtWit1Len + plan.offsets.imtWit2Len,
-                    )
-                  : undefined,
-                nfCount: 0,
-              };
-          if (this.refreshWitness) await params.onSettlementBuilt?.(finalWitness.nfCount);
-
-          const finSpliced = spliceFreshFinishResumableIx({
-            plan,
-            programId: pid,
-            epoch: this.epoch,
-            baseIxBytes: params.settlementIxBytes,
-            baseAccounts: params.settlementAccounts,
-            operator: op,
-            proofStateAddress: pstate.address,
-            proofBufAddress: params.bufferAddress,
-            freshWit1: finalWitness.wit1,
-            freshWit2: finalWitness.wit2,
-            freshNfCount: finalWitness.nfCount,
-          });
-          // Pages and token accounts are created in TX B itself or not at all: their rent is never
-          // spent on a settlement that then fails, and never in a transaction of its own.
-          const finalIxs: CompiledIx[] = [
-            ...setupIxs,
-            { programId: pid, keys: finSpliced.accounts, data: finSpliced.data },
-          ];
-          this.assertFits("0x14 FinishResumableSpend", finalIxs, SOLANA_TX_V1_ZK_HEAP_SIZE);
-
-          // TX B: `0x14 FinishResumableSpend` (completes verification, inserts IMTs + NullifierPages, settles outputs, closes PDAs!)
-          settlementSubmitted = true;
-          try {
-            finRes = await this.sendAndConfirm(finalIxs, finishCu, undefined, SOLANA_TX_V1_ZK_HEAP_SIZE, sent(true));
-            break;
-          } catch (txBErr) {
-            // A concurrent spend in the same IMT shard invalidates the witness; one retry with a fresh one.
-            const isImtRace =
-              attempt === 0 && Boolean(this.refreshWitness) && programErrorCodeOf(txBErr) === ERR_BAD_IMT_WITNESS;
-            if (!isImtRace) throw txBErr;
-            settlementSubmitted = false;
-          }
-        }
-        return {
-          status: finRes!.slot !== undefined ? "confirmed" : "submitted",
+        // TX B: `0x14 FinishResumableSpend` (completes verification, inserts IMTs + NullifierPages, settles outputs, closes PDAs!),
+        // built from the ledger as it is now that TX A has confirmed.
+        const deadlines = [
+          ...(start.slot !== undefined ? [BigInt(start.slot) + ttlSlots] : []),
+          ...(plan.validUntilSlot !== undefined ? [plan.validUntilSlot] : []),
+        ];
+        settlementSubmitted = true;
+        const finRes = await this.settle({
+          label: "0x14 FinishResumableSpend",
+          plan,
+          params,
+          counted,
+          build: buildFinish,
+          createAtaIxs: missingAtaIxs,
+          computeUnits: (openPages) =>
+            Math.min(MAX_COMPUTE_UNIT_LIMIT, finishCu + missingAtaIxs.length * ATA_CREATE_COMPUTE_UNITS + openPages * OPEN_PAGE_COMPUTE_UNITS),
+          validUntil: deadlines.length > 0 ? deadlines.reduce((a, b) => (a < b ? a : b)) : undefined,
+          closes: 2,
           signatures,
-          finalSignature: finRes!.signature,
-          slot: finRes!.slot,
+          onSent: sent(true),
+        });
+        return {
+          status: finRes.slot !== undefined ? "confirmed" : "submitted",
+          signatures,
+          finalSignature: finRes.signature,
+          slot: finRes.slot,
           uploadTxCount: chunks.length,
         };
       } catch (err) {
@@ -2881,33 +3486,31 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     });
 
     const missingAtaIxs = this.pricedAtaIxs(plan, params.createAtas);
-    const openPageIxs = this.openPageIxs(params.openPages);
+    const freshLedger = await this.readSettlementLedger(plan, params.settlementIxBytes, params.openPages ?? []);
+    const openPageIxs = this.openPageIxs(freshLedger.opens);
     const setupIxs = [...openPageIxs, ...missingAtaIxs];
-    const freshState = this.refreshWitness
-      ? await this.refreshWitness(plan.nf1, plan.nf2)
-      : {
-          wit1: params.settlementIxBytes.subarray(plan.offsets.imtWit1Start, plan.offsets.imtWit1Start + plan.offsets.imtWit1Len),
-          wit2: undefined,
-          nfCount: 0,
-        };
+    const buildSettlement = (ledger: SettlementLedger, proofInlineTail: Uint8Array, viaBuffer: boolean): CompiledIx => {
+      const { accounts, data } = spliceFreshSettlementIx({
+        plan,
+        programId: pid,
+        epoch: this.epoch,
+        baseIxBytes: params.settlementIxBytes,
+        baseAccounts: params.settlementAccounts!,
+        operator: op,
+        freshWit1: ledger.wit1,
+        freshWit2: ledger.wit2,
+        freshNfCount: ledger.nfCount,
+        proofInlineTail,
+        proofBuf: viaBuffer ? { address: params.bufferAddress, autoClose: true } : undefined,
+        pages: ledger.pages,
+      });
+      return { programId: pid, keys: accounts, data };
+    };
 
     // The settlement envelope (no inline proof bytes) is sized before chunk 0 is uploaded, with the
     // witness one level deeper than it is now, so the inline proof tail planned here still fits if the
     // shard grows while the chunks are being uploaded.
-    const zeroTailPreview = spliceFreshSettlementIx({
-      plan,
-      programId: pid,
-      epoch: this.epoch,
-      baseIxBytes: params.settlementIxBytes,
-      baseAccounts: params.settlementAccounts,
-      operator: op,
-      freshWit1: grownWitness(freshState.wit1),
-      freshWit2: freshState.wit2,
-      freshNfCount: freshState.nfCount,
-      proofInlineTail: new Uint8Array(0),
-      proofBuf: { address: params.bufferAddress, autoClose: true },
-    });
-    const previewIx: CompiledIx = { programId: pid, keys: zeroTailPreview.accounts, data: zeroTailPreview.data };
+    const previewIx = buildSettlement({ ...freshLedger, wit1: grownWitness(freshLedger.wit1) }, new Uint8Array(0), true);
     const combinedBase = this.measure([...setupIxs, previewIx], SOLANA_TX_V1_ZK_HEAP_SIZE);
     const settleOnlyBase = this.measure([previewIx], SOLANA_TX_V1_ZK_HEAP_SIZE);
     if (!settleOnlyBase.fits) {
@@ -2918,7 +3521,12 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       );
     }
     if (!combinedBase.fits) throw this.setupDoesNotFit(combinedBase, openPageIxs.length, missingAtaIxs.length);
-    const maxInlineTail = Math.max(0, this.maxTxSize - combinedBase.wireLength - 24);
+    await this.verifyCanSettle("settlement", plan, previewIx, params.createAtas);
+    // Room for the pages that can fill up in the meantime: the page after, and opening it.
+    const rolloverBytes =
+      (Number(plan.nOut > 1) + Number(plan.compactMemos > 1)) * PAGE_ACCOUNT_BYTES +
+      (Number(plan.nOut > 0) + Number(plan.compactMemos > 0) + Number(plan.kemCount > 0)) * OPEN_PAGE_BYTES;
+    const maxInlineTail = Math.max(0, this.maxTxSize - combinedBase.wireLength - 24 - rolloverBytes);
 
     const chunkBase = this.measure([
       {
@@ -2940,12 +3548,14 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       params.onBroadcast?.(signature, settles);
     };
     const viaBuffer = chunks.length > 0;
+    const counted = new Set((params.openPages ?? []).map((page) => page.address));
+    if (viaBuffer) await this.reserveOpens(params, freshLedger, counted);
     let settlementSubmitted = false;
     this.activeProofAccounts.add(params.bufferAddress);
 
     try {
       if (viaBuffer) {
-        const bhUpload = await this.getLatestBlockhash();
+        const bhUpload = await this.blockhashForUpload(plan);
         for (let idx = 0; idx < chunks.length; idx++) {
           const ch = chunks[idx];
           const data09 = concat(
@@ -2970,31 +3580,22 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         }
       }
 
-      // The IMT witness and `nfCount` are refreshed right before settlement when chunks were uploaded.
-      const finalWitness =
-        viaBuffer && this.refreshWitness ? await this.refreshWitness(plan.nf1, plan.nf2) : freshState;
-      if (this.refreshWitness) await params.onSettlementBuilt?.(finalWitness.nfCount);
-
-      const finalSpliced = spliceFreshSettlementIx({
-        plan,
-        programId: pid,
-        epoch: this.epoch,
-        baseIxBytes: params.settlementIxBytes,
-        baseAccounts: params.settlementAccounts,
-        operator: op,
-        freshWit1: finalWitness.wit1,
-        freshWit2: finalWitness.wit2,
-        freshNfCount: finalWitness.nfCount,
-        proofInlineTail: tail,
-        proofBuf: viaBuffer ? { address: params.bufferAddress, autoClose: true } : undefined,
-      });
-      const finalIxs: CompiledIx[] = [
-        ...setupIxs,
-        { programId: pid, keys: finalSpliced.accounts, data: finalSpliced.data },
-      ];
-
+      // Read again when chunks were uploaded: other settlements went on in the meantime.
       settlementSubmitted = true;
-      const setRes = await this.sendAndConfirm(finalIxs, settleCu, undefined, SOLANA_TX_V1_ZK_HEAP_SIZE, sent(true));
+      const setRes = await this.settle({
+        label: "settlement",
+        plan,
+        params,
+        counted,
+        ledger: viaBuffer ? undefined : freshLedger,
+        build: (ledger) => buildSettlement(ledger, tail, viaBuffer),
+        createAtaIxs: missingAtaIxs,
+        computeUnits: () => settleCu,
+        validUntil: plan.validUntilSlot ?? plan.ticketExpirySlot,
+        closes: viaBuffer ? 1 : 0,
+        signatures,
+        onSent: sent(true),
+      });
       return {
         status: setRes.slot !== undefined ? "confirmed" : "submitted",
         signatures,
@@ -3061,26 +3662,27 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
   private async listOperatorProofAccounts(
     pid: string,
     filters: unknown[],
-  ): Promise<string[]> {
+    dataSlice = { offset: 0, length: 0 },
+  ): Promise<{ address: string; data: Uint8Array }[]> {
     const r = await this.rpc.call<unknown>(
       "getProgramAccounts",
-      [pid, { encoding: "base64", commitment: "confirmed", dataSlice: { offset: 0, length: 0 }, filters }],
+      [pid, { encoding: "base64", commitment: "confirmed", dataSlice, filters }],
       { priority: "relay", maxBytes: 512 * 1024, timeoutMs: 20_000 },
     );
     if (!Array.isArray(r)) throw new UpstreamError({ upstream: "rpc", method: "getProgramAccounts", kind: "malformed" });
-    const out: string[] = [];
-    for (const item of r) {
-      const pk = (item as { pubkey?: unknown } | null)?.pubkey;
-      if (typeof pk === "string") out.push(pk);
-    }
-    return out;
+    return r.flatMap((item: { pubkey?: unknown; account?: { data?: unknown } } | null) => {
+      if (typeof item?.pubkey !== "string") return [];
+      const data = Array.isArray(item.account?.data) ? item.account.data[0] : undefined;
+      return [{ address: item.pubkey, data: typeof data === "string" ? base64ToBytes(data) : new Uint8Array() }];
+    });
   }
 
   /**
    * Closes `ProofBuf` and `ProofState` accounts this operator funded that no relay is using any more,
    * returning their rent to the operator. `seen` remembers when a sweep first met each account; one
-   * still there `staleAfterMs` later has outlived any relay and is closed. Nothing on Solana is asked
-   * for its age: anyone can fill an address's history with transactions that mention it.
+   * still there `staleAfterMs` later has outlived any relay and is closed. A relay that keeps the time of
+   * its `ProofBuf` there itself has both of its accounts go by that (see `proofMetKey`). Nothing on Solana
+   * is asked for its age: anyone can fill an address's history with transactions that mention it.
    */
   async sweepStaleProofAccounts(
     seen: GatewayCounterStore,
@@ -3098,15 +3700,23 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         { memcmp: { offset: 0, bytes: magic(MAGIC.PRF) } },
         { memcmp: { offset: 8, bytes: op } },
       ]),
-      this.listOperatorProofAccounts(pid, [
-        { dataSize: PROOF_STATE_SIZE },
-        { memcmp: { offset: 0, bytes: magic(MAGIC.PROOF_STATE) } },
-        { memcmp: { offset: 40, bytes: op } },
-      ]),
+      this.listOperatorProofAccounts(
+        pid,
+        [
+          { dataSize: PROOF_STATE_SIZE },
+          { memcmp: { offset: 0, bytes: magic(MAGIC.PROOF_STATE) } },
+          { memcmp: { offset: 40, bytes: op } },
+        ],
+        { offset: PROOF_STATE_NONCE_OFFSET, length: 8 },
+      ),
     ]);
     const candidates = [
-      ...states.map((address) => ({ address, closeTag: IX_TAG.CloseProofState as number })),
-      ...bufs.map((address) => ({ address, closeTag: IX_TAG.CloseProofBuf as number })),
+      ...states.map(({ address, data }) => ({
+        address,
+        closeTag: IX_TAG.CloseProofState as number,
+        buffer: data.length === 8 ? proofBufPda(pid, op, readU64Le(data, 0)).address : undefined,
+      })),
+      ...bufs.map(({ address }) => ({ address, closeTag: IX_TAG.CloseProofBuf as number, buffer: undefined })),
     ];
 
     const closed: string[] = [];
@@ -3114,9 +3724,11 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     let attempts = 0;
     for (const c of candidates) {
       const now = Date.now();
-      const firstSeen = (await seen.get(`proof-account|${c.address}`)) || now;
+      const own = await seen.get(proofMetKey(c.address));
+      const ofRelay = own === 0 && c.buffer !== undefined ? await seen.get(proofMetKey(c.buffer)) : 0;
+      const firstSeen = own || ofRelay || now;
       // Written again each time, so the memory lasts as long as the account does.
-      await seen.set(`proof-account|${c.address}`, firstSeen, PROOF_ACCOUNT_MEMORY_MS);
+      if (ofRelay === 0) await seen.set(proofMetKey(c.address), firstSeen, PROOF_ACCOUNT_MEMORY_MS);
       const stale = now - firstSeen >= staleAfterMs && !this.activeProofAccounts.has(c.address);
       const tried = stale && attempts < maxAttempts;
       if (tried) attempts += 1;
@@ -3127,7 +3739,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       }
       kept += 1;
       // One that did not close waits as long again, so that it cannot cost a fee at every sweep.
-      if (tried) await seen.set(`proof-account|${c.address}`, Date.now(), PROOF_ACCOUNT_MEMORY_MS);
+      if (tried) await seen.set(proofMetKey(c.address), Date.now(), PROOF_ACCOUNT_MEMORY_MS);
     }
     return { closed, kept };
   }
@@ -3141,6 +3753,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     accounts?: RelayAccountMeta[];
     computeUnitLimit?: number;
     createAtas?: EnsureAtaSpec[];
+    onSettlementSigned?: SettlementRecorder;
     onBroadcast?: BroadcastListener;
   }): Promise<RelayResult> {
     const onSent = (signature: string) => params.onBroadcast?.(signature, true);
@@ -3153,9 +3766,12 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         );
       }
       const tx = assertAudrenOnlyTransaction(params.serializedTxBytes, this.programId ?? DEFAULT_PROGRAM_ID);
+      await params.onSettlementSigned?.({ signature: tx.signature });
       await this.broadcast(params.serializedTxBytes, tx.signature, onSent);
       try {
-        const slot = await this.confirmSignature(tx.signature);
+        // Nothing here rests on the outcome: the client signed the transaction and pays for it. So the look is
+        // short and on the calls public routes share, and a payment that takes longer is reported as `submitted`.
+        const slot = await this.confirmSignature(tx.signature, Math.min(PASSTHROUGH_CONFIRM_MS, this.confirmTimeoutMs), "public");
         return {
           status: slot !== undefined ? "confirmed" : "submitted",
           signatures: [tx.signature],
@@ -3203,7 +3819,9 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     const cardIxs: CompiledIx[] = [...ataIxs, { programId: this.programId, keys: accs, data: params.serializedTxBytes }];
     this.assertFits("card", cardIxs);
     try {
-      const res = await this.sendAndConfirm(cardIxs, Math.min(MAX_COMPUTE_UNIT_LIMIT, cu + ataIxs.length * ATA_CREATE_COMPUTE_UNITS), undefined, undefined, onSent);
+      const res = await this.sendAndConfirm(cardIxs, Math.min(MAX_COMPUTE_UNIT_LIMIT, cu + ataIxs.length * ATA_CREATE_COMPUTE_UNITS), undefined, undefined, onSent, async (signature, lastValidBlockHeight) =>
+        params.onSettlementSigned?.({ signature, lastValidBlockHeight }),
+      );
       return {
         status: res.slot !== undefined ? "confirmed" : "submitted",
         signatures: [res.signature],
@@ -3225,63 +3843,121 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
   }
 
   /**
-   * Every swap ticket of the pool that expired unsettled, longest expired first. The answer of
+   * Swap tickets of the pool that expired unsettled, longest expired first. The answer of
    * `getProgramAccounts` carries each ticket's address and expiry slot only.
+   *
+   * Anyone can open tickets, so there can be more of them than one answer may hold. The listing is then
+   * read in parts, by the first bytes of the nullifier each ticket is for, and a part that is still too
+   * large in smaller ones. One call reads a bounded number of parts; when it did not get to the end it
+   * returns `next`, the place where a later call with `from: next` goes on. `next` is a positive safe integer.
+   * With `error`, the node answered none of the listings; `next` then leads to smaller parts, or past one that
+   * has none.
    */
-  async listExpiredSwapTickets(): Promise<{ slot: bigint; tickets: ExpiredSwapTicket[] }> {
+  async listExpiredSwapTickets(opts?: { from?: number }): Promise<{ slot: bigint; tickets: ExpiredSwapTicket[]; next?: number; error?: unknown }> {
     if (!this.programId) return { slot: 0n, tickets: [] };
-    const epoch = new Uint8Array(4);
-    new DataView(epoch.buffer).setUint32(0, this.epoch, true);
-    const [slot, listed] = await Promise.all([
-      this.getSlot("relay"),
-      this.rpc.call<unknown>(
-        "getProgramAccounts",
-        [
-          this.programId,
-          {
-            encoding: "base64",
-            commitment: "confirmed",
-            dataSlice: { offset: TICKET_EXPIRY_OFFSET, length: 8 },
-            filters: [
-              { dataSize: DEFI_TICKET_SIZE },
-              { memcmp: { offset: 0, bytes: base58Encode(new Uint8Array([...UTF8.encode(MAGIC.TKT), ...epoch])) } },
-            ],
-          },
-        ],
-        { priority: "relay", maxBytes: 4 * 1024 * 1024, timeoutMs: 20_000 },
-      ),
-    ]);
+    const startedAt = Date.now();
+    const slot = await this.getSlot("relay");
+    const tickets: ExpiredSwapTicket[] = [];
+    let next: number[] | null = decodeTicketPart(opts?.from ?? 0);
+    let answers = 0;
+    let error: unknown;
+    /** A part of full depth that was refused just before. */
+    let refused: number[] | null = null;
+    for (let calls = 0; next && calls < TICKET_LIST_CALLS && tickets.length < TICKET_LIST_MAX && Date.now() - startedAt < TICKET_LIST_MS; calls++) {
+      const part: number[] = next;
+      try {
+        const listed = await this.listTicketsOf(part);
+        answers += 1;
+        refused = null;
+        for (const ticket of listed) if (slot > ticket.expirySlot) tickets.push(ticket);
+        next = ticketPartAfter(part);
+      } catch (err) {
+        error = err;
+        if (answerTooLarge(err) && part.length < TICKET_PART_BYTES) {
+          next = [...part, 0];
+          continue;
+        }
+        // Nobody can fill a part of full depth, or two next to each other: then it is the node that refuses everything.
+        // What was read counts, and the next look asks for the same again. One part alone keeps no look from what comes after it.
+        if (refused || part.length < TICKET_PART_BYTES) {
+          if (answers === 0) throw err;
+          next = refused ?? part;
+          break;
+        }
+        refused = part;
+        next = ticketPartAfter(part);
+      }
+    }
+    tickets.sort((a, b) => (a.expirySlot < b.expirySlot ? -1 : a.expirySlot > b.expirySlot ? 1 : 0));
+    return { slot, tickets, ...(next ? { next: encodeTicketPart(next) } : {}), ...(answers === 0 ? { error } : {}) };
+  }
+
+  /** The tickets whose nullifier starts with `prefix`, expired or not. */
+  private async listTicketsOf(prefix: readonly number[]): Promise<ExpiredSwapTicket[]> {
+    const listed = await this.rpc.call<unknown>(
+      "getProgramAccounts",
+      [
+        this.programId,
+        {
+          encoding: "base64",
+          commitment: "confirmed",
+          dataSlice: { offset: TICKET_EXPIRY_OFFSET, length: 8 },
+          filters: [
+            { dataSize: DEFI_TICKET_SIZE },
+            { memcmp: { offset: 0, bytes: base58Encode(concat(UTF8.encode(MAGIC.TKT), u32le(this.epoch))) } },
+            ...(prefix.length > 0 ? [{ memcmp: { offset: TICKET_NULLIFIER_OFFSET, bytes: base58Encode(new Uint8Array(prefix)) } }] : []),
+          ],
+        },
+      ],
+      { priority: "relay", maxBytes: 4 * 1024 * 1024, timeoutMs: 20_000 },
+    );
     if (!Array.isArray(listed)) throw new UpstreamError({ upstream: "rpc", method: "getProgramAccounts", kind: "malformed" });
     const tickets: ExpiredSwapTicket[] = [];
     for (const item of listed as Array<{ pubkey?: unknown; account?: { data?: unknown } } | null>) {
       const b64 = Array.isArray(item?.account?.data) ? item.account.data[0] : undefined;
       if (typeof item?.pubkey !== "string" || typeof b64 !== "string") continue;
       const data = base64ToBytes(b64);
-      if (data.length !== 8) continue;
-      const expirySlot = new DataView(data.buffer, data.byteOffset, 8).getBigUint64(0, true);
-      if (slot > expirySlot) tickets.push({ address: item.pubkey, expirySlot });
+      if (data.length === 8) tickets.push({ address: item.pubkey, expirySlot: readU64Le(data, 0) });
     }
-    tickets.sort((a, b) => (a.expirySlot < b.expirySlot ? -1 : a.expirySlot > b.expirySlot ? 1 : 0));
-    return { slot, tickets };
+    return tickets;
   }
 
   /**
    * Refunds one expired swap (`0x0E` mode 1). The program sends the escrowed amount back to the pool's
    * vault as a note for the key the owner's proof fixed when the swap was opened, whoever signs this:
    * nothing in the transaction names a recipient. `null` when the ticket is no longer there.
+   *
+   * The note and its memo go to the ledger's current pages. One that is not open yet is opened in the same
+   * transaction, so that its rent is spent only on a refund that succeeds. `reserveLedgerAccounts` counts
+   * that rent first, or throws. It is called before every try with all that this one opens, which can be nothing
+   * when somebody else has opened a page since the last.
    */
-  async refundExpiredSwap(address: string): Promise<string | null> {
+  async refundExpiredSwap(
+    address: string,
+    opts?: { reserveLedgerAccounts?: (accounts: readonly LedgerAccount[]) => Promise<void> },
+  ): Promise<string | null> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.sendRefund(address, opts?.reserveLedgerAccounts);
+      } catch (err) {
+        // Another settlement filled the page it names before it was sent: that costs nothing, and is not the ticket's fault.
+        const raced = signatureOf(err) === undefined && LEDGER_RACE_ERRORS.has(programErrorCodeOf(err) ?? 0);
+        if (!raced || attempt >= REFUND_SENDS) throw err;
+      }
+    }
+  }
+
+  private async sendRefund(
+    address: string,
+    reserveLedgerAccounts?: (accounts: readonly LedgerAccount[]) => Promise<void>,
+  ): Promise<string | null> {
     const programId = this.programId!;
-    const read = async (addresses: string[], size: number) =>
-      (await readAccountHeads(this.rpc, addresses, size, { priority: "relay" })).map((a) => (a?.owner === programId ? a.data : null));
-    const [ticketData, poolData, configData] = await read(
-      [address, maspPoolPda(programId, this.epoch).address, poolConfigPda(programId, this.epoch).address],
-      Math.max(DEFI_TICKET_SIZE, MASP_POOL_SIZE, POOL_CONFIG_SIZE),
-    );
+    const [ticketData] = await this.readProgramAccounts([address], DEFI_TICKET_SIZE);
     if (!ticketData) return null;
     const ticket = parseDefiTicket(ticketData);
-    if (!poolData || !configData) throw new UpstreamError({ upstream: "rpc", method: "getMultipleAccounts", kind: "malformed" });
-    const [src, dst] = (await read([ticket.srcVault, ticket.dstVault], ASSET_VAULT_SIZE)).map((data) => {
+    const cursor = await this.readLedgerCursor();
+    if (!cursor) throw new UpstreamError({ upstream: "rpc", method: "getMultipleAccounts", kind: "malformed" });
+    const [src, dst] = (await this.readProgramAccounts([ticket.srcVault, ticket.dstVault], ASSET_VAULT_SIZE)).map((data) => {
       if (!data) throw new UpstreamError({ upstream: "rpc", method: "getMultipleAccounts", kind: "malformed" });
       return parseAssetVault(data);
     });
@@ -3298,11 +3974,17 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       dstAssetId: dst.assetId,
       dstMint: dst.mintKey,
       dstTokProg: dst.tokProgKey,
-      liveNextSeq: parseMaspPool(poolData).nextSeq,
+      liveNextSeq: cursor.nextSeq,
       refundLeftover: ticket.refundLeftover,
-      memoPage1: parsePoolConfig(configData).activeMemoPage,
+      memoPage1: cursor.memoPageSeq,
     });
-    const { signature } = await this.sendAndConfirm([{ programId: ix.programId, keys: ix.keys, data: ix.data }], REFUND_COMPUTE_UNITS);
+    const opens = ledgerOpensFor(programId, this.epoch, { nullifiers: 0, notes: 1, compactMemos: 1, mails: 0, newShards: [] }, cursor);
+    if (opens.pages.length > 0 && !reserveLedgerAccounts) throw new Error("The refund needs a ledger page that is not open yet.");
+    await reserveLedgerAccounts?.(opens.accounts);
+    const { signature } = await this.sendAndConfirm(
+      [...this.openPageIxs(opens.pages), { programId: ix.programId, keys: ix.keys, data: ix.data }],
+      REFUND_COMPUTE_UNITS + opens.pages.length * OPEN_PAGE_COMPUTE_UNITS,
+    );
     return signature;
   }
 

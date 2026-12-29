@@ -14,12 +14,14 @@ import {
   SolanaRpcRelayExecutor,
   SPL_TOKEN_PROGRAM_ID,
   SUITE_1IN_UNION,
+  SYSTEM_PROGRAM_ID,
   USDC_MINT_MAINNET,
   WSOL_MINT,
 } from "../dist/index.js";
 import {
   ASSET_KIND,
   ASSET_VAULT_SIZE,
+  assetVaultPda,
   CARD_PROOF_LEN,
   DEFI_TICKET_SIZE,
   deriveAssetId,
@@ -28,11 +30,16 @@ import {
   generateEd25519Signer,
   hashRouterSpec,
   ixCardPay,
+  ixExecViaEscrowMasp,
+  ixFinishResumableSpend,
   ixOpenDefiEscrow,
   ixSettleDefiEscrow,
   ixSpendMasp,
+  ixStartResumableSpend,
   MAGIC,
   STEALTH_XWING_MAIL_LEN,
+  SUITE_2IN_UNION,
+  vaultAtaPda,
 } from "@audren-xyz/sdk";
 import { b64, cardAccountData, CHAIN_ACCOUNTS, post, relayExecutorMock, rentInspector, rpcFetch, signCardIx, usedLedger } from "./fixtures.mjs";
 
@@ -48,6 +55,17 @@ export const XWING_MAIL = new Uint8Array(STEALTH_XWING_MAIL_LEN).fill(9);
 export const PROOF = new Uint8Array(64).fill(7);
 export const usdcAta = (owner) => deriveAssociatedTokenAddress(owner, USDC, SPL_TOKEN_PROGRAM_ID);
 
+/** An open token account, by default for USDC. `extensions` are Token-2022's, as `[type, bytes]`. */
+export function recipientAccountData({ mint = USDC, owner = SYSTEM_PROGRAM_ID, state = 1, tokenProgram = SPL_TOKEN_PROGRAM_ID, extensions = [] } = {}) {
+  const tail = extensions.flatMap(([type, bytes]) => [type, 0, bytes.length & 0xff, bytes.length >> 8, ...bytes]);
+  const data = new Uint8Array(tail.length > 0 ? 166 + tail.length : 165);
+  data.set(base58Decode(mint), 0);
+  data.set(base58Decode(owner), 32);
+  data[108] = state;
+  if (tail.length > 0) data.set([2, ...tail], 165);
+  return { owner: tokenProgram, lamports: 2_039_280n, data };
+}
+
 /** A mock Solana RPC that records every broadcast transaction and lets a test hold back confirmations. */
 export function mockChain({ missing = new Set(), accounts = new Map() } = {}) {
   const sent = [];
@@ -55,14 +73,22 @@ export function mockChain({ missing = new Set(), accounts = new Map() } = {}) {
     sent,
     /** Signatures the chain does not report yet. */
     pending: new Set(),
-    /** Signatures the chain reports as failed. */
+    /** Signatures the chain reports as failed, and the program's error: by default a witness that another spend made stale. */
     failed: new Set(),
+    failCode: 7_141,
     /** Decides, per broadcast transaction, whether it starts out unreported. */
     holdBack: () => false,
+    /** The slot the node that gives out blockhashes has reached. */
+    blockhashSlot: 1_000,
+    /** The slot Solana has reached. */
+    slot: 1_000,
+    /** The height of its last block. Not every slot has a block, so the two drift apart. */
+    height: 800,
   };
   chain.fetch = rpcFetch({
-    getLatestBlockhash: () => ({ context: { slot: 70 }, value: { blockhash: WSOL_MINT, lastValidBlockHeight: 1 } }),
-    getSlot: () => 1_000,
+    getLatestBlockhash: () => ({ context: { slot: chain.blockhashSlot }, value: { blockhash: WSOL_MINT, lastValidBlockHeight: chain.height + 150 } }),
+    getSlot: () => chain.slot,
+    getEpochInfo: () => ({ absoluteSlot: chain.slot, blockHeight: chain.height, epoch: 0, slotIndex: chain.slot, slotsInEpoch: 432_000 }),
     getBalance: () => ({ value: 5_000_000_000 }),
     sendTransaction: (params) => {
       const raw = Uint8Array.from(Buffer.from(params[0], "base64"));
@@ -72,16 +98,17 @@ export function mockChain({ missing = new Set(), accounts = new Map() } = {}) {
       return tx.signature;
     },
     getSignatureStatuses: (params) => ({
+      context: { slot: chain.slot },
       value: params[0].map((sig) => {
         if (chain.pending.has(sig)) return null;
-        if (chain.failed.has(sig)) return { slot: 77, err: { InstructionError: [0, { Custom: 7_141 }] }, confirmationStatus: "confirmed" };
+        if (chain.failed.has(sig)) return { slot: 77, err: { InstructionError: [0, { Custom: chain.failCode }] }, confirmationStatus: "confirmed" };
         return { slot: 77, err: null, confirmationStatus: "confirmed" };
       }),
     }),
     getMultipleAccounts: (params) => ({
       value: params[0].map((address) => {
         if (missing.has(address)) return null;
-        const acc = accounts.get(address) ?? CHAIN_ACCOUNTS.get(address) ?? { owner: SPL_TOKEN_PROGRAM_ID, lamports: 2_039_280n, data: new Uint8Array(165) };
+        const acc = accounts.get(address) ?? CHAIN_ACCOUNTS.get(address) ?? recipientAccountData();
         const slice = params[1]?.dataSlice ?? { offset: 0, length: acc.data.length };
         const data = Buffer.from(acc.data.subarray(slice.offset, slice.offset + slice.length)).toString("base64");
         return { owner: acc.owner, lamports: Number(acc.lamports), data: [data, "base64"], executable: false, rentEpoch: 0 };
@@ -98,7 +125,7 @@ export function audrenIx(entry, tag) {
 }
 
 /** A gateway over the real executor and a mock chain. */
-export function liveGateway({ pricingMode = "subsidized", maxTxSize = SOLANA_TX_V1_MAX_SIZE, chain = mockChain(), policy: policyOverrides = {}, sync, imt, confirmTimeoutMs = 2_000, secretByte = "71" } = {}) {
+export function liveGateway({ pricingMode = "subsidized", maxTxSize = SOLANA_TX_V1_MAX_SIZE, chain = mockChain(), policy: policyOverrides = {}, sync, imt, confirmTimeoutMs = 2_000, secretByte = "71", operations = new InMemoryOperationStore() } = {}) {
   const ledger = sync ?? usedLedger();
   const op = parseOperatorSecretKey(secretByte.repeat(32));
   const policy = new GatewayPolicyEngine({
@@ -113,7 +140,6 @@ export function liveGateway({ pricingMode = "subsidized", maxTxSize = SOLANA_TX_
       wit1: witnessSource.buildWitness(n1), wit2: n2 ? witnessSource.buildWitness(n2) : undefined, nfCount: ledger.snapshot().nfCount,
     }),
   });
-  const operations = new InMemoryOperationStore();
   const handler = createGatewayHandler({
     sync: ledger, pool: new ProofBufSlotAllocator({ programId: PID, feePayer: op.publicKey }),
     policy, verifyProof: () => true, executor, operations, logger: () => {},
@@ -157,18 +183,100 @@ export function directExit(op, { nfByte, token = false, recipient, pubAmount = 2
   });
 }
 
+/**
+ * `/v1/relay/vault` body of a two-input `0x13` / `0x14` spend: a transfer with change and a compact memo or an
+ * X-Wing mail for the recipient or, with `pubAmount`, a withdrawal with change.
+ */
+export function resumableSpend(op, { xwing = false, ttlSlots, validUntilSlot, liveNextSeq = 8, token = false, pubAmount, recipient } = {}) {
+  const common = { programId: PID, payer: op.publicKey, epoch: 0, suiteId: SUITE_2IN_UNION, sb55: CHANGE_BACKUP };
+  const output = pubAmount ? { pubAmount, recipient } : { cmBob: DIGEST, ...(xwing ? { bobXwing: XWING_MAIL } : { bobCh55: COMPACT_MEMO }) };
+  const [nfA, nfB] = [nf(0x71), nf(0x72)];
+  const start = ixStartResumableSpend({
+    ...common, ...output, pstateNonce: 1n, nf1: nfA, nf2: nfB, cmChg: DIGEST, proofBuf: WSOL_MINT, assetId: assetOf(token).assetId,
+    ...(ttlSlots === undefined ? {} : { ttlSlots }),
+    ...(validUntilSlot === undefined ? {} : { validUntilSlot }),
+  });
+  const finish = ixFinishResumableSpend({
+    ...common, ...output, ...assetOf(token), proofState: start.proofStateAddress, proofBuf: WSOL_MINT, liveNextSeq, liveNfCount: 1, nf1: nfA,
+    imtWit1: new Uint8Array(104), nf2: { nf: nfB, imtWit: new Uint8Array(104) }, hasChg: true, hasBob: !pubAmount, memoPage1: 0, ctPage: 0,
+  });
+  return {
+    kind: "resumable_spend", suiteId: SUITE_2IN_UNION, proofBase64: b64(new Uint8Array(18_293).fill(5)),
+    startIxBase64: b64(start.instruction.data), startAccounts: start.instruction.keys, settlementIxBase64: b64(finish.data), settlementAccounts: finish.keys,
+  };
+}
+
 /** Valid 288-byte on-chain `AssetVault` (`AUDRVLT1`) fixture for test chain mocks. */
-export function vaultAccountData({ epoch = 0, minDeposit = 0n } = {}) {
+export function vaultAccountData({
+  epoch = 0, minDeposit = 0n, mint, assetKind = ASSET_KIND.SPL_TOKEN, tokenProgram = SPL_TOKEN_PROGRAM_ID, attester, tvlCap = 0n, trackedTvl = 0n, guard,
+} = {}) {
   const data = new Uint8Array(ASSET_VAULT_SIZE);
   data.set(new TextEncoder().encode(MAGIC.VAULT), 0);
   const dv = new DataView(data.buffer);
   dv.setUint32(8, epoch, true);
   dv.setBigUint64(128, minDeposit, true);
+  if (mint) {
+    deriveAssetId(mint).forEach((limb, i) => dv.setUint32(12 + 4 * i, limb, true));
+    data[20] = assetKind;
+    data.set(base58Decode(mint), 32);
+    data.set(base58Decode(tokenProgram), 64);
+    data.set(base58Decode(vaultAtaPda(PID, epoch, deriveAssetId(mint)).address), 96);
+  }
+  if (guard) {
+    data[24] = 1;
+    [guard.maxOut, guard.maxSingle, guard.windowSlots, guard.windowStart, guard.out, guard.in].forEach((v, i) => dv.setBigUint64(136 + 8 * i, v ?? 0n, true));
+  }
+  dv.setBigUint64(192, tvlCap, true);
+  dv.setBigUint64(200, trackedTvl, true);
+  if (attester) data.set(base58Decode(attester), 208);
   return { owner: PID, lamports: 3_000_000n, data };
 }
 
+/** An open token account, by default for USDC; `state` 2 is a frozen one. `extensions` are Token-2022's, as `[type, bytes]`. */
+export function tokenAccountData({
+  mint = USDC, owner = SYSTEM_PROGRAM_ID, state = 1, tokenProgram = SPL_TOKEN_PROGRAM_ID, extensions = [], delegate = false, closeAuthority = false,
+} = {}) {
+  const tail = extensions.flatMap(([type, bytes]) => [type, 0, bytes.length & 0xff, bytes.length >> 8, ...bytes]);
+  const data = new Uint8Array(tail.length > 0 ? 166 + tail.length : 165);
+  if (tail.length > 0) data.set([2, ...tail], 165);
+  data.set(base58Decode(mint), 0);
+  data.set(base58Decode(owner), 32);
+  data[72] = Number(delegate);
+  data[108] = state;
+  data[129] = Number(closeAuthority);
+  return { owner: tokenProgram, lamports: 2_039_280n, data };
+}
+
+/** Puts what a USDC -> WSOL swap of `nf1` needs on the test chain, unless it is there: the output's vault and the escrow's token accounts. */
+function seedSwapAccounts(nf1) {
+  const escrow = escrowAuthPda(PID, 0, nf1).address;
+  for (const [address, account] of [
+    [assetVaultPda(PID, 0, deriveAssetId(WSOL_MINT)).address, vaultAccountData({ mint: WSOL_MINT })],
+    [usdcAta(escrow), tokenAccountData({ mint: USDC, owner: escrow })],
+    [deriveAssociatedTokenAddress(escrow, WSOL_MINT, SPL_TOKEN_PROGRAM_ID), tokenAccountData({ mint: WSOL_MINT, owner: escrow })],
+  ]) {
+    if (!CHAIN_ACCOUNTS.has(address)) CHAIN_ACCOUNTS.set(address, account);
+  }
+}
+
+/** `0x05 ExecViaEscrowMasp`: a USDC -> WSOL swap in one transaction, with change, an input refund and three memos. */
+export function atomicSwap(op, nfByte, { routerAccs, minOut = 1n, swapInAmount = 1_000n, liveNextSeq = 8, memoPage = 0, extra = {} } = {}) {
+  const nf1 = nf(nfByte);
+  seedSwapAccounts(nf1);
+  const escrow = escrowAuthPda(PID, 0, nf1).address;
+  return ixExecViaEscrowMasp({
+    programId: PID, payer: op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, targetSeq: liveNextSeq, liveNextSeq, liveNfCount: 1,
+    nf1, imtWit1: new Uint8Array(72), cmChg: DIGEST, sb55: CHANGE_BACKUP, swapInAmount, relayerFee: 0n, minOut, refundLeftover: true,
+    srcAssetId: deriveAssetId(USDC), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
+    escrowSrcAta: usdcAta(escrow), escrowDstAta: deriveAssociatedTokenAddress(escrow, WSOL_MINT, SPL_TOKEN_PROGRAM_ID),
+    dstAssetId: deriveAssetId(WSOL_MINT), dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID,
+    routerProg: ROUTER_PROGRAM, routerAccs: routerAccs ?? routerAccounts(nf1, 8), routerIxData: new Uint8Array(8).fill(1),
+    recBundle: new Uint8Array(146).fill(1), memoPage1: memoPage, proofInline: new Uint8Array(0), ...extra,
+  });
+}
+
 /** `0x0D OpenDefiEscrow` for a USDC -> WSOL swap whose router call takes `routerAccs`. */
-export function heavyOpen(op, nfByte, { swapInAmount = 1_000_000n, relayerFee = 0n, routerAccs, routerIxData, liveNextSeq = 8, expirySlot = 100_000n, seedSrcVault = true } = {}) {
+export function heavyOpen(op, nfByte, { swapInAmount = 1_000_000n, relayerFee = 0n, routerAccs, routerIxData, liveNextSeq = 8, expirySlot = 100_000n, seedSrcVault = true, recBundle = new Uint8Array(146).fill(1) } = {}) {
   const nf1 = nf(nfByte);
   const escrowAuth = escrowAuthPda(PID, 0, nf1).address;
   const { routerIxHash, routerAccsHash } = hashRouterSpec(routerIxData, routerAccs);
@@ -179,12 +287,13 @@ export function heavyOpen(op, nfByte, { swapInAmount = 1_000_000n, relayerFee = 
     srcAssetId: deriveAssetId(USDC), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
     escrowSrcAta: usdcAta(escrowAuth), escrowDstAta: deriveAssociatedTokenAddress(escrowAuth, WSOL_MINT, SPL_TOKEN_PROGRAM_ID),
     dstAssetId: deriveAssetId(WSOL_MINT), routerProg: ROUTER_PROGRAM, routerIxHash, routerAccsHash,
-    recBundle: new Uint8Array(146).fill(1), feeAta: relayerFee > 0n ? usdcAta(op.publicKey) : undefined, memoPage: 0,
+    recBundle, feeAta: relayerFee > 0n ? usdcAta(op.publicKey) : undefined, memoPage: 0,
     proofInline: new Uint8Array(0),
   });
   if (seedSrcVault && !CHAIN_ACCOUNTS.has(ix.keys[7].pubkey)) {
     CHAIN_ACCOUNTS.set(ix.keys[7].pubkey, vaultAccountData());
   }
+  seedSwapAccounts(nf1);
   return ix;
 }
 
@@ -287,7 +396,7 @@ export const holdLamports = (policy, lamports, part = "relay") =>
 
 /** A counter store behind asynchronous calls, as a shared one is; `before` and `after` see every call. */
 export const remoteStore = (backing, { before = async () => {}, after = async () => {} } = {}) =>
-  Object.fromEntries(["apply", "add", "subtract", "get", "set"].map((m) => [m, async (...args) => {
+  Object.fromEntries(["apply", "add", "subtract", "get", "set", ...(backing.getAll ? ["getAll"] : [])].map((m) => [m, async (...args) => {
     await before(m, args);
     const result = backing[m](...args);
     await after(m, args, result);

@@ -138,8 +138,9 @@ function parseIpv6Groups(ip: string): number[] | null {
 
 /**
  * Rate-limit bucket for a client address: an IPv4 address is its own bucket and an IPv6 address
- * shares one bucket with its whole /64, so a delegated prefix cannot mint fresh buckets. Anything
- * that is not an IP address lands in a single shared bucket.
+ * shares one bucket with its whole /64, so a delegated prefix cannot mint fresh buckets. A port, as in
+ * `203.0.113.9:4711` or `[2001:db8::1]:4711`, is ignored. Anything that is not an IP address lands in a
+ * single shared bucket.
  */
 export function rateLimitKeyForAddress(raw: string | null | undefined): string {
   if (typeof raw !== "string") return "unknown";
@@ -149,6 +150,9 @@ export function rateLimitKeyForAddress(raw: string | null | undefined): string {
     const end = ip.indexOf("]");
     if (end < 0) return "unknown";
     ip = ip.slice(1, end);
+  } else {
+    // Some proxies append the client's port. After a dotted address a colon can only start one.
+    ip = ip.replace(/(\.\d{1,3}):\d{1,5}$/, "$1");
   }
   const zone = ip.indexOf("%");
   if (zone >= 0) ip = ip.slice(0, zone);
@@ -160,6 +164,17 @@ export function rateLimitKeyForAddress(raw: string | null | undefined): string {
     return `v4:${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`;
   }
   return `v6:${g.slice(0, 4).map((x) => x.toString(16)).join(":")}`;
+}
+
+/**
+ * The networks a rate-limit bucket belongs to, narrowest first: an IPv4 address on its own, and an IPv6
+ * /64 with the /56 and the /48 around it. A provider hands one customer anything from a /64 to a /48, so
+ * a limit counted by /64 alone is one the holder of a wider prefix walks past by changing address.
+ */
+export function clientNetworks(clientKey: string): string[] {
+  const v6 = /^v6:([0-9a-f]+:[0-9a-f]+:[0-9a-f]+):([0-9a-f]+)$/.exec(clientKey);
+  if (!v6) return [clientKey];
+  return [clientKey, `v6/56:${v6[1]}:${(Number.parseInt(v6[2], 16) >> 8).toString(16)}`, `v6/48:${v6[1]}`];
 }
 
 export type ClientAddressSource =

@@ -21,31 +21,64 @@ export interface BoundedFetchOptions {
   maxBytes?: number;
 }
 
+/**
+ * Collects a stream of at most `maxBytes` in one buffer that grows with it. Chunks are copied, never
+ * kept, so memory follows the bytes received and not the number of pieces a sender cuts them into.
+ */
+export class ByteCollector {
+  private readonly maxBytes: number;
+  private buffer = new Uint8Array(0);
+  private length = 0;
+
+  constructor(maxBytes: number) {
+    this.maxBytes = maxBytes;
+  }
+
+  /** Adds a chunk, or returns `false` and drops what it holds when that is more than `maxBytes`. */
+  push(chunk: Uint8Array): boolean {
+    const needed = this.length + chunk.byteLength;
+    if (needed > this.maxBytes) {
+      this.buffer = new Uint8Array(0);
+      this.length = 0;
+      return false;
+    }
+    if (needed > this.buffer.length) {
+      const grown = new Uint8Array(Math.min(this.maxBytes, Math.max(needed, this.buffer.length * 2, 4_096)));
+      grown.set(this.buffer.subarray(0, this.length));
+      this.buffer = grown;
+    }
+    this.buffer.set(chunk, this.length);
+    this.length = needed;
+    return true;
+  }
+
+  /** Bytes of memory held, which can be more than were received. */
+  get heldBytes(): number {
+    return this.buffer.length;
+  }
+
+  bytes(): Uint8Array<ArrayBuffer> {
+    return this.buffer.subarray(0, this.length);
+  }
+}
+
 async function readBodyCapped(resp: Response, maxBytes: number, fail: (kind: "too_large" | "network") => UpstreamError): Promise<Uint8Array> {
   const declared = Number(resp.headers.get("content-length") ?? "");
-  if (Number.isFinite(declared) && declared > maxBytes) throw fail("too_large");
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await resp.body?.cancel().catch(() => {});
+    throw fail("too_large");
+  }
   if (!resp.body) return new Uint8Array(0);
   const reader = resp.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
+  const body = new ByteCollector(maxBytes);
   for (;;) {
     const { done, value } = await reader.read();
-    if (done) break;
-    if (!value) continue;
-    total += value.byteLength;
-    if (total > maxBytes) {
+    if (done) return body.bytes();
+    if (value && !body.push(value)) {
       await reader.cancel().catch(() => {});
       throw fail("too_large");
     }
-    chunks.push(value);
   }
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) {
-    out.set(c, off);
-    off += c.byteLength;
-  }
-  return out;
 }
 
 /** Fetches `url` and returns its JSON body, or throws `UpstreamError`. */
@@ -107,15 +140,20 @@ export async function fetchJsonBounded(
   }
 }
 
+/**
+ * Who an RPC call is for. `"public"` calls are made on behalf of a request that has not committed
+ * operator funds and are refused once the upstream's per-minute ceiling is reached. `"lookup"` calls
+ * are public calls about something the caller picked, such as a mint nobody configured: they can use
+ * only part of that ceiling, so that a few callers cannot use up what everybody needs. `"relay"` calls
+ * belong to a relay already in flight (or to scheduled maintenance) and are always sent, but still counted.
+ */
+export type RpcPriority = "public" | "lookup" | "relay";
+
 export interface RpcCallOptions {
   timeoutMs?: number;
   maxBytes?: number;
-  /**
-   * `"public"` calls are made on behalf of a request that has not committed operator funds and are
-   * refused once the upstream's per-minute ceiling is reached. `"relay"` calls belong to a relay
-   * already in flight (or to scheduled maintenance) and are always sent, but still counted.
-   */
-  priority?: "public" | "relay";
+  /** `"public"` unless stated. */
+  priority?: RpcPriority;
 }
 
 /** Bounded Solana JSON-RPC client shared by the ledger sync, mint inspector and relay executor. */
@@ -134,7 +172,7 @@ export class JsonRpcClient {
     if (this.budget) {
       if (opts?.priority === "relay") {
         await this.budget.record();
-      } else if (!(await this.budget.tryConsume())) {
+      } else if (!(await (opts?.priority === "lookup" ? this.budget.tryConsumeLookup() : this.budget.tryConsume()))) {
         throw new GatewayHttpError(
           503,
           "UPSTREAM_BUSY",

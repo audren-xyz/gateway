@@ -12,7 +12,7 @@ import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 
-test("Node Gateway resolved SDK WASM artifact matches canonical digest and loads with verifyDigest=true", async () => {
+test("Node Gateway resolved SDK WASM artifact matches canonical digest and loads with verifyDigest=true", async (t) => {
   const req = createRequire(import.meta.url);
   const wasmPath = req.resolve("@audren-xyz/sdk/wasm/audren_prover.wasm");
   const wasmBytes = new Uint8Array(readFileSync(wasmPath));
@@ -20,6 +20,19 @@ test("Node Gateway resolved SDK WASM artifact matches canonical digest and loads
   assert.equal(createHash("sha256").update(wasmBytes).digest("hex"), CANONICAL_WASM_SHA256);
   const prover = await AudrenWasmProver.fromBytes(wasmBytes, true);
   assert.ok(prover);
+
+  // A prover that failed to start is tried again; one that started is kept.
+  let starts = 0;
+  t.mock.method(AudrenWasmProver, "fromBytes", async () => {
+    starts += 1;
+    if (starts === 1) throw new Error("out of memory");
+    return { verifySpend: () => true };
+  });
+  const { verifyProof } = createNodeGatewayDepsFromEnv({ CLUSTER: "devnet", SOLANA_RPC_URL: "http://127.0.0.1:8899" }, rpcDown);
+  await assert.rejects(async () => verifyProof({}), /out of memory/);
+  assert.equal(await verifyProof({}), true);
+  assert.equal(await verifyProof({}), true);
+  assert.equal(starts, 2);
 });
 
 const rpcDown = async () =>

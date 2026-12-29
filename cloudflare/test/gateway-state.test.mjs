@@ -57,7 +57,7 @@ test("GatewayState counts exactly like the in-process store, admits no more than
       const step = [
         () => ["add", key, rand(8), 20, 600_000],
         () => ["subtract", key, rand(12)],
-        () => ["get", key],
+        () => (rand(2) ? ["get", key] : ["getAll", ["k0", key, "never-set", "k3"]]),
         () => ["set", key, rand(30) + 0.5, 600_000],
         () => ["apply", Array.from({ length: 1 + rand(4) }, () => {
           const k = `k${rand(5)}`;
@@ -110,13 +110,16 @@ test("A state object that cannot be reached is a 503; only calls that may run tw
         if (failures-- > 0) throw Object.assign(new Error("internal detail"), error);
         return method === "getOperation" ? null : 5;
       };
-      return { calls, getByName: () => ({ apply: answer("apply"), add: answer("add"), subtract: answer("subtract"), get: answer("get"), set: answer("set"), getOperation: answer("getOperation"), setOperation: answer("setOperation") }) };
+      return { calls, getByName: () => ({ apply: answer("apply"), add: answer("add"), subtract: answer("subtract"), get: answer("get"), getAll: answer("getAll"), set: answer("set"), getOperation: answer("getOperation"), setOperation: answer("setOperation") }) };
     };
     const is503 = (e) => e.status === 503 && e.code === "GATEWAY_BUSY" && !/internal detail/.test(e.message);
 
     const flaky = namespace(2, { retryable: true });
     assert.equal(await sharedCounterStore(flaky).get("k"), 5);
     assert.deepEqual(flaky.calls, ["get", "get", "get"]);
+    const several = namespace(2, { retryable: true });
+    assert.equal(await sharedCounterStore(several).getAll(["k", "l"]), 5);
+    assert.deepEqual(several.calls, ["getAll", "getAll", "getAll"], "all of them in one call");
     const guarded = namespace(2, { retryable: true });
     await sharedCounterStore(guarded).apply([{ op: "expect", key: "k", value: 0 }, { op: "add", key: "k", amount: 1, limit: 1, ttlMs: 1 }]);
     assert.deepEqual(guarded.calls, ["apply", "apply", "apply"]);

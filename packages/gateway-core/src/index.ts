@@ -12,6 +12,7 @@ export {
 export * from "./errors.js";
 export * from "./bounds.js";
 export * from "./counter-store.js";
+export * from "./shared-reads.js";
 export * from "./env-config.js";
 export * from "./bounded-fetch.js";
 export * from "./settlement-accounts.js";

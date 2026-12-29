@@ -69,6 +69,11 @@ export class GatewayState extends DurableObject {
     return this.counter(key, Date.now()) ?? 0;
   }
 
+  getAll(keys: readonly string[]): number[] {
+    const now = Date.now();
+    return keys.map((key) => this.counter(key, now) ?? 0);
+  }
+
   async set(key: string, value: number, ttlMs: number): Promise<void> {
     this.ctx.storage.sql.exec("INSERT OR REPLACE INTO counters (key, value, expires_at) VALUES (?, ?, ?)", key, value, Date.now() + ttlMs);
     await this.scheduleSweep();

@@ -1,4 +1,4 @@
-# `@audren-xyz/gateway-conformance` (`v1.6.1`)
+# `@audren-xyz/gateway-conformance` (`v1.7.0`)
 
 Black-box HTTP conformance runner for any live `audren-gateway/v1` deployment.
 
@@ -18,6 +18,8 @@ Ten checks, about 97 rate-limit units against the default budget of 120 a minute
 8. Error bodies are `{ error: UPPER_SNAKE_CODE, message, details? }`, and the info and error responses probed carry `nosniff` and `no-store` (`/v1/ledger/pages` is public and cacheable for 2 s; it is not part of this check).
 9. Relay routes bound their inputs (oversized pubkeys, relays without accounts, malformed `operationId` escapes) before doing any work. A gateway that reports `relayMode: "operator-signed"` must answer these with `400`; one without an operator key may answer `503`.
 10. `/v1/ledger/pages`: returns valid `snapshotNextSeq`, 64-hex `snapshotId`, `programId`, `epoch`, and base64 `poolBase64`/`configBase64`, and rejects a mismatched `snapshotId` with `409 SNAPSHOT_CHANGED`.
+
+The gateway under test can be anybody's, so the runner talks to the address you give it and nowhere else: a redirect is a failed check and is not followed, an answer over 4 MB or slower than 30 seconds fails its check, and the report repeats at most 300 characters of what a gateway sent.
 
 The runner does not send a valid proof, so it does not show that a gateway can settle: use the SDK's end-to-end script against a funded gateway for that.
 

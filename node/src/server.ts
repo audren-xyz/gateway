@@ -12,6 +12,7 @@ import { pathToFileURL } from "node:url";
 import { AudrenWasmProver } from "@audren-xyz/sdk/prover";
 import {
   buildCorsHeaders,
+  ByteCollector,
   createGatewayHandler,
   createGmaAddressDeriver,
   DEFAULT_PROGRAM_ID,
@@ -21,6 +22,7 @@ import {
   JupiterPriceOracle,
   parseOperatorSecretKey,
   ProofBufSlotAllocator,
+  rateLimitKeyForAddress,
   resolveClientAddress,
   SolanaRpcGmaProvider,
   SolanaRpcMintInspector,
@@ -44,6 +46,17 @@ import {
   refundExpiredSwaps,
   sweepProofAccounts,
 } from "@audren-xyz/gateway-core";
+import {
+  answerDeadlineMs,
+  BytesInFlight,
+  HEADERS_TIMEOUT_MS,
+  MAX_BODY_BYTES,
+  MAX_CONNECTIONS,
+  MAX_CONNECTIONS_PER_CLIENT,
+  REQUEST_TIMEOUT_MS,
+  Tally,
+  TIMEOUT_CHECK_INTERVAL_MS,
+} from "./limits.js";
 
 const nodeRequire = createRequire(import.meta.url);
 let nodeProverPromise: Promise<AudrenWasmProver> | null = null;
@@ -51,6 +64,8 @@ function getNodeWasmProver(): Promise<AudrenWasmProver> {
   if (!nodeProverPromise) {
     const wasmPath = nodeRequire.resolve("@audren-xyz/sdk/wasm/audren_prover.wasm");
     nodeProverPromise = AudrenWasmProver.fromBytes(new Uint8Array(readFileSync(wasmPath)), true);
+    // A start that failed is not kept, so the next request tries again.
+    nodeProverPromise.catch(() => (nodeProverPromise = null));
   }
   return nodeProverPromise;
 }
@@ -63,6 +78,8 @@ const LEDGER_MAINTENANCE_INTERVAL_MS = 15_000;
 const SWAP_REFUND_INTERVAL_MS = 2 * 60_000;
 /** How often stale operator `ProofBuf` / `ProofState` accounts are swept. */
 const PROOF_ACCOUNT_SWEEP_INTERVAL_MS = 10 * 60_000;
+/** How often connections that ended early are reported, in one line. */
+const DISCONNECT_REPORT_INTERVAL_MS = 60_000;
 
 type NodeGatewayDeps = GatewayRouterDeps & {
   /** Where the client address used for rate limiting comes from (the TCP peer by default). */
@@ -139,7 +156,10 @@ function createNodeGatewayDeps(opts: {
   );
   const pool = new ProofBufSlotAllocator({ programId, feePayer, maxConcurrent: opts.maxConcurrentProofs ?? 4 });
 
-  const inspector = new SolanaRpcMintInspector(opts.rpcUrl, opts.fetch, { budget: rpcBudget });
+  const inspector = new SolanaRpcMintInspector(opts.rpcUrl, opts.fetch, {
+    budget: rpcBudget,
+    knownMints: [...Object.keys(opts.mintRates ?? {}), ...Object.keys(opts.feeAtas ?? {}), ...(opts.livePriceMints ?? []), ...(opts.supportedMints ?? [])],
+  });
   const oracleMode = opts.priceOracle ?? (cluster === "mainnet-beta" ? "jupiter" : "static");
   const priceOracle =
     oracleMode === "jupiter"
@@ -214,12 +234,73 @@ function createNodeGatewayDeps(opts: {
   };
 }
 
-const MAX_BODY_BYTES = 512 * 1024;
 /** How much more of a refused oversized body is read and thrown away, and for how long, before the connection is cut. */
 const OVERSIZE_DISCARD_BYTES = 8 * 1024 * 1024;
 const OVERSIZE_DISCARD_MS = 5_000;
 /** Methods the gateway routes; anything else is answered by the adapter without building a request. */
 const ADAPTER_METHODS = new Set(["GET", "HEAD", "POST", "OPTIONS"]);
+
+/** Longest error message the adapter writes to its log. */
+const MAX_LOGGED_MESSAGE_CHARS = 300;
+
+/** Reads and throws away what a client still sends after its answer, so that it can finish and read it, up to a limit. */
+function discardRest(req: http.IncomingMessage): void {
+  let discarded = 0;
+  const cutOff = setTimeout(() => req.destroy(), OVERSIZE_DISCARD_MS).unref();
+  req.on("data", (chunk: Buffer) => {
+    discarded += chunk.length;
+    if (discarded > OVERSIZE_DISCARD_BYTES) req.destroy();
+  });
+  req.on("end", () => clearTimeout(cutOff));
+  req.on("close", () => clearTimeout(cutOff));
+  req.resume();
+}
+
+/** The Fetch form of a request, whose body is received when it is first read. `null` when the request makes no valid URL. */
+function toWebRequest(
+  req: http.IncomingMessage,
+  headers: Record<string, string>,
+  port: number,
+  receive: () => Promise<Uint8Array>,
+): Request | null {
+  const host = req.headers.host ?? `127.0.0.1:${port}`;
+  const url = `http://${host}${req.url ?? "/"}`;
+  // A Host is a name and a port: credentials, a path or a query in it are refused.
+  if (/[/?#\\@]/.test(host) || !URL.canParse(url)) return null;
+  const init: RequestInit & { duplex?: "half" } = { method: req.method, headers };
+  if (req.method === "POST") {
+    init.duplex = "half";
+    init.body = new ReadableStream<Uint8Array>(
+      {
+        async pull(controller) {
+          controller.enqueue(await receive());
+          controller.close();
+        },
+      },
+      { highWaterMark: 0 },
+    );
+  }
+  return new Request(url, init);
+}
+
+/** Closes connections beyond `MAX_CONNECTIONS_PER_CLIENT` from one address. */
+function limitConnectionsPerClient(server: http.Server): void {
+  const open = new Map<string, number>();
+  server.on("connection", (socket) => {
+    const client = rateLimitKeyForAddress(socket.remoteAddress);
+    const count = (open.get(client) ?? 0) + 1;
+    if (count > MAX_CONNECTIONS_PER_CLIENT) {
+      socket.destroy();
+      return;
+    }
+    open.set(client, count);
+    socket.once("close", () => {
+      const left = (open.get(client) ?? 1) - 1;
+      if (left > 0) open.set(client, left);
+      else open.delete(client);
+    });
+  });
+}
 
 export function startNodeGatewayServer(
   deps: GatewayRouterDeps,
@@ -231,6 +312,7 @@ export function startNodeGatewayServer(
     ledgerIntervalMs?: number;
     refundIntervalMs?: number;
     sweepIntervalMs?: number;
+    disconnectReportIntervalMs?: number;
   },
 ): Promise<{ server: http.Server; url: string; stop: () => void }> {
   const bindHost = opts?.host ?? "127.0.0.1";
@@ -262,111 +344,110 @@ export function startNodeGatewayServer(
       ]
     : [];
 
-  const server = http.createServer(async (req, res) => {
-    const refuse = (status: number, error: string, message: string, extraHeaders: Record<string, string> = {}): void => {
-      res.writeHead(status, { "content-type": "application/json", "x-content-type-options": "nosniff", "cache-control": "no-store", ...extraHeaders });
-      res.end(JSON.stringify({ error, message }));
-    };
-    try {
-      if (!ADAPTER_METHODS.has(req.method ?? "")) {
-        req.resume();
-        refuse(405, "METHOD_NOT_ALLOWED", "This gateway answers GET, HEAD, POST and OPTIONS.", { allow: "GET, HEAD, POST, OPTIONS" });
-        return;
-      }
-      const host = req.headers.host ?? `127.0.0.1:${port}`;
-      const url = `http://${host}${req.url ?? "/"}`;
-      if (!URL.canParse(url)) {
-        req.resume();
-        refuse(400, "INVALID_REQUEST", "Malformed Host header or request target.");
-        return;
-      }
-      const headers: Record<string, string> = {};
-      for (const [k, v] of Object.entries(req.headers)) {
-        if (typeof v === "string") headers[k] = v;
-        else if (Array.isArray(v)) headers[k] = v.join(", ");
-      }
-      // The rate-limit identity is resolved here, from the socket or from the one proxy header this
-      // deployment was configured to trust, and handed to the router out of band.
-      const clientAddress = resolveClientAddress(
-        { get: (name) => headers[name] ?? null },
-        req.socket.remoteAddress,
-        clientAddressSource,
-      );
+  const inFlight = new BytesInFlight();
+  const disconnects = new Tally(opts?.disconnectReportIntervalMs ?? DISCONNECT_REPORT_INTERVAL_MS, (count) =>
+    console.warn(
+      JSON.stringify({ level: "warn", route: "node-adapter", message: `${count} requests ended because the client disconnected or was too slow.` }),
+    ),
+  );
 
-      // A body over the cap is answered as soon as the cap is passed (or declared). What is still
-      // arriving is discarded, not kept, so a client in the middle of sending can read the answer; a
-      // sender that keeps going past `OVERSIZE_DISCARD_BYTES` or `OVERSIZE_DISCARD_MS` is cut off.
-      const refuseOversized = (): void => {
-        const corsHeaders = buildCorsHeaders(new Request(url, { method: req.method, headers }), deps.policy.config.corsOrigins);
-        res.writeHead(413, corsHeaders);
-        res.end(JSON.stringify({ error: "PAYLOAD_TOO_LARGE", message: "Request body exceeds 512 KiB limit." }));
-        let discarded = 0;
-        const cutOff = setTimeout(() => req.destroy(), OVERSIZE_DISCARD_MS);
-        cutOff.unref();
-        req.on("data", (c: Buffer) => {
-          discarded += c.length;
-          if (discarded > OVERSIZE_DISCARD_BYTES) req.destroy();
-        });
-        req.on("close", () => clearTimeout(cutOff));
-        req.resume();
+  const server = http.createServer(
+    { headersTimeout: HEADERS_TIMEOUT_MS, requestTimeout: REQUEST_TIMEOUT_MS, connectionsCheckingInterval: TIMEOUT_CHECK_INTERVAL_MS },
+    async (req, res) => {
+      const send = (status: number, headers: Record<string, string>, body: string | Buffer): void => {
+        // A client that does not read its answer in time is disconnected, which frees the answer.
+        const cutOff = setTimeout(() => res.destroy(), answerDeadlineMs(body.length)).unref();
+        res.on("close", () => clearTimeout(cutOff));
+        res.writeHead(status, headers);
+        res.end(body);
+        if (!req.complete) discardRest(req);
       };
-      const declared = Number(req.headers["content-length"] ?? "");
-      if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
-        refuseOversized();
-        return;
-      }
-      const chunks: Buffer[] = [];
-      let totalBytes = 0;
-      let oversized = false;
-      await new Promise<void>((resolve, reject) => {
-        req.on("data", (c: Buffer) => {
-          if (oversized) return;
-          totalBytes += c.length;
-          if (totalBytes > MAX_BODY_BYTES) {
-            oversized = true;
-            chunks.length = 0;
-            resolve();
-            return;
-          }
-          chunks.push(c);
-        });
-        req.on("end", resolve);
-        req.on("error", reject);
+      const refuse = (status: number, error: string, message: string, extraHeaders: Record<string, string> = {}, details?: { errorId: string }): void =>
+        send(
+          status,
+          { "content-type": "application/json", "x-content-type-options": "nosniff", "cache-control": "no-store", ...extraHeaders },
+          JSON.stringify({ error, message, ...(details ? { details } : {}) }),
+        );
+      /** Logs a failure of the gateway itself and returns the id its answer names it by. */
+      const logFailure = (name: string, message: string): { errorId: string } => {
+        const errorId = randomBytes(8).toString("hex");
+        console.error(JSON.stringify({ level: "error", errorId, route: "node-adapter", name, message: message.slice(0, MAX_LOGGED_MESSAGE_CHARS) }));
+        return { errorId };
+      };
+      // A client that goes away is not a failure of the gateway, and anybody can do it thousands of times.
+      req.on("error", () => {});
+      res.on("error", () => {});
+      res.on("close", () => {
+        if (!res.writableFinished) disconnects.add();
       });
-      if (oversized) {
-        refuseOversized();
-        return;
+      try {
+        if (!ADAPTER_METHODS.has(req.method ?? "")) {
+          refuse(405, "METHOD_NOT_ALLOWED", "This gateway answers GET, HEAD, POST and OPTIONS.", { allow: "GET, HEAD, POST, OPTIONS" });
+          return;
+        }
+        const headers: Record<string, string> = {};
+        for (const [k, v] of Object.entries(req.headers)) {
+          if (typeof v === "string") headers[k] = v;
+          else if (Array.isArray(v)) headers[k] = v.join(", ");
+        }
+        // The rate-limit identity is resolved here, from the socket or from the one proxy header this
+        // deployment was configured to trust, and handed to the router out of band.
+        const clientAddress = resolveClientAddress(
+          { get: (name) => headers[name] ?? null },
+          req.socket.remoteAddress,
+          clientAddressSource,
+        );
+        const memory = inFlight.open(rateLimitKeyForAddress(clientAddress));
+        res.on("close", () => memory.release());
+
+        // The router reads the body after it has checked the client's rate limit: until then nothing of it is kept.
+        let unread: "PAYLOAD_TOO_LARGE" | "GATEWAY_BUSY" | undefined;
+        const receive = (): Promise<Uint8Array> =>
+          new Promise((resolve, reject) => {
+            const body = new ByteCollector(MAX_BODY_BYTES);
+            const giveUp = (why: typeof unread): void => {
+              unread = why;
+              req.removeAllListeners("data");
+              reject(new Error(why));
+            };
+            if (Number(req.headers["content-length"]) > MAX_BODY_BYTES) return giveUp("PAYLOAD_TOO_LARGE");
+            // Its "close" has been and gone, so nothing below would ever end the wait.
+            if (req.destroyed) return reject(new Error("The client disconnected"));
+            req.on("close", () => reject(new Error("The client disconnected")));
+            req.on("end", () => resolve(body.bytes()));
+            req.on("data", (chunk: Buffer) => {
+              if (!body.push(chunk)) giveUp("PAYLOAD_TOO_LARGE");
+              else if (!memory.resize(body.heldBytes)) giveUp("GATEWAY_BUSY");
+            });
+          });
+        const webReq = toWebRequest(req, headers, port, receive);
+        if (!webReq) {
+          refuse(400, "INVALID_REQUEST", "Malformed Host header or request target.");
+          return;
+        }
+        const webRes = await handler(webReq, { clientAddress });
+        const answer = Buffer.from(await webRes.arrayBuffer());
+        if (res.destroyed) return;
+        if (unread === "PAYLOAD_TOO_LARGE") {
+          send(413, buildCorsHeaders(webReq, deps.policy.config.corsOrigins), JSON.stringify({ error: unread, message: "Request body exceeds 512 KiB limit." }));
+        } else if (unread === "GATEWAY_BUSY" || !memory.resize(answer.length)) {
+          const message = "This gateway is sending or receiving as much as it can hold right now. Retry in a few seconds.";
+          refuse(503, "GATEWAY_BUSY", message, { ...buildCorsHeaders(webReq, deps.policy.config.corsOrigins), "retry-after": "5" }, logFailure("GATEWAY_BUSY", message));
+        } else {
+          send(webRes.status, Object.fromEntries(webRes.headers.entries()), answer);
+        }
+      } catch (err) {
+        // A failure outside the router (building the Fetch request, writing the response) answers with
+        // the router's own error contract: a generic body whose `details.errorId` names the log line
+        // that carries the cause.
+        const failure = logFailure(err instanceof Error ? err.name : typeof err, err instanceof Error ? err.message : String(err));
+        if (res.headersSent) res.destroy();
+        else refuse(500, "INTERNAL_ERROR", `Internal gateway error (ref ${failure.errorId}).`, {}, failure);
       }
-      const body =
-        chunks.length > 0 && req.method !== "GET" && req.method !== "HEAD" ? Buffer.concat(chunks) : undefined;
-      const webReq = new Request(url, { method: req.method, headers, body });
-      const webRes = await handler(webReq, { clientAddress });
-      res.writeHead(webRes.status, Object.fromEntries(webRes.headers.entries()));
-      res.end(Buffer.from(await webRes.arrayBuffer()));
-    } catch (err) {
-      // A failure outside the router (building the Fetch request, writing the response) answers with
-      // the router's own error contract: a generic body whose `details.errorId` names the log line
-      // that carries the cause.
-      const errorId = randomBytes(8).toString("hex");
-      console.error(
-        JSON.stringify({
-          level: "error",
-          errorId,
-          route: "node-adapter",
-          name: err instanceof Error ? err.name : typeof err,
-          message: err instanceof Error ? err.message : String(err),
-        }),
-      );
-      if (res.headersSent) {
-        res.destroy();
-        return;
-      }
-      res.writeHead(500, { "content-type": "application/json", "x-content-type-options": "nosniff", "cache-control": "no-store" });
-      res.end(
-        JSON.stringify({ error: "INTERNAL_ERROR", message: `Internal gateway error (ref ${errorId}).`, details: { errorId } }),
-      );
-    }
-  });
+    },
+  );
+  server.maxConnections = MAX_CONNECTIONS;
+  if (clientAddressSource.kind === "socket") limitConnectionsPerClient(server);
 
   return new Promise((resolve) => {
     server.listen(port, bindHost, () => {
@@ -378,6 +459,7 @@ export function startNodeGatewayServer(
         url: `http://${displayHost}:${actualPort}`,
         stop: () => {
           for (const timer of timers) clearInterval(timer);
+          disconnects.flush();
           server.close();
         },
       });
@@ -489,7 +571,7 @@ export function createNodeGatewayDepsFromEnv(env: NodeJS.ProcessEnv, fetchImpl?:
     maxTxSize,
     signerScheme,
     clientAddressSource,
-    corsOrigins: env.CORS_ORIGINS ? env.CORS_ORIGINS.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
+    corsOrigins: env.CORS_ORIGINS !== undefined ? env.CORS_ORIGINS.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
     configBlockers,
     fetch: fetchImpl,
   });

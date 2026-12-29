@@ -66,6 +66,7 @@ test("A settlement that is the first to need a ledger page opens it in its own t
 
   // The same settlement failing on-chain costs its transaction fees and no page.
   const chain = mockChain();
+  chain.failCode = 7_124;
   chain.holdBack = (tx) => {
     if (tx.instructions.some((i) => i.programId === PID && i.data[0] === 0x04)) chain.failed.add(tx.signature);
     return false;
@@ -540,7 +541,8 @@ test("The sweep closes a proof account it has known for 15 minutes, on any insta
     fetch: rpcFetch({
       getProgramAccounts: (params) => {
         assert.equal(params[0], PID);
-        assert.deepEqual(params[1].dataSlice, { offset: 0, length: 0 });
+        const forStates = params[1].filters.some((f) => f.dataSize === 4_288);
+        assert.deepEqual(params[1].dataSlice, forStates ? { offset: 4_272, length: 8 } : { offset: 0, length: 0 });
         filters.push(params[1].filters);
         return (params[1].filters.some((f) => f.dataSize === 4_288) ? listed.states : listed.bufs)
           .map((pubkey) => ({ pubkey, account: { data: ["", "base64"], owner: PID, lamports: 1 } }));
@@ -571,4 +573,34 @@ test("The sweep closes a proof account it has known for 15 minutes, on any insta
   // A gateway without an operator key has nothing to sweep and makes no RPC call.
   const keyless = new SolanaRpcRelayExecutor({ rpcUrl: "https://rpc.test", programId: PID, fetch: async () => { throw new Error("no RPC call expected"); } });
   assert.deepEqual(await keyless.sweepStaleProofAccounts(seen), { closed: [], kept: 0 });
+});
+
+test("A pool that turns out to be paused when the ledger is read again gets no quote", async () => {
+  const sync = usedLedger({ pagesToOpen: [ledgerPageRef(PID, 0, "leaf", 1)] });
+  // What was read half a minute ago is not paused; what is read now is.
+  sync.syncWithTtl = async (maxAgeMs) => { if (maxAgeMs <= 2_000) sync.snapshot().paused = 2; return sync.snapshot(); };
+  const { handler } = routedGateway({ sync });
+  const res = await bodyOf(await handler(post("/v1/quote", { operation: "exit", mint: SYSTEM_PROGRAM_ID })));
+  assert.deepEqual([res.http, res.error], [503, "POOL_PAUSED"], JSON.stringify(res));
+});
+
+test("A store in memory reads all its counters as of one moment", () => {
+  let now = 100;
+  let ticks = 0;
+  const store = new InMemoryCounterStore({ now: () => now + ticks++ });
+  for (const key of ["a", "b"]) store.set(key, 42, 10);
+  const [first, second] = [100 + 10, 101 + 10]; // when they expire
+  for (now = 105; now <= second; now++) {
+    ticks = 0;
+    assert.deepEqual(store.getAll(["a", "b", "a"]), [now < first ? 42 : 0, now < second ? 42 : 0, now < first ? 42 : 0], `at ${now}`);
+    ticks = 0;
+    const both = [{ op: "atLeast", key: "b", value: 42 }, { op: "atLeast", key: "b", value: 42 }];
+    assert.equal(store.apply(both), now < second, `at ${now}`);
+  }
+});
+
+test("An operation store without room for a running relay is refused when it is made, with what to do", async () => {
+  for (const maxEntries of [1, 0, -5, NaN]) assert.throws(() => new InMemoryOperationStore({ maxEntries }), /at least 2 entries.*Leave maxEntries out/);
+  const gw = liveGateway({ operations: new InMemoryOperationStore({ maxEntries: 2 }) });
+  assert.equal((await relayCard(gw.handler, usdcCard(gw.op).tap(), { operationId: "op_small" })).status, 200);
 });

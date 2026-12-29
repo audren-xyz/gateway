@@ -382,7 +382,21 @@ test("Cloudflare runtime: relay work is registered with waitUntil, the operator 
   assert.equal((await rt.handler(from("203.0.113.77"))).status, 200);
 });
 
-test("Cloudflare Worker resolved SDK WASM artifact matches canonical digest & compiles cleanly via WebAssembly.Module", async () => {
+test("The Worker refuses methods the gateway does not route like the Node server does, without reading what they carry", async () => {
+  const { createCloudflareGatewayHandler } = await import("../dist/runtime.js");
+  const handler = createCloudflareGatewayHandler({ CLUSTER: "devnet", SOLANA_RPC_URL: "https://rpc.test" }, async () => { throw new Error("offline"); });
+  for (const method of ["PUT", "PATCH", "DELETE"]) {
+    let read = false;
+    const body = new ReadableStream({ pull(c) { read = true; c.enqueue(new Uint8Array(1_024)); } }, { highWaterMark: 0 });
+    const res = await handler(new Request("https://gw.test/v1/info", { method, body, duplex: "half" }));
+    const { error, message } = await res.json();
+    assert.deepEqual([res.status, error, message, res.headers.get("allow")], [405, "METHOD_NOT_ALLOWED", "This gateway answers GET, HEAD, POST and OPTIONS.", "GET, HEAD, POST, OPTIONS"], method);
+    assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(read, false, method);
+  }
+});
+
+test("Cloudflare Worker resolved SDK WASM artifact matches canonical digest & compiles cleanly via WebAssembly.Module", async (t) => {
   const { createRequire } = await import("node:module");
   const { readFileSync } = await import("node:fs");
   const { createHash } = await import("node:crypto");
@@ -397,4 +411,26 @@ test("Cloudflare Worker resolved SDK WASM artifact matches canonical digest & co
   const mod = await WebAssembly.compile(wasmBytes);
   const prover = await AudrenWasmProver.fromModule(mod);
   assert.ok(prover, "AudrenWasmProver.fromModule must initialize from canonical compiled module");
+
+  // A prover that failed to start is tried again; one that started is kept.
+  const { getProverForModule } = await import("../dist/runtime.js");
+  let starts = 0;
+  t.mock.method(AudrenWasmProver, "fromModule", async () => {
+    starts += 1;
+    if (starts === 1) throw new Error("out of memory");
+    return prover;
+  });
+  await assert.rejects(getProverForModule(mod), /out of memory/);
+  assert.equal(await getProverForModule(mod), prover);
+  assert.equal(await getProverForModule(mod), prover);
+  assert.equal(starts, 2);
+});
+
+test("F47: the wrangler template leaves no public address beside the operator's own route", async () => {
+  const { unstable_readConfig: readConfig } = await import("wrangler");
+  const config = readConfig({ config: fileURLToPath(new URL("../wrangler.jsonc", import.meta.url)) });
+  // Unset, wrangler serves workers.dev only while the Worker has no route. An explicit `true` keeps it on
+  // next to the route, where the zone rate-limiting rule does not apply.
+  assert.equal(config.workers_dev, undefined);
+  assert.equal(config.preview_urls, false);
 });

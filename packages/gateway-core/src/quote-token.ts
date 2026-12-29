@@ -22,6 +22,8 @@ export interface QuoteTerms {
   /** Unix seconds after which the quote is void. */
   expiresAtSec: number;
   totalFeeAtomic: bigint;
+  /** What of it reaches the operator at the transfer fee its mint took when the quote was given; by default all of it. */
+  netFeeAtomic?: bigint;
   quotedLamportsTotal: bigint;
   /** Amortised page rent inside the fee. */
   amortizedRentLamports: bigint;
@@ -32,13 +34,16 @@ export interface QuoteTerms {
   feeMint: string;
 }
 
-const PREFIX = "q1_";
-const DOMAIN = new TextEncoder().encode("audren-gateway/quote/v1");
+const PREFIX = "q2_";
+const DOMAIN = new TextEncoder().encode("audren-gateway/quote/v2");
 const MINT_TAG_LEN = 12;
 /** Random bytes that tell two quotes with the same terms apart: each is used for one payment. */
 const NONCE_LEN = 6;
 const MAC_LEN = 16;
-const MINT_TAG_AT = 6 + 4 + 8 * 6;
+/** Bytes of each amount, in the order they are written. Six bytes hold more lamports than any rent can take. */
+const AMOUNT_BYTES = [8, 8, 8, 6, 6, 6, 6] as const;
+const AMOUNTS_AT = 6 + 4;
+const MINT_TAG_AT = AMOUNTS_AT + AMOUNT_BYTES.reduce((sum, bytes) => sum + bytes, 0);
 const PAYLOAD_LEN = MINT_TAG_AT + MINT_TAG_LEN + NONCE_LEN;
 const UTF8 = new TextEncoder();
 
@@ -83,14 +88,20 @@ export function sealQuote(key: Uint8Array, t: QuoteTerms): string {
   const view = new DataView(payload.buffer);
   payload.set([t.operation, t.suiteId, t.kemCount, t.nOut, t.extraAtaCount, (t.resumable ? 1 : 0) | (t.createsFeeAccount ? 2 : 0)], 0);
   view.setUint32(6, t.expiresAtSec, true);
-  [
+  const amounts = [
     t.totalFeeAtomic,
+    t.netFeeAtomic ?? t.totalFeeAtomic,
     t.quotedLamportsTotal,
     t.amortizedRentLamports,
     t.ataCreationRentLamports,
     t.escrowTicketRentLamports,
     t.ledgerOpenRentLamports,
-  ].forEach((v, i) => view.setBigUint64(10 + i * 8, v, true));
+  ];
+  let at = AMOUNTS_AT;
+  AMOUNT_BYTES.forEach((bytes, i) => {
+    if (amounts[i] < 0n || amounts[i] >> BigInt(8 * bytes) !== 0n) throw new RangeError("An amount does not fit a quote.");
+    for (let b = 0; b < bytes; b++) payload[at++] = Number((amounts[i] >> BigInt(8 * b)) & 0xffn);
+  });
   payload.set(mintTag(t.feeMint), MINT_TAG_AT);
   payload.set(crypto.getRandomValues(new Uint8Array(NONCE_LEN)), MINT_TAG_AT + MINT_TAG_LEN);
   const mac = macOf(key, payload);
@@ -100,7 +111,8 @@ export function sealQuote(key: Uint8Array, t: QuoteTerms): string {
   return PREFIX + toBase64Url(token);
 }
 
-export type OpenedQuote = Omit<QuoteTerms, "feeMint"> & {
+export type OpenedQuote = Omit<QuoteTerms, "feeMint" | "netFeeAtomic"> & {
+  netFeeAtomic: bigint;
   /** Whether the quote was priced in `mint`. */
   isForMint(mint: string): boolean;
 };
@@ -113,7 +125,13 @@ export function openQuote(key: Uint8Array, quoteId: string): OpenedQuote | null 
   const payload = token.subarray(0, PAYLOAD_LEN);
   if (!equal(macOf(key, payload), token.subarray(PAYLOAD_LEN))) return null;
   const view = new DataView(token.buffer, token.byteOffset, token.byteLength);
-  const amount = (i: number) => view.getBigUint64(10 + i * 8, true);
+  let at = AMOUNTS_AT;
+  const amounts = AMOUNT_BYTES.map((bytes) => {
+    let amount = 0n;
+    for (let b = bytes - 1; b >= 0; b--) amount = (amount << 8n) | BigInt(payload[at + b]);
+    at += bytes;
+    return amount;
+  });
   const tag = payload.slice(MINT_TAG_AT, MINT_TAG_AT + MINT_TAG_LEN);
   return {
     operation: payload[0],
@@ -124,12 +142,13 @@ export function openQuote(key: Uint8Array, quoteId: string): OpenedQuote | null 
     resumable: (payload[5] & 1) !== 0,
     createsFeeAccount: (payload[5] & 2) !== 0,
     expiresAtSec: view.getUint32(6, true),
-    totalFeeAtomic: amount(0),
-    quotedLamportsTotal: amount(1),
-    amortizedRentLamports: amount(2),
-    ataCreationRentLamports: amount(3),
-    escrowTicketRentLamports: amount(4),
-    ledgerOpenRentLamports: amount(5),
+    totalFeeAtomic: amounts[0],
+    netFeeAtomic: amounts[1],
+    quotedLamportsTotal: amounts[2],
+    amortizedRentLamports: amounts[3],
+    ataCreationRentLamports: amounts[4],
+    escrowTicketRentLamports: amounts[5],
+    ledgerOpenRentLamports: amounts[6],
     isForMint: (mint) => equal(mintTag(mint), tag),
   };
 }

@@ -67,11 +67,14 @@ export function envMintPolicy(raw: string | undefined, supportedMintCount: numbe
   );
 }
 
-/** A positive price in USD, or `undefined` when unset. An unusable value is a blocker. */
+/**
+ * A positive price in USD, or `undefined` when unset. An unusable value is a blocker and means `NaN`, with
+ * which the policy refuses whatever needs the price: the operator wanted a reference and there is none.
+ */
 export function envPositiveNumber(raw: string | undefined, name: string, blockers: string[]): number | undefined {
   if (raw === undefined || raw.trim() === "") return undefined;
   const n = Number(raw.trim());
   if (Number.isFinite(n) && n > 0) return n;
   blockers.push(`${name} must be a positive number.`);
-  return undefined;
+  return Number.NaN;
 }

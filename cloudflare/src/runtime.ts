@@ -9,6 +9,7 @@
 import { AudrenWasmProver } from "@audren-xyz/sdk/prover";
 import {
   buildCorsHeaders,
+  ByteCollector,
   createGatewayHandler,
   createGmaAddressDeriver,
   DEFAULT_PROGRAM_ID,
@@ -76,6 +77,8 @@ const DEFAULT_MAINNET_RPC = "https://api.mainnet-beta.solana.com";
 const DEFAULT_DEVNET_RPC = "https://api.devnet.solana.com";
 const DEFAULT_FEE_PAYER = "11111111111111111111111111111111";
 const MAX_CF_BODY_BYTES = 512 * 1024;
+/** Longest a client may take to send its request body. */
+const BODY_TIMEOUT_MS = 30_000;
 
 /** Price-oracle calls per minute across all quotes (prices are cached for 60 seconds per mint). */
 const PRICE_ORACLE_CALLS_PER_MINUTE = 30;
@@ -100,11 +103,13 @@ export function operatorSignerFor(raw: string, scheme: OperatorSignerScheme): Op
 }
 const proverByModule = new WeakMap<WebAssembly.Module, Promise<AudrenWasmProver>>();
 
-function getProverForModule(mod: WebAssembly.Module): Promise<AudrenWasmProver> {
+export function getProverForModule(mod: WebAssembly.Module): Promise<AudrenWasmProver> {
   let p = proverByModule.get(mod);
   if (!p) {
     p = AudrenWasmProver.fromModule(mod);
     proverByModule.set(mod, p);
+    // A start that failed is not kept, so the next request tries again.
+    p.catch(() => proverByModule.delete(mod));
   }
   return p;
 }
@@ -260,7 +265,10 @@ export function createCloudflareGatewayRuntime(
   if (env.FEE_ATA_USDC?.trim()) feeAtas[usdcMint] = env.FEE_ATA_USDC.trim();
 
   const mintRates = parseJsonRecord<CustomMintRate>(env.MINT_RATES_JSON, "MINT_RATES_JSON", configBlockers);
-  const inspector = new SolanaRpcMintInspector(rpcUrl, fetchImpl, { budget: rpcBudget });
+  const inspector = new SolanaRpcMintInspector(rpcUrl, fetchImpl, {
+    budget: rpcBudget,
+    knownMints: [...Object.keys(mintRates), ...Object.keys(feeAtas), ...livePriceMints, ...rawSupported],
+  });
   const priceOracle =
     priceOracleMode === "jupiter"
       ? new JupiterPriceOracle({
@@ -333,7 +341,8 @@ export function createCloudflareGatewayRuntime(
     // Cloudflare sets `CF-Connecting-IP` on every request it delivers to a Worker, so here (and only
     // here) it is the client address the rate limiter keys on.
     const reqCtx: GatewayRequestContext = ctx ?? { clientAddress: request.headers.get("cf-connecting-ip") ?? undefined };
-    if (request.method !== "GET" && request.method !== "HEAD" && request.method !== "OPTIONS") {
+    // The router refuses every other method that can carry a body, so there is no need to read one.
+    if (request.method === "POST") {
       const contentLenHeader = request.headers.get("content-length");
       if (contentLenHeader) {
         const declared = Number(contentLenHeader);
@@ -347,14 +356,17 @@ export function createCloudflareGatewayRuntime(
       }
       if (request.body) {
         const reader = request.body.getReader();
-        const chunks: Uint8Array[] = [];
-        let total = 0;
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value) {
-            total += value.byteLength;
-            if (total > MAX_CF_BODY_BYTES) {
+        const body = new ByteCollector(MAX_CF_BODY_BYTES);
+        let late = false;
+        const cutOff = setTimeout(() => {
+          late = true;
+          reader.cancel().catch(() => {});
+        }, BODY_TIMEOUT_MS);
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && !body.push(value)) {
               await reader.cancel().catch(() => {});
               const cors = buildCorsHeaders(request, policy.config.corsOrigins);
               return new Response(
@@ -362,19 +374,20 @@ export function createCloudflareGatewayRuntime(
                 { status: 413, headers: cors },
               );
             }
-            chunks.push(value);
           }
+        } finally {
+          clearTimeout(cutOff);
         }
-        const merged = new Uint8Array(total);
-        let offset = 0;
-        for (const c of chunks) {
-          merged.set(c, offset);
-          offset += c.byteLength;
+        if (late) {
+          return new Response(
+            JSON.stringify({ error: "INVALID_REQUEST", message: `The request body did not arrive within ${BODY_TIMEOUT_MS / 1_000} seconds. Nothing was sent; try again.` }),
+            { status: 400, headers: buildCorsHeaders(request, policy.config.corsOrigins) },
+          );
         }
         const boundedReq = new Request(request.url, {
           method: request.method,
           headers: request.headers,
-          body: merged,
+          body: body.bytes(),
         });
         return rawHandler(boundedReq, reqCtx);
       }
@@ -402,10 +415,11 @@ export function createCloudflareGatewayHandler(
 }
 
 /**
- * Serves one request and registers its completion with the Workers runtime. A relay is several
- * sequential transactions followed by `ProofBuf` / `ProofState` cleanup; `waitUntil` keeps that work
- * running when the client disconnects mid-relay instead of cancelling it with the operator's rent
- * still locked on-chain.
+ * Serves one request and registers its completion with the Workers runtime, which would otherwise cancel
+ * it as soon as the client disconnects. `waitUntil` only buys time: at most 30 seconds from then on, which
+ * many relays (several sequential transactions and the `ProofBuf` / `ProofState` cleanup) finish in and a
+ * slow one does not. Everything a relay holds is therefore a lease that lapses when the relay stops
+ * renewing it, and the scheduled sweep closes the proof account it leaves behind.
  */
 export function serveAndKeepAlive(
   handler: (req: Request) => Promise<Response>,

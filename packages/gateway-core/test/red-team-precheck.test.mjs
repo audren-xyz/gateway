@@ -281,7 +281,7 @@ test("1d: 0x0D validates expirySlot range and applies mintPolicy to ensureAtas d
   // Expired ticket (slot 1000 >= expirySlot 500)
   const exp = buildOpen(0x71, 500n);
   const rExp = await relayVault(gw.handler, "heavy_open", exp.ix);
-  assert.equal(rExp.status, 422);
+  assert.equal(rExp.status, 409);
   assert.equal((await rExp.json()).error, "TICKET_EXPIRED");
 
   // Over MAX_TICKET_EXPIRY_SLOTS (1000 + 432000 = 433000 < 900000)
@@ -600,8 +600,11 @@ test("Round 2 Blue Team: scheduled Token-2022 fees, 64-merge RootHistory cap, ch
     }
     return null;
   };
-  staleCkptSync.sync = async () => {
-    ckptRefreshed = true;
+  // The router reads the ledger once before the checks and, on a miss, once more when that read is no longer fresh.
+  let ckptReads = 0;
+  staleCkptSync.lastReadAgeMs = () => 2_000;
+  staleCkptSync.syncWithTtl = async () => {
+    ckptRefreshed = ++ckptReads === 2;
     return staleCkptSync.snapshot();
   };
   const ckptGw = routedGateway({ sync: staleCkptSync });
@@ -769,7 +772,10 @@ test("Round 2 Blue Team: scheduled Token-2022 fees, 64-merge RootHistory cap, ch
     }
     return null;
   };
-  stale255Sync.sync = async () => {
+  let seq256Reads = 0;
+  stale255Sync.lastReadAgeMs = () => 2_000;
+  stale255Sync.syncWithTtl = async () => {
+    if (++seq256Reads < 2) return stale255Sync.snapshot();
     seq256Refreshed = true;
     return {
       ...stale255Sync.snapshot(),

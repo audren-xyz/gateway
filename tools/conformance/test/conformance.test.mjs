@@ -2,9 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import {
+  base58Decode,
   createGatewayHandler,
   createGmaAddressDeriver,
   DEFAULT_PROGRAM_ID,
+  deriveAssociatedTokenAddress,
   GatewayPolicyEngine,
   GmaSyncEngine,
   ProofBufSlotAllocator,
@@ -158,24 +160,34 @@ function mixedMintGateway(t22Mint, policyOverrides = {}) {
   const addrs = createGmaAddressDeriver(pid);
   const accMap = makeEmptyEpochMap(addrs);
   const sync = new GmaSyncEngine({ async getMultipleAccounts(a) { return a.map((k) => accMap.get(k) ?? null); } }, addrs);
+  const wsol = "So11111111111111111111111111111111111111112";
   const mintBytes = new Uint8Array(82);
   mintBytes[44] = 6;
   mintBytes[45] = 1;
+  const t22Accounts = [policyOverrides.feeAtas?.[t22Mint], deriveAssociatedTokenAddress(pid, t22Mint, TOKEN_2022_PROGRAM_ID)];
+  /** The two mints; everything else is an open token account of one of them. */
+  const accountAt = (address) => {
+    const mint = address === t22Mint || t22Accounts.includes(address) ? t22Mint : wsol;
+    const owner = mint === t22Mint ? TOKEN_2022_PROGRAM_ID : "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+    if (address === mint) return { owner, bytes: mintBytes };
+    const bytes = new Uint8Array(165);
+    bytes.set(base58Decode(mint));
+    bytes[108] = 1;
+    return { owner, bytes };
+  };
   const inspector = new SolanaRpcMintInspector("https://rpc.test", async (_u, init) => {
     const body = JSON.parse(String(init?.body ?? "{}"));
     if (body.method === "getMultipleAccounts") {
       const slice = body.params[1].dataSlice;
-      const data = Buffer.from(mintBytes.subarray(slice.offset, slice.offset + slice.length)).toString("base64");
       return new Response(
         JSON.stringify({
           jsonrpc: "2.0",
           id: 1,
           result: {
-            value: body.params[0].map((address) => ({
-              owner: address === t22Mint ? TOKEN_2022_PROGRAM_ID : "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
-              lamports: 1_500_000,
-              data: [data, "base64"],
-            })),
+            value: body.params[0].map((address) => {
+              const { owner, bytes } = accountAt(address);
+              return { owner, lamports: 1_500_000, data: [Buffer.from(bytes.subarray(slice.offset, slice.offset + slice.length)).toString("base64"), "base64"] };
+            }),
           },
         }),
       );
@@ -194,7 +206,7 @@ function mixedMintGateway(t22Mint, policyOverrides = {}) {
       feeOwner: pid,
       pricingMode: "cost-recovery",
       mintPolicy: "allowlist",
-      supportedMints: ["So11111111111111111111111111111111111111112", t22Mint],
+      supportedMints: [wsol, t22Mint],
       inspector,
       ...policyOverrides,
     }),
@@ -318,6 +330,53 @@ test("A run fits the default rate limit of the gateway it tests, and waits out a
   assert.equal(limited, 0, "the run never reached the default limit");
 });
 
+test("Time the run waits out a rate limit is not held against the gateway", async (t) => {
+  const pid = DEFAULT_PROGRAM_ID;
+  let now = Date.UTC(2026, 11, 29, 10, 0, 25);
+  t.mock.method(Date, "now", () => now);
+  const waits = [];
+  let limited = false;
+  const { setTimeout: realTimeout } = globalThis;
+  t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) => {
+    if (!limited) return realTimeout(fn, ms, ...args);
+    // The wait that a 429 asked for passes at once.
+    limited = false;
+    waits.push(ms);
+    now += ms;
+    return realTimeout(fn, 0);
+  });
+  const addrs = createGmaAddressDeriver(pid);
+  const accMap = makeEmptyEpochMap(addrs);
+  const handlerWith = (maxRequestsPerMinute) => createGatewayHandler({
+    sync: new GmaSyncEngine({ async getMultipleAccounts(a) { return a.map((k) => accMap.get(k) ?? null); } }, addrs),
+    pool: new ProofBufSlotAllocator({ programId: pid, feePayer: pid }),
+    policy: new GatewayPolicyEngine({
+      cluster: "devnet", programId: pid, poolPda: addrs.maspPoolPda, poolConfigPda: addrs.poolConfigPda, feePayer: pid,
+      pricingMode: "subsidized", supportedMints: ["So11111111111111111111111111111111111111112"], maxRequestsPerMinute,
+    }),
+    executor: {
+      async relayVault() { return { status: "confirmed", signatures: ["s1"], finalSignature: "s1" }; },
+      async relayCard() { return { status: "confirmed", signatures: ["c1"], finalSignature: "c1" }; },
+    },
+    logger: () => {},
+  });
+  let handler;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const res = await handler(new Request(url, init), { clientAddress: "198.51.100.78" });
+    limited = res.status === 429;
+    return res;
+  });
+  // Wherever in the run the limit is reached, also in the middle of the checks that are timed.
+  for (let limit = 40; limit <= 80; limit += 2) {
+    now = Date.UTC(2026, 11, 29, 10 + limit, 0, 25);
+    waits.length = 0;
+    handler = handlerWith(limit);
+    const report = await runGatewayConformance("https://gw.test");
+    assert.ok(waits.some((ms) => ms > 10_000), "the run had to wait");
+    assert.equal(report.failed, 0, `${limit} units a minute: ${JSON.stringify(report.checks.filter((c) => !c.ok))}`);
+  }
+});
+
 test("Health without readiness, and a fee asset's quote without a fee account, do not conform", async () => {
   const t22Mint = "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo";
   const good = mixedMintGateway(t22Mint, { maxRequestsPerMinute: 10_000 });
@@ -339,4 +398,63 @@ test("Health without readiness, and a fee asset's quote without a fee account, d
     assert.match(await failuresWith("/v1/quote", (b) => { b.feeAta = bad; }), /names no fee account/, bad);
   }
   assert.match(await failuresWith("/v1/quote", (b) => { if (b.operation === "card_pay") delete b.feeAta; }), /card quote .* names no fee account/);
+});
+
+/** An HTTP server on a port of its own that records the requests it gets. */
+async function listen(t, answer) {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    seen.push(`${req.method} ${req.url}`);
+    answer(req, res);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  return { seen, url: `http://127.0.0.1:${server.address().port}` };
+}
+const json = (res, status, body) => {
+  res.writeHead(status, { "content-type": "application/json" });
+  res.end(JSON.stringify(body));
+};
+
+test("F51: a redirect from the gateway under test is a failed check and is never followed", async (t) => {
+  const internal = await listen(t, (_req, res) => json(res, 200, { secret: "internal-only" }));
+  for (const status of [301, 302, 303, 307, 308]) {
+    const hostile = await listen(t, (_req, res) => {
+      res.writeHead(status, { location: `${internal.url}/admin` });
+      res.end();
+    });
+    const report = await runGatewayConformance(hostile.url);
+    assert.equal(report.passed, 0);
+    assert.match(report.checks[0].detail, new RegExp(`GET /v1/info answered with a redirect \\(${status}\\)`));
+    assert.doesNotMatch(JSON.stringify(report), /internal-only/);
+  }
+  // The gateway can also answer honestly at first and redirect only a request with a body.
+  const later = await listen(t, (req, res) => {
+    if (req.method === "GET") return json(res, 200, { protocol: "audren-gateway/v1", protocolVersion: 1, zeroIndexerGma: true, mintPolicy: "any", supportedMints: ["chosen by the gateway"] });
+    res.writeHead(307, { location: `${internal.url}/api` });
+    res.end();
+  });
+  const report = await runGatewayConformance(later.url);
+  assert.equal(report.checks[0].ok, true);
+  assert.match(report.checks[2].detail, /POST \/v1\/quote answered with a redirect \(307\)/);
+  assert.deepEqual(internal.seen, [], "nothing else on the runner's network is asked anything");
+});
+
+test("F51: the report repeats little of what a gateway sends, and an endless answer ends", async (t) => {
+  const chatty = await listen(t, (_req, res) => json(res, 200, { protocol: "x".repeat(100_000) }));
+  const report = await runGatewayConformance(chatty.url);
+  assert.ok(report.checks.every((c) => (c.detail ?? "").length <= 300));
+  const endless = await listen(t, (_req, res) => {
+    res.writeHead(200);
+    const more = () => {
+      while (!res.destroyed && res.write(Buffer.alloc(65_536, 0x20)));
+      res.once("drain", more);
+    };
+    more();
+  });
+  const big = await runGatewayConformance(endless.url);
+  assert.match(big.checks[0].detail, /more than 4 MB/);
 });

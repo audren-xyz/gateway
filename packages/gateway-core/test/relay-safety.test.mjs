@@ -16,6 +16,7 @@ import {
   SUITE_1IN_UNION,
   SUITE_2IN_UNION,
   SYSTEM_PROGRAM_ID,
+  UpstreamBudget,
   UpstreamError,
   validateMintRates,
   WSOL_MINT,
@@ -727,7 +728,7 @@ test("Live prices are held to a band against the last accepted price, and operat
   await assert.rejects(() => misconfigured.quoteAsync({ operation: "exit", mint: LIVE, nOut: 0 }), (e) => e.code === "UNPRICED_MINT", "and never a free relay");
 });
 
-test("Rate-limit keys cannot crowd out the budget, a full rate table shares one overflow bucket, and an IPv6 /48 has a bound of its own", async (t) => {
+test("Rate-limit keys cannot crowd out the budget, a full rate table never closes the door on newcomers, and an IPv6 /48 has a bound of its own", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
   const op = parseOperatorSecretKey("79".repeat(32));
   const policy = new GatewayPolicyEngine({
@@ -739,10 +740,11 @@ test("Rate-limit keys cannot crowd out the budget, a full rate table shares one 
   // The first reservation of the day still succeeds: the budget does not live in that table.
   assert.equal((await holdLamports(policy, 1_000n)).budgetDay, "2027-01-15");
   assert.equal(await policy.getDailySponsoredLamports(), 1_000n);
-  // Late clients are served out of one shared bucket of 10x a client's units, then refused together.
-  let admitted = 0;
-  for (let i = 0; i < 150; i++) if (await policy.checkRateLimit(`v4:172.16.0.${i}`, 1)) admitted += 1;
-  assert.equal(admitted, 100);
+  // Clients that come later get the units of one client for each network they come from, whatever others use up.
+  const admitted = async (address, n = 150) => { let served = 0; for (let i = 0; i < n; i++) if (await policy.checkRateLimit(address(i), 1)) served += 1; return served; };
+  assert.equal(await admitted((i) => `v4:172.16.0.${i}`), 10, "one network");
+  assert.equal(await admitted((i) => `v6:2001:db8:aa:${i.toString(16)}`), 10, "one IPv6 allocation");
+  assert.ok(await admitted((i) => `v4:172.17.${i}.9`) >= 140, "clients of other networks are served as if the table had room");
   assert.equal(await policy.checkRateLimit("v4:10.0.0.0", 1), true, "a client with its own bucket is unaffected");
   for (let i = 0; i < 9; i++) await policy.checkRateLimit("v4:10.0.0.1", 1);
   assert.equal(await policy.checkRateLimit("v4:10.0.0.1", 1), false, "and still stops at its own limit");
@@ -1019,6 +1021,7 @@ test("A send counts as refused only when the answer says so", async () => {
 
 test("Each transaction of a relay is preflighted by a node that has seen the one before it", async () => {
   const chain = mockChain();
+  chain.blockhashSlot = 70;
   const { fetch } = chain;
   const asked = [];
   let behind = 1;
@@ -1055,6 +1058,49 @@ test("A transaction the client signed is followed when the RPC's answer to it wa
   const res = await passthrough.relayCard({ serializedTxBytes: wire, onBroadcast: (...args) => told.push(args) });
   assert.equal(res.status, "confirmed");
   assert.deepEqual(told, [[res.finalSignature, true]]);
+});
+
+test("Waiting for a transaction the client signed takes few RPC calls, and none that a relay needs", async (t) => {
+  const client = parseOperatorSecretKey("7a".repeat(32));
+  const signer = liveGateway({ chain: mockChain(), secretByte: "7a" });
+  assert.equal((await relayCard(signer.handler, usdcCard(client).tap())).status, 200);
+  const wire = signer.chain.sent[0].raw;
+  /** Forwards it over a Solana that never confirms it; `callsPerMinute` is the gateway's RPC ceiling. */
+  const forward = async (callsPerMinute, { landsLate = false } = {}) => {
+    const chain = mockChain();
+    const { fetch } = chain;
+    let polls = 0;
+    let firstPollAt;
+    chain.fetch = async (url, init) => {
+      if (JSON.parse(String(init.body)).method !== "getSignatureStatuses") return fetch(url, init);
+      polls += 1;
+      firstPollAt ??= performance.now();
+      if (landsLate && performance.now() - firstPollAt > 7_500) {
+        await new Promise((r) => setTimeout(r, 3_500));
+        return fetch(url, init);
+      }
+      return Response.json({ jsonrpc: "2.0", id: 1, result: { value: [null] } });
+    };
+    const executor = new SolanaRpcRelayExecutor({
+      rpcUrl: "https://rpc.test", programId: PID, fetch: chain.fetch, rpcBudget: new UpstreamBudget({ name: "rpc", callsPerMinute }),
+    });
+    const startedAt = performance.now();
+    const res = await executor.relayCard({ serializedTxBytes: wire });
+    return { res, polls, tookMs: performance.now() - startedAt, sent: chain.sent.length };
+  };
+  await t.test("one that never lands, and one whose confirmation is only heard of after the time a client is told to wait", async () => {
+    const [out, late] = await Promise.all([forward(1_000), forward(1_000, { landsLate: true })]);
+    assert.equal(late.res.status, "submitted");
+    assert.ok(late.tookMs < 11_000, `${late.tookMs} ms`);
+    assert.deepEqual([out.res.status, out.res.finalSignature, out.sent], ["submitted", signer.chain.sent[0].tx.signature, 1]);
+    assert.ok(out.polls >= 5 && out.polls <= 14, `${out.polls} looks`);
+    assert.ok(out.tookMs < 12_000, `${out.tookMs} ms`);
+  });
+  await t.test("at the ceiling it is still sent, and reported as it stands", async () => {
+    const out = await forward(3);
+    assert.deepEqual([out.res.status, out.sent, out.polls], ["submitted", 1, 2], "the ceiling holds for the looks");
+    assert.ok(out.tookMs < 3_000, "and nothing waits for the next minute");
+  });
 });
 
 test("Only an answer that names the outcome of a transaction decides it", async (t) => {

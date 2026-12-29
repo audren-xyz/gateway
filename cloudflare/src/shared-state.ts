@@ -11,7 +11,7 @@ import {
 } from "@audren-xyz/gateway-core";
 import type { GatewayState } from "./gateway-state.js";
 
-type StateMethods = Pick<GatewayState, "apply" | "add" | "subtract" | "get" | "set" | "getOperation" | "setOperation">;
+type StateMethods = Pick<GatewayState, "apply" | "add" | "subtract" | "get" | "getAll" | "set" | "getOperation" | "setOperation">;
 /** What the Worker calls on the object: every method answers with a promise. */
 export type GatewayStateStub = {
   [K in keyof StateMethods]: (...args: Parameters<StateMethods[K]>) => Promise<Awaited<ReturnType<StateMethods[K]>>>;
@@ -52,6 +52,7 @@ export function sharedCounterStore(ns: GatewayStateNamespace): GatewayCounterSto
     add: (key, amount, limit, ttlMs) => call(ns, false, (s) => s.add(key, amount, limit, ttlMs)),
     subtract: (key, amount) => call(ns, false, (s) => s.subtract(key, amount)),
     get: (key) => call(ns, true, (s) => s.get(key)),
+    getAll: (keys) => call(ns, true, (s) => s.getAll(keys)),
     set: (key, value, ttlMs) => call(ns, true, (s) => s.set(key, value, ttlMs)),
   };
 }

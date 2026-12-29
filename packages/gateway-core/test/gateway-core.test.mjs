@@ -115,7 +115,15 @@ import {
   vaultBody,
 } from "./fixtures.mjs";
 
+import { SimulatedLedger } from "./simulated-ledger.mjs";
+
 const TE = new TextEncoder();
+
+/** Answers what a relay reads before its first transaction, as a Solana that holds none of those accounts; nothing else. */
+function emptyChain({ method, params }) {
+  const result = method === "getSlot" ? 400 : method === "getMultipleAccounts" ? { value: params[0].map(() => null) } : undefined;
+  return result === undefined ? undefined : Response.json({ jsonrpc: "2.0", id: 1, result });
+}
 
 function buildMockEpochAccounts({ leafCount = 225, spentNfs = [], memoCount = 0 } = {}) {
   const forest = new RedundantForestClient();
@@ -332,6 +340,8 @@ test("GmaSyncEngine verifies O(1) Forest + 256-Shard IMT via NullifierPage, name
         return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: `sig4k_${sent4k.length}` }));
       }
       if (body.method === "getSignatureStatuses") return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: [{ slot: 500, err: null, confirmationStatus: "confirmed" }] } }));
+      const read = emptyChain(body);
+      if (read) return read;
       throw new Error(`unexpected ${body.method}`);
     },
   });
@@ -368,6 +378,8 @@ test("GmaSyncEngine verifies O(1) Forest + 256-Shard IMT via NullifierPage, name
         return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: `sig12k_${sent12k.length}` }));
       }
       if (body.method === "getSignatureStatuses") return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: [{ slot: 501, err: null, confirmationStatus: "confirmed" }] } }));
+      const read = emptyChain(body);
+      if (read) return read;
       throw new Error(`unexpected ${body.method}`);
     },
   });
@@ -406,6 +418,8 @@ test("GmaSyncEngine verifies O(1) Forest + 256-Shard IMT via NullifierPage, name
         return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: `sigpq_${sentPq.length}` }));
       }
       if (body.method === "getSignatureStatuses") return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: [{ slot: 502, err: null, confirmationStatus: "confirmed" }] } }));
+      const read = emptyChain(body);
+      if (read) return read;
       throw new Error(`unexpected ${body.method}`);
     },
   });
@@ -723,6 +737,8 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
         return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: `sig_res_${sentResumable.length}` }));
       }
       if (body.method === "getSignatureStatuses") return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: [{ slot: 777, err: null, confirmationStatus: "confirmed" }] } }));
+      const read = emptyChain(body);
+      if (read) return read;
       throw new Error(`unexpected ${body.method}`);
     },
   });
@@ -1116,6 +1132,8 @@ test("Setup instructions are refused, an intermediate timeout cleans up and thro
         }
         return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: [{ slot: 800, err: null, confirmationStatus: "confirmed" }] } }));
       }
+      const read = emptyChain(body);
+      if (read) return read;
       throw new Error(`unexpected ${body.method}`);
     },
   });
@@ -1553,7 +1571,7 @@ test("parseSettlementPlan validUntilSlot (0x04/0x05/0x13), strict wire guards, f
     srcAssetId: solAsset, srcMint: usdcMint, srcTokProg: SPL_TOKEN_PROGRAM_ID,
     escrowSrcAta: op.publicKey, escrowDstAta: WSOL_MINT, dstAssetId: solAsset,
     dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID, routerProg: op.publicKey,
-    routerAccs: [{ pubkey: WSOL_MINT, isSigner: false, isWritable: false }], routerIxData: new Uint8Array([1, 2]), recBundle: new Uint8Array(146), memoPage1: 0,
+    routerAccs: [{ pubkey: WSOL_MINT, isSigner: false, isWritable: false }], routerIxData: new Uint8Array([1, 2]), recBundle: new Uint8Array(146).fill(1), memoPage1: 0,
     proofInline: new Uint8Array(16), validUntilSlot: 482_700n,
   });
   const p05 = parseSettlementPlan({
@@ -1727,7 +1745,7 @@ test("GET /v1/ledger/pages serves paginated public raw pages verified locally wi
         ttlSyncCalls += 1;
         return { epoch: 0, nextSeq: 7, nfCount: 0, checkpointSeqs: [] };
       },
-      getRawPages: () => rawPages,
+      readLedgerPages: async () => rawPages,
       getLedger: () => ({}),
       snapshot: () => ({ epoch: 0, nextSeq: 7, nfCount: 0, checkpointSeqs: [] }),
       isNullifierSpent: () => false,
@@ -2369,24 +2387,11 @@ test("0x05 fail-closed verify, heavy_settle timeout -> submitted, post-broadcast
   assert.equal(heavyOut.finalSignature, heavyLocalSig);
 
   // 7. GmaSyncEngine.getForestSnapshotAt rejects targetSeq > 256 behind nextSeq unless pinned in checkpointSeqs
-  const dummySync = new GmaSyncEngine(
-    { getMultipleAccounts: async () => [] },
-    {
-      maspPoolPda: () => op.publicKey,
-      poolConfigPda: () => op.publicKey,
-      checkpointRingPda: () => op.publicKey,
-      leafPagePda: () => op.publicKey,
-      nfPagePda: () => op.publicKey,
-      memoPagePda: () => op.publicKey,
-      ctPagePda: () => op.publicKey,
-      imtShardPda: () => op.publicKey,
-    },
-  );
-  dummySync["ledger"] = { leaves: Array.from({ length: 400 }, () => new Uint32Array(8)) };
-  dummySync["nextSeq"] = 400;
-  dummySync["checkpointSeqs"] = [50];
-  assert.equal(dummySync.getForestSnapshotAt(10), null, "Unpinned targetSeq > 256 behind nextSeq must return null immediately");
-  assert.ok(dummySync.getForestSnapshotAt(50) !== null, "Pinned checkpointSeq must still be allowed");
+  const pinned = new SimulatedLedger().addNotes(50).pinCheckpoint().addNotes(350);
+  const pinnedSync = new GmaSyncEngine(pinned.provider(), pinned.addrs);
+  await pinnedSync.sync();
+  assert.equal(pinnedSync.getForestSnapshotAt(10), null, "Unpinned targetSeq > 256 behind nextSeq must return null immediately");
+  assert.ok(pinnedSync.getForestSnapshotAt(50) !== null, "Pinned checkpointSeq must still be allowed");
 
   // 8. /v1/relay/card MUST reject simultaneous instructionBase64 + serializedTxBase64 with 400 INVALID_REQUEST
   const bothCardResp = await handler(
@@ -2699,7 +2704,7 @@ test("IPv6 clients are limited per /64, live buckets are never evicted, a quote 
   assert.equal((await first).status, 200);
 
   // The limiter and the daily budget each live in the store they were given.
-  assert.ok(seenKeys.some((k) => k.startsWith("rate|v6:2001:db8:aa:bb|")));
+  assert.ok(seenKeys.some((k) => k.startsWith("rate|v6:2001:db8:aa|")));
   const budgetPolicy = new GatewayPolicyEngine({ programId: DEFAULT_PROGRAM_ID, cluster: "devnet", feePayer: op.publicKey, stateStore: recordingStore });
   await holdLamports(budgetPolicy, 5_000n);
   assert.ok(seenKeys.some((k) => k.startsWith("budget|")));
@@ -3577,16 +3582,11 @@ test("Item 4: Owner-verified session page cache, single cold retry on corruption
   assert.ok(rawFetched.flat().includes(addrs.leafPagePda(0).address), "raw-only provider stays on fresh reads");
   assert.ok(rawFetched.flat().includes(addrs.memoPagePda(0).address), "raw-only provider stays on fresh reads");
 
-  // 3. Stale/corrupted cache entry triggers at most ONE cold retry inside runSync and recovers cleanly!
-  // Simulate cached page mismatch by flipping a byte inside the private cache entry via a second sync after corrupting the live cache
-  // (we verify by mutating a cached entry via an equivalent stale-chain swap: keep nextSeq identical, roll back authVersion to 0 and back, or tamper internal cache)
-  const internalMap = cachedSync["pageCache"]["entries"];
-  const leaf0Key = Array.from(internalMap.keys()).find((k) => k.endsWith("|leaf|0"));
-  assert.ok(leaf0Key);
-  internalMap.get(leaf0Key).data[LEAF_PAGE_HDR] ^= 0xff; // corrupt cached completed LeafPage #0
+  // 3. Kept state that no longer matches the chain is given up, and the ledger is read again from its first page in the same sync.
+  cachedSync["progress"].forest["roots"][212] = new Uint32Array(8); // corrupt the kept forest
   fetchedHistory.length = 0;
   const recoveredSnap = await cachedSync.sync();
-  assert.equal(recoveredSnap.snapshotId, snap1.snapshotId, "bounded single cold retry evicted corrupt cache and recovered!");
+  assert.equal(recoveredSnap.snapshotId, snap1.snapshotId, "the ledger was read from the start and recovered");
   assert.ok(fetchedHistory.flat().includes(addrs.leafPagePda(0).address), "cold retry re-fetched LeafPage #0 fresh");
 
   // 4. SolanaRpcGmaProvider.getMultipleAccountsOwned rejects foreign owner!
@@ -3653,7 +3653,7 @@ test("Item 4: Owner-verified session page cache, single cold retry on corruption
   assert.notEqual(shiftedJson.details.snapshotId, p0Json.snapshotId);
 });
 
-test("Hardening regression: GmaSyncEngine retries cold moving-ledger snapshot races when MaspPool advances mid-sync", async () => {
+test("Hardening regression: GmaSyncEngine finishes on the header it read when MaspPool advances mid-sync", async () => {
   const addrs = createGmaAddressDeriver(DEFAULT_PROGRAM_ID);
   const s1 = buildMockEpochAccounts({ leafCount: 1 });
   const s2 = buildMockEpochAccounts({ leafCount: 2 });
@@ -3665,8 +3665,7 @@ test("Hardening regression: GmaSyncEngine retries cold moving-ledger snapshot ra
   const racingProvider = {
     async getMultipleAccounts(keys) {
       if (keys[0] === addrs.maspPoolPda) headerReads++;
-      // First header read returns s1 (nextSeq=1), while leaf fetch sees s2 (2 leaves -> mismatch!);
-      // subsequent header re-read & retry see s2 (nextSeq=2) and converge!
+      // The first header read returns s1 (nextSeq=1) while the leaf page already holds s2's second leaf.
       const cur = headerReads === 1 ? s1 : s2;
       return keys.map((k) => {
         if (k === addrs.maspPoolPda) return cur.pool;
@@ -3680,6 +3679,8 @@ test("Hardening regression: GmaSyncEngine retries cold moving-ledger snapshot ra
   };
   const sync = new GmaSyncEngine(racingProvider, addrs);
   const snap = await sync.sync({ force: true });
-  assert.equal(snap.nextSeq, 2, "cold moving-ledger race must converge to nextSeq=2 instead of failing 503");
-  assert.ok(headerReads >= 3, `expected header re-read + retry, got ${headerReads} header reads`);
+  assert.equal(snap.nextSeq, 1, "a leaf newer than the header is left for the next sync instead of failing 503");
+  assert.equal(headerReads, 1, "an append costs no second read of the ledger");
+  assert.equal(snap.forestRootHex, bytesToHex(s1.forest.snapshotHash()));
+  assert.equal((await sync.sync()).nextSeq, 2);
 });
