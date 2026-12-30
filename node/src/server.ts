@@ -50,6 +50,7 @@ import {
   answerDeadlineMs,
   BytesInFlight,
   HEADERS_TIMEOUT_MS,
+  KEEP_ALIVE_TIMEOUT_MS,
   MAX_BODY_BYTES,
   MAX_CONNECTIONS,
   MAX_CONNECTIONS_PER_CLIENT,
@@ -153,6 +154,7 @@ function createNodeGatewayDeps(opts: {
   const sync = new GmaSyncEngine(
     new SolanaRpcGmaProvider(opts.rpcUrl, opts.fetch, { budget: rpcBudget, expectedOwner: programId }),
     addrs,
+    { cluster },
   );
   const pool = new ProofBufSlotAllocator({ programId, feePayer, maxConcurrent: opts.maxConcurrentProofs ?? 4 });
 
@@ -209,7 +211,7 @@ function createNodeGatewayDeps(opts: {
     autoCreateAtas: opts.autoCreateAtas ?? true,
     maxTxSize,
     txVersion,
-    refreshWitness: (nf1, nf2) => sync.freshWitnesses(nf1, nf2),
+    refreshWitness: (nullifiers) => sync.freshWitnesses(nullifiers),
   });
 
   return {
@@ -352,7 +354,12 @@ export function startNodeGatewayServer(
   );
 
   const server = http.createServer(
-    { headersTimeout: HEADERS_TIMEOUT_MS, requestTimeout: REQUEST_TIMEOUT_MS, connectionsCheckingInterval: TIMEOUT_CHECK_INTERVAL_MS },
+    {
+      headersTimeout: HEADERS_TIMEOUT_MS,
+      requestTimeout: REQUEST_TIMEOUT_MS,
+      keepAliveTimeout: KEEP_ALIVE_TIMEOUT_MS,
+      connectionsCheckingInterval: TIMEOUT_CHECK_INTERVAL_MS,
+    },
     async (req, res) => {
       const send = (status: number, headers: Record<string, string>, body: string | Buffer): void => {
         // A client that does not read its answer in time is disconnected, which frees the answer.

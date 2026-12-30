@@ -24,8 +24,8 @@ import {
   SYSTEM_PROGRAM_ID,
   WSOL_MINT,
 } from "../dist/index.js";
-import { ixSpendMasp } from "@audren-xyz/sdk";
-import { ledgerSync, post, relayExecutorMock, rentInspector, rpcFetch, usedLedger } from "./fixtures.mjs";
+import { IMT_SHARD_SIZE, ixSpendMasp } from "@audren-xyz/sdk";
+import { blankWitness, ledgerSync, post, relayExecutorMock, rentInspector, rpcFetch, usedLedger } from "./fixtures.mjs";
 import {
   assetOf, audrenIx, BASE_FEE, CHANGE_BACKUP, DIGEST, heavySettle, liveGateway, mockChain, newKey, nf, PID,
   relayCard, relayVault, routedGateway, routerAccounts, USDC, usdcAta, usdcCard,
@@ -34,14 +34,14 @@ import {
 
 const rentOf = (space) => BigInt(space + 128) * 2575n;
 const PAGE_RENT = rentOf(8_256);
-const SHARD_RENT = rentOf(1_056);
+const SHARD_RENT = rentOf(IMT_SHARD_SIZE);
 const routerIxData = new Uint8Array(24).fill(1);
 
 /** A one-input transfer that appends a change note with a compact memo. */
 const transfer = (op, nfByte, { fee = 0n, token = false, liveNextSeq = 8, liveNfCount = 0, memoPage1 = 0 } = {}) =>
   ixSpendMasp({
     programId: PID, payer: op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, liveNextSeq, liveNfCount, nf1: nf(nfByte),
-    imtWit1: new Uint8Array(104), pubAmount: 0n, relayerFee: fee, cmChg: DIGEST, sb55: CHANGE_BACKUP, memoPage1, ...assetOf(token),
+    imtWit1: blankWitness(1), pubAmount: 0n, relayerFee: fee, cmChg: DIGEST, sb55: CHANGE_BACKUP, memoPage1, ...assetOf(token),
     ...(fee > 0n ? { feeDest: token ? usdcAta(op.publicKey) : op.publicKey } : {}),
     proofBuf: { address: WSOL_MINT, autoClose: true }, proofInline: new Uint8Array(0),
   });
@@ -568,7 +568,7 @@ test("The sweep closes a proof account it has known for 15 minutes, on any insta
 
   // Both listings name this operator and the account's own magic.
   const flat = JSON.stringify(filters);
-  for (const bytes of [op.publicKey, ...["AUDRPBF1", "AUDRPST1"].map((m) => base58Encode(new TextEncoder().encode(m)))]) assert.ok(flat.includes(bytes));
+  for (const bytes of [op.publicKey, ...["AUDRPBF2", "AUDRPST2"].map((m) => base58Encode(new TextEncoder().encode(m)))]) assert.ok(flat.includes(bytes));
 
   // A gateway without an operator key has nothing to sweep and makes no RPC call.
   const keyless = new SolanaRpcRelayExecutor({ rpcUrl: "https://rpc.test", programId: PID, fetch: async () => { throw new Error("no RPC call expected"); } });

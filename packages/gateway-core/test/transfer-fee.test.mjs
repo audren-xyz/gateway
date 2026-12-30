@@ -146,14 +146,14 @@ function feeTokenGateway(epochStart, { slotsLeft = 1, tellsSlot = false } = {}) 
     chain, pricingMode: "cost-recovery",
     policy: { inspector: new SolanaRpcMintInspector("https://rpc.test", chain.fetch), mintRates: { [mint]: { usdPrice: 1 } }, solPriceUsd: 1 },
   });
-  const assetId = deriveAssetId(mint);
+  const assetId = deriveAssetId(mint, 9);
   const recipient = newKey();
   const mintData = feeMint({ olderBps: 0, olderMax: 0n, newerBps: 9_000, newerMax: 1_000_000n, newerEpoch: 700n });
   mintData[44] = 9;
   const feeAta = gw.policy.resolveFeeAta(mint, TOKEN_2022_PROGRAM_ID);
   accounts.set(mint, { owner: TOKEN_2022_PROGRAM_ID, lamports: 1_500_000n, data: mintData });
   accounts.set(recipient, tokenAccountData({ ...token, owner: newKey() }));
-  accounts.set(assetVaultPda(PID, 0, assetId).address, vaultAccountData({ mint, tokenProgram: TOKEN_2022_PROGRAM_ID, assetKind: ASSET_KIND.TOKEN_2022 }));
+  accounts.set(assetVaultPda(PID, 0, assetId).address, vaultAccountData({ mint, decimals: 9, tokenProgram: TOKEN_2022_PROGRAM_ID, assetKind: ASSET_KIND.TOKEN_2022 }));
   accounts.set(vaultAtaPda(PID, 0, assetId).address, tokenAccountData({ ...token, owner: vaultAuthPda(PID, 0, assetId).address }));
   /** What the gateway's fee account is like; `null` for one that does not exist. */
   const feeAccount = (state) => {
@@ -189,6 +189,44 @@ test("A quoted fee is honoured when the token's transfer fee rises before the re
     const cost = BASE_FEE * BigInt(gw.chain.sent.length);
     const recovered = cost - (await gw.policy.getDailySponsoredLamports("relay")) + BigInt(spentOnPages) - (await gw.policy.getDailySponsoredLamports("ledger"));
     assert.ok(recovered <= net && recovered >= net - 2n, `${recovered} counted as recovered, ${net} received`);
+  }
+});
+
+test("A two-step swap is not opened when a rising transfer fee would leave less of its fee than the rent it locks", async (t) => {
+  const mint = "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo";
+  const data = feeMint({ olderBps: 0, olderMax: 0n, newerBps: 9_000, newerMax: 2n ** 62n, newerEpoch: 700n });
+  data[44] = 9;
+  const addrs = createGmaAddressDeriver(DEFAULT_PROGRAM_ID);
+  const plain = rentInspector();
+  for (const pricingMode of ["cost-recovery", "subsidized"]) {
+    await t.test(pricingMode, async () => {
+      let now = [699n, 200_000n];
+      const gateway = () => new GatewayPolicyEngine({
+        cluster: "mainnet-beta", programId: DEFAULT_PROGRAM_ID, poolPda: addrs.maspPoolPda, poolConfigPda: addrs.poolConfigPda,
+        feePayer: WSOL_MINT, mintPolicy: "any", pricingMode, solPriceUsd: 1, mintRates: { [mint]: { usdPrice: 1 } }, corsOrigins: ["*"],
+        inspector: { ...plain, inspectMint: async (m) => (m === mint ? parseOnChainMintData(m, TOKEN_2022_PROGRAM_ID, data, ...now) : plain.inspectMint(m)) },
+      });
+      const ask = (policy) => policy.quoteAsync({ operation: "heavy_swap", mint, nOut: 1, extraAtaCount: 2 });
+      const open = (policy, q, fee = BigInt(q.totalFeeAtomic)) => policy.checkRelay({
+        operation: "heavy_swap", suiteId: q.suiteId, quoteId: q.quoteId, feeMint: mint, feeDest: q.feeAta, feeTokenProgram: TOKEN_2022_PROGRAM_ID,
+        feeAmount: fee, nOut: 1, kemCount: 0, missingAtaCount: 2, proofBytes: 15_103,
+      });
+      const policy = gateway();
+      const early = await ask(policy);
+      assert.ok((await open(policy, early)).repaid >= BigInt(early.escrowTicketRentLamports), "the fee does not change before the swap is open");
+
+      now = [699n, 500n];
+      await assert.rejects(ask(gateway()), (e) => e.status === 422 && e.code === "UNPRICED_MINT" && /about to rise/.test(e.message));
+      await assert.rejects(open(policy, early), (e) => e.status === 402 && e.code === "INSUFFICIENT_FEE" && /Nothing was sent/.test(e.message));
+
+      now = [700n, 432_000n];
+      await assert.rejects(open(policy, early), (e) => e.status === 402 && e.code === "INSUFFICIENT_FEE" && /quote again/.test(e.message));
+      const later = gateway();
+      const again = await ask(later);
+      const terms = await open(later, again);
+      assert.ok(terms.repaid >= BigInt(again.escrowTicketRentLamports) + BigInt(again.ataCreationRentLamports), "a new quote takes the new transfer fee into account");
+      await open(policy, early, BigInt(again.totalFeeAtomic));
+    });
   }
 });
 

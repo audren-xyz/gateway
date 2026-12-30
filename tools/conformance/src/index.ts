@@ -2,12 +2,12 @@
  * `@audren-xyz/gateway-conformance` — Black-Box HTTP Conformance Runner for `audren-gateway/v1`.
  *
  * Validates:
- * 1. `GET /v1/info` (`audren-gateway/v1`, `zeroIndexerGma=true`, mint policy, zero-lockup slots)
+ * 1. `GET /v1/info` (`audren-gateway/v1`, protocol version 2, `zeroIndexerGma=true`, mint policy, zero-lockup slots)
  * 2. `GET /v1/health` (64-hex `forestRootHex`, `cmRootHex` and `nfRootHex`; `--require-ready`)
  * 3. `POST /v1/quote` (every relayable mint quotes `card_pay` with 0 ledger rent; every fee asset quotes `spend`
  *    with amortized rent and a per-mint fee account; a relayable mint that is not a fee asset may answer
  *    `422 UNPRICED_MINT`)
- * 4. `POST /v1/witness` (valid variable-length Depth-30 IMT witness, `72 + actD * 32` B, for a two-input and a
+ * 4. `POST /v1/witness` (valid variable-length Depth-30 IMT witness, `76 + depth * 32` B, for a two-input and a
  *    one-input request)
  * 5. `POST /v1/relay/vault` & `/v1/relay/card` strict validation
  * 6. `OPTIONS` CORS preflight `204`
@@ -18,7 +18,8 @@
  * 9. Relay routes bound their inputs before doing any work (oversized pubkeys, relays without accounts
  *    and malformed `operationId` escapes all answer `400`)
  * 10. `GET /v1/ledger/pages` returns valid `snapshotNextSeq`, 64-hex `snapshotId`, `programId`, `epoch`,
- *     and rejects a mismatched `snapshotId` with `409 SNAPSHOT_CHANGED`
+ *     a `PoolConfig` that holds the genesis hash of the cluster `/v1/info` names, and rejects a mismatched
+ *     `snapshotId` with `409 SNAPSHOT_CHANGED`
  */
 
 export interface ConformanceReport {
@@ -33,14 +34,24 @@ const VALID_MINT_POLICIES = new Set(["any", "allowlist"]);
 const VALID_PRICING_MODES = new Set(["cost-recovery", "subsidized"]);
 const BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
-/** Whether `v` is base58 for 32 bytes, as every Solana address is. */
-function isAddress(v: unknown): v is string {
-  if (typeof v !== "string" || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(v)) return false;
+/** The 32 bytes `v` is base58 for, as every Solana address and genesis hash is, in hex; `null` when it is not. */
+function base58Hex32(v: unknown): string | null {
+  if (typeof v !== "string" || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(v)) return null;
   let n = 0n;
   for (const c of v) n = n * 58n + BigInt(BASE58.indexOf(c));
   const zeros = v.length - v.replace(/^1+/, "").length;
-  return zeros + (n === 0n ? 0 : Math.ceil(n.toString(16).length / 2)) === 32;
+  const bytes = zeros + (n === 0n ? 0 : Math.ceil(n.toString(16).length / 2));
+  return bytes === 32 ? n.toString(16).padStart(64, "0") : null;
 }
+const isAddress = (v: unknown): v is string => base58Hex32(v) !== null;
+/** Genesis hashes of the public clusters. A `PoolConfig` holds the one of the cluster its pool is on. */
+const GENESIS_HASHES: Readonly<Record<string, string>> = {
+  "mainnet-beta": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
+  devnet: "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG",
+  testnet: "4uhcVJyU9pJkvQyS88uRDiswHXSCkY3zQawwpjk2NsNY",
+};
+const POOL_CONFIG_SIZE = 288;
+const POOL_CONFIG_CLUSTER_ID_OFFSET = 256;
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
 /** Longest one request may take, and the largest answer that is read. A one-page ledger answer is about 60 kB. */
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -69,7 +80,7 @@ async function readAnswer(res: Response, what: string): Promise<ArrayBuffer | nu
 }
 
 function isValidImtWitnessLen(byteLen: number): boolean {
-  return byteLen >= 72 && byteLen <= 1_032 && (byteLen - 72) % 32 === 0;
+  return byteLen >= 76 && byteLen <= 1_036 && (byteLen - 76) % 32 === 0;
 }
 
 export async function runGatewayConformance(
@@ -113,6 +124,7 @@ export async function runGatewayConformance(
     }
   };
 
+  let cluster = "";
   let supportedMints: string[] = [];
   let pricingMode = "cost-recovery";
   /** `"operator-signed"` gateways must validate relay input themselves; a key-less one may answer 503 first. */
@@ -120,13 +132,14 @@ export async function runGatewayConformance(
   /** Relayable mints the gateway publishes a fee account for: the assets it prices relay fees in. */
   let feeAssetMints = new Set<string>();
 
-  await run("GET /v1/info advertises audren-gateway/v1, zeroIndexerGma=true, and valid mint policy", async () => {
+  await run("GET /v1/info advertises audren-gateway/v1 for protocol version 2, zeroIndexerGma=true, and valid mint policy", async () => {
     const r = await fetch(`${url}/v1/info`);
     if (r.status !== 200) throw new Error(`status ${r.status}`);
     const j = (await r.json()) as Record<string, unknown>;
-    if (j.protocol !== "audren-gateway/v1" || j.protocolVersion !== 1 || j.zeroIndexerGma !== true) {
+    if (j.protocol !== "audren-gateway/v1" || j.protocolVersion !== 2 || j.zeroIndexerGma !== true) {
       throw new Error(`unexpected info payload: ${JSON.stringify(j)}`);
     }
+    if (typeof j.cluster === "string") cluster = j.cluster;
     supportedMints = Array.isArray(j.supportedMints) ? (j.supportedMints as string[]) : [];
     const mintPolicy = typeof j.mintPolicy === "string" ? j.mintPolicy : "allowlist";
     if (!VALID_MINT_POLICIES.has(mintPolicy)) {
@@ -235,7 +248,7 @@ export async function runGatewayConformance(
     }
   });
 
-  await run("POST /v1/witness returns valid variable-length Depth-30 IMT witness pair (72 + actD*32 B each)", async () => {
+  await run("POST /v1/witness returns valid variable-length Depth-30 IMT witness pair (76 + depth*32 B each)", async () => {
     const r = await fetch(`${url}/v1/witness`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -358,7 +371,7 @@ export async function runGatewayConformance(
     }
   });
 
-  await run("GET /v1/ledger/pages returns versioned snapshotId and enforces 409 SNAPSHOT_CHANGED", async () => {
+  await run("GET /v1/ledger/pages returns the pool of the named cluster and a versioned snapshotId, and enforces 409 SNAPSHOT_CHANGED", async () => {
     const r = await fetch(`${url}/v1/ledger/pages?limit=1`);
     if (r.status !== 200) throw new Error(`ledger/pages status ${r.status}`);
     const j = (await r.json()) as Record<string, unknown>;
@@ -377,6 +390,11 @@ export async function runGatewayConformance(
     ) {
       throw new Error(`invalid /v1/ledger/pages payload: ${JSON.stringify(j).slice(0, 300)}`);
     }
+    const config = Uint8Array.from(atob(j.configBase64), (c) => c.charCodeAt(0));
+    if (config.length !== POOL_CONFIG_SIZE) throw new Error(`the PoolConfig has ${config.length} B instead of ${POOL_CONFIG_SIZE}`);
+    const genesisHash = base58Hex32(GENESIS_HASHES[cluster]);
+    const poolIsOn = Array.from(config.subarray(POOL_CONFIG_CLUSTER_ID_OFFSET), (b) => b.toString(16).padStart(2, "0")).join("");
+    if (genesisHash !== null && poolIsOn !== genesisHash) throw new Error(`GET /v1/info names ${cluster}, but the PoolConfig belongs to a pool on another cluster`);
     const mismatchedId = j.snapshotId.startsWith("0") ? `f${j.snapshotId.slice(1)}` : `0${j.snapshotId.slice(1)}`;
     const r409 = await fetch(`${url}/v1/ledger/pages?limit=1&snapshotId=${mismatchedId}`);
     if (r409.status !== 409) throw new Error(`expected 409 SNAPSHOT_CHANGED for mismatched snapshotId, got ${r409.status}`);

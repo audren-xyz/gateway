@@ -23,6 +23,8 @@ import {
   ASSET_VAULT_SIZE,
   assetVaultPda,
   CARD_PROOF_LEN,
+  DEFI_TICKET_CANCEL_HASH_OFF,
+  DEFI_TICKET_SALT_OFF,
   DEFI_TICKET_SIZE,
   deriveAssetId,
   deriveNativeSolAssetId,
@@ -39,9 +41,11 @@ import {
   MAGIC,
   STEALTH_XWING_MAIL_LEN,
   SUITE_2IN_UNION,
+  ticketCancelHash,
+  VAULT_ATTEMPT_OFF,
   vaultAtaPda,
 } from "@audren-xyz/sdk";
-import { b64, cardAccountData, CHAIN_ACCOUNTS, post, relayExecutorMock, rentInspector, rpcFetch, signCardIx, usedLedger } from "./fixtures.mjs";
+import { b64, blankWitness, cardAccountData, CHAIN_ACCOUNTS, post, relayExecutorMock, rentInspector, rpcFetch, signCardIx, usedLedger, witnessesFrom } from "./fixtures.mjs";
 
 export const PID = DEFAULT_PROGRAM_ID;
 export const USDC = USDC_MINT_MAINNET;
@@ -53,6 +57,10 @@ export const CHANGE_BACKUP = { viewTag: new Uint8Array([1, 2, 3]), backup55: new
 export const COMPACT_MEMO = { viewTag: new Uint8Array([4, 5, 6]), memo55: new Uint8Array(55).fill(8) };
 export const XWING_MAIL = new Uint8Array(STEALTH_XWING_MAIL_LEN).fill(9);
 export const PROOF = new Uint8Array(64).fill(7);
+/** What the owner of every swap in these tests made it with: the salt of its escrow, and the key that cancels it. */
+export const ESCROW_SALT = new Uint8Array(32).fill(0x5a);
+export const CANCEL_KEY = new Uint8Array(32).fill(0x6b);
+export const escrowOf = (nf1) => escrowAuthPda(PID, 0, nf1, ESCROW_SALT).address;
 export const usdcAta = (owner) => deriveAssociatedTokenAddress(owner, USDC, SPL_TOKEN_PROGRAM_ID);
 
 /** An open token account, by default for USDC. `extensions` are Token-2022's, as `[type, bytes]`. */
@@ -125,20 +133,17 @@ export function audrenIx(entry, tag) {
 }
 
 /** A gateway over the real executor and a mock chain. */
-export function liveGateway({ pricingMode = "subsidized", maxTxSize = SOLANA_TX_V1_MAX_SIZE, chain = mockChain(), policy: policyOverrides = {}, sync, imt, confirmTimeoutMs = 2_000, secretByte = "71", operations = new InMemoryOperationStore() } = {}) {
+export function liveGateway({ pricingMode = "subsidized", maxTxSize = SOLANA_TX_V1_MAX_SIZE, chain = mockChain(), policy: policyOverrides = {}, sync, imt, refreshWitness, confirmTimeoutMs = 2_000, secretByte = "71", operations = new InMemoryOperationStore() } = {}) {
   const ledger = sync ?? usedLedger();
   const op = parseOperatorSecretKey(secretByte.repeat(32));
   const policy = new GatewayPolicyEngine({
     programId: PID, cluster: "mainnet-beta", feePayer: op.publicKey, pricingMode, mintPolicy: "any", solPriceUsd: 150, marginBps: 0,
     maxTxSize, maxRequestsPerMinute: 100_000, inspector: rentInspector(), ...policyOverrides,
   });
-  const witnessSource = imt ?? ledger.getImt();
   const executor = new SolanaRpcRelayExecutor({
     rpcUrl: "https://rpc.test", programId: PID, operatorSigner: op, maxTxSize, fetch: chain.fetch, confirmTimeoutMs,
     autoCreateAtas: policy.config.autoCreateAtas,
-    refreshWitness: async (n1, n2) => ({
-      wit1: witnessSource.buildWitness(n1), wit2: n2 ? witnessSource.buildWitness(n2) : undefined, nfCount: ledger.snapshot().nfCount,
-    }),
+    refreshWitness: refreshWitness ?? witnessesFrom(() => imt ?? ledger.getImt(), () => ledger.snapshot().nfCount),
   });
   const handler = createGatewayHandler({
     sync: ledger, pool: new ProofBufSlotAllocator({ programId: PID, feePayer: op.publicKey }),
@@ -170,14 +175,14 @@ export const relayVault = (handler, kind, ix, extra = {}) =>
 /** Asset fields of a spend in native SOL or USDC, as the SDK takes them. */
 export const assetOf = (token) =>
   token
-    ? { assetKind: ASSET_KIND.SPL_TOKEN, assetId: deriveAssetId(USDC), mint: USDC, tokenProg: SPL_TOKEN_PROGRAM_ID }
+    ? { assetKind: ASSET_KIND.SPL_TOKEN, assetId: deriveAssetId(USDC, 6), mint: USDC, tokenProg: SPL_TOKEN_PROGRAM_ID }
     : { assetKind: ASSET_KIND.NATIVE_SOL, assetId: deriveNativeSolAssetId() };
 
 /** `0x04 SpendMasp` paying `pubAmount` to `recipient` in SOL or USDC, with an optional relayer fee. */
 export function directExit(op, { nfByte, token = false, recipient, pubAmount = 2_000_000n, fee = 0n, extra = {} }) {
   return ixSpendMasp({
     programId: PID, payer: op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, liveNextSeq: 8, liveNfCount: 0, nf1: nf(nfByte),
-    imtWit1: new Uint8Array(104), pubAmount, recipient, relayerFee: fee, ...assetOf(token),
+    imtWit1: blankWitness(1), pubAmount, recipient, relayerFee: fee, ...assetOf(token),
     ...(fee > 0n ? { feeDest: token ? usdcAta(op.publicKey) : op.publicKey } : {}),
     proofBuf: { address: WSOL_MINT, autoClose: true }, proofInline: new Uint8Array(0), ...extra,
   });
@@ -187,10 +192,18 @@ export function directExit(op, { nfByte, token = false, recipient, pubAmount = 2
  * `/v1/relay/vault` body of a two-input `0x13` / `0x14` spend: a transfer with change and a compact memo or an
  * X-Wing mail for the recipient or, with `pubAmount`, a withdrawal with change.
  */
-export function resumableSpend(op, { xwing = false, ttlSlots, validUntilSlot, liveNextSeq = 8, token = false, pubAmount, recipient } = {}) {
+/** `0x04 SpendMasp` from one note to another person, with change: two notes and two memos. */
+export const transfer = (op, nfByte, { liveNextSeq = 8, ...extra } = {}) => ixSpendMasp({
+  programId: PID, payer: op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, liveNextSeq, liveNfCount: 1, nf1: nf(nfByte), imtWit1: blankWitness(1),
+  cmChg: DIGEST, cmBob: DIGEST, sb55: CHANGE_BACKUP, bobCh55: COMPACT_MEMO, memoPage1: 0, ...assetOf(false),
+  proofBuf: { address: WSOL_MINT, autoClose: true }, proofInline: new Uint8Array(0), ...extra,
+});
+/** A proof that takes several uploads. */
+export const BIG_PROOF = b64(new Uint8Array(15_103).fill(7));
+
+export function resumableSpend(op, { xwing = false, ttlSlots, validUntilSlot, liveNextSeq = 8, token = false, pubAmount, recipient, nullifiers: [nfA, nfB] = [nf(0x71), nf(0x72)] } = {}) {
   const common = { programId: PID, payer: op.publicKey, epoch: 0, suiteId: SUITE_2IN_UNION, sb55: CHANGE_BACKUP };
   const output = pubAmount ? { pubAmount, recipient } : { cmBob: DIGEST, ...(xwing ? { bobXwing: XWING_MAIL } : { bobCh55: COMPACT_MEMO }) };
-  const [nfA, nfB] = [nf(0x71), nf(0x72)];
   const start = ixStartResumableSpend({
     ...common, ...output, pstateNonce: 1n, nf1: nfA, nf2: nfB, cmChg: DIGEST, proofBuf: WSOL_MINT, assetId: assetOf(token).assetId,
     ...(ttlSlots === undefined ? {} : { ttlSlots }),
@@ -198,7 +211,7 @@ export function resumableSpend(op, { xwing = false, ttlSlots, validUntilSlot, li
   });
   const finish = ixFinishResumableSpend({
     ...common, ...output, ...assetOf(token), proofState: start.proofStateAddress, proofBuf: WSOL_MINT, liveNextSeq, liveNfCount: 1, nf1: nfA,
-    imtWit1: new Uint8Array(104), nf2: { nf: nfB, imtWit: new Uint8Array(104) }, hasChg: true, hasBob: !pubAmount, memoPage1: 0, ctPage: 0,
+    imtWit1: blankWitness(1), nf2: { nf: nfB, imtWit: blankWitness(1) }, hasChg: true, hasBob: !pubAmount, memoPage1: 0, ctPage: 0,
   });
   return {
     kind: "resumable_spend", suiteId: SUITE_2IN_UNION, proofBase64: b64(new Uint8Array(18_293).fill(5)),
@@ -206,22 +219,24 @@ export function resumableSpend(op, { xwing = false, ttlSlots, validUntilSlot, li
   };
 }
 
-/** Valid 288-byte on-chain `AssetVault` (`AUDRVLT1`) fixture for test chain mocks. */
+/** An `AssetVault` as the program stores it, by default the one for USDC. */
 export function vaultAccountData({
-  epoch = 0, minDeposit = 0n, mint, assetKind = ASSET_KIND.SPL_TOKEN, tokenProgram = SPL_TOKEN_PROGRAM_ID, attester, tvlCap = 0n, trackedTvl = 0n, guard,
+  epoch = 0, minDeposit = 0n, mint = USDC, decimals = mint === WSOL_MINT ? 9 : 6, attempt = 0, assetKind = ASSET_KIND.SPL_TOKEN,
+  tokenProgram = SPL_TOKEN_PROGRAM_ID, attester, tvlCap = 0n, trackedTvl = 0n, guard,
 } = {}) {
   const data = new Uint8Array(ASSET_VAULT_SIZE);
   data.set(new TextEncoder().encode(MAGIC.VAULT), 0);
   const dv = new DataView(data.buffer);
+  const assetId = deriveAssetId(mint, decimals, attempt);
   dv.setUint32(8, epoch, true);
+  assetId.forEach((limb, i) => dv.setUint32(12 + 4 * i, limb, true));
+  data[20] = assetKind;
+  data[21] = decimals;
+  data[VAULT_ATTEMPT_OFF] = attempt;
+  data.set(base58Decode(mint), 32);
+  data.set(base58Decode(tokenProgram), 64);
+  data.set(base58Decode(vaultAtaPda(PID, epoch, assetId).address), 96);
   dv.setBigUint64(128, minDeposit, true);
-  if (mint) {
-    deriveAssetId(mint).forEach((limb, i) => dv.setUint32(12 + 4 * i, limb, true));
-    data[20] = assetKind;
-    data.set(base58Decode(mint), 32);
-    data.set(base58Decode(tokenProgram), 64);
-    data.set(base58Decode(vaultAtaPda(PID, epoch, deriveAssetId(mint)).address), 96);
-  }
   if (guard) {
     data[24] = 1;
     [guard.maxOut, guard.maxSingle, guard.windowSlots, guard.windowStart, guard.out, guard.in].forEach((v, i) => dv.setBigUint64(136 + 8 * i, v ?? 0n, true));
@@ -231,6 +246,9 @@ export function vaultAccountData({
   if (attester) data.set(base58Decode(attester), 208);
   return { owner: PID, lamports: 3_000_000n, data };
 }
+
+export const vaultOf = (mint, decimals = mint === WSOL_MINT ? 9 : 6, attempt = 0) => assetVaultPda(PID, 0, deriveAssetId(mint, decimals, attempt)).address;
+for (const mint of [USDC, WSOL_MINT]) CHAIN_ACCOUNTS.set(vaultOf(mint), vaultAccountData({ mint }));
 
 /** An open token account, by default for USDC; `state` 2 is a frozen one. `extensions` are Token-2022's, as `[type, bytes]`. */
 export function tokenAccountData({
@@ -247,11 +265,10 @@ export function tokenAccountData({
   return { owner: tokenProgram, lamports: 2_039_280n, data };
 }
 
-/** Puts what a USDC -> WSOL swap of `nf1` needs on the test chain, unless it is there: the output's vault and the escrow's token accounts. */
+/** Puts the token accounts of the escrow of a USDC -> WSOL swap of `nf1` on the test chain, unless they are there. */
 function seedSwapAccounts(nf1) {
-  const escrow = escrowAuthPda(PID, 0, nf1).address;
+  const escrow = escrowOf(nf1);
   for (const [address, account] of [
-    [assetVaultPda(PID, 0, deriveAssetId(WSOL_MINT)).address, vaultAccountData({ mint: WSOL_MINT })],
     [usdcAta(escrow), tokenAccountData({ mint: USDC, owner: escrow })],
     [deriveAssociatedTokenAddress(escrow, WSOL_MINT, SPL_TOKEN_PROGRAM_ID), tokenAccountData({ mint: WSOL_MINT, owner: escrow })],
   ]) {
@@ -263,36 +280,33 @@ function seedSwapAccounts(nf1) {
 export function atomicSwap(op, nfByte, { routerAccs, minOut = 1n, swapInAmount = 1_000n, liveNextSeq = 8, memoPage = 0, extra = {} } = {}) {
   const nf1 = nf(nfByte);
   seedSwapAccounts(nf1);
-  const escrow = escrowAuthPda(PID, 0, nf1).address;
+  const escrow = escrowOf(nf1);
   return ixExecViaEscrowMasp({
     programId: PID, payer: op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, targetSeq: liveNextSeq, liveNextSeq, liveNfCount: 1,
-    nf1, imtWit1: new Uint8Array(72), cmChg: DIGEST, sb55: CHANGE_BACKUP, swapInAmount, relayerFee: 0n, minOut, refundLeftover: true,
-    srcAssetId: deriveAssetId(USDC), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
+    nf1, imtWit1: blankWitness(0), cmChg: DIGEST, sb55: CHANGE_BACKUP, swapInAmount, relayerFee: 0n, minOut, refundLeftover: true,
+    srcAssetId: deriveAssetId(USDC, 6), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
     escrowSrcAta: usdcAta(escrow), escrowDstAta: deriveAssociatedTokenAddress(escrow, WSOL_MINT, SPL_TOKEN_PROGRAM_ID),
-    dstAssetId: deriveAssetId(WSOL_MINT), dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID,
+    dstAssetId: deriveAssetId(WSOL_MINT, 9), dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID,
     routerProg: ROUTER_PROGRAM, routerAccs: routerAccs ?? routerAccounts(nf1, 8), routerIxData: new Uint8Array(8).fill(1),
-    recBundle: new Uint8Array(146).fill(1), memoPage1: memoPage, proofInline: new Uint8Array(0), ...extra,
+    recBundle: new Uint8Array(146).fill(1), escrowSalt: ESCROW_SALT, memoPage1: memoPage, proofInline: new Uint8Array(0), ...extra,
   });
 }
 
 /** `0x0D OpenDefiEscrow` for a USDC -> WSOL swap whose router call takes `routerAccs`. */
-export function heavyOpen(op, nfByte, { swapInAmount = 1_000_000n, relayerFee = 0n, routerAccs, routerIxData, liveNextSeq = 8, expirySlot = 100_000n, seedSrcVault = true, recBundle = new Uint8Array(146).fill(1) } = {}) {
+export function heavyOpen(op, nfByte, { swapInAmount = 1_000_000n, relayerFee = 0n, routerAccs, routerIxData, liveNextSeq = 8, expirySlot = 100_000n, recBundle = new Uint8Array(146).fill(1) } = {}) {
   const nf1 = nf(nfByte);
-  const escrowAuth = escrowAuthPda(PID, 0, nf1).address;
+  const escrowAuth = escrowOf(nf1);
   const { routerIxHash, routerAccsHash } = hashRouterSpec(routerIxData, routerAccs);
   const ix = ixOpenDefiEscrow({
     programId: PID, payer: op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, targetSeq: liveNextSeq, liveNextSeq, liveNfCount: 0,
-    nf1, imtWit1: new Uint8Array(72), cmChg: DIGEST, sb55: CHANGE_BACKUP,
+    nf1, imtWit1: blankWitness(0), cmChg: DIGEST, sb55: CHANGE_BACKUP,
     swapInAmount, relayerFee, minOut: 1n, expirySlot, refundLeftover: true, nRouter: routerAccs.length,
-    srcAssetId: deriveAssetId(USDC), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
+    srcAssetId: deriveAssetId(USDC, 6), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
     escrowSrcAta: usdcAta(escrowAuth), escrowDstAta: deriveAssociatedTokenAddress(escrowAuth, WSOL_MINT, SPL_TOKEN_PROGRAM_ID),
-    dstAssetId: deriveAssetId(WSOL_MINT), routerProg: ROUTER_PROGRAM, routerIxHash, routerAccsHash,
-    recBundle, feeAta: relayerFee > 0n ? usdcAta(op.publicKey) : undefined, memoPage: 0,
+    dstAssetId: deriveAssetId(WSOL_MINT, 9), routerProg: ROUTER_PROGRAM, routerIxHash, routerAccsHash,
+    recBundle, escrowSalt: ESCROW_SALT, cancelHash: ticketCancelHash(CANCEL_KEY), feeAta: relayerFee > 0n ? usdcAta(op.publicKey) : undefined, memoPage: 0,
     proofInline: new Uint8Array(0),
   });
-  if (seedSrcVault && !CHAIN_ACCOUNTS.has(ix.keys[7].pubkey)) {
-    CHAIN_ACCOUNTS.set(ix.keys[7].pubkey, vaultAccountData());
-  }
   seedSwapAccounts(nf1);
   return ix;
 }
@@ -310,20 +324,23 @@ export function ticketFor(ix, nf1, { routerAccs, routerIxData, expirySlot = 900_
   data.set(base58Decode(ROUTER_PROGRAM), 152);
   data.set(routerIxHash, 184);
   data.set(routerAccsHash, 216);
+  data.set(ESCROW_SALT, DEFI_TICKET_SALT_OFF);
+  data.set(ticketCancelHash(CANCEL_KEY), DEFI_TICKET_CANCEL_HASH_OFF);
   return { owner: PID, lamports: 4_231_200n, data };
 }
 
-/** `0x0E SettleDefiEscrow` of the ticket `heavyOpen` opened for the same nullifier, which is put on the test chain. */
-export function heavySettle(op, nfByte, { routerAccs, routerIxData, liveNextSeq = 8, memoPage2 } = {}) {
+/** `0x0E SettleDefiEscrow` of the ticket `heavyOpen` opened for the same nullifier, which is put on the test chain. With `cancelKey` it cancels the swap. */
+export function heavySettle(op, nfByte, { routerAccs, routerIxData, liveNextSeq = 8, memoPage2, cancelKey } = {}) {
   const nf1 = nf(nfByte);
-  const escrowAuth = escrowAuthPda(PID, 0, nf1).address;
+  const escrowAuth = escrowOf(nf1);
   const ix = ixSettleDefiEscrow({
     programId: PID, payer: op.publicKey, epoch: 0, nf1,
-    srcAssetId: deriveAssetId(USDC), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
+    srcAssetId: deriveAssetId(USDC, 6), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
     escrowSrcAta: usdcAta(escrowAuth), escrowDstAta: deriveAssociatedTokenAddress(escrowAuth, WSOL_MINT, SPL_TOKEN_PROGRAM_ID),
-    dstAssetId: deriveAssetId(WSOL_MINT), dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID,
+    dstAssetId: deriveAssetId(WSOL_MINT, 9), dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID,
     liveNextSeq, refundLeftover: true, memoPage1: 0, memoPage2,
-    executeRouter: { routerProg: ROUTER_PROGRAM, routerAccs, routerIxData },
+    escrowSalt: ESCROW_SALT,
+    ...(cancelKey ? { cancelKey } : { executeRouter: { routerProg: ROUTER_PROGRAM, routerAccs, routerIxData } }),
   });
   CHAIN_ACCOUNTS.set(ix.keys[4].pubkey, ticketFor(ix, nf1, { routerAccs, routerIxData }));
   return ix;
@@ -336,7 +353,7 @@ export const ROUTER_PROGRAM = newKey();
  * instruction already lists, followed by pool accounts that appear nowhere else.
  */
 export function routerAccounts(nf1, total) {
-  const escrowAuth = escrowAuthPda(PID, 0, nf1).address;
+  const escrowAuth = escrowOf(nf1);
   const shared = [
     { pubkey: usdcAta(escrowAuth), isSigner: false, isWritable: true },
     { pubkey: deriveAssociatedTokenAddress(escrowAuth, WSOL_MINT, SPL_TOKEN_PROGRAM_ID), isSigner: false, isWritable: true },

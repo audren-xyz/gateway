@@ -2,31 +2,34 @@
  * Zero-Indexer `getMultipleAccounts` (`gMA`) Sync Engine.
  *
  * Reads BOTH the `O(1)` `889,192,448`-note/epoch Redundant 4-ary `16×16` Commitment Forest AND ALL
- * `256` Depth-30 `SHA-256` Indexed Nullifier Merkle Trees (`ImtShard`) purely via standard Solana
+ * `64` nullifier shards (`ImtShard`: a Depth-30 `SHA-256` Indexed Merkle Tree and a queue) purely via standard Solana
  * `getMultipleAccounts` (`MaspPool`, `PoolConfig`, `LeafPage`, `NullifierPage`, `CompactMemoPage`,
  * `CiphertextPage`, and touched `ImtShard`s), and checks EVERY consensus root against the chain
  * with ZERO external indexer.
  *
  * A full page never changes again, so each is read and checked once. After that a sync is one read of
- * the pool header together with the pages that can still change, plus the `ImtShard`s that new
- * nullifiers touched: what it costs depends on what was added since, not on the size of the pool.
+ * the pool header together with the pages that can still change, plus the `ImtShard`s that have new
+ * nullifiers or some that are not folded into the tree yet: what it costs depends on what was added
+ * since, not on the size of the pool.
  */
 
 import {
   AudrenLedgerState,
+  base58Encode,
   buildFullBasePos,
   bytesEqual,
   bytesToHex,
+  clusterId,
   computeForestSnapshotHash,
   computeLedgerSnapshotId,
   CT_PAGE_CAP,
   digestFromBytes,
-  imtActiveDepth,
+  imtShardOf,
+  imtWitnessLen,
   parseCheckpointRing,
   parseImtShard,
   parseMaspPool,
   parsePoolConfig,
-  POOL_CFG_AUTH_VERSION_V1,
   pubkeyBytes,
   RedundantForestClient,
   type ParsedMaspPool,
@@ -34,11 +37,10 @@ import {
   type PdaResult,
 } from "@audren-xyz/sdk";
 import { base64ToBytes, JsonRpcClient, LEDGER_BATCH_MAX_BYTES, type RpcPriority } from "./bounded-fetch.js";
-import { LruMap } from "./bounds.js";
+import { isPubkeyString, LruMap } from "./bounds.js";
 import type { UpstreamBudget } from "./counter-store.js";
 import { GatewayHttpError, UpstreamError } from "./errors.js";
 import {
-  countBefore,
   countRecords,
   EMPTY_LOG,
   extendLog,
@@ -76,6 +78,8 @@ const NULLIFIERS_PER_SLICE = 4_000;
 const MAX_PENDING_NULLIFIERS = 65_536;
 /** Times one sync reads again when an answer from Solana RPC is incomplete, as from a node that lags. */
 const MAX_READ_ATTEMPTS = 4;
+/** Wait before the second try, and as much longer before each further one. */
+const READ_AGAIN_PAUSE_MS = 150;
 /** Syncs in a row that only get answers from before what is already read, after which the ledger is read from the start (a reset test cluster). */
 const MAX_OLDER_SYNCS = 3;
 /** Raw pages kept for `GET /v1/ledger/pages`, unless the host says otherwise: a quarter of a 128 MB Worker isolate. */
@@ -99,10 +103,9 @@ export interface GmaAccountProvider {
     expectedOwner: string,
     opts?: { priority?: LedgerReadPriority },
   ): Promise<Array<Uint8Array | null>>;
+  /** The genesis hash of the cluster behind this provider. Only a `localnet` gateway asks: its cluster has no other name. */
+  getGenesisHash?(): Promise<string>;
 }
-
-/** @deprecated A sync has no page ceiling any more: pages are read in batches, each checked before the next. */
-export const MAX_SYNCED_LEDGER_PAGES = 8_192;
 
 export interface GmaAddressDeriver {
   programId: string;
@@ -120,9 +123,9 @@ export interface GmaAddressDeriver {
 export interface GmaSyncSnapshot {
   epoch: number;
   forestRootHex: string;
-  /** Alias of `forestRootHex` for clean `audren-gateway/v1` API compatibility. */
+  /** The same root as `forestRootHex`: the commitments' side of the pair with `nfRootHex`. */
   cmRootHex: string;
-  /** SHA-256 commitment across all 256 `ImtShard` roots (`64` hex chars). */
+  /** SHA-256 commitment across the roots of all `ImtShard` trees (`64` hex chars). */
   nfRootHex: string;
   nextSeq: number;
   nfCount: number;
@@ -141,7 +144,7 @@ export interface GmaSyncSnapshot {
   pages: LedgerPageState;
   /** Pages the next settlements need that do not exist: a missing active page, or the page after one that is almost full. */
   pagesToOpen: LedgerPageRef[];
-  /** Versioned snapshot digest binding program, epoch, nextSeq, nfCount, active page cursors, authVersion, auth counts, and rolling chain heads. */
+  /** Versioned snapshot digest binding program, epoch, nextSeq, nfCount, active page cursors, authenticated counts, and rolling chain heads. */
   snapshotId: string;
 }
 
@@ -182,9 +185,7 @@ interface LedgerProgress {
   nfSeen: number;
   /** Nullifiers read but not in `tree` yet, as stretches of the pages they are on. */
   pending: ReadonlyArray<{ page: Uint8Array; from: number; to: number }>;
-  /** Trees that changed since they were last compared with their `ImtShard` account. */
-  unchecked: ReadonlySet<number>;
-  /** The `ImtShard` accounts the trees were compared with, 1 KB for each shard in use. */
+  /** The `ImtShard` accounts the shards were compared with, 3 KB for each one in use. */
   shardAccounts: ReadonlyMap<number, Uint8Array>;
   memo: RecordLog;
   ct: RecordLog;
@@ -235,7 +236,6 @@ const EMPTY_PROGRESS: LedgerProgress = {
   tree: new NullifierTree(),
   nfSeen: 0,
   pending: [],
-  unchecked: new Set(),
   shardAccounts: new Map(),
   memo: EMPTY_LOG,
   ct: EMPTY_LOG,
@@ -245,17 +245,17 @@ const EMPTY_PROGRESS: LedgerProgress = {
 /** What there is to report before the first sync. */
 const NO_LEDGER: {
   pool: Pick<ParsedMaspPool, "nextSeq" | "nfCount" | "leafPageCount" | "nfPageCount">;
-  config: Pick<ParsedPoolConfig, "activeMemoPage" | "activeCtPage" | "paused" | "minCkptIntervalSlots">;
+  config: Pick<ParsedPoolConfig, "activeMemoPage" | "activeCtPage" | "authMemoCount" | "authCtCount" | "paused" | "minCkptIntervalSlots">;
   ckptRaw: Uint8Array | null;
 } = {
   pool: { nextSeq: 0, nfCount: 0, leafPageCount: 0, nfPageCount: 0 },
-  config: { activeMemoPage: 0, activeCtPage: 0, paused: 0, minCkptIntervalSlots: 0n },
+  config: { activeMemoPage: 0, activeCtPage: 0, authMemoCount: 0, authCtCount: 0, paused: 0, minCkptIntervalSlots: 0n },
   ckptRaw: null,
 };
 
-/** Records `PoolConfig` vouches for with a hash chain. */
-const authenticated = (config: ParsedPoolConfig, kind: "memo" | "ct"): number =>
-  config.authVersion !== POOL_CFG_AUTH_VERSION_V1 ? 0 : kind === "memo" ? config.authMemoCount : config.authCtCount;
+/** Records of a kind at this header. */
+const recordCount = ({ pool, config }: typeof NO_LEDGER, kind: PageKind): number =>
+  kind === "leaf" ? pool.nextSeq : kind === "nf" ? pool.nfCount : kind === "memo" ? config.authMemoCount : config.authCtCount;
 
 const seenOf = (p: LedgerProgress, kind: PageKind): number =>
   kind === "leaf" ? p.forest.nextSeq : kind === "nf" ? p.nfSeen : p[kind].seen;
@@ -263,34 +263,14 @@ const seenOf = (p: LedgerProgress, kind: PageKind): number =>
 const fullPagesSeen = (p: LedgerProgress, kind: PageKind): number => Math.floor(seenOf(p, kind) / PAGE_FORMATS[kind].capacity);
 
 /** Pages of a kind that are full, and stay as they are, at this header. */
-const fullPages = ({ pool, config }: typeof NO_LEDGER, kind: PageKind): number =>
-  kind === "leaf"
-    ? Math.floor(pool.nextSeq / PAGE_FORMATS.leaf.capacity)
-    : kind === "nf"
-      ? Math.floor(pool.nfCount / PAGE_FORMATS.nf.capacity)
-      : kind === "memo"
-        ? config.activeMemoPage
-        : config.activeCtPage;
+const fullPages = (h: typeof NO_LEDGER, kind: PageKind): number => Math.floor(recordCount(h, kind) / PAGE_FORMATS[kind].capacity);
 
 /** Pages of a kind at this header. The last memo or mail page counts even before its account exists. */
 const pageCount = (h: typeof NO_LEDGER, kind: PageKind): number =>
   kind === "leaf" ? h.pool.leafPageCount : kind === "nf" ? h.pool.nfPageCount : fullPages(h, kind) + 1;
 
-/** The first page this header needs read. A hash chain can start to cover memo and mail pages that were read before it did. */
-function firstPageNeeded(p: LedgerProgress, h: LedgerHeader, kind: PageKind): number {
-  const next = fullPagesSeen(p, kind);
-  if (kind === "leaf" || kind === "nf" || authenticated(h.config, kind) <= p[kind].hashed) return next;
-  return Math.min(next, Math.floor(p[kind].hashed / PAGE_FORMATS[kind].capacity));
-}
-
 /** Whether the header is from before what has already been read. */
-function isOlder(p: LedgerProgress, h: LedgerHeader): boolean {
-  if (h.pool.nextSeq < p.forest.nextSeq || h.pool.nfCount < p.nfSeen) return true;
-  return (["memo", "ct"] as const).some((kind) => {
-    const covered = authenticated(h.config, kind);
-    return fullPages(h, kind) < fullPagesSeen(p, kind) || (covered > 0 && covered < p[kind].hashed);
-  });
-}
+const isOlder = (p: LedgerProgress, h: LedgerHeader): boolean => PAGE_KINDS.some((kind) => recordCount(h, kind) < seenOf(p, kind));
 
 function parseCheckpoints(raw: Uint8Array | null): { seqs: number[]; lastPinSlot: bigint } {
   if (raw) {
@@ -308,6 +288,8 @@ export class GmaSyncEngine {
   private readonly provider: GmaAccountProvider;
   readonly addrs: GmaAddressDeriver;
   private readonly pageBytes: number;
+  private readonly cluster: string;
+  private ownClusterId: Uint8Array | null = null;
   private verified: VerifiedLedger | null = null;
   private progress: LedgerProgress = EMPTY_PROGRESS;
   private store: PageStore;
@@ -321,10 +303,14 @@ export class GmaSyncEngine {
   private changedAtMs = 0;
   private lastFailure: { atMs: number; error: unknown; priority: LedgerReadPriority } | null = null;
 
-  /** `pageBytes` bounds the raw pages kept in memory (`DEFAULT_LEDGER_PAGE_BYTES`). */
-  constructor(provider: GmaAccountProvider, addrs: GmaAddressDeriver, opts?: { pageBytes?: number }) {
+  /**
+   * `cluster` is the one this gateway is configured for (`mainnet-beta` unless given): a pool that belongs to
+   * another one is refused. `pageBytes` bounds the raw pages kept in memory (`DEFAULT_LEDGER_PAGE_BYTES`).
+   */
+  constructor(provider: GmaAccountProvider, addrs: GmaAddressDeriver, opts?: { cluster?: string; pageBytes?: number }) {
     this.provider = provider;
     this.addrs = addrs;
+    this.cluster = opts?.cluster ?? "mainnet-beta";
     this.pageBytes = opts?.pageBytes ?? DEFAULT_LEDGER_PAGE_BYTES;
     this.store = new PageStore(this.pageBytes);
   }
@@ -341,7 +327,25 @@ export class GmaSyncEngine {
     this.store = new PageStore(this.pageBytes);
   }
 
-  /** The 256 nullifier trees of the last verified ledger. */
+  /** The id (genesis hash) of the cluster this gateway is configured for. Cards and pools are bound to theirs. */
+  async clusterId(): Promise<Uint8Array> {
+    if (!this.ownClusterId) {
+      if (this.cluster === "localnet" && !this.provider.getGenesisHash) throw new Error("A localnet gateway needs a provider with getGenesisHash");
+      this.ownClusterId = clusterId(this.cluster === "localnet" ? await this.provider.getGenesisHash!() : this.cluster);
+    }
+    return this.ownClusterId;
+  }
+
+  private async assertOwnCluster({ config }: LedgerHeader): Promise<void> {
+    if (bytesEqual(config.clusterId, await this.clusterId())) return;
+    throw new GatewayHttpError(
+      503,
+      "WRONG_CLUSTER",
+      `This gateway is set up for ${this.cluster}, but its Solana RPC serves the Audren pool of another cluster (genesis hash ${base58Encode(config.clusterId)}). It relays nothing until its operator corrects CLUSTER or SOLANA_RPC_URL. Nothing was sent and your funds are safe: use another gateway or submit directly on Solana.`,
+    );
+  }
+
+  /** The nullifier shards of the last verified ledger. */
   getImt(): NullifierTree {
     return (this.verified?.progress ?? EMPTY_PROGRESS).tree;
   }
@@ -375,8 +379,8 @@ export class GmaSyncEngine {
       const raw = this.getRawPages();
       if (!raw) return null;
       const { poolData, cfgData, leafPages, nfPages, memoPages, ctPages } = raw;
-      v.whole = AudrenLedgerState.fromGmaVerified({ poolData, cfgData, leafPages, nfPages, memoPages, ctPages, programId: this.addrs.programId });
-      for (const [id, account] of v.progress.shardAccounts) v.whole.imtShards.set(id, parseImtShard(account));
+      const imtShardAccounts = [...v.progress.shardAccounts].map(([shardId, data]) => ({ shardId, data }));
+      v.whole = AudrenLedgerState.fromGmaVerified({ poolData, cfgData, leafPages, nfPages, memoPages, ctPages, imtShardAccounts, programId: this.addrs.programId });
     }
     return v.whole;
   }
@@ -464,17 +468,17 @@ export class GmaSyncEngine {
     return snap;
   }
 
-  /** Whether a 32-byte nullifier is recorded in the last verified ledger snapshot. */
+  /** Whether a 32-byte nullifier is spent in the last verified ledger snapshot, folded into its tree or still pending. */
   isNullifierSpent(nf: Uint8Array): boolean {
     return this.getImt().contains(nf);
   }
 
   /**
-   * Length in bytes of the longest IMT non-membership witness any shard of the last verified ledger
-   * produces (`72 + 32 x` the deepest shard's active depth).
+   * Length in bytes of the longest non-membership witness any shard of the last verified ledger produces
+   * once its pending nullifiers are folded.
    */
   maxImtWitnessBytes(): number {
-    return 72 + 32 * Math.max(...this.getImt().shards.map((shard) => imtActiveDepth(shard.nextIdx())));
+    return imtWitnessLen(Math.max(...this.getImt().shards.map((shard) => shard.claimed())));
   }
 
   /**
@@ -491,32 +495,29 @@ export class GmaSyncEngine {
   }
 
   /**
-   * Reads the ledger afresh and returns the non-membership witness(es) a settlement of `nf1` (and
-   * `nf2`) needs now. A nullifier that turns out to be spent, because another spend of the same note
-   * landed since the request was checked, is `409 NULLIFIER_ALREADY_SPENT`: no witness exists for it.
+   * Reads the ledger afresh and returns the non-membership witness of each of `nullifiers`, which are what one
+   * settlement spends, with the `shards` they fall in. All are made from the trees as they are now: when two
+   * share a shard, the program queues the second, while a witness that counted on the first would fail as soon as
+   * another spend landed between the two. A nullifier that turns out to be spent, because another spend of the same
+   * note landed since the request was checked, is `409 NULLIFIER_ALREADY_SPENT`: no witness exists for it.
    */
-  async freshWitnesses(nf1: Uint8Array, nf2?: Uint8Array): Promise<{ wit1: Uint8Array; wit2?: Uint8Array; nfCount: number }> {
-    const snap = await this.sync({ priority: "relay" });
-    if (this.isNullifierSpent(nf1) || (nf2 !== undefined && this.isNullifierSpent(nf2))) {
+  async freshWitnesses(
+    nullifiers: readonly Uint8Array[],
+  ): Promise<{ witnesses: Uint8Array[]; nfCount: number; shards: ReadonlyMap<number, NullifierShard> }> {
+    const { nfCount } = await this.sync({ priority: "relay" });
+    if (nullifiers.some((nf) => this.isNullifierSpent(nf))) {
       throw new GatewayHttpError(
         409,
         "NULLIFIER_ALREADY_SPENT",
         "One or more input nullifiers were spent on-chain while this relay was being prepared.",
       );
     }
-    if (nf2) {
-      const [wit1, wit2] = this.prepareWitnessPair(nf1, nf2);
-      return { wit1, wit2, nfCount: snap.nfCount };
-    }
-    return { wit1: this.getImt().buildWitness(nf1), nfCount: snap.nfCount };
-  }
-
-  /** Non-mutating Depth-30 IMT witness pair builder (handles both distinct-shard AND same-shard 2-in spends cleanly!). */
-  prepareWitnessPair(nf0: Uint8Array, nf1: Uint8Array): [Uint8Array, Uint8Array] {
-    const tree = this.getImt();
-    const w0 = tree.buildWitness(nf0);
-    const shard = tree.shards[nf1[0]];
-    return [w0, (nf0[0] === nf1[0] ? shard.plus([nf0]) : shard).buildWitness(nf1)];
+    const imt = this.getImt();
+    return {
+      witnesses: nullifiers.map((nf) => imt.buildWitness(nf)),
+      nfCount,
+      shards: new Map(nullifiers.map((nf) => [imtShardOf(nf), imt.shardFor(nf)])),
+    };
   }
 
   snapshot(): GmaSyncSnapshot {
@@ -525,7 +526,7 @@ export class GmaSyncEngine {
   }
 
   /**
-   * Full verified `gMA` sync, verifying `MaspPool` and every `ImtShard` that changed. Concurrent
+   * Full verified `gMA` sync, verifying `MaspPool` and every `ImtShard` that may have changed. Concurrent
    * callers share one read. A read started for a public route goes through the RPC ceiling and can be
    * refused by it; a relay that finds such a read failed starts its own, which is always sent. A read
    * that stopped making progress, because the request that started it was cancelled, is replaced.
@@ -615,9 +616,9 @@ export class GmaSyncEngine {
     read.dueAtMs = Date.now() + LEDGER_READ_TIMEOUT_MS + 1_000;
   }
 
-  private async pause(read: LedgerRead): Promise<void> {
+  private async pause(read: LedgerRead, ms = 0): Promise<void> {
     this.step(read);
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, ms));
     this.step(read);
   }
 
@@ -660,12 +661,9 @@ export class GmaSyncEngine {
       try {
         for (;;) {
           const tip = await this.readTip(read);
+          await this.assertOwnCluster(tip.header);
           if (isOlder(this.progress, tip.header)) return this.keepNewer(tip, attempt);
-          const behind = PAGE_KINDS.filter(
-            (kind) =>
-              firstPageNeeded(this.progress, tip.header, kind) < tip.first[kind] ||
-              pageCount(tip.header, kind) - tip.first[kind] >= TIP_PAGES,
-          );
+          const behind = PAGE_KINDS.filter((kind) => pageCount(tip.header, kind) - tip.first[kind] >= TIP_PAGES);
           if (behind.length === 0) return await this.finish(read, tip);
           await this.catchUp(read, tip.header, behind, stopAtMs);
         }
@@ -676,6 +674,8 @@ export class GmaSyncEngine {
           if (fromStart) throw error;
         }
         if (attempt >= MAX_READ_ATTEMPTS) throw error;
+        // Accounts of different moments, mostly: the node that answered has caught up in a slot or two.
+        if (!error.contradicts) await this.pause(read, READ_AGAIN_PAUSE_MS * attempt);
       }
     }
   }
@@ -726,7 +726,7 @@ export class GmaSyncEngine {
 
   /** Takes in the full pages up to `header`, a batch at a time. Each batch counts even if a later one fails. */
   private async catchUp(read: LedgerRead, header: LedgerHeader, kinds: PageKind[], stopAtMs: number): Promise<void> {
-    const ranges = kinds.map((kind) => ({ kind, next: firstPageNeeded(this.progress, header, kind), end: fullPages(header, kind) }));
+    const ranges = kinds.map((kind) => ({ kind, next: fullPagesSeen(this.progress, kind), end: fullPages(header, kind) }));
     for (;;) {
       const batch: Array<{ kind: PageKind; pageId: number }> = [];
       for (const range of ranges) {
@@ -758,21 +758,16 @@ export class GmaSyncEngine {
     for (const kind of PAGE_KINDS) {
       for (let pageId = first[kind]; pageId < pageCount(header, kind); pageId++) {
         const raw = pages[kind][pageId - first[kind]];
-        const optional = (kind === "memo" || kind === "ct") && pageId === fullPages(header, kind);
-        if (raw?.length || !optional) this.takePage(next, header, kind, pageId, raw);
+        const empty = recordCount(header, kind) === pageId * PAGE_FORMATS[kind].capacity;
+        if (raw?.length || !empty) this.takePage(next, header, kind, pageId, raw);
       }
     }
     if (!next.forest.matches(pool)) throw new LedgerReadError("Reconstructed forest root mismatch against MaspPool", true);
-    for (const kind of ["memo", "ct"] as const) {
-      const covered = authenticated(config, kind);
-      const head = kind === "memo" ? config.memoChainHead : config.ctChainHead;
-      if (covered > next[kind].seen) throw new LedgerReadError(`PoolConfig vouches for ${covered} ${PAGE_FORMATS[kind].name} records, RPC returned ${next[kind].seen}`, false);
-      if (covered > 0 && (covered !== next[kind].hashed || !bytesEqual(head, next[kind].head))) {
-        throw new LedgerReadError(`${PAGE_FORMATS[kind].name} rolling SHA-256 history mismatch against PoolConfig`, true);
-      }
+    if (!bytesEqual(config.memoChainHead, next.memo.head) || !bytesEqual(config.ctChainHead, next.ct.head)) {
+      throw new LedgerReadError("Rolling SHA-256 history of the memo or mail pages does not match PoolConfig", true);
     }
     await this.settleNullifiers(read, next);
-    await this.checkShards(read, header, next);
+    await this.checkShards(read, next);
 
     const exists = (kind: PageKind, pageId: number): boolean => pages[kind][pageId - first[kind]]?.length === PAGE_FORMATS[kind].size;
     this.progress = next;
@@ -800,18 +795,12 @@ export class GmaSyncEngine {
    */
   private takePage(next: LedgerProgress, header: LedgerHeader, kind: PageKind, pageId: number, raw: Uint8Array | null): void {
     const { name, capacity } = PAGE_FORMATS[kind];
-    const { pool, config } = header;
     const found = countRecords(kind, pageId, this.addrs.epoch, raw);
     const page = raw as Uint8Array;
-    const full = pageId < fullPages(header, kind);
-    const count =
-      kind === "leaf" || kind === "nf"
-        ? Math.min(capacity, (kind === "leaf" ? pool.nextSeq : pool.nfCount) - pageId * capacity)
-        : full
-          ? capacity
-          : countBefore(kind, page, found, pool.nextSeq);
+    const count = Math.min(capacity, recordCount(header, kind) - pageId * capacity);
+    const full = count === capacity;
     const taken = Math.min(count, Math.max(0, seenOf(next, kind) - pageId * capacity));
-    if (found < count || (!full && count === capacity) || seenOf(next, kind) < pageId * capacity) {
+    if (found < count || seenOf(next, kind) < pageId * capacity) {
       throw new LedgerReadError(`${name} #${pageId} holds ${found} records, which does not fit the pool header`, false);
     }
     const isOpen = pageId === fullPagesSeen(next, kind);
@@ -834,8 +823,7 @@ export class GmaSyncEngine {
       next[kind] = extendLog(next[kind], kind, pageId, page, count, {
         programId: pubkeyBytes(this.addrs.programId),
         epoch: this.addrs.epoch,
-        nextSeq: pool.nextSeq,
-        authenticated: authenticated(config, kind),
+        nextSeq: header.pool.nextSeq,
       });
     }
     if (full) {
@@ -846,15 +834,16 @@ export class GmaSyncEngine {
     }
   }
 
-  /** Puts the nullifiers that were read into their trees. */
+  /** Puts the nullifiers that were read into their shards. */
   private async settleNullifiers(read: LedgerRead, next: LedgerProgress): Promise<void> {
     const byShard = new Map<number, Uint8Array[]>();
     for (const { page, from, to } of next.pending) {
       for (let slot = from; slot < to; slot++) {
         const nf = recordAt("nf", page, slot);
-        const list = byShard.get(nf[0]);
+        const id = imtShardOf(nf);
+        const list = byShard.get(id);
         if (list) list.push(nf);
-        else byShard.set(nf[0], [nf]);
+        else byShard.set(id, [nf]);
       }
     }
     const changed = new Map<number, NullifierShard>();
@@ -873,50 +862,38 @@ export class GmaSyncEngine {
     }
     next.tree = next.tree.with(changed);
     next.pending = [];
-    next.unchecked = new Set([...next.unchecked, ...changed.keys()]);
   }
 
   /**
-   * Compares every tree that changed with its `ImtShard` account. The nullifier pages come with the
-   * accounts, because a spend that landed after the header is on both: a shard may be ahead by exactly those.
+   * Compares every shard that may have changed with its account: those with nullifiers that were not in the tree
+   * when last seen, which every new one counts as. The account says which are folded into the tree by now. It may
+   * have been read later than the header; what it holds beyond that is taken in with the next sync.
    */
-  private async checkShards(read: LedgerRead, { pool }: LedgerHeader, next: LedgerProgress): Promise<void> {
-    const ids = [...next.unchecked];
-    const { capacity } = PAGE_FORMATS.nf;
-    const nfPage = Math.floor(pool.nfCount / capacity);
-    const perRead = ACCOUNTS_PER_READ - TIP_PAGES;
+  private async checkShards(read: LedgerRead, next: LedgerProgress): Promise<void> {
+    const { shards } = next.tree;
+    const ids = shards.flatMap((shard, id) => (shard.pending.length > 0 ? [id] : []));
+    const raw = await this.readAccounts(read, ids.map((id) => this.addrs.imtShardPda(id).address));
+    const matched = new Map<number, NullifierShard>();
     const accounts = new Map(next.shardAccounts);
-    for (let i = 0; i < ids.length; i += perRead) {
-      const batch = ids.slice(i, i + perRead);
-      const raw = await this.readAccounts(read, [
-        ...batch.map((id) => this.addrs.imtShardPda(id).address),
-        ...Array.from({ length: TIP_PAGES }, (_, j) => this.pageAddress("nf", nfPage + j)),
-      ]);
-      const later: Uint8Array[] = [];
-      raw.slice(batch.length).forEach((page, j) => {
-        if (!page) return;
-        const count = countRecords("nf", nfPage + j, this.addrs.epoch, page);
-        for (let slot = j === 0 ? pool.nfCount - nfPage * capacity : 0; slot < count; slot++) later.push(recordAt("nf", page, slot));
-      });
-      batch.forEach((id, j) => {
-        const account = raw[j];
-        if (!account) throw new LedgerReadError(`Missing on-chain ImtShard #${id} referenced by NullifierPage`, false);
-        const onchain = parseImtShard(account);
-        if (onchain.epoch !== this.addrs.epoch || onchain.shard !== id) throw new LedgerReadError(`ImtShard #${id} epoch/shard mismatch`, true);
-        const ours = next.tree.shards[id];
-        const ahead = onchain.nextIdx - ours.nextIdx();
-        const since = later.filter((nf) => nf[0] === id).slice(0, Math.max(0, ahead));
-        if (ahead !== since.length) {
-          throw new LedgerReadError(`ImtShard #${id} holds ${onchain.nextIdx} leaves, the NullifierPages ${ours.nextIdx() + since.length}`, false);
-        }
-        const root = ours.plus(since).root();
-        if (!bytesEqual(onchain.root, root)) {
-          throw new LedgerReadError(`ImtShard #${id} root mismatch: local=${bytesToHex(root)} != onchain=${bytesToHex(onchain.root)}`, true);
-        }
-        accounts.set(id, account);
-      });
-    }
-    next.unchecked = new Set();
+    ids.forEach((id, i) => {
+      const data = raw[i];
+      if (!data) throw new LedgerReadError(`Missing on-chain ImtShard #${id} referenced by NullifierPage`, false);
+      const account = parseImtShard(data);
+      if (account.epoch !== this.addrs.epoch || account.shard !== id) throw new LedgerReadError(`ImtShard #${id} epoch/shard mismatch`, true);
+      if (!shards[id].isComparableTo(account)) {
+        throw new LedgerReadError(`ImtShard #${id} counts ${account.claimed} nullifiers, the NullifierPages ${shards[id].claimed()}`, false);
+      }
+      let shard: NullifierShard;
+      try {
+        shard = shards[id].matchedTo(account);
+      } catch {
+        throw new LedgerReadError(`ImtShard #${id} does not hold the nullifiers that the NullifierPages list`, true);
+      }
+      matched.set(id, shard);
+      // One from before a fold that is known says less than the account that told of the fold.
+      if (account.nextIdx >= shard.nextIdx()) accounts.set(id, data);
+    });
+    next.tree = next.tree.with(matched);
     next.shardAccounts = accounts;
   }
 
@@ -1041,5 +1018,11 @@ export class SolanaRpcGmaProvider implements GmaAccountProvider {
     opts?: { priority?: LedgerReadPriority },
   ): Promise<Array<Uint8Array | null>> {
     return this.fetchAccountsInternal(addresses, expectedOwner, opts);
+  }
+
+  async getGenesisHash(): Promise<string> {
+    const hash = await this.rpc.call<unknown>("getGenesisHash", []);
+    if (typeof hash !== "string" || !isPubkeyString(hash)) throw new UpstreamError({ upstream: "rpc", method: "getGenesisHash", kind: "malformed" });
+    return hash;
   }
 }

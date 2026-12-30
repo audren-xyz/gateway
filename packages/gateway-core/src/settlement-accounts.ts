@@ -10,14 +10,20 @@
 import {
   ASSET_KIND,
   ASSET_VAULT_SIZE,
+  assetVaultPda,
   bytesEqual,
   COMPACT_MEMO_CAP,
   ctPagePda,
+  deriveNativeSolAssetId,
   LEAF_PAGE_CAP,
   leafPagePda,
   memoPagePda,
   parseAssetVault,
   SYSTEM_PROGRAM_ID,
+  vaultAtaPda,
+  vaultAuthPda,
+  type AssetIdKb,
+  type ParsedAssetVault,
 } from "@audren-xyz/sdk";
 import { GatewayHttpError } from "./errors.js";
 import { base58Decode } from "./pda.js";
@@ -45,7 +51,7 @@ export interface CallerAccountExpectation {
 /** Where each program-determined account of one instruction sits, as decoded from its flags. */
 export interface SettlementAccountLayout {
   fixed: FixedAccountExpectation[];
-  /** Accounts the caller chooses (recipient, fee destination, escrow token accounts) and their required writability. */
+  /** Accounts that something else than the ledger determines (vaults, recipient, fee destination, escrow token accounts) and their required writability. */
   caller: CallerAccountExpectation[];
   /** Index of the first ledger page account (leaf, memo, ciphertext pages, then nullifier pages). */
   pagesStart: number;
@@ -185,6 +191,80 @@ export function verifyFixedAccounts(label: string, layout: SettlementAccountLayo
   }
 }
 
+/** Where an instruction names the vault of one asset, and the accounts that belong to that vault. */
+export interface VaultAccounts {
+  /** Which of its two vaults this is, for an instruction that names two. */
+  side?: "source" | "destination";
+  /** The asset: a token's mint, or the System Program for native SOL. */
+  mint: string;
+  tokenProgram: string;
+  vault: number;
+  authority?: number;
+  /** The vault's token account; absent for native SOL. */
+  token?: number;
+}
+
+/**
+ * Throws unless the vault an instruction names is the one of its mint, and so is everything that belongs to
+ * that vault. Returns the asset's id, which the proof commits to, and the vault (`null` for native SOL, which
+ * needs no look at its vault).
+ *
+ * The id is a hash of the mint, its decimals and an attempt. The program took all three from the mint account
+ * when it opened the vault, so they are read from there: `account` is the state of the vault the instruction names.
+ */
+export function verifyVaultAccounts(params: {
+  label: string;
+  at: VaultAccounts;
+  accounts: readonly SettlementAccountMeta[];
+  programId: string;
+  epoch: number;
+  account: AccountState | null;
+  /** Decimals the mint account states. */
+  decimals?: number;
+  /** Error code of a refusal. */
+  code?: string;
+}): { assetId: AssetIdKb; vault: ParsedAssetVault | null } {
+  const { label, at, accounts, programId, epoch, decimals, code = "INVALID_SETTLEMENT_ACCOUNTS" } = params;
+  const role = `${at.side ? `${at.side} ` : ""}asset vault`;
+  const named = accounts[at.vault]?.pubkey;
+  const isSol = at.mint === SYSTEM_PROGRAM_ID;
+  if (isSol && at.token !== undefined) {
+    throw new GatewayHttpError(
+      400,
+      code,
+      `${label} names token accounts for the ${role} of native SOL, which has none, so the program would refuse it. ${NOTHING_SENT} Build it without them, or use wrapped SOL where a token is needed.`,
+      { index: at.token, role, mint: at.mint },
+    );
+  }
+  const vault = isSol ? null : readVault(params.account, programId, epoch);
+  if (!isSol && !vault) throw vaultNotFound(named);
+  const isItsVault =
+    vault?.mintKey === at.mint &&
+    vault.tokProgKey === at.tokenProgram &&
+    (decimals === undefined || vault.decimals === decimals) &&
+    named === assetVaultPda(programId, epoch, vault.assetId).address;
+  if (!isSol && !isItsVault) {
+    throw new GatewayHttpError(
+      400,
+      code,
+      `${label} account #${at.vault} (${named}) is not the ${role} of mint ${at.mint}${decimals === undefined ? "" : `, which has ${decimals} decimals`}. ${NOTHING_SENT} Look the token's vault up (findAsset in the SDK) with the decimals its mint account states, and build the settlement for that vault.`,
+      { index: at.vault, role, mint: at.mint, ...(decimals === undefined ? {} : { decimals }) },
+    );
+  }
+  const assetId = vault?.assetId ?? deriveNativeSolAssetId();
+  const own: Array<[number | undefined, string, string]> = [
+    [at.vault, role, assetVaultPda(programId, epoch, assetId).address],
+    [at.authority, `${role} authority`, vaultAuthPda(programId, epoch, assetId).address],
+    [at.token, `${role} token account`, vaultAtaPda(programId, epoch, assetId).address],
+  ];
+  for (const [index, what, expected] of own) {
+    if (index !== undefined && accounts[index]?.pubkey !== expected) {
+      throw new GatewayHttpError(400, code, `${label} account #${index} must be the ${what} ${expected}. ${NOTHING_SENT}`, { index, role: what, expected });
+    }
+  }
+  return { assetId, vault };
+}
+
 /** What a settlement takes from and pays into the pool's vaults, and the accounts that decide whether the program lets it. */
 export interface VaultFlow {
   /** Everything that leaves the source vault: the public amount or the swapped amount, and the relayer fee. */
@@ -264,9 +344,7 @@ const TOKEN_ACCOUNT_STATE_OFFSET = 108;
 const TOKEN_ACCOUNT_INITIALIZED = 1;
 const TOKEN_ACCOUNT_FROZEN = 2;
 
-type AssetVault = ReturnType<typeof parseAssetVault>;
-
-function readVault(account: AccountState | null | undefined, programId: string, epoch: number): AssetVault | null {
+function readVault(account: AccountState | null | undefined, programId: string, epoch: number): ParsedAssetVault | null {
   if (account?.owner !== programId || account.data.length !== ASSET_VAULT_SIZE) return null;
   try {
     const vault = parseAssetVault(account.data);
@@ -275,6 +353,14 @@ function readVault(account: AccountState | null | undefined, programId: string, 
     return null;
   }
 }
+
+const vaultNotFound = (address: string | undefined): GatewayHttpError =>
+  new GatewayHttpError(
+    422,
+    "VAULT_NOT_FOUND",
+    `This pool has no token vault at ${address}, which the settlement names. ${NOTHING_SENT} Choose another token. If the pool does take this one, look its vault up (findAsset in the SDK) with the decimals its mint account states, and build the settlement for that vault.`,
+    { vault: address },
+  );
 
 /** The accounts `verifyVaultFlow` wants the state of. */
 export function vaultFlowAccounts(flow: VaultFlow): string[] {
@@ -341,7 +427,7 @@ export function verifyVaultFlow(params: {
   if (!swap) return;
   const dst = readVault(accounts.get(swap.dstVault), programId, epoch);
   if (!dst || (dst.assetKind !== ASSET_KIND.SPL_TOKEN && dst.assetKind !== ASSET_KIND.TOKEN_2022)) {
-    throw refuse("VAULT_NOT_FOUND", `This pool has no token vault for what the swap pays out, so it could not be credited to you. ${NOTHING_SENT} Choose another output token.`);
+    throw vaultNotFound(swap.dstVault);
   }
   if (dst.depositAttester !== SYSTEM_PROGRAM_ID) {
     throw refuse(

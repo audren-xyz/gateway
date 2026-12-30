@@ -142,9 +142,9 @@ const NETWORK_LIMITS = [
  */
 const SPONSORED_RENT_SHARE = 4n;
 const SPONSORED_RENT_SHARE_PER_CARD = 4n;
-/** Transactions held for beyond the ones a successful relay sends: account cleanup after a failure and one settlement retry. */
-const DIRECT_RELAY_SPARE_TXS = 2;
-const RESUMABLE_RELAY_SPARE_TXS = 3;
+/** Transactions held for beyond the ones a successful relay sends: account cleanup after a failure, one settlement retry, and one fold of pending nullifiers. */
+const DIRECT_RELAY_SPARE_TXS = 3;
+const RESUMABLE_RELAY_SPARE_TXS = 4;
 
 /**
  * Checks operator-supplied mint rates. A usable entry prices in exactly one way: by a positive finite number
@@ -232,7 +232,7 @@ function randomSessionId(): number {
 }
 
 /**
- * Concurrency-bounded transient `ProofBuf` PDA nonce allocator (`["audren_pbuf", feePayer, nonce_u64]`).
+ * Concurrency-bounded transient `ProofBuf` PDA nonce allocator (`["audren2_pbuf", feePayer, nonce_u64]`).
  *
  * Because `0x09 WriteProofChunk` auto-creates the `ProofBuf` PDA on chunk 0 and `0x04`/`0x05`/`0x0D`
  * auto-closes it for a 100% rent refund in the same settlement transaction (with `0x0A CloseProofBuf`
@@ -474,7 +474,7 @@ export interface FeeQuoteResult {
   amortizedLedgerRentLamports: string;
   amortizedKemRentLamports: string;
   ataCreationRentLamports: string;
-  /** Rent of the `DefiTicket` a `heavy_swap` opens. It is refunded to whoever settles the ticket, so the opener charges it in full. */
+  /** Rent of the `DefiTicket` a `heavy_swap` opens. It is paid to whoever settles or cancels the ticket, so the opener charges it in full. */
   escrowTicketRentLamports: string;
   /**
    * Rent of the shared ledger accounts this relay opens and its fee pays for. `"0"` when it opens
@@ -724,9 +724,16 @@ function accountsPaidFor(opens: readonly LedgerRent[], due: ReadonlySet<LedgerRe
  * Whether the token accounts a relay creates cost nothing: `0x05 ExecViaEscrowMasp` closes both escrow
  * accounts in the transaction that opens them and pays their rent back to its payer, and if it fails they
  * were never opened. The escrow and the ticket of a two-step swap are different: that rent goes to whoever
- * settles the ticket, so the fee of the `0x0D` that opens it pays for it.
+ * settles the ticket or cancels it, so the fee of the `0x0D` that opens it pays for it.
  */
 const returnsEscrowRent = (operation: GatewayOperation): boolean => operation === "swap";
+
+/**
+ * Whether the fee of a two-step swap still pays the `lockedRent` when only `least` of it arrives, as after a token's transfer
+ * fee went up. It is worth `lamports` when `quotedNet` arrives. The swap's owner can take that rent by cancelling the swap.
+ */
+const paysLockedRent = (least: bigint, quotedNet: bigint, lamports: bigint, lockedRent: bigint): boolean => lamports * least >= lockedRent * quotedNet;
+
 const balanceWindow = (nowMs = Date.now()): number => Math.floor(nowMs / BALANCE_WINDOW_MS);
 /**
  * The counters of `count` windows of time from `first` on, and of the one after them: the clock can move on
@@ -1063,11 +1070,14 @@ export class GatewayPolicyEngine {
       BigInt(nIn) * perNfRent + BigInt(nOutputs) * perLeafRent + BigInt(nCompactMemos) * perMemoRent;
     const kemAmort = BigInt(params.kemCount) * perCtRent;
     const ataRent = params.ataCreationRentLamports;
-    // A heavy swap opens a `DefiTicket` funded by the relay's fee payer. The program refunds that rent
-    // to whichever payer settles the ticket, so it is charged here and never assumed to come back.
+    // A heavy swap opens a `DefiTicket` funded by the relay's fee payer. The program pays that rent to whoever
+    // settles or cancels the ticket, which its owner can do at any time, so it is charged here and never assumed to come back.
     const ticketRent = params.operation === "heavy_swap" ? params.ticketRentLamports : 0n;
     const sub = baseFee + ledgerAmort + kemAmort + ataRent + ticketRent;
-    const totalLamports = (sub * BigInt(10_000 + this.config.marginBps)) / 10_000n + (params.ledgerOpenRentLamports ?? 0n);
+    const withMargin = (sub * BigInt(10_000 + this.config.marginBps)) / 10_000n;
+    // No discount goes into rent that others can take.
+    const lockedRent = ataRent + ticketRent;
+    const totalLamports = (withMargin < lockedRent ? lockedRent : withMargin) + (params.ledgerOpenRentLamports ?? 0n);
     return { estimatedTxCount, baseFee, ledgerAmort, kemAmort, ataRent, ticketRent, totalLamports };
   }
 
@@ -1815,7 +1825,7 @@ export class GatewayPolicyEngine {
 
   /**
    * The rent in `ataRent` that no fee pays back and that its recipient can take: whoever owns a token
-   * account may close it. The accounts a two-step swap opens belong to its escrow, and its fee pays for them.
+   * account may close it. The fee of a two-step swap always pays for the accounts it opens.
    */
   private sponsoredRent(operation: GatewayOperation, ataRent: bigint, paysFee: boolean, feeMint: string | undefined): bigint {
     if (operation === "heavy_swap") return 0n;
@@ -1886,8 +1896,8 @@ export class GatewayPolicyEngine {
   /**
    * Whether a relay of this kind pays a fee. A cost-recovery gateway charges every Vault relay and
    * any card tap it creates a token account for. A subsidized gateway charges one thing only: the
-   * rent a heavy swap's `DefiTicket` and escrow token accounts lock, because the program refunds that
-   * rent to whoever settles the ticket, which need not be this gateway.
+   * rent a heavy swap's `DefiTicket` and escrow token accounts lock, because the program pays that rent
+   * to whoever settles the ticket or cancels it, which its owner can do at any time.
    */
   private chargesFee(operation: GatewayOperation, extraAtaCount: number): boolean {
     if (this.config.pricingMode === "subsidized") return operation === "heavy_swap";
@@ -2023,6 +2033,13 @@ export class GatewayPolicyEngine {
       pricingSource = "operator-rate";
       priceTimestampMs = nowMs;
       if (customRate.flatFeeAtomic !== undefined) {
+        if (params.operation === "heavy_swap") {
+          throw new GatewayHttpError(
+            422,
+            "UNPRICED_MINT",
+            `This gateway takes a fixed fee in ${params.mint}, which does not follow the rent that a two-step swap locks and its owner gets back. Pay the fee in another token, use a one-step swap, or submit directly on Solana.`,
+          );
+        }
         netFeeAtomic = BigInt(customRate.flatFeeAtomic);
       } else if (customRate.tokensPerSol !== undefined) {
         netFeeAtomic = convertLamportsToTokenAtomic(chargedLamports, customRate.tokensPerSol, mintInfo.decimals);
@@ -2066,6 +2083,14 @@ export class GatewayPolicyEngine {
       if (totalFeeAtomic - t22Fee < netFeeAtomic) {
         throw new GatewayHttpError(422, "UNSUPPORTED_MINT", `Transfer fee on ${params.mint} prevents net fee recovery.`);
       }
+    }
+
+    if (params.operation === "heavy_swap" && !paysLockedRent(netAtLanding(totalFeeAtomic, mintInfo).least, netFeeAtomic, chargedLamports, ticketRent + ataRent)) {
+      throw new GatewayHttpError(
+        422,
+        "UNPRICED_MINT",
+        `The transfer fee of ${params.mint} is about to rise, and what would then arrive of the relay fee does not pay the rent that a two-step swap locks. Ask again when the next Solana epoch has begun, pay the fee in another token, use a one-step swap, or submit directly on Solana.`,
+      );
     }
 
     return issue(totalFeeAtomic, feeDenomination, pricingSource, priceTimestampMs);
@@ -2130,7 +2155,7 @@ export class GatewayPolicyEngine {
           402,
           "FEE_REQUIRED",
           subsidized
-            ? "A heavy swap pays the rent its ticket and escrow accounts lock, because the program refunds that rent to whoever settles the ticket. Call POST /v1/quote first and include its feeMint, feeAta and totalFeeAtomic."
+            ? "A heavy swap pays the rent its ticket and escrow accounts lock, because the program pays that rent to whoever settles the ticket or cancels it. Call POST /v1/quote first and include its feeMint, feeAta and totalFeeAtomic."
             : "This cost-recovery gateway requires a relayer fee in the settlement instruction. Call POST /v1/quote first and include its feeMint, feeAta, and totalFeeAtomic (or submit via Direct Self-Pay).",
         );
       }
@@ -2147,6 +2172,16 @@ export class GatewayPolicyEngine {
     const returnedRent = returnsEscrowRent(params.operation) ? await this.unpaidAtaRent(scope.extraAtas) : 0n;
     const ataRent = priced?.ataRent ?? (returnedRent > 0n ? 0n : await this.unpaidAtaRent(scope.extraAtas));
     const ticketRent = params.operation === "heavy_swap" ? await this.rentFor(DEFI_TICKET_SIZE) : 0n;
+    if (params.operation === "heavy_swap" && priced) {
+      const locked = ticketRent + ataRent;
+      if (!paysLockedRent(priced.netFee.least, priced.quotedNetFeeAtomic, subsidized ? locked : priced.quotedLamportsTotal, locked)) {
+        throw new GatewayHttpError(
+          402,
+          "INSUFFICIENT_FEE",
+          `The transfer fee of ${params.feeMint} went up or is about to, and what then arrives of the relay fee no longer pays the rent that a two-step swap locks. Nothing was sent and your funds are safe. Call POST /v1/quote again, or pay the fee in another token.`,
+        );
+      }
+    }
     const feeCoversRent = params.feeMint !== undefined && this.feeCoversLedgerRent(params.feeMint);
     // The rent in the fee pays for the accounts that leave the allowance the least to open.
     const opens = await this.ledgerRents(params.ledgerOpens?.accounts ?? []);

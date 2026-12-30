@@ -11,7 +11,6 @@ import { ml_dsa44 } from "@noble/post-quantum/ml-dsa.js";
 import {
   PROOF_BUF_HDR,
   ASSET_KIND,
-  assetVaultPda,
   bytesEqual,
   checkpointRingPda,
   COMPACT_MEMO_CAP,
@@ -31,16 +30,20 @@ import {
   LEAF_PAGE_CAP,
   leafPagePda,
   MAGIC,
+  CU_LIMITS,
+  IMT_DEPTH,
+  IMT_WITNESS_HDR,
+  imtShardOf,
+  imtWitnessLen,
+  ixFoldNullifiers,
   maspPoolPda,
   MAX_PSTATE_TTL_SLOTS,
   memoPagePda,
   poolConfigPda,
   PROOF_STATE_SIZE,
   rootHistPda,
-  vaultAtaPda,
-  vaultAuthPda,
   DEFI_REC_LEN,
-  deriveAssetId,
+  deriveNativeSolAssetId,
   digestFromBytes,
   EXEC_EXT_FLAGS,
   EXEC_FLAGS,
@@ -66,7 +69,6 @@ import {
   SUITE_1IN_UNION,
   SUITE_2IN_UNION,
   TKT_FLAGS,
-  type AssetIdKb,
 } from "@audren-xyz/sdk";
 
 const CU_LIMIT_START_RESUMABLE = 1_300_000;
@@ -105,6 +107,7 @@ import {
   type LedgerCursorState,
   type LedgerPageRef,
 } from "./ledger-rent.js";
+import type { NullifierShard } from "./ledger-state.js";
 import { deriveQuoteKey } from "./quote-token.js";
 import {
   ConfirmationTimeoutError,
@@ -123,6 +126,7 @@ import {
   vaultFlowAccounts,
   verifyVaultFlow,
   type SettlementAccountLayout,
+  type VaultAccounts,
   type VaultFlow,
 } from "./settlement-accounts.js";
 import { assertAudrenOnlyTransaction } from "./tx-inspect.js";
@@ -155,20 +159,29 @@ const ATA_CREATE_COMPUTE_UNITS = 40_000;
 const OPEN_PAGE_COMPUTE_UNITS = 30_000;
 /** Solana's per-transaction compute ceiling; no relay may request more. */
 export const MAX_COMPUTE_UNIT_LIMIT = 1_400_000;
-/** Longest IMT non-membership witness (`72 + 30 x 32` bytes at full Depth-30). */
-export const MAX_IMT_WITNESS_BYTES = 72 + 30 * 32;
+/** Longest IMT non-membership witness: that of a full shard. */
+export const MAX_IMT_WITNESS_BYTES = IMT_WITNESS_HDR + IMT_DEPTH * 32;
 /** Where a `CompactMemoPage` keeps the number of its memos (u16). */
 const MEMO_PAGE_COUNT_OFFSET = 16;
 /** One more IMT level: the most a shard's witness can grow from one insertion to the next. */
 const IMT_LEVEL_BYTES = 32;
-/** The witness of an `ImtShard` nobody has used yet: it is not on Solana, and the settlement opens it. */
-const UNUSED_SHARD_WITNESS_BYTES = 72;
+/** Pending nullifiers one transaction has the compute for to move into their trees. */
+const FOLDS_PER_TX = Math.floor(MAX_COMPUTE_UNIT_LIMIT / CU_LIMITS.FOLD_NULLIFIERS);
 const NF_PAGE_ENTRIES = 256;
 
-/** A witness one level deeper than `witness`: the size it can reach before settlement. */
-function grownWitness(witness: Uint8Array): Uint8Array {
-  return new Uint8Array(Math.min(MAX_IMT_WITNESS_BYTES, witness.length + IMT_LEVEL_BYTES));
+/**
+ * Stand-ins for the witnesses of `ledger` as long as they can get before the settlement: once everything that waits
+ * in their shards is folded into the trees, and one level deeper still.
+ */
+function grownWitnesses({ witnesses, shards }: LiveWitness, plan: ParsedSettlementPlan): Uint8Array[] {
+  const nullifiers = nullifiersOf(plan);
+  return witnesses.map((witness, i) => {
+    const folded = imtWitnessLen(shards.get(imtShardOf(nullifiers[i]))?.claimed() ?? 0);
+    return new Uint8Array(Math.min(MAX_IMT_WITNESS_BYTES, Math.max(witness.length, folded) + IMT_LEVEL_BYTES));
+  });
 }
+
+const nullifiersOf = (plan: ParsedSettlementPlan): Uint8Array[] => (plan.nf2 ? [plan.nf1, plan.nf2] : [plan.nf1]);
 
 /**
  * `nfCount` as the settlement may find it for sizing purposes: when the active `NullifierPage` is
@@ -224,7 +237,7 @@ const UTF8_ENCODER = new TextEncoder();
 export function measureSpendRelay(shape: SpendRelayShape): ReturnType<typeof measureV1TxSize> {
   const nf1 = new Uint8Array(32).fill(1);
   const nf2 = new Uint8Array(32).fill(2);
-  const witness = new Uint8Array(Math.min(MAX_IMT_WITNESS_BYTES, Math.max(72, shape.witnessBytes)));
+  const witness = new Uint8Array(Math.min(MAX_IMT_WITNESS_BYTES, Math.max(IMT_WITNESS_HDR, shape.witnessBytes)));
   const mint = placeholderKey("mint");
   const digest = [1, 2, 3, 4, 5, 6, 7, 8] as unknown as Parameters<typeof ixSpendMasp>[0]["cmChg"];
   const changeBackup = shape.hasChange
@@ -238,7 +251,8 @@ export function measureSpendRelay(shape: SpendRelayShape): ReturnType<typeof mea
     shape.hasRecipientNote && shape.recipientMemo === "xwing" ? new Uint8Array(STEALTH_XWING_MAIL_LEN) : undefined;
   const asset = {
     assetKind: shape.tokenAsset ? ASSET_KIND.SPL_TOKEN : ASSET_KIND.NATIVE_SOL,
-    assetId: deriveAssetId(shape.tokenAsset ? mint : SYSTEM_PROGRAM_ID),
+    // Any id: the size of the instruction does not depend on it.
+    assetId: deriveNativeSolAssetId(),
     ...(shape.tokenAsset ? { mint, tokenProg: SPL_TOKEN_PROGRAM_ID } : {}),
     ...(shape.publicAmount ? { pubAmount: 1n, recipient: placeholderKey("recipient") } : {}),
     ...(shape.relayerFee ? { relayerFee: 1n, feeDest: placeholderKey("fee") } : {}),
@@ -352,14 +366,17 @@ const ERR_BAD_IMT_WITNESS = 7_141;
 const ERR_BAD_MEMO_PAGE = 7_142;
 const ERR_CHECKPOINT_TOO_SOON = 7_146;
 const ERR_ATTESTER_REQUIRED = 7_148;
+const ERR_NULLIFIER_QUEUE_FULL = 7_151;
+/** What the program answers when other spends changed a nullifier shard. The gateway makes the witnesses itself, so no request can bring these about. */
+const SHARD_RACE_ERRORS: ReadonlySet<number> = new Set([ERR_BAD_IMT_WITNESS, ERR_NULLIFIER_QUEUE_FULL]);
 /** What the program answers when other settlements moved the ledger on after this one was built. */
-const LEDGER_RACE_ERRORS: ReadonlySet<number> = new Set([ERR_BAD_IMT_WITNESS, ERR_MEMO_FULL, ERR_LEAF_PAGE, ERR_BAD_MEMO_PAGE]);
+const LEDGER_RACE_ERRORS: ReadonlySet<number> = new Set([...SHARD_RACE_ERRORS, ERR_MEMO_FULL, ERR_LEAF_PAGE, ERR_BAD_MEMO_PAGE]);
 /** What it can also answer to a page that is no longer the active one, though it says the same to a malformed instruction. */
 const POSSIBLE_LEDGER_RACE_ERRORS: ReadonlySet<number> = new Set([...LEDGER_RACE_ERRORS, ERR_BAD_IX, ERR_BAD_PDA, ERR_BAD_MAGIC]);
 
 /** Times one settlement is sent at most. Solana's preflight refuses most of the stale ones, which costs nothing. */
 const SETTLE_SENDS = 8;
-/** Of those, how many may land and fail, each at the cost of a fee, unless the relay's budget has room for more. */
+/** Transactions a settlement may take, each at the cost of a fee, unless the relay's budget has room for more: folds, and settlements that land and fail. */
 const SETTLE_PAID_SENDS = 2;
 /** No settlement is sent again after this long: the client is waiting, and the relay's locks and proof accounts are not kept for ever. */
 const SETTLE_RETRY_MS = 90_000;
@@ -384,10 +401,11 @@ const OPEN_PAGE_BYTES = 18;
 
 /**
  * A relay that was not completed because other settlements kept changing the ledger under it, or needed
- * a new ledger page nobody told the executor how to count. It is thrown only when a settlement built again from the
- * ledger came out different from the one the program refused, or when Solana accepted the settlement and
- * the ledger moved before it landed, so no request can bring it about by itself. It is nobody's fault:
- * `ledgerMoved` tells the caller to put neither the note nor the client on a cooldown for it.
+ * a new ledger page nobody told the executor how to count. It is thrown only when the program refused a witness the
+ * gateway made or had no room for the nullifier, when a settlement built again from the ledger came out different
+ * from the one the program refused or outgrew a transaction, or when Solana accepted the settlement and the ledger moved before it landed,
+ * so no request can bring it about by itself. It is nobody's fault: `ledgerMoved` tells the caller to put neither
+ * the note nor the client on a cooldown for it.
  */
 export class LedgerContentionError extends GatewayHttpError {
   readonly ledgerMoved = true;
@@ -799,8 +817,8 @@ export interface ParsedProofVerifyContext {
   hasChg: boolean;
   cmBob?: Uint8Array;
   hasBob: boolean;
+  /** What leaves the pool. The proof commits to its asset as well: the one of the first of the plan's `vaults`. */
   pubTotal: bigint;
-  pubAsset: AssetIdKb;
 }
 
 export interface ParsedSettlementPlan {
@@ -830,8 +848,6 @@ export interface ParsedSettlementPlan {
   ticketExpirySlot?: bigint;
   /** On-chain `swap_in_amount` parsed from `0x0D OpenDefiEscrow` (used for Token-2022 2-hop refund & vault min checks). */
   ticketSwapInAmount?: bigint;
-  /** On-chain source `AssetVault` PDA (`accs[7]`) parsed from `0x0D OpenDefiEscrow`. */
-  ticketSrcVault?: string;
   /** Optional relayer fee-payer pubkey cryptographically bound inside `0x04`, `0x05`, `0x0D`, or `0x13`. */
   boundRelayer?: string;
   /** Exact public inputs extracted from the instruction + accounts for pre-upload local SmallWood+GKR verification. */
@@ -855,8 +871,8 @@ export interface ParsedSettlementPlan {
   hasProofBufAcc: boolean;
   autoAtas: Array<{ ata: string; owner: string; mint: string; tokenProgram: string; role: string }>;
   allowedRecipientOrTokenAccounts: Set<string>;
-  /** Every `(mint, tokenProgram)` the instruction names in its accounts (public asset, swap source and destination). */
-  visibleMints: Array<{ mint: string; tokenProgram: string }>;
+  /** The vaults the instruction names together with their mints (that of the public asset, or a swap's source and destination). */
+  vaults: VaultAccounts[];
   /** What the settlement moves through the pool's vaults; absent when it moves nothing. */
   vaultFlow?: VaultFlow;
   /** Program-determined accounts of the settlement instruction. */
@@ -873,6 +889,8 @@ const ZERO32 = new Uint8Array(32);
 const UTF8 = new TextEncoder();
 const U64_MAX = 0xffff_ffff_ffff_ffffn;
 const MAX_ROUTER_ACCOUNTS = 64;
+/** Fixed part of `0x0D OpenDefiEscrow`: the swap's terms, its recovery bundle, the escrow salt and the cancel hash. */
+const OPEN_ESCROW_HDR = 174 + DEFI_REC_LEN + 64;
 /**
  * Refuses a swap's recovery bundle that the program would: its ephemeral key and both note randomizers
  * must be digests in canonical form, and not zero (`DefiRecBundle::parse`). The proof commits to the
@@ -899,13 +917,10 @@ function isAllZeroBytes(b: Uint8Array): boolean {
 const lastProofBufGrowth = (bytes: number): number => Math.ceil((PROOF_BUF_HDR + bytes) / PROOF_BUF_GROWTH_BYTES) - 1;
 
 function spendAccountLayout(p: {
-  pid: string;
-  epoch: number;
   head: SettlementAccountLayout["fixed"];
   vaultIdx: number;
   vaultIsSpl: boolean;
   pubTotal: bigint;
-  mint?: string;
   recipientIdx: number;
   feeDestIdx: number;
   pagesStart: number;
@@ -918,25 +933,21 @@ function spendAccountLayout(p: {
   nfPagesMax: number;
   invalidReason?: string;
 }): SettlementAccountLayout {
-  const fixed = [...p.head];
   const caller: SettlementAccountLayout["caller"] = [];
   let invalidReason = p.invalidReason;
   if (p.pubTotal > 0n) {
     if (p.vaultIdx < 0) {
       invalidReason ??= "a public amount or relayer fee requires the asset vault accounts";
     } else {
-      const assetId = deriveAssetId(p.vaultIsSpl && p.mint ? p.mint : SYSTEM_PROGRAM_ID);
-      fixed.push({ index: p.vaultIdx, role: "asset vault", pubkey: assetVaultPda(p.pid, p.epoch, assetId).address, writable: true });
-      fixed.push({ index: p.vaultIdx + 1, role: "vault authority", pubkey: vaultAuthPda(p.pid, p.epoch, assetId).address, writable: !p.vaultIsSpl });
-      if (p.vaultIsSpl) {
-        fixed.push({ index: p.vaultIdx + 2, role: "vault token account", pubkey: vaultAtaPda(p.pid, p.epoch, assetId).address, writable: true });
-      }
+      caller.push({ index: p.vaultIdx, role: "asset vault", writable: true });
+      caller.push({ index: p.vaultIdx + 1, role: "vault authority", writable: !p.vaultIsSpl });
+      if (p.vaultIsSpl) caller.push({ index: p.vaultIdx + 2, role: "vault token account", writable: true });
       if (p.recipientIdx >= 0) caller.push({ index: p.recipientIdx, role: "recipient", writable: true });
       if (p.feeDestIdx >= 0) caller.push({ index: p.feeDestIdx, role: "fee destination", writable: true });
     }
   }
   return {
-    fixed,
+    fixed: p.head,
     caller,
     pagesStart: p.pagesStart,
     pagesEnd: p.pagesEnd,
@@ -949,6 +960,12 @@ function spendAccountLayout(p: {
     nfPagesMax: p.nfPagesMax,
     ...(invalidReason ? { invalidReason } : {}),
   };
+}
+
+/** The vault a spend pays its public amount and its relayer fee from. */
+function spendVault(vaultIdx: number, vaultIsSpl: boolean, mint = SYSTEM_PROGRAM_ID, tokenProgram = SYSTEM_PROGRAM_ID): VaultAccounts[] {
+  if (vaultIdx < 0) return [];
+  return [{ mint, tokenProgram, vault: vaultIdx, authority: vaultIdx + 1, ...(vaultIsSpl ? { token: vaultIdx + 2 } : {}) }];
 }
 
 /**
@@ -1204,9 +1221,9 @@ export function parseSettlementPlan(params: {
 
     // 0x14 FinishResumableSpend account list:
     // [0..7]: payer, pool, root_hist, pool_cfg, proof_state, proof_buf, imt_shard1, system
-    // [8?]: imt_shard2 (if is2In && nf2[0] !== nf1[0])
+    // [8?]: imt_shard2 (if nf2 falls in another shard than nf1)
     let cur = 8;
-    const sameShard = is2In && nf2 ? nf2[0] === nf1[0] : false;
+    const sameShard = is2In && nf2 ? imtShardOf(nf2) === imtShardOf(nf1) : false;
     if (is2In && !sameShard) cur += 1;
     let feeMint: string | undefined;
     let feeDest: string | undefined;
@@ -1308,7 +1325,6 @@ export function parseSettlementPlan(params: {
       cmBob,
       hasBob,
       pubTotal,
-      pubAsset: pubTotal > 0n ? deriveAssetId(feeMint ?? SYSTEM_PROGRAM_ID) : [0, 0],
     };
     const poolWritten = hasChg || hasBob;
     const cfgWritten = hasSb55 || hasBobCh55 || hasBobXwing;
@@ -1316,21 +1332,18 @@ export function parseSettlementPlan(params: {
       { index: 1, role: "MaspPool", pubkey: maspPoolPda(pid, epoch).address, writable: true },
       { index: 2, role: "RootHistory", pubkey: rootHistPda(pid, epoch).address, writable: poolWritten },
       { index: 3, role: "PoolConfig", pubkey: poolConfigPda(pid, epoch).address, writable: cfgWritten },
-      { index: 6, role: "ImtShard", pubkey: imtShardPda(pid, epoch, nf1[0]).address, writable: true },
+      { index: 6, role: "ImtShard", pubkey: imtShardPda(pid, epoch, imtShardOf(nf1)).address, writable: true },
       { index: 7, role: "System Program", pubkey: SYSTEM_PROGRAM_ID, writable: false },
     ];
     if (is2In && nf2 && !sameShard) {
-      finishHead.push({ index: 8, role: "second ImtShard", pubkey: imtShardPda(pid, epoch, nf2[0]).address, writable: true });
+      finishHead.push({ index: 8, role: "second ImtShard", pubkey: imtShardPda(pid, epoch, imtShardOf(nf2)).address, writable: true });
     }
     const memoPagesExpected = hasSb55 || hasBobCh55 ? 1 + (hasMemoPage2 ? 1 : 0) : 0;
     const layout = spendAccountLayout({
-      pid,
-      epoch,
       head: finishHead,
       vaultIdx,
       vaultIsSpl,
       pubTotal,
-      mint: feeMint,
       recipientIdx,
       feeDestIdx,
       pagesStart: cur,
@@ -1354,14 +1367,7 @@ export function parseSettlementPlan(params: {
       { index: 3, role: "PoolConfig", pubkey: poolConfigPda(pid, epoch).address, writable: false },
       { index: 6, role: "System Program", pubkey: SYSTEM_PROGRAM_ID, writable: false },
     ];
-    if (pubTotal > 0n) {
-      startFixed.push({
-        index: 7,
-        role: "asset vault",
-        pubkey: assetVaultPda(pid, epoch, deriveAssetId(vaultIsSpl && feeMint ? feeMint : SYSTEM_PROGRAM_ID)).address,
-        writable: false,
-      });
-    }
+    if (vaultIdx >= 0) startFixed.push({ index: 7, role: "asset vault", pubkey: accs[vaultIdx].pubkey, writable: false });
     const startLen = 7 + (pubTotal > 0n ? 1 : 0);
     const startLayout: SettlementAccountLayout = {
       fixed: startFixed,
@@ -1375,7 +1381,7 @@ export function parseSettlementPlan(params: {
       nfPagesMax: 0,
     };
     return {
-      visibleMints: pubTotal > 0n ? [{ mint: feeMint ?? SYSTEM_PROGRAM_ID, tokenProgram: feeTokenProgram ?? SYSTEM_PROGRAM_ID }] : [],
+      vaults: spendVault(vaultIdx, vaultIsSpl, feeMint, feeTokenProgram),
       layout,
       startLayout,
       ...(vaultIdx >= 0
@@ -1631,13 +1637,12 @@ export function parseSettlementPlan(params: {
       cmBob,
       hasBob,
       pubTotal,
-      pubAsset: pubTotal > 0n ? deriveAssetId(feeMint ?? SYSTEM_PROGRAM_ID) : [0, 0],
     };
     const spendHead: SettlementAccountLayout["fixed"] = [
       { index: 1, role: "MaspPool", pubkey: maspPoolPda(pid, epoch).address, writable: true },
       { index: 2, role: "RootHistory", pubkey: rootHistPda(pid, epoch).address, writable: hasChg || hasBob },
       { index: 3, role: "PoolConfig", pubkey: poolConfigPda(pid, epoch).address, writable: hasSb55 || hasBobCh55 || hasBobXwing },
-      { index: 4, role: "ImtShard", pubkey: imtShardPda(pid, epoch, nf1[0]).address, writable: true },
+      { index: 4, role: "ImtShard", pubkey: imtShardPda(pid, epoch, imtShardOf(nf1)).address, writable: true },
       { index: 5, role: "System Program", pubkey: SYSTEM_PROGRAM_ID, writable: false },
     ];
     if (useCheckpoint) {
@@ -1645,13 +1650,10 @@ export function parseSettlementPlan(params: {
     }
     const spendMemoPages = hasSb55 || hasBobCh55 ? 1 + (hasMemoPage2 ? 1 : 0) : 0;
     const layout = spendAccountLayout({
-      pid,
-      epoch,
       head: spendHead,
       vaultIdx,
       vaultIsSpl,
       pubTotal,
-      mint: feeMint,
       recipientIdx,
       feeDestIdx,
       pagesStart: cur,
@@ -1665,7 +1667,7 @@ export function parseSettlementPlan(params: {
       invalidReason: hasMemoPage2 && spendMemoPages === 0 ? "a second memo page was flagged without any memo" : undefined,
     });
     return {
-      visibleMints: pubTotal > 0n ? [{ mint: feeMint ?? SYSTEM_PROGRAM_ID, tokenProgram: feeTokenProgram ?? SYSTEM_PROGRAM_ID }] : [],
+      vaults: spendVault(vaultIdx, vaultIsSpl, feeMint, feeTokenProgram),
       layout,
       ...(vaultIdx >= 0
         ? { vaultFlow: { outflow: pubTotal, srcVault: accs[vaultIdx].pubkey, ...(vaultIsSpl ? { srcVaultToken: accs[vaultIdx + 2].pubkey } : {}) } }
@@ -1704,7 +1706,7 @@ export function parseSettlementPlan(params: {
     };
   }
 
-  if (params.kind === "escrow" && d.length >= 72 && d[0] === IX_TAG.ExecViaEscrowMasp && accs.length >= 22) {
+  if (params.kind === "escrow" && d.length >= 104 && d[0] === IX_TAG.ExecViaEscrowMasp && accs.length >= 22) {
     const suiteId = d[1];
     if (suiteId !== SUITE_1IN_UNION) {
       throw new GatewayHttpError(400, "INVALID_SUITE", `Unsupported suiteId ${suiteId} for 0x05 ExecViaEscrowMasp (expected 1 = SUITE_1IN_UNION).`);
@@ -1750,8 +1752,9 @@ export function parseSettlementPlan(params: {
       throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "0x05 ExecViaEscrowMasp nf1 must not be all-zero.");
     }
     const imtWit1Len = readU16Le(d, 70);
+    const escrowSalt = d.slice(72, 104);
 
-    let pos = 72;
+    let pos = 104;
     const cmChg = hasChg && d.length >= pos + 32 ? d.slice(pos, pos + 32) : undefined;
     if (hasChg) {
       if (!cmChg) throw new GatewayHttpError(400, "INVALID_SETTLEMENT_IX", "Truncated 0x05 cmChg.");
@@ -1836,11 +1839,12 @@ export function parseSettlementPlan(params: {
     }
 
     const dstVault = accs[cur]?.pubkey;
-    if (!dstVault) {
+    const dstVaultToken = accs[cur + 1]?.pubkey;
+    if (!dstVault || !dstVaultToken) {
       throw new GatewayHttpError(
         400,
         "INVALID_SETTLEMENT_IX",
-        `0x05 ExecViaEscrowMasp missing required dstVault account at index ${cur} (got ${accs.length} accounts).`,
+        `0x05 ExecViaEscrowMasp misses its destination vault accounts at index ${cur} (got ${accs.length} accounts).`,
       );
     }
     const routerProg = accs[16].pubkey;
@@ -1854,19 +1858,17 @@ export function parseSettlementPlan(params: {
     const routerAccs = accs.slice(17, 17 + nRouter);
     const tailEnd = accs.length - (proofInAcc ? 1 : 0);
     const nfPage1AccIdx = Math.max(cur, tailEnd - 1);
-    const srcAssetId = deriveAssetId(srcMint);
     const execFixed: SettlementAccountLayout["fixed"] = [
       { index: 1, role: "MaspPool", pubkey: maspPoolPda(pid, epoch).address, writable: true },
       { index: 2, role: "RootHistory", pubkey: rootHistPda(pid, epoch).address, writable: true },
       { index: 3, role: "PoolConfig", pubkey: poolConfigPda(pid, epoch).address, writable: true },
-      { index: 4, role: "ImtShard", pubkey: imtShardPda(pid, epoch, nf1[0]).address, writable: true },
+      { index: 4, role: "ImtShard", pubkey: imtShardPda(pid, epoch, imtShardOf(nf1)).address, writable: true },
       { index: 5, role: "System Program", pubkey: SYSTEM_PROGRAM_ID, writable: false },
-      { index: 6, role: "source asset vault", pubkey: assetVaultPda(pid, epoch, srcAssetId).address, writable: true },
-      { index: 7, role: "source vault authority", pubkey: vaultAuthPda(pid, epoch, srcAssetId).address, writable: false },
-      { index: 8, role: "source vault token account", pubkey: vaultAtaPda(pid, epoch, srcAssetId).address, writable: true },
-      { index: 11, role: "escrow authority", pubkey: escrowAuthPda(pid, epoch, nf1).address, writable: false },
+      { index: 11, role: "escrow authority", pubkey: escrowAuthPda(pid, epoch, nf1, escrowSalt).address, writable: false },
     ];
     const execCaller: SettlementAccountLayout["caller"] = [
+      { index: 6, role: "source asset vault", writable: true },
+      { index: 8, role: "source vault token account", writable: true },
       { index: 12, role: "escrow source token account", writable: true },
       { index: 13, role: "escrow destination token account", writable: true },
     ];
@@ -1876,9 +1878,8 @@ export function parseSettlementPlan(params: {
       ckptIdx += 1;
     }
     if (relayerFee > 0n) execCaller.push({ index: ckptIdx, role: "fee destination", writable: true });
-    const dstAssetId = deriveAssetId(dstMint);
-    execFixed.push({ index: cur, role: "destination asset vault", pubkey: assetVaultPda(pid, epoch, dstAssetId).address, writable: true });
-    execFixed.push({ index: cur + 1, role: "destination vault token account", pubkey: vaultAtaPda(pid, epoch, dstAssetId).address, writable: true });
+    execCaller.push({ index: cur, role: "destination asset vault", writable: true });
+    execCaller.push({ index: cur + 1, role: "destination vault token account", writable: true });
     const layout: SettlementAccountLayout = {
       fixed: execFixed,
       caller: execCaller,
@@ -1920,18 +1921,18 @@ export function parseSettlementPlan(params: {
         sb55,
         boundRelayer,
         validUntilSlot,
+        escrowSalt,
       }),
       nf1,
       cmChg,
       hasChg,
       hasBob: false,
       pubTotal: swapInAmount + relayerFee,
-      pubAsset: deriveAssetId(srcMint),
     };
     return {
-      visibleMints: [
-        { mint: srcMint, tokenProgram: srcTokProg },
-        { mint: dstMint, tokenProgram: dstTokProg },
+      vaults: [
+        { side: "source", mint: srcMint, tokenProgram: srcTokProg, vault: 6, authority: 7, token: 8 },
+        { side: "destination", mint: dstMint, tokenProgram: dstTokProg, vault: cur, token: cur + 1 },
       ],
       layout,
       vaultFlow: {
@@ -1949,7 +1950,7 @@ export function parseSettlementPlan(params: {
             minOut,
             dstMint,
             dstTokenProgram: dstTokProg,
-            dstVaultToken: vaultAtaPda(pid, epoch, dstAssetId).address,
+            dstVaultToken,
             ...(feeDest !== undefined ? { feeDest } : {}),
             routerProgram: routerProg,
             routerAccounts: routerAccs,
@@ -1989,7 +1990,7 @@ export function parseSettlementPlan(params: {
     };
   }
 
-  if (params.kind === "heavy_open" && d.length >= 174 + DEFI_REC_LEN && d[0] === IX_TAG.OpenDefiEscrow && accs.length >= 17) {
+  if (params.kind === "heavy_open" && d.length >= OPEN_ESCROW_HDR && d[0] === IX_TAG.OpenDefiEscrow && accs.length >= 17) {
     const suiteId = d[1];
     if (suiteId !== SUITE_1IN_UNION) {
       throw new GatewayHttpError(400, "INVALID_SUITE", `Unsupported suiteId ${suiteId} for 0x0D OpenDefiEscrow (expected 1 = SUITE_1IN_UNION).`);
@@ -2042,7 +2043,17 @@ export function parseSettlementPlan(params: {
     const recBundle = d.slice(174, 174 + DEFI_REC_LEN);
     assertRecoveryBundle("0x0D OpenDefiEscrow", recBundle);
 
-    let pos = 174 + DEFI_REC_LEN;
+    const escrowSalt = d.slice(174 + DEFI_REC_LEN, OPEN_ESCROW_HDR - 32);
+    const cancelHash = d.slice(OPEN_ESCROW_HDR - 32, OPEN_ESCROW_HDR);
+    if (isAllZeroBytes(cancelHash)) {
+      throw new GatewayHttpError(
+        400,
+        "INVALID_SETTLEMENT_IX",
+        "0x0D OpenDefiEscrow cancel_hash must not be all-zero: without it you could not end the swap before it expires, and the program refuses it. Nothing was sent and your funds are safe. Build the swap again with the hash of a cancel key.",
+      );
+    }
+
+    let pos = OPEN_ESCROW_HDR;
     const openLength =
       pos + (hasChg ? 32 : 0) + imtWit1Len + proofInlineLen + (hasSb55 ? 58 : 0) + (hasBoundRelayer ? 32 : 0);
     if (d.length !== openLength) {
@@ -2107,20 +2118,18 @@ export function parseSettlementPlan(params: {
     }
     const tailEnd = accs.length - (proofInAcc ? 1 : 0);
     const nfPage1AccIdx = Math.max(cur, tailEnd - 1);
-    const openSrcAssetId = deriveAssetId(srcMint);
     const openFixed: SettlementAccountLayout["fixed"] = [
       { index: 1, role: "MaspPool", pubkey: maspPoolPda(pid, epoch).address, writable: true },
       { index: 2, role: "RootHistory", pubkey: rootHistPda(pid, epoch).address, writable: hasChg },
       { index: 3, role: "PoolConfig", pubkey: poolConfigPda(pid, epoch).address, writable: hasSb55 },
-      { index: 4, role: "ImtShard", pubkey: imtShardPda(pid, epoch, nf1[0]).address, writable: true },
+      { index: 4, role: "ImtShard", pubkey: imtShardPda(pid, epoch, imtShardOf(nf1)).address, writable: true },
       { index: 5, role: "System Program", pubkey: SYSTEM_PROGRAM_ID, writable: false },
       { index: 6, role: "DefiTicket", pubkey: defiTicketPda(pid, epoch, nf1).address, writable: true },
-      { index: 7, role: "source asset vault", pubkey: assetVaultPda(pid, epoch, openSrcAssetId).address, writable: true },
-      { index: 8, role: "source vault authority", pubkey: vaultAuthPda(pid, epoch, openSrcAssetId).address, writable: false },
-      { index: 9, role: "source vault token account", pubkey: vaultAtaPda(pid, epoch, openSrcAssetId).address, writable: true },
-      { index: 12, role: "escrow authority", pubkey: escrowAuthPda(pid, epoch, nf1).address, writable: false },
+      { index: 12, role: "escrow authority", pubkey: escrowAuthPda(pid, epoch, nf1, escrowSalt).address, writable: false },
     ];
     const openCaller: SettlementAccountLayout["caller"] = [
+      { index: 7, role: "source asset vault", writable: true },
+      { index: 9, role: "source vault token account", writable: true },
       { index: 13, role: "escrow source token account", writable: true },
       { index: 14, role: "escrow destination token account", writable: false },
       { index: 15, role: "destination asset vault", writable: false },
@@ -2173,17 +2182,18 @@ export function parseSettlementPlan(params: {
               routerAccsHash,
               sb55,
               boundRelayer,
+              escrowSalt,
+              cancelHash,
             }),
             nf1,
             cmChg,
             hasChg,
             hasBob: false,
             pubTotal: swapInAmount + relayerFee,
-            pubAsset: deriveAssetId(srcMint),
           }
         : undefined;
     return {
-      visibleMints: [{ mint: srcMint, tokenProgram: srcTokProg }],
+      vaults: [{ side: "source", mint: srcMint, tokenProgram: srcTokProg, vault: 7, authority: 8, token: 9 }],
       layout,
       vaultFlow: {
         outflow: swapInAmount + relayerFee,
@@ -2213,7 +2223,6 @@ export function parseSettlementPlan(params: {
       kemCount: 0,
       ticketExpirySlot: expirySlot,
       ticketSwapInAmount: swapInAmount,
-      ticketSrcVault: accs[7]?.pubkey,
       ...(boundRelayer !== undefined ? { boundRelayer } : {}),
       ...(proofVerify ? { proofVerify } : {}),
       offsets: {
@@ -2314,7 +2323,7 @@ function accountsBeforeNullifierPages(params: {
 }
 
 /**
- * Surgically splices fresh Depth-30 IMT witness(es) AND `proofInline` tail bytes into a settlement
+ * Surgically splices fresh IMT witness(es) AND `proofInline` tail bytes into a settlement
  * instruction (`0x04` / `0x05` / `0x0D`), updating `flags`, `proofInlineLen`, `imtWit1Len`, `imtWit2Len`,
  * `nf_page` PDAs, and optional `proof_buf` account in one pure, zero-reprove operation! With `pages`,
  * the leaf, memo and mail pages (and the flag that announces a second memo page) are replaced as well.
@@ -2326,8 +2335,8 @@ export function spliceFreshSettlementIx(params: {
   baseIxBytes: Uint8Array;
   baseAccounts: RelayAccountMeta[];
   operator: string;
-  freshWit1: Uint8Array;
-  freshWit2?: Uint8Array;
+  /** One for each nullifier of the settlement. */
+  freshWitnesses: readonly Uint8Array[];
   freshNfCount: number;
   proofInlineTail: Uint8Array;
   proofBuf?: { address: string; autoClose: boolean };
@@ -2335,8 +2344,7 @@ export function spliceFreshSettlementIx(params: {
 }): { data: Uint8Array; accounts: RelayAccountMeta[] } {
   const { plan, baseIxBytes } = params;
   const o = plan.offsets;
-  const w1 = params.freshWit1;
-  const w2 = plan.is2In ? (params.freshWit2 ?? new Uint8Array(0)) : new Uint8Array(0);
+  const [w1, w2 = new Uint8Array(0)] = params.freshWitnesses;
   const middleGap = baseIxBytes.subarray(o.imtWit1Start + o.imtWit1Len + o.imtWit2Len, o.proofInlineStart);
   const trailing = baseIxBytes.subarray(o.proofInlineStart + o.proofInlineLen);
   const prefix = baseIxBytes.slice(0, o.imtWit1Start);
@@ -2394,7 +2402,7 @@ export function spliceFreshSettlementIx(params: {
 }
 
 /**
- * Surgically splices fresh Depth-30 IMT witness(es), operator `ProofState` & `ProofBuf`, and fresh
+ * Surgically splices fresh IMT witness(es), operator `ProofState` & `ProofBuf`, and fresh
  * `NullifierPage` PDA(s) into `0x14 FinishResumableSpend` right after TX A (`0x13`) confirms! With `pages`,
  * the leaf, memo and mail pages it came with are replaced as well.
  */
@@ -2407,15 +2415,14 @@ export function spliceFreshFinishResumableIx(params: {
   operator: string;
   proofStateAddress: string;
   proofBufAddress: string;
-  freshWit1: Uint8Array;
-  freshWit2?: Uint8Array;
+  /** One for each nullifier of the settlement. */
+  freshWitnesses: readonly Uint8Array[];
   freshNfCount: number;
   pages?: SettlementPages;
 }): { data: Uint8Array; accounts: RelayAccountMeta[] } {
   const { plan, baseIxBytes } = params;
   const o = plan.offsets;
-  const w1 = params.freshWit1;
-  const w2 = plan.is2In ? (params.freshWit2 ?? new Uint8Array(0)) : new Uint8Array(0);
+  const [w1, w2 = new Uint8Array(0)] = params.freshWitnesses;
   const trailingMemos = baseIxBytes.subarray(o.imtWit1Start + o.imtWit1Len + o.imtWit2Len);
   let finFlags = (baseIxBytes[1] ?? 0) | FINISH_FLAGS.AUTO_CLOSE_PROOF;
   if (params.pages) {
@@ -2444,13 +2451,14 @@ export function spliceFreshFinishResumableIx(params: {
   return { data, accounts };
 }
 
+/** One non-membership witness for each nullifier, and the shards the nullifiers fall in, as the ledger is now. */
 interface LiveWitness {
-  wit1: Uint8Array;
-  wit2?: Uint8Array;
+  witnesses: readonly Uint8Array[];
   nfCount: number;
+  shards: ReadonlyMap<number, Pick<NullifierShard, "claimed" | "foldWitnesses">>;
 }
 
-export type LiveWitnessRefresher = (nf1: Uint8Array, nf2?: Uint8Array) => Promise<LiveWitness>;
+export type LiveWitnessRefresher = (nullifiers: readonly Uint8Array[]) => Promise<LiveWitness>;
 
 /** What a settlement is built against. */
 interface SettlementLedger extends LiveWitness {
@@ -2462,7 +2470,7 @@ interface SettlementLedger extends LiveWitness {
 
 /** `RelayVaultParams`, with what lets the executor do more about a ledger that moves on during a relay. */
 export type VaultRelayParams = RelayVaultParams & {
-  /** Transactions the relay's budget hold covers. Without it a settlement may land and fail twice. */
+  /** Transactions the relay's budget hold covers. Without it a settlement may cost `SETTLE_PAID_SENDS` fees. */
   maxTxs?: number;
   /**
    * Counts one more ledger page in the relay's budget hold, or throws when the budget or the operator's wallet has
@@ -2964,15 +2972,18 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       const { imtWit1Start, imtWit1Len, imtWit2Len } = plan.offsets;
       const wit2Start = imtWit1Start + imtWit1Len;
       return {
-        wit1: settlementIxBytes.subarray(imtWit1Start, wit2Start),
-        wit2: plan.is2In ? settlementIxBytes.subarray(wit2Start, wit2Start + imtWit2Len) : undefined,
+        witnesses: [
+          settlementIxBytes.subarray(imtWit1Start, wit2Start),
+          ...(plan.is2In ? [settlementIxBytes.subarray(wit2Start, wit2Start + imtWit2Len)] : []),
+        ],
         nfCount: 0,
+        shards: new Map(),
         opens: planned,
       };
     }
     const appends = { nullifiers: 0, notes: plan.nOut, compactMemos: plan.compactMemos, mails: plan.kemCount, newShards: [] };
     const [witness, cursor] = await Promise.all([
-      this.refreshWitness(plan.nf1, plan.nf2),
+      this.refreshWitness(nullifiersOf(plan)),
       plan.nOut + plan.compactMemos + plan.kemCount > 0 ? this.readLedgerCursor() : null,
     ]);
     if (!cursor) return { ...witness, opens: planned };
@@ -3001,13 +3012,32 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
   /** The ledger accounts that a settlement built against `ledger` opens, or `undefined` when it was not read. */
   private accountsOpened(plan: ParsedSettlementPlan, ledger: SettlementLedger): string[] | undefined {
     if (!this.refreshWitness) return undefined;
-    const nullifiers = [{ nf: plan.nf1, wit: ledger.wit1 }, ...(plan.nf2 && ledger.wit2 ? [{ nf: plan.nf2, wit: ledger.wit2 }] : [])];
     const nfPage = nullifierPageOpened(this.programId!, this.epoch, ledger.nfCount, plan.nf2 ? 2 : 1)?.address;
     return [
       ...ledger.opens.map((page) => page.address),
       ...(nfPage ? [nfPage] : []),
-      ...nullifiers.filter(({ wit }) => wit.length === UNUSED_SHARD_WITNESS_BYTES).map(({ nf }) => imtShardPda(this.programId!, this.epoch, nf[0]).address),
+      ...[...ledger.shards].filter(([, shard]) => shard.claimed() === 0).map(([id]) => imtShardPda(this.programId!, this.epoch, id).address),
     ];
+  }
+
+  /**
+   * The instructions that move what waits in the queues of `shards` into their trees, oldest first, as much as one
+   * transaction holds. Spends that raced each other leave nullifiers there, and a full queue takes no more.
+   */
+  private foldIxs(shards: SettlementLedger["shards"]): { ixs: CompiledIx[]; computeUnits: number } {
+    const ixs: CompiledIx[] = [];
+    let folds = 0;
+    for (const [shard, state] of shards) {
+      const witnesses = state.foldWitnesses(FOLDS_PER_TX - folds);
+      const fold = (n: number): CompiledIx =>
+        ixFoldNullifiers({ programId: this.programId!, epoch: this.epoch, shard, witnesses: witnesses.slice(0, n) });
+      let n = witnesses.length;
+      while (n > 0 && !this.measure([...ixs, fold(n)]).fits) n -= 1;
+      if (n === 0) continue;
+      ixs.push(fold(n));
+      folds += n;
+    }
+    return { ixs, computeUnits: folds * CU_LIMITS.FOLD_NULLIFIERS };
   }
 
   /** Refuses a relay whose proof or swap ticket has expired at `slot`, or will have before the relay can finish. */
@@ -3083,13 +3113,13 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
 
   /**
    * Sends the settlement of a relay whose proof is on Solana, and sends it again, built anew from the
-   * ledger, while other settlements get there first: a spend in the same `ImtShard` makes its witness
-   * stale, and one that fills a leaf, memo, mail or nullifier page moves its outputs to the next page.
+   * ledger, while other settlements get there first: one that fills a leaf, memo, mail or nullifier page moves
+   * its outputs to the next page, and many at once in the same `ImtShard` fill the shard's queue. What waits
+   * in the queue is folded into the tree first, in a transaction of its own; the witnesses stay valid through that.
    * It gives up when the program would no longer accept it, after `SETTLE_SENDS` sends or
    * `SETTLE_RETRY_MS`, or when one more that lands and fails would cost more than the relay's budget holds.
    */
   private async settle(p: {
-    label: string;
     plan: ParsedSettlementPlan;
     params: VaultRelayParams;
     /** What the settlement is built against at first; read now when it is not given. */
@@ -3105,30 +3135,37 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     closes: number;
     /** The transactions of the relay so far. */
     signatures: readonly string[];
-    onSent: (signature: string) => void;
+    sent: (settles: boolean) => (signature: string) => void;
   }): Promise<{ signature: string; slot?: number }> {
-    const { label, plan, params } = p;
+    const { plan, params } = p;
     const planned = params.openPages ?? [];
     const paidLimit = Math.max(SETTLE_PAID_SENDS, (params.maxTxs ?? 0) - p.signatures.length - p.closes);
     const startedAt = Date.now();
     let ledger = p.ledger;
     /** The last send the program refused in a way that a change of the ledger explains. */
-    let refused: { error: unknown; code: number; ledger: SettlementLedger; accounts: string; waited: boolean } | undefined;
+    let refused: { error: unknown; code: number; witnesses: readonly Uint8Array[]; accounts: string; waited: boolean } | undefined;
     let sends = 0;
     let paid = 0;
     let lags = 0;
+    /** Whether the shards' queues were already emptied for the next send. */
+    let folded = false;
 
     for (;;) {
       ledger ??= await this.readSettlementLedger(plan, params.settlementIxBytes, planned);
       const ix = p.build(ledger);
       const accounts = ix.keys.map((k) => k.pubkey).join();
+      const folds = this.foldIxs(ledger.shards);
+      // One paid transaction always stays for the settlement itself.
+      const canFold = !folded && folds.ixs.length > 0 && paid + 1 < paidLimit;
       if (refused && !refused.waited) {
-        const witnessChanged =
-          !bytesEqual(ledger.wit1, refused.ledger.wit1) || !bytesEqual(ledger.wit2 ?? ZERO32, refused.ledger.wit2 ?? ZERO32);
-        const differs = refused.code === ERR_BAD_IMT_WITNESS ? witnessChanged : accounts !== refused.accounts;
+        const before = refused;
+        const shardRace = SHARD_RACE_ERRORS.has(refused.code);
+        const differs = shardRace
+          ? (refused.code === ERR_NULLIFIER_QUEUE_FULL && (canFold || folded)) || ledger.witnesses.some((witness, i) => !bytesEqual(witness, before.witnesses[i]))
+          : accounts !== refused.accounts;
         // Only a settlement that comes out different now is known to have been refused because the ledger moved,
         // or one that Solana's preflight had accepted before it landed.
-        const moved = differs || (LEDGER_RACE_ERRORS.has(refused.code) && signatureOf(refused.error) !== undefined);
+        const moved = shardRace || differs || (LEDGER_RACE_ERRORS.has(refused.code) && signatureOf(refused.error) !== undefined);
         if (!differs && (!LEDGER_RACE_ERRORS.has(refused.code) || lags >= LEDGER_LAG_WAITS)) {
           throw moved ? new LedgerContentionError(refused.error) : refused.error;
         }
@@ -3152,23 +3189,35 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       // Pages and token accounts are created in the settlement itself or not at all: their rent is never
       // spent on a settlement that then fails, and never in a transaction of its own.
       const ixs = [...this.openPageIxs(ledger.opens), ...p.createAtaIxs, ix];
-      if (refused && !this.measure(ixs, SOLANA_TX_V1_ZK_HEAP_SIZE).fits) throw new LedgerContentionError(refused.error);
-      this.assertFits(label, ixs, SOLANA_TX_V1_ZK_HEAP_SIZE);
+      // It fitted before the upload, with witnesses as long as they were expected to get.
+      if (!this.measure(ixs, SOLANA_TX_V1_ZK_HEAP_SIZE).fits) throw new LedgerContentionError(refused?.error);
 
+      if (canFold) {
+        paid += 1;
+        folded = true;
+        const done = await this.sendAndConfirm(folds.ixs, folds.computeUnits, undefined, undefined, p.sent(false)).then(() => true, () => false);
+        // A witness lasts for `IMT_RING` claims, and those that waited when it was made count among them: one made now
+        // lasts longer. When the fold fails, the settlement is sent all the same, as only a full queue keeps it out.
+        if (done) {
+          ledger = undefined;
+          continue;
+        }
+      }
       const opens = this.accountsOpened(plan, ledger);
       try {
         sends += 1;
-        return await this.sendAndConfirm(ixs, p.computeUnits(ledger.opens.length), undefined, SOLANA_TX_V1_ZK_HEAP_SIZE, p.onSent, async (signature, lastValidBlockHeight) =>
+        return await this.sendAndConfirm(ixs, p.computeUnits(ledger.opens.length), undefined, SOLANA_TX_V1_ZK_HEAP_SIZE, p.sent(true), async (signature, lastValidBlockHeight) =>
           params.onSettlementSigned?.({ signature, lastValidBlockHeight, opens }),
         );
       } catch (error) {
         const code = programErrorCodeOf(error);
         if (signatureOf(error) !== undefined) paid += 1;
-        // Its deadline passed while it was being sent again.
-        if (refused && code === ERR_EXPIRED) throw new LedgerContentionError(error);
+        // Its deadline passed during a fold, or while it was being sent again.
+        if ((refused || paid > 0) && code === ERR_EXPIRED) throw new LedgerContentionError(error);
         if (!this.refreshWitness || code === undefined || !POSSIBLE_LEDGER_RACE_ERRORS.has(code)) throw error;
-        refused = { error, code, ledger, accounts, waited: false };
+        refused = { error, code, witnesses: ledger.witnesses, accounts, waited: false };
         ledger = undefined;
+        folded = false;
       }
     }
   }
@@ -3325,8 +3374,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
           operator: op,
           proofStateAddress: pstate.address,
           proofBufAddress: params.bufferAddress,
-          freshWit1: ledger.wit1,
-          freshWit2: ledger.wit2,
+          freshWitnesses: ledger.witnesses,
           freshNfCount: ledger.nfCount,
           pages: ledger.pages,
         });
@@ -3334,8 +3382,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       };
       const worstFinishIx = buildFinish({
         ...sizing,
-        wit1: grownWitness(sizing.wit1),
-        wit2: plan.is2In ? grownWitness(sizing.wit2 ?? sizing.wit1) : undefined,
+        witnesses: grownWitnesses(sizing, plan),
         nfCount: nfCountForSizing(sizing.nfCount, plan.is2In ? 2 : 1),
       });
       const startFit = this.measure([{ programId: pid, keys: startKeys, data: startData }], SOLANA_TX_V1_ZK_HEAP_SIZE);
@@ -3415,7 +3462,6 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         ];
         settlementSubmitted = true;
         const finRes = await this.settle({
-          label: "0x14 FinishResumableSpend",
           plan,
           params,
           counted,
@@ -3426,7 +3472,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
           validUntil: deadlines.length > 0 ? deadlines.reduce((a, b) => (a < b ? a : b)) : undefined,
           closes: 2,
           signatures,
-          onSent: sent(true),
+          sent,
         });
         return {
           status: finRes.slot !== undefined ? "confirmed" : "submitted",
@@ -3497,8 +3543,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         baseIxBytes: params.settlementIxBytes,
         baseAccounts: params.settlementAccounts!,
         operator: op,
-        freshWit1: ledger.wit1,
-        freshWit2: ledger.wit2,
+        freshWitnesses: ledger.witnesses,
         freshNfCount: ledger.nfCount,
         proofInlineTail,
         proofBuf: viaBuffer ? { address: params.bufferAddress, autoClose: true } : undefined,
@@ -3508,9 +3553,9 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     };
 
     // The settlement envelope (no inline proof bytes) is sized before chunk 0 is uploaded, with the
-    // witness one level deeper than it is now, so the inline proof tail planned here still fits if the
-    // shard grows while the chunks are being uploaded.
-    const previewIx = buildSettlement({ ...freshLedger, wit1: grownWitness(freshLedger.wit1) }, new Uint8Array(0), true);
+    // witness as long as it can get, so the inline proof tail planned here still fits after a fold and
+    // if the shard grows while the chunks are being uploaded.
+    const previewIx = buildSettlement({ ...freshLedger, witnesses: grownWitnesses(freshLedger, plan) }, new Uint8Array(0), true);
     const combinedBase = this.measure([...setupIxs, previewIx], SOLANA_TX_V1_ZK_HEAP_SIZE);
     const settleOnlyBase = this.measure([previewIx], SOLANA_TX_V1_ZK_HEAP_SIZE);
     if (!settleOnlyBase.fits) {
@@ -3583,7 +3628,6 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       // Read again when chunks were uploaded: other settlements went on in the meantime.
       settlementSubmitted = true;
       const setRes = await this.settle({
-        label: "settlement",
         plan,
         params,
         counted,
@@ -3594,7 +3638,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         validUntil: plan.validUntilSlot ?? plan.ticketExpirySlot,
         closes: viaBuffer ? 1 : 0,
         signatures,
-        onSent: sent(true),
+        sent,
       });
       return {
         status: setRes.slot !== undefined ? "confirmed" : "submitted",
@@ -3966,6 +4010,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       payer: this.signer!.publicKey,
       epoch: this.epoch,
       nf1: ticket.nf1,
+      escrowSalt: ticket.escrowSalt,
       srcAssetId: src.assetId,
       srcMint: src.mintKey,
       srcTokProg: src.tokProgKey,

@@ -15,17 +15,66 @@ import {
 import { createHash } from "node:crypto";
 import {
   ASSET_KIND,
+  CARD_ACCOUNT_SIZE,
   CARD_FLAGS,
   CARD_RESHIELD_TAIL_LEN,
+  clusterId,
+  COMPACT_MEMO_CAP,
   computeCardSwapReshieldDst,
+  CT_PAGE_CAP,
   deriveNativeSolAssetId,
+  IMT_SHARDS,
   hashRouterSpec,
+  imtShardOf,
+  imtWitnessLen,
   ixSpendMasp,
+  MAGIC,
   normalizeRouterAccountsForHash,
+  POOL_CFG_AUTH_CT_COUNT_OFF,
+  POOL_CFG_AUTH_MEMO_COUNT_OFF,
+  POOL_CFG_AUTH_VERSION_OFF,
+  POOL_CFG_CLUSTER_ID_OFF,
+  POOL_CFG_CT_HEAD_OFF,
+  POOL_CFG_MEMO_HEAD_OFF,
+  POOL_CONFIG_SIZE,
   PqSpendingCard,
 } from "@audren-xyz/sdk";
 
 const TE = new TextEncoder();
+
+/** A witness that proves nothing, as long as one made when `base` nullifiers were in its shard's tree. */
+export const blankWitness = (base) => {
+  const out = new Uint8Array(imtWitnessLen(base));
+  new DataView(out.buffer).setUint32(72, base, true);
+  return out;
+};
+
+/** The executor's `refreshWitness` over the nullifier trees `imtNow()` returns, or over anything that builds witnesses. */
+export const witnessesFrom = (imtNow, nfCount) => async (nullifiers) => {
+  const imt = imtNow();
+  const quiet = { claimed: () => 1, foldWitnesses: () => [] };
+  return {
+    witnesses: nullifiers.map((nf) => imt.buildWitness(nf)),
+    nfCount: nfCount(),
+    shards: new Map(nullifiers.map((nf) => [imtShardOf(nf), imt.shardFor?.(nf) ?? quiet])),
+  };
+};
+
+/** The account the program keeps a pool's settings in, for a pool on `cluster` with this many memos and mails. */
+export function poolConfigData({ cluster = "mainnet-beta", memos = 0, mails = 0, memoHead, mailHead } = {}) {
+  const out = new Uint8Array(POOL_CONFIG_SIZE);
+  const dv = new DataView(out.buffer);
+  out.set(TE.encode(MAGIC.CFG));
+  dv.setUint32(160, Math.floor(memos / COMPACT_MEMO_CAP), true);
+  dv.setUint32(164, Math.floor(mails / CT_PAGE_CAP), true);
+  if (memoHead) out.set(memoHead, POOL_CFG_MEMO_HEAD_OFF);
+  if (mailHead) out.set(mailHead, POOL_CFG_CT_HEAD_OFF);
+  dv.setUint32(POOL_CFG_AUTH_MEMO_COUNT_OFF, memos, true);
+  dv.setUint32(POOL_CFG_AUTH_CT_COUNT_OFF, mails, true);
+  out[POOL_CFG_AUTH_VERSION_OFF] = 1;
+  out.set(clusterId(cluster), POOL_CFG_CLUSTER_ID_OFF);
+  return out;
+}
 
 export function rentInspector(overrides = {}) {
   return {
@@ -71,20 +120,19 @@ export function ledgerSync(snapOverrides = {}) {
     getImt: () => new ImtClient(),
     getForestSnapshotAt: () => ({ forestRoots: empty.forestRoots(), forestBasePos: empty.forestBasePos() }),
     isNullifierSpent: () => false,
-    maxImtWitnessBytes: () => 72,
+    maxImtWitnessBytes: () => imtWitnessLen(0),
     ledgerAgeMs: () => 0,
     lastReadAgeMs: () => 0,
-    prepareWitnessPair: (a, b) => [new ImtClient().buildWitness(a), new ImtClient().buildWitness(b)],
   };
 }
 
-/** An IMT in which every one of the 256 shards already holds a nullifier, as on a pool that has been in use. */
+/** Nullifier trees in which every shard already holds a nullifier, as on a pool that has been in use. */
 export const USED_IMT = (() => {
   const imt = new ImtClient();
-  for (let shard = 0; shard < 256; shard++) {
+  for (let shard = 0; shard < IMT_SHARDS; shard++) {
     const spent = new Uint8Array(32).fill(0xee);
     spent[0] = shard;
-    imt.insert(spent);
+    imt.claim(spent);
   }
   return imt;
 })();
@@ -94,8 +142,7 @@ export function usedLedger(snapOverrides = {}) {
   return {
     ...ledgerSync({ nfCount: 1, ...snapOverrides }),
     getImt: () => USED_IMT,
-    maxImtWitnessBytes: () => 72 + 32,
-    prepareWitnessPair: (a, b) => [USED_IMT.buildWitness(a), USED_IMT.buildWitness(b)],
+    maxImtWitnessBytes: () => imtWitnessLen(1),
   };
 }
 
@@ -127,7 +174,7 @@ export function nativeSpendIx(op, nfByte, overrides = {}) {
     liveNextSeq: 8,
     liveNfCount: 0,
     nf1: new Uint8Array(32).fill(nfByte),
-    imtWit1: new Uint8Array(72),
+    imtWit1: blankWitness(0),
     pubAmount: 1_000_000n,
     relayerFee: 0n,
     assetKind: ASSET_KIND.NATIVE_SOL,
@@ -150,16 +197,21 @@ export function vaultBody(ix, extra = {}) {
   };
 }
 
-/** The keys behind every Card in these tests. A signature names its Card's address, so one key tree serves them all. */
-const cardKeys = () => PqSpendingCard.fromPersistedState(new Uint8Array(32).fill(0xc1), new Uint8Array(32).fill(0xc2), new Uint8Array(32).fill(0xc3));
-const CARD_KEYS = cardKeys();
+/**
+ * The Card behind every Card account in these tests, whatever terms an account has: its keys take a second to
+ * make. A signature binds the `config_hash`, which the program works out once and keeps in the account.
+ */
+export const CARD = PqSpendingCard.fromSeed({
+  masterSeed: new Uint8Array(32).fill(0xc1), cardNumber: 7n,
+  terms: { cluster: "mainnet-beta", assetKind: ASSET_KIND.NATIVE_SOL, mintKey: SYSTEM_PROGRAM_ID, reclaimDest: WSOL_MINT, inactivitySlots: 1n },
+});
 
-export function cardAccountData({ assetKind, mint, tokenProgram = SPL_TOKEN_PROGRAM_ID, cardAta = WSOL_MINT, nextTap = 0, reclaimDest = WSOL_MINT, inactivitySlots = 1n, reclaimAfterSlot = 0n }) {
-  const buf = new Uint8Array(288);
+export function cardAccountData({ assetKind, mint, tokenProgram = SPL_TOKEN_PROGRAM_ID, cardAta = WSOL_MINT, nextTap = 0, reclaimDest = WSOL_MINT, inactivitySlots = 1n, reclaimAfterSlot = 0n, configHash = CARD.configHash }) {
+  const buf = new Uint8Array(CARD_ACCOUNT_SIZE);
   const view = new DataView(buf.buffer);
-  buf.set(TE.encode("AUDRCRD1"), 0);
-  buf.set(CARD_KEYS.cardId, 8);
-  buf.set(CARD_KEYS.root, 40);
+  buf.set(TE.encode(MAGIC.CARD), 0);
+  buf.set(CARD.cardId, 8);
+  buf.set(CARD.root, 40);
   buf[72] = assetKind;
   view.setUint16(76, nextTap, true);
   if (assetKind !== 0) {
@@ -167,18 +219,20 @@ export function cardAccountData({ assetKind, mint, tokenProgram = SPL_TOKEN_PROG
     buf.set(base58Decode(tokenProgram), 112);
     buf.set(base58Decode(cardAta), 224);
   }
-  buf.set(CARD_KEYS.recoveryRoot, 144);
+  buf.set(CARD.recoveryRoot, 144);
   buf.set(base58Decode(reclaimDest), 176);
   view.setBigUint64(208, inactivitySlots, true);
   view.setBigUint64(216, reclaimAfterSlot, true);
+  buf.set(configHash, 256);
+  buf.set(CARD.hint, 288);
   return { owner: DEFAULT_PROGRAM_ID, lamports: 3_000_000n, data: buf };
 }
 
-/** The Card's cold signature for reclaiming everything to `reclaimDest`. The SDK lets one signer reclaim one Card only, so each gets its own. */
-export const signCardReclaim = (cardPda, reclaimDest) => cardKeys().signReclaim(cardPda, reclaimDest);
+/** The Card's cold signature for reclaiming everything to `reclaimDest`. The SDK signs for a Card's own terms only. */
+export const signCardReclaim = (reclaimDest, configHash = CARD.configHash) => CARD.signReclaim.call({ own: { ...CARD.own, configHash }, terms: { reclaimDest } });
 
 /** The instruction with its signature filled in by the Card's holder, for exactly these accounts. Anything but a complete tap or swap stays as it is. */
-export function signCardIx(ix, accounts) {
+export function signCardIx(ix, accounts, configHash = CARD.configHash) {
   const signed = Uint8Array.from(ix);
   const swap = ix[0] === 0x12;
   if (swap ? ix.length < 926 || accounts.length < 9 : ix[0] !== 0x0f || ix.length < 924 || accounts.length < 3) return signed;
@@ -188,7 +242,7 @@ export function signCardIx(ix, accounts) {
   const native = !swap && accounts.length <= 4;
   const payer = (signed[1] & 2) !== 0 ? key(0) : new Uint8Array(32);
   const rand16 = new Uint8Array(16).fill(0x5c);
-  const message = [TE.encode(swap ? "AUDR-CARD-SWP|" : "AUDR-CARD-MSG|"), key(1), signed.subarray(2, 4), signed.subarray(20, 28), rand16];
+  const message = [TE.encode(swap ? "AUDR-CARD-SWP|" : "AUDR-CARD-MSG|"), configHash, signed.subarray(2, 4), signed.subarray(20, 28), rand16];
   if (swap) {
     const isReShield = (signed[1] & CARD_FLAGS.RE_SHIELD) !== 0;
     const routerIxLen = view.getUint16(28, true);
@@ -228,7 +282,7 @@ export function signCardIx(ix, accounts) {
   const digits = [...digest.subarray(0, 16)].flatMap((byte) => [byte & 15, byte >>> 4]);
   const checksum = digits.reduce((sum, d) => sum + 15 - d, 0);
   digits.push((checksum >>> 8) & 15, (checksum >>> 4) & 15, checksum & 15);
-  signed.set(CARD_KEYS.computeProofForDigits(leafIdx, rand16, Uint8Array.from(digits)), swap ? 30 : 28);
+  signed.set(CARD.computeProofForDigits(leafIdx, rand16, Uint8Array.from(digits)), swap ? 30 : 28);
   return signed;
 }
 

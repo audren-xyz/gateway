@@ -4,15 +4,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  COMPACT_MEMO_PAGE_SIZE, CT_PAGE_SIZE, ctPagePda, IX_TAG, ixSpendMasp, LEAF_PAGE_SIZE, leafPagePda, MAGIC, MASP_POOL_SIZE, maspPoolPda,
-  memoPagePda, nfPagePda, POOL_CONFIG_SIZE, poolConfigPda,
+  COMPACT_MEMO_CAP, COMPACT_MEMO_PAGE_SIZE, CT_PAGE_CAP, CT_PAGE_SIZE, ctPagePda, IX_TAG, LEAF_PAGE_SIZE, leafPagePda, MAGIC, MASP_POOL_SIZE, maspPoolPda,
+  memoPagePda, nfPagePda, poolConfigPda,
 } from "@audren-xyz/sdk";
 import {
-  GatewayHttpError, InMemoryCounterStore, InMemoryOperationStore, inspectSerializedTransaction, LedgerContentionError, parseSettlementPlan, SUITE_1IN_UNION, verifySettlementAccounts, WSOL_MINT,
+  GatewayHttpError, InMemoryCounterStore, InMemoryOperationStore, inspectSerializedTransaction, LedgerContentionError, parseSettlementPlan, verifySettlementAccounts,
 } from "../dist/index.js";
-import { b64, OPEN_PAGES, post, usedLedger } from "./fixtures.mjs";
+import { blankWitness, OPEN_PAGES, poolConfigData, post, usedLedger, witnessesFrom } from "./fixtures.mjs";
 import {
-  assetOf, atomicSwap, audrenIx, BASE_FEE, CHANGE_BACKUP, COMPACT_MEMO, DIGEST, heavyOpen, heavySettle, liveGateway, mockChain, nf, PID, relayVault, resumableSpend, routerAccounts, XWING_MAIL,
+  atomicSwap, audrenIx, BASE_FEE, BIG_PROOF, heavyOpen, heavySettle, liveGateway, mockChain, nf, PID, relayVault, resumableSpend, routerAccounts, transfer, XWING_MAIL,
 } from "./relay-harness.mjs";
 
 const PAGE = { leaf: leafPagePda, memo: memoPagePda, ct: ctPagePda };
@@ -46,7 +46,7 @@ function movingChain({ notes, memos, mails, onTx = () => {}, slot = 1_000, ...st
   chain.move = (changes) => {
     Object.assign(ledger, changes);
     accounts.set(maspPoolPda(PID, 0).address, account(MASP_POOL_SIZE, MAGIC.POOL, { 16: ledger.nextSeq }));
-    accounts.set(poolConfigPda(PID, 0).address, account(POOL_CONFIG_SIZE, MAGIC.CFG, { 160: ledger.memoPage, 164: ledger.ctPage }));
+    accounts.set(poolConfigPda(PID, 0).address, { owner: PID, lamports: 1n, data: poolConfigData({ memos: ledger.memoPage * COMPACT_MEMO_CAP, mails: ledger.ctPage * CT_PAGE_CAP }) });
     for (const kind of ["leaf", "memo", "ct"]) {
       for (let id = 0; id < 6; id++) {
         // One that is closed does not exist yet: the mock's stand-in for an unknown account is not the program's.
@@ -57,7 +57,7 @@ function movingChain({ notes, memos, mails, onTx = () => {}, slot = 1_000, ...st
   };
   chain.move({});
   // Told apart by its first byte, and unlike anything else in these instructions.
-  chain.witness = () => new Uint8Array(104).fill(0xa5).fill(ledger.witness, 0, 1);
+  chain.witness = () => blankWitness(1).fill(0xa5, 0, 72).fill(ledger.witness, 0, 1);
   chain.pagesNow = () => {
     const leaf = ledger.nextSeq >>> 8;
     return [
@@ -113,12 +113,6 @@ function movingChain({ notes, memos, mails, onTx = () => {}, slot = 1_000, ...st
 const seen = (ledger = {}) => usedLedger({ ...ledger, pages: { ...OPEN_PAGES, nextLeafPageExists: true, nextMemoPageExists: true, ...ledger.pages } });
 const gatewayOn = (chain, extra = {}) => liveGateway({ chain, sync: seen(), imt: { buildWitness: () => chain.witness() }, ...extra });
 
-const transfer = (op, nfByte, { liveNextSeq = 8, ...extra } = {}) => ixSpendMasp({
-  programId: PID, payer: op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, liveNextSeq, liveNfCount: 1, nf1: nf(nfByte), imtWit1: new Uint8Array(104),
-  cmChg: DIGEST, cmBob: DIGEST, sb55: CHANGE_BACKUP, bobCh55: COMPACT_MEMO, memoPage1: 0, ...assetOf(false),
-  proofBuf: { address: WSOL_MINT, autoClose: true }, proofInline: new Uint8Array(0), ...extra,
-});
-const BIG_PROOF = b64(new Uint8Array(15_103).fill(7));
 
 const relay = (gw, body) => gw.handler(post("/v1/relay/vault", body));
 const json = async (res) => ({ http: res.status, ...(await res.json()) });
@@ -219,12 +213,12 @@ test("A settlement that lands and fails for a ledger that moved is nobody's faul
     executor.rpc.call = async () => ({ value: [{ slot: 9, err: code === null ? null : { InstructionError: [2, { Custom: code }] }, confirmationStatus: "confirmed" }] });
     return executor.checkSignatureStatus("sig");
   };
-  for (const code of [7_126, 7_134, 7_141, 7_142]) assert.deepEqual(await statusOf(code), { status: "failed", slot: 9, programErrorCode: code, ledgerMoved: true });
+  for (const code of [7_126, 7_134, 7_141, 7_142, 7_151]) assert.deepEqual(await statusOf(code), { status: "failed", slot: 9, programErrorCode: code, ledgerMoved: true });
   for (const code of [7_101, 7_104, 7_124, 7_136, 1]) assert.equal((await statusOf(code)).ledgerMoved, undefined, `${code} can be the request's own doing`);
   assert.equal((await statusOf(null)).ledgerMoved, undefined);
 
   // Solana's preflight accepted it, so its witness was the current one then, even if the node that is asked next shows no change.
-  for (const [failCode, ledgerMoved] of [[7_141, true], [7_134, true], [7_124, undefined]]) {
+  for (const [failCode, ledgerMoved] of [[7_141, true], [7_151, true], [7_134, true], [7_124, undefined]]) {
     const chain = mockChain();
     chain.failCode = failCode;
     chain.holdBack = (tx) => { if (audrenIx({ tx }, 0x04)) chain.failed.add(tx.signature); return false; };
@@ -253,7 +247,7 @@ test("A budget hold with room for more lets more settlements land, and never mor
 });
 
 test("A settlement the program refuses while the ledger stands still is not put down to other payments", async () => {
-  for (const code of [7_101, 7_124, 7_141]) {
+  for (const code of [7_101, 7_109, 7_124]) {
     const chain = movingChain({ notes: 2, memos: 2, mails: 0 });
     const { fetch } = chain;
     chain.fetch = async (url, init) => {
@@ -388,7 +382,7 @@ test("A settlement that names any page but the ones the program accepts is refus
 test("The nullifier page still follows the count the settlement is built against", async () => {
   const chain = movingChain({ notes: 2, memos: 2, mails: 0 });
   const gw = gatewayOn(chain);
-  gw.executor.refreshWitness = async () => ({ wit1: chain.witness(), wit2: chain.witness(), nfCount: 511 });
+  gw.executor.refreshWitness = witnessesFrom(() => ({ buildWitness: () => chain.witness() }), () => 511);
   assert.equal((await json(await relay(gw, resumableSpend(gw.op)))).http, 200);
   const { accounts } = audrenIx(chain.sent.at(-1), 0x14);
   assert.deepEqual(accounts.slice(-2), [nfPagePda(PID, 0, 1).address, nfPagePda(PID, 0, 2).address]);

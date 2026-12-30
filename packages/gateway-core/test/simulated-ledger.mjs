@@ -19,7 +19,9 @@ import {
   digestToBytes,
   DOM_MAIL_CHAIN,
   DOM_MEMO_CHAIN,
-  IMT_SHARD_SIZE,
+  IMT_SHARDS,
+  imtShardOf,
+  ixFoldNullifiers,
   KEM_MODE_XWING,
   LEAF_PAGE_CAP,
   LEAF_PAGE_HDR,
@@ -31,16 +33,12 @@ import {
   NF_PAGE_CAP,
   NF_PAGE_HDR,
   NF_PAGE_SIZE,
-  POOL_CFG_AUTH_CT_COUNT_OFF,
-  POOL_CFG_AUTH_MEMO_COUNT_OFF,
-  POOL_CFG_AUTH_VERSION_OFF,
-  POOL_CFG_CT_HEAD_OFF,
-  POOL_CFG_MEMO_HEAD_OFF,
-  POOL_CONFIG_SIZE,
   STEALTH_XWING_MAIL_LEN,
 } from "@audren-xyz/sdk";
 import { createHash } from "node:crypto";
 import { createGmaAddressDeriver, DEFAULT_PROGRAM_ID, ImtClient, RedundantForestClient } from "../dist/index.js";
+import { poolConfigData } from "./fixtures.mjs";
+import { OnchainShard, runFold } from "./onchain-shard.mjs";
 
 const TE = new TextEncoder();
 const sha = (text) => new Uint8Array(createHash("sha256").update(text).digest());
@@ -52,28 +50,32 @@ const KINDS = {
   ct: { magic: MAGIC.CTP, size: CT_PAGE_SIZE, header: CT_PAGE_HDR, record: CT_REC_TOTAL, capacity: CT_PAGE_CAP },
 };
 
+/** A nullifier of its own for each `n`, in `shard` when that is given. */
 export const nullifier = (n, shard) => {
   const nf = sha(`nf-${n}`);
-  if (shard !== undefined) nf[0] = shard;
+  if (shard !== undefined) nf[0] = (nf[0] & ~(IMT_SHARDS - 1)) | shard;
   return nf;
 };
 export const commitment = (n) => Uint32Array.from([n + 1, n % 97, 3, 4, 5, 6, 7, 8]);
 
 export class SimulatedLedger {
-  constructor({ authenticated = true } = {}) {
+  constructor({ cluster = "mainnet-beta" } = {}) {
+    this.cluster = cluster;
     this.addrs = createGmaAddressDeriver(DEFAULT_PROGRAM_ID, { epoch: 0 });
     this.forest = new RedundantForestClient();
+    /** The SDK's mirror of what is spent, which makes the witnesses. */
     this.imt = new ImtClient();
+    /** The shard accounts, as the program writes them. A shard has none before its first spend. */
+    this.shards = new Map();
     this.counts = { leaf: 0, nf: 0, memo: 0, ct: 0 };
     this.pages = { leaf: [], nf: [], memo: [], ct: [] };
     this.heads = { memo: new Uint8Array(32), ct: new Uint8Array(32) };
-    this.authenticated = authenticated;
     this.pins = [];
     this.accountOf = new Map([
       [this.addrs.maspPoolPda, () => this.pool()],
       [this.addrs.poolConfigPda, () => this.config()],
       [this.addrs.checkpointRingPda, () => this.ring()],
-      ...Array.from({ length: 256 }, (_, id) => [this.addrs.imtShardPda(id).address, () => this.shard(id)]),
+      ...Array.from({ length: IMT_SHARDS }, (_, id) => [this.addrs.imtShardPda(id).address, () => this.shards.get(id)?.data.slice() ?? null]),
     ]);
     this.openPage("memo");
     this.openPage("ct");
@@ -107,7 +109,7 @@ export class SimulatedLedger {
       dv.setUint16(16, slot + 1, true);
     }
     this.counts[kind] += 1;
-    if (kind in this.heads && this.authenticated) {
+    if (kind in this.heads) {
       this.heads[kind] = computeHistoryChainStep(kind === "memo" ? DOM_MEMO_CHAIN : DOM_MAIL_CHAIN, DEFAULT_PROGRAM_ID, 0, ordinal, this.heads[kind], record);
     }
     // The program moves its cursor to the next memo or mail page when one fills up.
@@ -124,12 +126,52 @@ export class SimulatedLedger {
     return this;
   }
 
+  /** Spends each nullifier with a witness made just before. */
   spend(...nullifiers) {
-    for (const nf of nullifiers) {
-      this.imt.insert(nf);
-      this.append("nf", nf);
-    }
+    for (const nf of nullifiers) this.claim(nf, this.imt.buildWitness(nf));
     return this;
+  }
+
+  /** Spends nullifiers whose witnesses were all made from the same trees: of those in one shard, the program queues all but the first. */
+  race(...nullifiers) {
+    const witnesses = nullifiers.map((nf) => this.imt.buildWitness(nf));
+    nullifiers.forEach((nf, i) => this.claim(nf, witnesses[i]));
+    return this;
+  }
+
+  /** One spend, as the program runs it: it throws the program's error, or changes the shard and the nullifier page. */
+  claim(nf, witness) {
+    const id = imtShardOf(nf);
+    const shard = this.shards.get(id) ?? new OnchainShard(id);
+    const { folded } = shard;
+    shard.claim(nf, witness);
+    this.shards.set(id, shard);
+    if (shard.folded > folded) this.imt.claim(nf);
+    else this.imt.shards[id].pending.push(nf.slice());
+    this.append("nf", nf);
+  }
+
+  /** The spends `[nullifier, witness]` of one settlement: all of them, or the program's error and none. */
+  settle(spends) {
+    const copies = new Map();
+    for (const [nf, witness] of spends) {
+      const id = imtShardOf(nf);
+      if (!copies.has(id)) copies.set(id, OnchainShard.copyOf(id, this.shards.get(id)));
+      copies.get(id).claim(nf, witness);
+    }
+    for (const [nf, witness] of spends) this.claim(nf, witness);
+  }
+
+  /** `0x17 FoldNullifiers` with these witnesses. Returns how many nullifiers it moved into the tree. */
+  fold(id, witnesses) {
+    return this.runFold(ixFoldNullifiers({ programId: DEFAULT_PROGRAM_ID, epoch: 0, shard: id, witnesses }));
+  }
+
+  runFold({ data, keys }) {
+    const id = data[5];
+    const count = runFold(data, keys, (address) => (address === this.addrs.imtShardPda(id).address ? this.shards.get(id) : undefined));
+    this.imt.shards[id].fold(count);
+    return count;
   }
 
   spendMany(count) {
@@ -183,19 +225,7 @@ export class SimulatedLedger {
   }
 
   config() {
-    const out = new Uint8Array(POOL_CONFIG_SIZE);
-    out.set(TE.encode(MAGIC.CFG), 0);
-    const dv = new DataView(out.buffer);
-    dv.setUint32(160, Math.floor(this.counts.memo / COMPACT_MEMO_CAP), true);
-    dv.setUint32(164, Math.floor(this.counts.ct / CT_PAGE_CAP), true);
-    if (this.authenticated) {
-      out.set(this.heads.memo, POOL_CFG_MEMO_HEAD_OFF);
-      out.set(this.heads.ct, POOL_CFG_CT_HEAD_OFF);
-      dv.setUint32(POOL_CFG_AUTH_MEMO_COUNT_OFF, this.counts.memo, true);
-      dv.setUint32(POOL_CFG_AUTH_CT_COUNT_OFF, this.counts.ct, true);
-      out[POOL_CFG_AUTH_VERSION_OFF] = 1;
-    }
-    return out;
+    return poolConfigData({ cluster: this.cluster, memos: this.counts.memo, mails: this.counts.ct, memoHead: this.heads.memo, mailHead: this.heads.ct });
   }
 
   ring() {
@@ -211,17 +241,6 @@ export class SimulatedLedger {
       pin.basePos.forEach((p, s) => dv.setUint32(at + ACTIVE_CKPT_HDR + s * 4, p, true));
       pin.roots.forEach((root, s) => out.set(digestToBytes(root), at + ACTIVE_CKPT_HDR + 176 + s * 32));
     });
-    return out;
-  }
-
-  shard(id) {
-    const shard = this.imt.shards[id];
-    if (shard.nextIdx() <= 1) return null;
-    const out = new Uint8Array(IMT_SHARD_SIZE);
-    out.set(TE.encode(MAGIC.IMT), 0);
-    out[12] = id;
-    new DataView(out.buffer).setUint32(16, shard.nextIdx(), true);
-    out.set(shard.root(), 32);
     return out;
   }
 

@@ -9,9 +9,11 @@ import {
   envPositiveNumber,
   GatewayPolicyEngine,
   InMemoryCounterStore,
+  isAudrenProgramErrorCode,
   parseOperatorSecretKey,
   ProofBufSlotAllocator,
   rateLimitKeyForAddress,
+  settlementFailureText,
   SharedReads,
   SolanaRpcRelayExecutor,
   SPL_TOKEN_PROGRAM_ID,
@@ -21,12 +23,12 @@ import {
   WSOL_MINT,
 } from "../dist/index.js";
 import {
-  ASSET_KIND, assetVaultPda, CARD_ACCOUNT_SIZE, CARD_PROOF_LEN, deriveAssetId, deriveNativeSolAssetId, ixCardPay, ixExecViaEscrowMasp, leafPagePda, memoPagePda,
+  ASSET_KIND, assetVaultPda, AUDREN_ERROR, CARD_ACCOUNT_SIZE, CARD_PROOF_LEN, deriveAssetId, deriveNativeSolAssetId, IMT_SHARD_SIZE, ixCardPay, ixExecViaEscrowMasp, leafPagePda, memoPagePda,
   SUITE_1IN_UNION, vaultAuthPda,
 } from "@audren-xyz/sdk";
-import { b64, cardAccountData, CHAIN_ACCOUNTS, ledgerSync, post, rentInspector, rpcFetch, usedLedger } from "./fixtures.mjs";
+import { blankWitness, b64, cardAccountData, CHAIN_ACCOUNTS, ledgerSync, post, rentInspector, rpcFetch, usedLedger } from "./fixtures.mjs";
 import {
-  BASE_FEE, directExit, heavyOpen, heavySettle, newKey, nf, PID, relayCard, relayVault, ROUTER_PROGRAM, routedGateway, routerAccounts, recipientAccountData, until, usdcAta,
+  BASE_FEE, directExit, ESCROW_SALT, heavyOpen, heavySettle, newKey, nf, PID, relayCard, relayVault, ROUTER_PROGRAM, routedGateway, routerAccounts, recipientAccountData, until, usdcAta,
   usdcCard, USDC, vaultAccountData,
 } from "./relay-harness.mjs";
 
@@ -359,16 +361,16 @@ test("The rent of token accounts opened for free has its own small allowance, fo
 
 test("One client cannot use up what the operator pays for new ledger accounts in a day", async () => {
   // Every spend here is the first one in its nullifier shard, which the operator has to open.
-  const shardRent = BigInt(1_056 + 128) * 2_575n;
+  const shardRent = BigInt(IMT_SHARD_SIZE + 128) * 2_575n;
   const budget = 16n * shardRent;
   const gw = routedGateway({ policy: { dailyBudgets: { ledger: budget } }, sync: ledgerSync({ nfCount: 1 }) });
-  const spend = (nfByte, address) => exit(gw, nfByte, { address, extra: { imtWit1: new Uint8Array(72) } });
+  const spend = (nfByte, address) => exit(gw, nfByte, { address, extra: { imtWit1: blankWitness(0) } });
   const until429 = async (from, address) => { for (let n = 0; ; n++) { const [status, code] = await answer(await spend(from + n, address(n))); if (status !== 200) return [n, status, code]; } };
   const [mine, status, code] = await until429(1, () => "198.51.100.1");
   assert.deepEqual([status, code], [429, "CLIENT_DAILY_LIMIT"]);
   assert.ok(mine >= 3 && mine <= 4, `${mine} of 16`);
   const [others] = await until429(50, (n) => `203.0.113.${n}`);
-  assert.equal(mine + others, 16, "everybody else has the rest");
+  assert.equal(mine + others, 12, "everybody else has the rest, but for the quarter that is kept for upkeep");
 });
 
 test("Every refusal that ends by itself says when, also in the header clients wait by", async (t) => {
@@ -444,7 +446,7 @@ test("A payout nobody could receive, or spend, is refused before the operator pa
     ["an open Card", false, card({}), true],
     ["a closed Card", false, { ...card({}), data: Object.assign(card({}).data, new TextEncoder().encode("AUDRCDCL")) }, false],
     ["the pool", false, audren(256, "AUDRPOOL"), false],
-    ["something of Audren's of a Card's size", false, audren(CARD_ACCOUNT_SIZE, "AUDRVLT1"), false],
+    ["something of Audren's of a Card's size", false, audren(CARD_ACCOUNT_SIZE, "AUDRVLT2"), false],
   ];
   const gw = routedGateway();
   for (const [i, [what, token, account, ok]] of cases.entries()) {
@@ -640,10 +642,10 @@ const oneStepSwap = (gw, i) => {
   nf1.set([i >> 8, i & 255], 30);
   const routerAccs = routerAccounts(nf1, 8);
   const ix = ixExecViaEscrowMasp({
-    programId: PID, payer: gw.op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, targetSeq: 8, liveNextSeq: 8, liveNfCount: 1, nf1, imtWit1: new Uint8Array(72),
-    swapInAmount: 50_000_000n, relayerFee: 0n, minOut: 1n, refundLeftover: false, srcAssetId: deriveAssetId(USDC), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
-    escrowSrcAta: routerAccs[0].pubkey, escrowDstAta: routerAccs[1].pubkey, dstAssetId: deriveAssetId(WSOL_MINT), dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID,
-    routerProg: ROUTER_PROGRAM, routerAccs, routerIxData: new Uint8Array(8).fill(1), recBundle: new Uint8Array(146).fill(1), memoPage1: 0, proofInline: new Uint8Array(0),
+    programId: PID, payer: gw.op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, targetSeq: 8, liveNextSeq: 8, liveNfCount: 1, nf1, imtWit1: blankWitness(0),
+    swapInAmount: 50_000_000n, relayerFee: 0n, minOut: 1n, refundLeftover: false, srcAssetId: deriveAssetId(USDC, 6), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
+    escrowSrcAta: routerAccs[0].pubkey, escrowDstAta: routerAccs[1].pubkey, dstAssetId: deriveAssetId(WSOL_MINT, 9), dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID,
+    routerProg: ROUTER_PROGRAM, routerAccs, routerIxData: new Uint8Array(8).fill(1), recBundle: new Uint8Array(146).fill(1), escrowSalt: ESCROW_SALT, memoPage1: 0, proofInline: new Uint8Array(0),
   });
   return { ix, escrows: [routerAccs[0].pubkey, routerAccs[1].pubkey] };
 };
@@ -726,6 +728,23 @@ test("A list of browser origins that names none allows none and says so", async 
   assert.deepEqual([...(await answer(refused)), refused.headers.get("access-control-allow-origin")], [403, "ORIGIN_NOT_ALLOWED", null]);
   assert.match((await (await get("/v1/health")).json()).blockers.join(), /CORS_ORIGINS names no origin/);
   assert.deepEqual(routedGateway().policy.config.corsOrigins, ["*"], "unset still means all");
+});
+
+test("Every error of the program is told with what happened to the funds and what to do next", () => {
+  const codes = Object.values(AUDREN_ERROR);
+  assert.ok(codes.includes(7_150) && codes.includes(7_151));
+  const texts = codes.map((code) => {
+    assert.equal(isAudrenProgramErrorCode(code), true, `${code}`);
+    const text = settlementFailureText(code);
+    assert.match(text, /^Nothing was settled by it and your funds are safe\. [A-Z].{30,}\.$/, `${code}`);
+    return text;
+  });
+  assert.equal(new Set(texts).size, codes.length, "one of its own for each");
+  assert.match(settlementFailureText(7_151), /again.*makes room first.*proof stays valid/);
+  assert.match(settlementFailureText(7_150), /never changes to other keys.*long address/);
+  // Numbers in the range that no error has, another program's error, and no number at all.
+  for (const other of [7_100, 7_107, 7_123, 7_152, 1, -1, 7_101.5, "7101", null, undefined]) assert.equal(isAudrenProgramErrorCode(other), false, `${other}`);
+  assert.match(settlementFailureText(undefined), /not an Audren program error/);
 });
 
 test("Every error code the gateway answers with is in the API description, with its one status", () => {

@@ -4,22 +4,24 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   CARD_FLAGS,
+  computeCardConfigHash,
   deriveAssetId,
   ixCardReclaim,
   ixCardSwap,
-  pubkeyBytes,
   vaultAtaPda,
 } from "@audren-xyz/sdk";
 import { base58Decode, FREE_CARD_TAPS_PER_DAY, InMemoryCounterStore, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, WSOL_MINT } from "../dist/index.js";
-import { b64, CHAIN_ACCOUNTS, post, signCardIx, signCardReclaim } from "./fixtures.mjs";
+import { b64, CARD, CHAIN_ACCOUNTS, post, rentInspector, signCardIx, signCardReclaim, usedLedger } from "./fixtures.mjs";
 import {
-  BASE_FEE, directExit, heavyOpen, heavySettle, liveGateway, mockChain, newKey, nf, PID, relayCard, relayVault, remoteStore, routedGateway,
-  ROUTER_PROGRAM, routerAccounts, ticketFor, USDC, usdcAta, usdcCard, vaultAccountData,
+  audrenIx, BASE_FEE, CANCEL_KEY, directExit, heavyOpen, heavySettle, liveGateway, mockChain, newKey, nf, PID, relayCard, relayVault, remoteStore, routedGateway,
+  recipientAccountData, ROUTER_PROGRAM, routerAccounts, ticketFor, USDC, usdcAta, usdcCard, vaultAccountData, vaultOf,
 } from "./relay-harness.mjs";
 
 const answer = async (res) => { const body = await res.json(); return [res.status, body.error ?? body.status]; };
 /** Sends a Card instruction exactly as given. */
 const sendCard = async (gw, data, accounts) => answer(await gw.handler(post("/v1/relay/card", { instructionBase64: b64(data), accounts })));
+/** What the program would keep in the account of the very same Card on devnet. */
+const ON_DEVNET = computeCardConfigHash({ ...CARD.terms, cluster: "devnet", cardId: CARD.cardId, wotsRoot: CARD.root, recoveryRoot: CARD.recoveryRoot, hint: CARD.hint });
 const withByte = (bytes, at, value) => { const out = Uint8Array.from(bytes); out[at] = value; return out; };
 const withKey = (keys, at, pubkey) => keys.map((k, i) => (i === at ? { ...k, pubkey } : k));
 
@@ -34,7 +36,7 @@ test("Only taps that the Card's holder signed for exactly this payment reach the
   assert.deepEqual(await sendCard(gw, withByte(signed, 4, signed[4] ^ 1), tap.keys), invalid, "another amount");
   assert.deepEqual(await sendCard(gw, withByte(signed, 20, signed[20] ^ 1), tap.keys), invalid, "another expiry");
   assert.deepEqual(await sendCard(gw, signed, withKey(tap.keys, 5, usdcAta(newKey()))), invalid, "another recipient");
-  const other = usdcCard(gw.op, { nextTap: 3, cardAta: card.cardAta });
+  const other = usdcCard(gw.op, { nextTap: 3, cardAta: card.cardAta, configHash: ON_DEVNET });
   assert.deepEqual(await sendCard(gw, signed, withKey(tap.keys, 1, other.cardPdaAddress)), invalid, "another Card with the same keys");
   const used = card.tap({ leafIdx: 2 });
   assert.deepEqual(await answer(await relayCard(gw.handler, used)), [409, "CARD_TAP_USED"]);
@@ -85,8 +87,8 @@ test("A Card swap is checked against the route the program hashes: writable flag
   assert.deepEqual(await sendCard(gw, signed, withKey(swap.keys, 3, newKey())), invalid, "another destination");
   assert.equal(gw.calls.card, 1);
 
-  // Audren v1.2.0: 0x12 CardSwap with CARD_FLAGS.RE_SHIELD (0x04) atomic MASP re-shielding
-  const dstVaultAta = vaultAtaPda(PID, 0, deriveAssetId(pubkeyBytes(WSOL_MINT))).address;
+  // With CARD_FLAGS.RE_SHIELD the output goes straight into the pool.
+  const dstVaultAta = vaultAtaPda(PID, 0, deriveAssetId(WSOL_MINT, 9)).address;
   const reShieldSwap = ixCardSwap({
     programId: PID,
     payer: gw.op.publicKey,
@@ -108,6 +110,7 @@ test("A Card swap is checked against the route the program hashes: writable flag
     routerIxData: new Uint8Array(24).fill(2),
     reShield: {
       epoch: 0,
+      assetId: deriveAssetId(WSOL_MINT, 9),
       ownerPk: [1, 2, 3, 4, 5, 6, 7, 8],
       rho: [9, 10, 11, 12, 13, 14, 15, 16],
       defiNonce: new Uint8Array(12).fill(0x21),
@@ -118,26 +121,27 @@ test("A Card swap is checked against the route the program hashes: writable flag
     },
   });
   const signedReShield = signCardIx(reShieldSwap.data, reShieldSwap.keys);
-  assert.deepEqual(await sendCard(gw, signedReShield, reShieldSwap.keys), [200, "confirmed"], "valid v1.2.0 CARD_FLAG_RE_SHIELD");
+  assert.deepEqual(await sendCard(gw, signedReShield, reShieldSwap.keys), [200, "confirmed"], "into the pool");
   assert.deepEqual(await sendCard(gw, withByte(signedReShield, signedReShield.length - 1, 0xff), reShieldSwap.keys), invalid, "tampered reShield mask16");
-  assert.deepEqual(await sendCard(gw, signedReShield, withKey(reShieldSwap.keys, 3, newKey())), [400, "INVALID_CARD_ACCOUNTS"], "non-canonical dstVaultAta");
+  const elsewhere = withKey(reShieldSwap.keys, 3, newKey());
+  assert.deepEqual(await sendCard(gw, signedReShield, elsewhere), invalid, "another token account than the holder signed for");
+  assert.deepEqual(await sendCard(gw, signCardIx(reShieldSwap.data, elsewhere), elsewhere), [400, "INVALID_CARD_ACCOUNTS"], "one that is not the vault's, though the holder signed for it");
   assert.deepEqual(await sendCard(gw, signedReShield, withKey(reShieldSwap.keys, 9 + 4, newKey())), [400, "INVALID_CARD_ACCOUNTS"], "wrong MaspPool PDA");
   assert.deepEqual(await sendCard(gw, withByte(signedReShield, signedReShield.length - 99, 1), reShieldSwap.keys), [400, "INVALID_CARD_INSTRUCTION"], "wrong epoch in reShield tail");
 
   // A Vault with a deposit attester takes nothing that key has not signed for, and a gateway signs with its operator's key alone.
   const attester = newKey();
-  const attestedVault = vaultAccountData();
+  const attestedVault = vaultAccountData({ mint: WSOL_MINT });
   attestedVault.data.set(base58Decode(attester), 208);
   const vault = reShieldSwap.keys.at(-3).pubkey;
   const before = gw.calls.card;
   CHAIN_ACCOUNTS.set(vault, attestedVault);
   assert.deepEqual(await sendCard(gw, signedReShield, reShieldSwap.keys), [422, "DEPOSIT_ATTESTER_REQUIRED"]);
-  CHAIN_ACCOUNTS.set(vault, vaultAccountData());
+  CHAIN_ACCOUNTS.set(vault, vaultAccountData({ mint: WSOL_MINT }));
   for (const isSigner of [true, false]) {
     const named = [...reShieldSwap.keys, { pubkey: attester, isSigner, isWritable: false }];
     assert.deepEqual(await sendCard(gw, signCardIx(reShieldSwap.data, named), named), [422, "DEPOSIT_ATTESTER_REQUIRED"], "named as a signer or not");
   }
-  CHAIN_ACCOUNTS.delete(vault);
   assert.equal(gw.calls.card, before);
   assert.deepEqual(await sendCard(gw, signed, [...swap.keys, { ...meta(attester), isSigner: true }]), [400, "INVALID_CARD_ACCOUNTS"], "a swap into a token account has no attester");
   const badCardPayFlag = withByte(card.tap().data, 1, CARD_FLAGS.RE_SHIELD);
@@ -161,11 +165,110 @@ test("A Card is reclaimed only to its own reclaim address, with its recovery sig
   assert.deepEqual(await reclaim(never), [409, "CARD_RECLAIM_TOO_EARLY"]);
   const idle = usdcCard(gw.op, { reclaimDest, inactivitySlots: 500n, reclaimAfterSlot: 1_000n });
   assert.deepEqual(await reclaim(idle, { dest: usdcAta(newKey()) }), [400, "INVALID_CARD_ACCOUNTS"]);
-  const coldSig = signCardReclaim(never.cardPdaAddress, reclaimDest);
-  assert.deepEqual(await reclaim(waiting, { coldSig }), [400, "INVALID_CARD_SIGNATURE"], "another Card's signature");
+  const coldSig = signCardReclaim(reclaimDest);
+  const other = usdcCard(gw.op, { reclaimDest, inactivitySlots: 0n, configHash: ON_DEVNET });
+  assert.deepEqual(await reclaim(other, { coldSig }), [400, "INVALID_CARD_SIGNATURE"], "another Card's signature");
   assert.equal(gw.calls.card, 0);
   assert.deepEqual(await reclaim(never, { coldSig }), [200, "confirmed"]);
   assert.deepEqual(await reclaim(idle), [200, "confirmed"]);
+});
+
+test("What a Card signed for one cluster is worth nothing on another: taps, swaps and the recovery signature", async () => {
+  const gw = routedGateway();
+  const invalid = [400, "INVALID_CARD_SIGNATURE"];
+  const reclaimDest = usdcAta(newKey());
+  const card = usdcCard(gw.op, { reclaimDest, inactivitySlots: 0n });
+  const tap = card.tap();
+  const swap = ixCardSwap({
+    programId: PID, payer: gw.op.publicKey, cardPda: card.cardPdaAddress, cardAta: card.cardAta, dstAta: newKey(), srcMint: USDC,
+    srcTokProg: SPL_TOKEN_PROGRAM_ID, dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID, routerProg: ROUTER_PROGRAM,
+    routerAccs: [{ pubkey: card.cardAta, isSigner: false, isWritable: true }],
+    flags: 0, leafIdx: 1, maxIn: 5n, minOut: 1n, expirySlot: 900_000n, proof: new Uint8Array(896), routerIxData: new Uint8Array(24).fill(1),
+  });
+  const reclaim = (coldSig) => ixCardReclaim({
+    programId: PID, payer: gw.op.publicKey, cardPda: card.cardPdaAddress, assetKind: 1, cardAta: card.cardAta, mint: USDC, tokenProg: SPL_TOKEN_PROGRAM_ID,
+    reclaimDest, coldSig,
+  });
+  for (const ix of [tap, swap]) assert.deepEqual(await sendCard(gw, signCardIx(ix.data, ix.keys, ON_DEVNET), ix.keys), invalid);
+  const foreign = reclaim(signCardReclaim(reclaimDest, ON_DEVNET));
+  assert.deepEqual(await sendCard(gw, foreign.data, foreign.keys), invalid);
+  // Nor is a signature over the Card's address worth anything.
+  assert.deepEqual(await sendCard(gw, signCardIx(tap.data, tap.keys, base58Decode(card.cardPdaAddress)), tap.keys), invalid);
+  assert.equal(gw.calls.card, 0);
+
+  for (const ix of [tap, swap]) assert.deepEqual(await sendCard(gw, signCardIx(ix.data, ix.keys), ix.keys), [200, "confirmed"]);
+  const own = reclaim(signCardReclaim(reclaimDest));
+  assert.deepEqual(await sendCard(gw, own.data, own.keys), [200, "confirmed"]);
+});
+
+test("The owner of a two-step swap can cancel it at any time, also while the pool is paused, and nobody else can", async () => {
+  const routerIxData = new Uint8Array(24).fill(1);
+  const settle = async (gw, ix) => { const res = await relayVault(gw.handler, "heavy_settle", ix, { proofBase64: undefined }); const body = await res.json(); return { got: [res.status, body.error ?? body.status], message: body.message }; };
+  for (const [paused, nfByte] of [[0, 0xa8], [1, 0xa9], [2, 0xaa]]) {
+    const gw = liveGateway({ sync: usedLedger({ paused }) });
+    const routerAccs = routerAccounts(nf(nfByte), 8);
+    const swap = heavySettle(gw.op, nfByte, { routerAccs, routerIxData });
+    const cancel = heavySettle(gw.op, nfByte, { routerAccs, routerIxData, cancelKey: CANCEL_KEY });
+    if (paused) {
+      const held = await settle(gw, swap);
+      assert.deepEqual(held.got, [503, "POOL_PAUSED"]);
+      assert.match(held.message, /funds are safe.*cancel key/);
+    }
+    const guess = heavySettle(gw.op, nfByte, { routerAccs, routerIxData, cancelKey: new Uint8Array(32).fill(1) });
+    const wrong = await settle(gw, guess);
+    assert.deepEqual(wrong.got, [400, "WRONG_CANCEL_KEY"]);
+    assert.match(wrong.message, /nothing was sent.*funds are safe/);
+    for (const length of [2, 33, 35]) assert.deepEqual((await settle(gw, { ...cancel, data: Uint8Array.from({ length }, (_, i) => cancel.data[i] ?? 0) })).got, [400, "INVALID_SETTLEMENT_IX"], `${length} bytes`);
+    assert.deepEqual((await settle(gw, { ...cancel, keys: withKey(cancel.keys, 9, newKey()) })).got, [400, "INVALID_SETTLEMENT_ACCOUNTS"], "another escrow");
+    assert.equal(gw.chain.sent.length, 0);
+    assert.equal(await gw.policy.getDailySponsoredLamports(), 0n, "nobody pays for a guess");
+
+    // Long before the ticket expires, and free: the ticket's rent goes to the gateway, which pays the network fee.
+    assert.deepEqual((await settle(gw, cancel)).got, [200, "confirmed"]);
+    const [sent] = gw.chain.sent.map((entry) => audrenIx(entry, 0x0e));
+    assert.deepEqual([[...sent.data], sent.accounts], [[0x0e, 2, ...CANCEL_KEY], cancel.keys.map((k) => k.pubkey)]);
+    assert.equal(gw.chain.sent.length, 1);
+    assert.equal(await gw.policy.getDailySponsoredLamports(), 0n);
+  }
+});
+
+test("A settlement names the vault of its token: the one for the decimals the mint account states, and never that of a mint with the same id", async () => {
+  const EIGHT = newKey();
+  const USER = usdcAta(newKey());
+  const CLASH = newKey();
+  const falseVault = vaultAccountData({ mint: newKey(), decimals: 6 });
+  falseVault.data.set(new Uint8Array(Uint32Array.from(deriveAssetId(CLASH, 6, 0)).buffer), 12);
+  // `CLASH` found the id it wanted taken by another mint, so the program registered it with attempt 1. `EIGHT` has 8 decimals.
+  const accounts = new Map([
+    [vaultOf(EIGHT, 8), vaultAccountData({ mint: EIGHT, decimals: 8 })],
+    [vaultOf(CLASH, 6, 1), vaultAccountData({ mint: CLASH, decimals: 6, attempt: 1 })],
+    [vaultOf(CLASH, 6, 0), falseVault],
+    [USER, recipientAccountData()],
+  ]);
+  const inspect = rentInspector();
+  const inspector = { ...inspect, async inspectMint(mint, ...rest) { return { ...(await inspect.inspectMint(mint, ...rest)), ...(mint === EIGHT ? { decimals: 8 } : {}) }; } };
+  const send = async (mint, decimals, attempt) => {
+    const missing = new Set([...accounts].filter(([, data]) => data === null).map(([address]) => address));
+    const chain = mockChain({ missing, accounts: new Map([...accounts, [USER, recipientAccountData({ mint })]]) });
+    const gw = liveGateway({ chain, policy: { inspector } });
+    const ix = directExit(gw.op, { nfByte: 0xe0, token: true, recipient: USER, extra: { mint, assetId: deriveAssetId(mint, decimals, attempt) } });
+    const body = await (await relayVault(gw.handler, "exit", ix)).json();
+    if (body.error) {
+      assert.equal(chain.sent.length, 0);
+      assert.match(body.message, /Nothing was sent.*findAsset/);
+    }
+    return body.error ?? body.status;
+  };
+  assert.equal(await send(EIGHT, 8, 0), "confirmed");
+  accounts.set(vaultOf(EIGHT, 6), null);
+  assert.equal(await send(EIGHT, 6, 0), "VAULT_NOT_FOUND", "a wallet that was told 6 decimals looks for a vault nobody made");
+  // Even a vault account that says 6 decimals is not the one of a mint that says 8.
+  accounts.set(vaultOf(EIGHT, 6), vaultAccountData({ mint: EIGHT, decimals: 6 }));
+  assert.equal(await send(EIGHT, 6, 0), "INVALID_SETTLEMENT_ACCOUNTS");
+  assert.equal(await send(CLASH, 6, 1), "confirmed");
+  assert.equal(await send(CLASH, 6, 0), "VAULT_NOT_FOUND", "an account that cannot be what it claims: its id is not that of its mint");
+  accounts.set(vaultOf(CLASH, 6, 0), vaultAccountData({ mint: EIGHT, decimals: 8 }));
+  assert.equal(await send(CLASH, 6, 0), "INVALID_SETTLEMENT_ACCOUNTS", "the vault of another mint");
 });
 
 test("A swap ticket's settlement must be the one it was opened for, and its refund waits for its expiry", async () => {
@@ -266,9 +369,8 @@ test("A swap into a Vault whose deposits need an attester is refused before anyt
   const routerIxData = new Uint8Array(8).fill(1);
   const settle = heavySettle(gw.op, 0xd7, { routerAccs, routerIxData });
   const vault = settle.keys[12].pubkey;
-  const kept = CHAIN_ACCOUNTS.get(vault);
   const attester = newKey();
-  const attested = vaultAccountData();
+  const attested = vaultAccountData({ mint: WSOL_MINT });
   attested.data.set(base58Decode(attester), 208);
   const send = async (kind, ix, extra) => { const res = await relayVault(gw.handler, kind, ix, extra); const { error, status, message, details } = await res.json(); return { got: [res.status, error ?? status], message, details }; };
 
@@ -276,8 +378,7 @@ test("A swap into a Vault whose deposits need an attester is refused before anyt
   const refused = await send("heavy_settle", settle, { proofBase64: "" });
   assert.deepEqual([refused.got, refused.details], [[422, "DEPOSIT_ATTESTER_REQUIRED"], { depositAttester: attester }]);
   assert.match(refused.message, /Nothing was sent.*submit the transaction directly on Solana/);
-  if (kept) CHAIN_ACCOUNTS.set(vault, kept);
-  else CHAIN_ACCOUNTS.delete(vault);
+  CHAIN_ACCOUNTS.set(vault, vaultAccountData({ mint: WSOL_MINT }));
 
   // Whoever adds the signer's account to the instruction hears the same, not that the accounts are wrong.
   const signer = { pubkey: attester, isSigner: true, isWritable: false };

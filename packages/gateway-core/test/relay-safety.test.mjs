@@ -24,6 +24,7 @@ import {
   inspectSerializedTransaction,
 } from "../dist/index.js";
 import {
+  IMT_SHARD_SIZE,
   CARD_PROOF_LEN,
   deriveAssetId,
   IX_TAG,
@@ -73,7 +74,7 @@ function resumableUsdcExit(op, { nfA, nfB, recipient, fee = 0n, witnessBytes = 1
   const feeFields = fee > 0n ? { relayerFee: fee, feeDest: usdcAta(op.publicKey) } : {};
   const start = ixStartResumableSpend({
     ...common, pstateNonce: 1n, nf1: nfA, nf2: nfB, cmChg: DIGEST, ...(xwing ? { cmBob: DIGEST, bobXwing: XWING_MAIL } : {}),
-    pubAmount: 2_000_000n, recipient, assetId: deriveAssetId(USDC), sb55: CHANGE_BACKUP, proofBuf: WSOL_MINT, ...feeFields,
+    pubAmount: 2_000_000n, recipient, assetId: deriveAssetId(USDC, 6), sb55: CHANGE_BACKUP, proofBuf: WSOL_MINT, ...feeFields,
   });
   const finish = ixFinishResumableSpend({
     ...common, proofState: start.proofStateAddress, proofBuf: WSOL_MINT, liveNextSeq: 8, liveNfCount: 0, nf1: nfA,
@@ -551,30 +552,30 @@ test("The hold covers the worse of a relay's two outcomes, ledger rent is held a
     programId: PID, cluster: "mainnet-beta", feePayer: op.publicKey, pricingMode, mintPolicy: "any", solPriceUsd: 150, marginBps: 0,
     inspector: rentInspector(), ...extra,
   });
-  const SHARD_RENT = rentOf(1056);
-  const shards = (n) => ({ pages: [], accounts: Array.from({ length: n }, () => ({ address: newKey(), space: 1_056 })) });
-  // 18,293 B in 3,732 B chunks is 5 uploads; 0x13 and 0x14 make 7; three spare transactions.
+  const SHARD_RENT = rentOf(IMT_SHARD_SIZE);
+  const shards = (n) => ({ pages: [], accounts: Array.from({ length: n }, () => ({ address: newKey(), space: IMT_SHARD_SIZE })) });
+  // 18,293 B in 3,732 B chunks is 5 uploads; 0x13 and 0x14 make 7; four spare transactions.
   const base = { operation: "spend", suiteId: SUITE_2IN_UNION, isResumable: true, feeAmount: 0n, nOut: 2, kemCount: 0, missingAtaCount: 0 };
   const sponsored = mk("subsidized");
   const typical = await sponsored.checkRelay({ ...base, proofBytes: 18_293 });
-  assert.deepEqual([typical.maxTxs, typical.rent, typical.repaid], [10, 0n, 0n]);
+  assert.deepEqual([typical.maxTxs, typical.rent, typical.repaid], [11, 0n, 0n]);
   assert.equal(await sponsored.getDailySponsoredLamports(), 0n, "checking a relay holds nothing");
   const largest = await sponsored.checkRelay({ ...base, proofBytes: 32_768 });
-  assert.equal(largest.maxTxs, 9 + 2 + 3, "a proof is held for at its own size, not at a typical one");
+  assert.equal(largest.maxTxs, 9 + 2 + 4, "a proof is held for at its own size, not at a typical one");
 
   // Rent of two new shards sits in the ledger budget while the relay runs, and stays only if it confirms.
   const outcomes = {};
   for (const outcome of ["confirmed", "failed", "not_broadcast"]) {
     const policy = mk("subsidized");
     const held = await policy.reserveRelay(await policy.checkRelay({ ...base, proofBytes: 18_293, ledgerOpens: shards(2) }), "op_test");
-    assert.equal(await policy.getDailySponsoredLamports("relay"), 10n * BASE_FEE);
+    assert.equal(await policy.getDailySponsoredLamports("relay"), 11n * BASE_FEE);
     assert.equal(await policy.getDailySponsoredLamports("ledger"), 2n * SHARD_RENT);
     await policy.settleHold(held, outcome, 7);
     outcomes[outcome] = [await policy.getDailySponsoredLamports("relay"), await policy.getDailySponsoredLamports("ledger")];
   }
   assert.deepEqual(outcomes, {
     confirmed: [7n * BASE_FEE, 2n * SHARD_RENT], // the transactions it sent; the spare ones go back
-    failed: [10n * BASE_FEE, 0n],
+    failed: [11n * BASE_FEE, 0n],
     not_broadcast: [0n, 0n],
   });
 
@@ -583,11 +584,11 @@ test("The hold covers the worse of a relay's two outcomes, ledger rent is held a
   const paidQuote = await paid.quoteAsync({ operation: "exit", mint: SYSTEM_PROGRAM_ID, nOut: 0 });
   const feeParams = { operation: "exit", suiteId: SUITE_1IN_UNION, feeMint: SYSTEM_PROGRAM_ID, feeDest: op.publicKey, feeAmount: BigInt(paidQuote.totalFeeAtomic), nOut: 0, kemCount: 0, missingAtaCount: 0 };
   const covered = await paid.checkRelay({ ...feeParams, proofBytes: 12_000 });
-  assert.ok(covered.repaid >= BigInt(covered.maxTxs - 2) * BASE_FEE, "the fee covers the transactions a successful relay sends");
+  assert.ok(covered.repaid >= BigInt(covered.maxTxs - 3) * BASE_FEE, "the fee covers the transactions a successful relay sends");
   const amortized = BigInt(paidQuote.amortizedLedgerRentLamports) + BigInt(paidQuote.amortizedKemRentLamports);
   assert.ok(amortized > 0n);
   const withShard = await paid.reserveRelay(await paid.checkRelay({ ...feeParams, proofBytes: 12_000, ledgerOpens: shards(1) }), "op_test");
-  await paid.settleHold(withShard, "confirmed", withShard.maxTxs - 2);
+  await paid.settleHold(withShard, "confirmed", withShard.maxTxs - 3);
   assert.equal(await paid.getDailySponsoredLamports("relay"), 0n);
   assert.equal(await paid.getDailySponsoredLamports("ledger"), SHARD_RENT - amortized);
 

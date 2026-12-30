@@ -10,7 +10,12 @@ export const MAX_CONNECTIONS_PER_CLIENT = 64;
 /** Longest a client may take to send its request headers, and its whole request. */
 export const HEADERS_TIMEOUT_MS = 10_000;
 export const REQUEST_TIMEOUT_MS = 30_000;
-/** How often connections are checked against those two. */
+/**
+ * How long an idle connection stays open. A wallet asks for a quote, computes its proof, which takes a slow phone many seconds,
+ * and relays on the same connection. Longer than the 60 s after which most load balancers close theirs, so that they close first.
+ */
+export const KEEP_ALIVE_TIMEOUT_MS = 65_000;
+/** How often connections are checked against the headers and request timeouts. */
 export const TIMEOUT_CHECK_INTERVAL_MS = 5_000;
 
 /** Longest a client may take to read an answer: this, and what its size takes at a slow phone's speed. */

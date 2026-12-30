@@ -257,7 +257,7 @@ export function createCloudflareGatewayRuntime(
   const addrs = createGmaAddressDeriver(programId, { epoch, poolPdaOverride: env.POOL_PDA?.trim() || undefined });
   const rpcBudget = new UpstreamBudget({ name: "rpc", callsPerMinute: maxRpcCallsPerMinute });
   const provider = new SolanaRpcGmaProvider(rpcUrl, fetchImpl, { budget: rpcBudget, expectedOwner: programId });
-  const sync = new GmaSyncEngine(provider, addrs);
+  const sync = new GmaSyncEngine(provider, addrs, { cluster });
   const pool = new ProofBufSlotAllocator({ programId, feePayer, maxConcurrent: maxConcurrentProofs });
 
   const feeAtas: Record<string, string> = { ...parseJsonRecord<string>(env.FEE_ATAS_JSON, "FEE_ATAS_JSON", configBlockers) };
@@ -318,7 +318,7 @@ export function createCloudflareGatewayRuntime(
     autoCreateAtas,
     maxTxSize,
     txVersion,
-    refreshWitness: (nf1, nf2) => sync.freshWitnesses(nf1, nf2),
+    refreshWitness: (nullifiers) => sync.freshWitnesses(nullifiers),
   });
 
   const rawHandler = createGatewayHandler({

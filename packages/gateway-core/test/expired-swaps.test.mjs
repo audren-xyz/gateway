@@ -2,15 +2,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  ASSET_VAULT_SIZE, assetVaultPda, COMPACT_MEMO_PAGE_SIZE, defiTicketPda, deriveAssetId, escrowAuthPda, IX_TAG, LEAF_PAGE_SIZE, leafPagePda, MAGIC, MASP_POOL_SIZE, maspPoolPda, memoPagePda,
-  POOL_CONFIG_SIZE, poolConfigPda, vaultAtaPda,
+  COMPACT_MEMO_CAP, COMPACT_MEMO_PAGE_SIZE, defiTicketPda, deriveAssetId, IX_TAG, LEAF_PAGE_SIZE, leafPagePda, MAGIC, MASP_POOL_SIZE, maspPoolPda, memoPagePda,
+  poolConfigPda, vaultAtaPda,
 } from "@audren-xyz/sdk";
 import {
   base58Decode, base58Encode, ConfirmationTimeoutError, deriveAssociatedTokenAddress, GatewayPolicyEngine, InMemoryCounterStore, inspectSerializedTransaction, OnChainFailureError, refundExpiredSwaps,
   SolanaRpcRelayExecutor, SPL_TOKEN_PROGRAM_ID, WSOL_MINT,
 } from "../dist/index.js";
-import { ledgerSync, rentInspector } from "./fixtures.mjs";
-import { audrenIx, BASE_FEE, liveGateway, mockChain, newKey, nf, PID, remoteStore, routerAccounts, ticketFor, USDC, usdcAta } from "./relay-harness.mjs";
+import { ledgerSync, poolConfigData, rentInspector } from "./fixtures.mjs";
+import { audrenIx, BASE_FEE, escrowOf, liveGateway, mockChain, newKey, nf, PID, remoteStore, routerAccounts, ticketFor, USDC, usdcAta, vaultAccountData, vaultOf } from "./relay-harness.mjs";
 
 const SLOT = 1_000; // what the mock chain answers
 const text = new TextEncoder();
@@ -20,29 +20,22 @@ const account = (size, magic, fill = () => {}) => {
   fill(new DataView(data.buffer), data);
   return { owner: PID, lamports: 1n, data };
 };
-const vault = (mint) => account(ASSET_VAULT_SIZE, MAGIC.VAULT, (v, d) => {
-  deriveAssetId(mint).forEach((limb, i) => v.setUint32(12 + 4 * i, limb, true));
-  d[20] = 1;
-  d.set(base58Decode(mint), 32);
-  d.set(base58Decode(SPL_TOKEN_PROGRAM_ID), 64);
-});
-
 /** A chain that holds one swap ticket per entry of `expiries`, with the pool at note 700 and memo page 5. */
 function swapChain(expiries, nullifierOf = (i) => nf(i + 1)) {
   const accounts = new Map([
     [maspPoolPda(PID, 0).address, account(MASP_POOL_SIZE, MAGIC.POOL, (v) => v.setUint32(16, 700, true))],
-    [poolConfigPda(PID, 0).address, account(POOL_CONFIG_SIZE, MAGIC.CFG, (v) => v.setUint32(160, 5, true))],
+    [poolConfigPda(PID, 0).address, { owner: PID, lamports: 1n, data: poolConfigData({ memos: 5 * COMPACT_MEMO_CAP }) }],
     [memoPagePda(PID, 0, 5).address, account(COMPACT_MEMO_PAGE_SIZE, MAGIC.MEMO, (v) => v.setUint16(16, 9, true))],
-    [assetVaultPda(PID, 0, deriveAssetId(USDC)).address, vault(USDC)],
-    [assetVaultPda(PID, 0, deriveAssetId(WSOL_MINT)).address, vault(WSOL_MINT)],
+    [vaultOf(USDC), vaultAccountData({ mint: USDC })],
+    [vaultOf(WSOL_MINT), vaultAccountData({ mint: WSOL_MINT })],
   ]);
   const tickets = expiries.map((expirySlot, i) => {
     const nf1 = nullifierOf(i);
-    const escrow = escrowAuthPda(PID, 0, nf1).address;
+    const escrow = escrowOf(nf1);
     const [src, dst] = [usdcAta(escrow), deriveAssociatedTokenAddress(escrow, WSOL_MINT, SPL_TOKEN_PROGRAM_ID)];
     const keys = [];
-    keys[5] = { pubkey: assetVaultPda(PID, 0, deriveAssetId(USDC)).address };
-    keys[12] = { pubkey: assetVaultPda(PID, 0, deriveAssetId(WSOL_MINT)).address };
+    keys[5] = { pubkey: vaultOf(USDC) };
+    keys[12] = { pubkey: vaultOf(WSOL_MINT) };
     keys[10] = { pubkey: src };
     keys[11] = { pubkey: dst };
     const address = defiTicketPda(PID, 0, nf1).address;
@@ -114,11 +107,11 @@ test("An expired swap goes back to its owner's Vault, and one that can still set
   const ix = audrenIx(chain.sent[0], IX_TAG.SettleDefiEscrow);
   assert.deepEqual([...ix.data], [IX_TAG.SettleDefiEscrow, 1], "nothing but the refund, and nothing that names a recipient");
   assert.equal(chain.sent[0].tx.instructions.filter((i) => i.programId === PID).length, 1);
-  const [usdc, wsol] = [deriveAssetId(USDC), deriveAssetId(WSOL_MINT)];
+  const [usdc, wsol] = [deriveAssetId(USDC, 6), deriveAssetId(WSOL_MINT, 9)];
   assert.deepEqual(ix.accounts, [
     gw.op.publicKey, maspPoolPda(PID, 0).address, ix.accounts[2], poolConfigPda(PID, 0).address, tickets[3].address,
-    assetVaultPda(PID, 0, usdc).address, vaultAtaPda(PID, 0, usdc).address, USDC, SPL_TOKEN_PROGRAM_ID, tickets[3].escrow, tickets[3].src, tickets[3].dst,
-    assetVaultPda(PID, 0, wsol).address, vaultAtaPda(PID, 0, wsol).address, WSOL_MINT, SPL_TOKEN_PROGRAM_ID,
+    vaultOf(USDC), vaultAtaPda(PID, 0, usdc).address, USDC, SPL_TOKEN_PROGRAM_ID, tickets[3].escrow, tickets[3].src, tickets[3].dst,
+    vaultOf(WSOL_MINT), vaultAtaPda(PID, 0, wsol).address, WSOL_MINT, SPL_TOKEN_PROGRAM_ID,
     leafPagePda(PID, 0, 700 >>> 8).address, memoPagePda(PID, 0, 5).address,
   ], "the ticket's own accounts, the pool's vaults, and the pages the pool is on now");
 
@@ -126,7 +119,7 @@ test("An expired swap goes back to its owner's Vault, and one that can still set
   const [program, query] = chain.listings[0];
   assert.equal(program, PID);
   assert.deepEqual(query.dataSlice, { offset: 32, length: 8 });
-  assert.deepEqual(query.filters[1], { memcmp: { offset: 0, bytes: base58Encode(new Uint8Array([...text.encode("AUDRTKT1"), 0, 0, 0, 0])) } });
+  assert.deepEqual(query.filters[1], { memcmp: { offset: 0, bytes: base58Encode(new Uint8Array([...text.encode("AUDRTKT2"), 0, 0, 0, 0])) } });
 
   assert.deepEqual(await gw.run(), [], "nothing is left to refund");
   assert.equal(chain.sent.length, 3);

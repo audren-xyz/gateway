@@ -5,14 +5,12 @@
  */
 
 import {
-  assetVaultPda,
   CARD_ACCOUNT_SIZE,
   CARD_FLAGS,
   CARD_MAX_TAPS,
   CARD_PROOF_LEN,
   CARD_RESHIELD_TAIL_LEN,
   computeCardSwapReshieldDst,
-  deriveAssetId,
   escrowAuthPda,
   IX_TAG,
   MAGIC,
@@ -22,7 +20,7 @@ import {
   RESERVED_ACCOUNT_KEYS,
   rootHistPda,
   SYSTEM_PROGRAM_ID,
-  vaultAtaPda,
+  ticketCancelHash,
   verifyCardReclaimSig,
   verifyCardSig,
   verifyCardSwapSig,
@@ -33,7 +31,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { base58Decode } from "./pda.js";
 import { GatewayHttpError } from "./errors.js";
 import type { RelayAccountMeta } from "./router.js";
-import type { SettlementAccountLayout } from "./settlement-accounts.js";
+import type { SettlementAccountLayout, VaultAccounts } from "./settlement-accounts.js";
 
 /** Fixed accounts of `0x12 CardSwap` before its route. */
 const CARD_SWAP_ROUTE_START = 9;
@@ -61,8 +59,10 @@ function routeAccountsHash(accounts: readonly RelayAccountMeta[], start: number,
 const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => a.length === b.length && a.every((v, i) => v === b[i]);
 
 /**
- * Throws unless the Card's holder signed this instruction and the Card still accepts the signature.
- * `ix` and `accounts` have the exact shape of their opcode; `feePayer` is the operator.
+ * Throws unless the Card's holder signed this instruction and the Card still accepts the signature. The
+ * signature binds the Card's `config_hash`, which holds the cluster and everything the Card was opened with.
+ * `ix` and `accounts` have the exact shape of their opcode; `feePayer` is the operator. The Vault that a reShield
+ * pays into is left to `verifyVaultAccounts`, because telling it takes a look at the Vault.
  */
 export async function assertCardAccepts(p: {
   card: ParsedCardAccount;
@@ -87,7 +87,7 @@ export async function assertCardAccepts(p: {
       throw new GatewayHttpError(400, "INVALID_CARD_ACCOUNTS", "0x11 CardReclaim pays only the reclaim address the Card was opened with.");
     }
     if (ix[1] === 0) {
-      if (!verifyCardReclaimSig({ cardId: card.cardId, cardPda, expectedRecoveryRoot: card.recoveryRoot, reclaimDest: card.reclaimDest, sig: ix.subarray(2) })) {
+      if (!verifyCardReclaimSig({ cardId: card.cardId, configHash: card.configHash, expectedRecoveryRoot: card.recoveryRoot, reclaimDest: card.reclaimDest, sig: ix.subarray(2) })) {
         throw invalidSignature();
       }
       return;
@@ -190,19 +190,15 @@ export async function assertCardAccepts(p: {
         }
       }
       if (p.programId !== undefined) {
-        const dstAssetId = deriveAssetId(base58Decode(accounts[6].pubkey));
-        const expectedVaultAta = vaultAtaPda(p.programId, tailEpoch, dstAssetId).address;
         if (
-          accounts[3]?.pubkey !== expectedVaultAta ||
           accounts[tailStart]?.pubkey !== maspPoolPda(p.programId, tailEpoch).address ||
           accounts[tailStart + 1]?.pubkey !== rootHistPda(p.programId, tailEpoch).address ||
-          accounts[tailStart + 2]?.pubkey !== poolConfigPda(p.programId, tailEpoch).address ||
-          accounts[tailStart + 3]?.pubkey !== assetVaultPda(p.programId, tailEpoch, dstAssetId).address
+          accounts[tailStart + 2]?.pubkey !== poolConfigPda(p.programId, tailEpoch).address
         ) {
           throw new GatewayHttpError(
             400,
             "INVALID_CARD_ACCOUNTS",
-            "0x12 CardSwap reShield accounts do not match the canonical Audren MASP vault and pool PDAs for this epoch and destination mint.",
+            "0x12 CardSwap reShield accounts do not match the canonical Audren pool PDAs for this epoch.",
           );
         }
       }
@@ -241,7 +237,7 @@ export async function assertCardAccepts(p: {
       );
     }
   }
-  const common = { cardId: card.cardId, cardPda, expectedRoot: card.wotsRoot, leafIdx, expirySlot, flags };
+  const common = { cardId: card.cardId, configHash: card.configHash, expectedRoot: card.wotsRoot, leafIdx, expirySlot, flags };
   const boundPayer = (flags & CARD_FLAGS.BIND_PAYER) !== 0 ? p.feePayer : SYSTEM_PROGRAM_ID;
   const signed =
     ix[0] === IX_TAG.CardPay
@@ -294,29 +290,31 @@ function invalidSignature(): GatewayHttpError {
   );
 }
 
+/** The two vaults that `0x0E SettleDefiEscrow` names, with their mints. */
+export function ticketVaults(accounts: readonly RelayAccountMeta[]): VaultAccounts[] {
+  return [
+    { side: "source", mint: accounts[7].pubkey, tokenProgram: accounts[8].pubkey, vault: 5, token: 6 },
+    { side: "destination", mint: accounts[14].pubkey, tokenProgram: accounts[15].pubkey, vault: 12, token: 13 },
+  ];
+}
+
 /**
- * The accounts of `0x0E SettleDefiEscrow` that follow from the ledger and from the two mints it names:
- * the pool, both vaults with their token accounts, and the pages it writes to. The ticket, the escrow
- * and the route behind them are what `assertTicketAccepts` compares with the ticket.
+ * The accounts of `0x0E SettleDefiEscrow` that follow from the ledger: the pool and the pages it writes to.
+ * The ticket, the escrow and the route behind them are what `assertTicketAccepts` compares with the ticket.
  */
-export function ticketSettlementLayout(programId: string, epoch: number, accounts: readonly RelayAccountMeta[]): SettlementAccountLayout {
-  const vault = (index: number, side: string, mint: string) => {
-    const assetId = deriveAssetId(mint);
-    return [
-      { index, role: `${side} asset vault`, pubkey: assetVaultPda(programId, epoch, assetId).address, writable: true },
-      { index: index + 1, role: `${side} vault token account`, pubkey: vaultAtaPda(programId, epoch, assetId).address, writable: true },
-    ];
-  };
+export function ticketSettlementLayout(programId: string, epoch: number): SettlementAccountLayout {
   return {
     fixed: [
       { index: 1, role: "MaspPool", pubkey: maspPoolPda(programId, epoch).address, writable: true },
       { index: 2, role: "RootHistory", pubkey: rootHistPda(programId, epoch).address, writable: true },
       { index: 3, role: "PoolConfig", pubkey: poolConfigPda(programId, epoch).address, writable: true },
-      ...vault(5, "source", accounts[7].pubkey),
-      ...vault(12, "destination", accounts[14].pubkey),
     ],
     caller: [
       { index: 4, role: "swap ticket", writable: true },
+      { index: 5, role: "source asset vault", writable: true },
+      { index: 6, role: "source vault token account", writable: true },
+      { index: 12, role: "destination asset vault", writable: true },
+      { index: 13, role: "destination vault token account", writable: true },
       { index: 10, role: "escrow source token account", writable: true },
       { index: 11, role: "escrow destination token account", writable: true },
     ],
@@ -383,7 +381,7 @@ export function solRecipientRefusal(address: string, account: { owner: string; d
 
 /**
  * Throws unless the open ticket accepts this `0x0E SettleDefiEscrow`: the swap it was opened for
- * while it is valid, or its refund afterwards. With `nextPages`, the ledger pages after the two that it
+ * while it is valid, its refund afterwards, or at any time its refund with the owner's cancel key. With `nextPages`, the ledger pages after the two that it
  * names, any second page has to be the one of its kind.
  */
 export function assertTicketAccepts(p: {
@@ -404,16 +402,28 @@ export function assertTicketAccepts(p: {
     accounts[10].pubkey !== ticket.escrowSrcAta ||
     accounts[11].pubkey !== ticket.escrowDstAta ||
     accounts[12].pubkey !== ticket.dstVault ||
-    (p.programId !== undefined && accounts[9].pubkey !== escrowAuthPda(p.programId, p.epoch, ticket.nf1).address)
+    (p.programId !== undefined && accounts[9].pubkey !== escrowAuthPda(p.programId, p.epoch, ticket.nf1, ticket.escrowSalt).address)
   ) {
     throw mismatch("vault or escrow accounts");
   }
   const expired = p.slot > ticket.expirySlot;
+  if (ix[1] === 2) {
+    if (sameBytes(ticketCancelHash(ix.subarray(2)), ticket.cancelHash)) return;
+    throw new GatewayHttpError(
+      400,
+      "WRONG_CANCEL_KEY",
+      `This is not the cancel key of this swap, so nothing was sent; the swap is still open and its funds are safe. Send the key the swap was opened with (deriveTicketCancelKey in the SDK), or refund it without a key after slot ${ticket.expirySlot}.`,
+      { expirySlot: ticket.expirySlot.toString() },
+    );
+  }
   if (ix[1] === 1) {
     if (expired) return;
-    throw new GatewayHttpError(409, "TICKET_NOT_EXPIRED", `This swap ticket can still settle; it can be refunded after slot ${ticket.expirySlot}.`, {
-      expirySlot: ticket.expirySlot.toString(),
-    });
+    throw new GatewayHttpError(
+      409,
+      "TICKET_NOT_EXPIRED",
+      `This swap ticket can still settle; anyone can refund it after slot ${ticket.expirySlot}. Its owner can end it now with the swap's cancel key (0x0E mode 2).`,
+      { expirySlot: ticket.expirySlot.toString() },
+    );
   }
   if (expired) {
     throw new GatewayHttpError(409, "TICKET_EXPIRED", `This swap ticket expired at slot ${ticket.expirySlot}. Send its refund instead.`, {

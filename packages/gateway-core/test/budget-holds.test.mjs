@@ -16,8 +16,8 @@ import {
   SolanaRpcRelayExecutor,
   SYSTEM_PROGRAM_ID,
 } from "../dist/index.js";
-import { ixSpendMasp, SUITE_1IN_UNION, WSOL_MINT } from "@audren-xyz/sdk";
-import { b64, ledgerSync, post, rentInspector, rpcFetch, usedLedger } from "./fixtures.mjs";
+import { IMT_SHARDS, IMT_SHARD_SIZE, ixSpendMasp, SUITE_1IN_UNION, WSOL_MINT } from "@audren-xyz/sdk";
+import { blankWitness, b64, ledgerSync, post, rentInspector, rpcFetch, usedLedger } from "./fixtures.mjs";
 import {
   assetOf, audrenIx, BASE_FEE, CHANGE_BACKUP, DIGEST, directExit, holdLamports, liveGateway, mockChain, newKey, nf, PID, relayCard, relayVault, remoteStore, routedGateway,
   until, USDC, usdcAta, usdcCard,
@@ -26,14 +26,14 @@ import { SimulatedLedger } from "./simulated-ledger.mjs";
 
 const rentOf = (space) => BigInt(space + 128) * 2575n;
 const PAGE_RENT = rentOf(8_256);
-const SHARD_RENT = rentOf(1_056);
+const SHARD_RENT = rentOf(IMT_SHARD_SIZE);
 const LANDED = { status: "confirmed", signatures: ["s"], finalSignature: "s", slot: 4 };
 const reverted = () => new OnChainFailureError("s1");
 const spentOn = async (policy) => ({ relay: await policy.getDailySponsoredLamports("relay"), ledger: await policy.getDailySponsoredLamports("ledger") });
 const transfer = (op, nfByte, { liveNfCount = 0 } = {}) =>
   ixSpendMasp({
     programId: PID, payer: op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, liveNextSeq: 8, liveNfCount, nf1: nf(nfByte),
-    imtWit1: new Uint8Array(104), pubAmount: 0n, relayerFee: 0n, cmChg: DIGEST, sb55: CHANGE_BACKUP, memoPage1: 0, ...assetOf(false),
+    imtWit1: blankWitness(1), pubAmount: 0n, relayerFee: 0n, cmChg: DIGEST, sb55: CHANGE_BACKUP, memoPage1: 0, ...assetOf(false),
     proofBuf: { address: WSOL_MINT, autoClose: true }, proofInline: new Uint8Array(0),
   });
 const quote = async (gw, body) => {
@@ -260,10 +260,10 @@ test("A quote is refused once the budget that would carry its relay is used up, 
   }
 
   // Shards nobody has used: none, one and all of them.
-  for (const [unused, expected] of [[0, 0n], [1, SHARD_RENT], [256, 2n * SHARD_RENT]]) {
+  for (const [unused, expected] of [[0, 0n], [1, SHARD_RENT], [IMT_SHARDS, 2n * SHARD_RENT]]) {
     const sync = usedLedger();
     const real = sync.getImt();
-    const imt = Object.create(real, { shards: { value: real.shards.map((_, i) => ({ nextIdx: () => (i < unused ? 1 : 2), root: () => new Uint8Array(32) })) } });
+    const imt = Object.create(real, { shards: { value: real.shards.map((_, i) => ({ claimed: () => (i < unused ? 0 : 1), root: () => new Uint8Array(32) })) } });
     assert.equal(await rent(charging({ ...sync, getImt: () => imt }), { operation: "exit", suiteId: 3 }), expected.toString(), `${unused} unused shards`);
   }
 
@@ -985,17 +985,17 @@ test("One client has no more relays open at a time when a window of time ends wh
 
 test("A client's share of the ledger budget pays for the shard its own relay opened, not for one that somebody else opened first", async () => {
   const imt = new ImtClient();
-  imt.insert(nf(10));
+  imt.claim(nf(10));
   const sync = ledgerSync({ nfCount: 1 });
   sync.getImt = () => imt;
   // A share has room for one shard.
-  const shared = { sync, operations: new InMemoryOperationStore(), policy: { stateStore: new InMemoryCounterStore(), quoteKey: new Uint8Array(32), dailyBudgets: { ledger: 16_000_000n } } };
+  const shared = { sync, operations: new InMemoryOperationStore(), policy: { stateStore: new InMemoryCounterStore(), quoteKey: new Uint8Array(32), dailyBudgets: { ledger: 5n * SHARD_RENT } } };
   const gw = liveGateway(shared);
   const inShard = (shard, last) => { const key = nf(shard); key[31] = last; return key; };
   const send = async (client, key) => {
     const ix = directExit(gw.op, { nfByte: key[0], recipient: newKey(), extra: { nf1: key, imtWit1: imt.buildWitness(key) } });
     const body = await (await relayVault((req) => gw.handler(req, { clientAddress: `192.0.2.${client}` }), "exit", ix)).json();
-    if (body.status === "confirmed" && !imt.contains(key)) { imt.insert(key); sync.snapshot().nfCount += 1; }
+    if (body.status === "confirmed" && !imt.contains(key)) { imt.claim(key); sync.snapshot().nfCount += 1; }
     return body.status ?? body.error;
   };
   const { relayVault: run } = gw.executor;
@@ -1012,9 +1012,9 @@ test("A client's share of the ledger budget pays for the shard its own relay ope
 });
 
 test("Two relays of one shard at a time cannot open more shards for a client than its share pays for", async () => {
-  const policy = routedGateway({ policy: { dailyBudgets: { ledger: 16_000_000n } } }).policy;
+  const policy = routedGateway({ policy: { dailyBudgets: { ledger: 5n * SHARD_RENT } } }).policy;
   const terms = async (ledgerOpens, client) => policy.checkRelay({ operation: "exit", suiteId: SUITE_1IN_UNION, feeAmount: 0n, proofBytes: 12_000, nOut: 0, client, ledgerOpens });
-  const shard = () => ({ pages: [], accounts: [{ address: newKey(), space: 1_056 }] });
+  const shard = () => ({ pages: [], accounts: [{ address: newKey(), space: IMT_SHARD_SIZE }] });
   const [one, two] = [policy.clientOf("192.0.2.1"), policy.clientOf("192.0.2.2")];
   const reserve = async (id, opens, client) => policy.reserveRelay(await terms(opens, client), id, { client, route: "/v1/relay/vault", subjects: [id] });
   const [first, second] = [shard(), shard()];
@@ -1024,13 +1024,13 @@ test("Two relays of one shard at a time cannot open more shards for a client tha
 });
 
 test("A relay that pays what a quote just asked is accepted without naming the quote, also once its client's share is used up", async () => {
-  const gw = liveGateway({ sync: ledgerSync({ nfCount: 1 }), pricingMode: "cost-recovery", policy: { dailyBudgets: { ledger: 16_000_000n } } });
+  const gw = liveGateway({ sync: ledgerSync({ nfCount: 1 }), pricingMode: "cost-recovery", policy: { dailyBudgets: { ledger: 5n * SHARD_RENT } } });
   const handler = (req) => gw.handler(req, { clientAddress: "192.0.2.40" });
   const rents = [];
   for (const nfByte of [0x21, 0x22]) {
     const asked = await quote({ handler }, { operation: "exit", nOut: 0, newImtShards: 1 });
     rents.push(BigInt(asked.ledgerOpenRentLamports));
-    const ix = directExit(gw.op, { nfByte, recipient: newKey(), fee: BigInt(asked.totalFeeAtomic), extra: { imtWit1: new Uint8Array(72) } });
+    const ix = directExit(gw.op, { nfByte, recipient: newKey(), fee: BigInt(asked.totalFeeAtomic), extra: { imtWit1: blankWitness(0) } });
     const body = await (await relayVault(handler, "exit", ix)).json();
     assert.equal(body.status, "confirmed", JSON.stringify(body));
   }

@@ -1,6 +1,6 @@
 {
   "name": "@audren-xyz/gateway-cloudflare",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "description": "Standalone Cloudflare Workers reference implementation of Audren Gateway (audren-gateway/v1).",
@@ -14,8 +14,8 @@
     "test": "pnpm build && pnpm typecheck && node --test test/*.test.mjs"
   },
   "dependencies": {
-    "@audren-xyz/gateway-core": "^1.17.0",
-    "@audren-xyz/sdk": "^1.25.0"
+    "@audren-xyz/gateway-core": "^2.0.0",
+    "@audren-xyz/sdk": "^2.0.0"
   },
   "cloudflare": {
     "bindings": {

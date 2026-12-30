@@ -24,11 +24,11 @@ import {
 import {
   ASSET_KIND,
   CARD_PROOF_LEN,
+  DEFI_TICKET_SIZE,
   defiTicketPda,
   deriveAssetId,
-  escrowAuthPda,
   hashRouterSpec,
-  imtActiveDepth,
+  imtWitnessLen,
   ixCardPay,
   ixCardReclaim,
   ixCardSwap,
@@ -38,11 +38,13 @@ import {
   ixSettleDefiEscrow,
   ixSpendMasp,
   ixStartResumableSpend,
+  ticketCancelHash,
 } from "@audren-xyz/sdk";
-import { b64, cardAccountData, CHAIN_ACCOUNTS, ledgerSync, post, rentInspector, signCardReclaim } from "./fixtures.mjs";
+import { blankWitness, b64, cardAccountData, CHAIN_ACCOUNTS, ledgerSync, post, rentInspector, signCardReclaim } from "./fixtures.mjs";
 
 import {
   BASE_FEE,
+  CANCEL_KEY,
   CHANGE_BACKUP,
   COMPACT_MEMO,
   DIGEST,
@@ -53,12 +55,13 @@ import {
   assetOf,
   audrenIx,
   createdAtas,
+  ESCROW_SALT,
+  escrowOf,
   heavyOpen,
   heavySettle,
   liveGateway,
   mockChain,
   newKey,
-  vaultAccountData,
   nf,
   relayCard,
   relayVault,
@@ -126,7 +129,7 @@ test("A relay reported as submitted releases its budget hold exactly once when i
       const fee = pricingMode === "cost-recovery" ? BigInt((await gw.policy.quoteAsync({ operation: "exit", mint: SYSTEM_PROGRAM_ID, nOut: 0 })).totalFeeAtomic) : 0n;
       return ixSpendMasp({
         programId: PID, payer: gw.op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, liveNextSeq: 8, liveNfCount: 0, nf1: nf(nfByte),
-        imtWit1: new Uint8Array(72), pubAmount: 500_000n, relayerFee: fee, ...assetOf(false), recipient: newKey(),
+        imtWit1: blankWitness(0), pubAmount: 500_000n, relayerFee: fee, ...assetOf(false), recipient: newKey(),
         ...(fee > 0n ? { feeDest: gw.op.publicKey } : {}), proofBuf: { address: WSOL_MINT, autoClose: true }, proofInline: new Uint8Array(0),
       });
     };
@@ -197,7 +200,7 @@ test("A relay reported as submitted releases its budget hold exactly once when i
 function twoInputTransfer(op, { nf1, nf2, wit1, wit2, fee, liveNfCount = 0 }) {
   const start = ixStartResumableSpend({
     programId: PID, payer: op.publicKey, epoch: 0, suiteId: SUITE_2IN_UNION, pstateNonce: 1n, nf1, nf2, cmChg: DIGEST, cmBob: DIGEST,
-    relayerFee: fee, assetId: deriveAssetId(USDC), feeDest: usdcAta(op.publicKey), sb55: CHANGE_BACKUP, bobXwing: XWING_MAIL, proofBuf: WSOL_MINT,
+    relayerFee: fee, assetId: deriveAssetId(USDC, 6), feeDest: usdcAta(op.publicKey), sb55: CHANGE_BACKUP, bobXwing: XWING_MAIL, proofBuf: WSOL_MINT,
   });
   const finish = ixFinishResumableSpend({
     programId: PID, payer: op.publicKey, epoch: 0, suiteId: SUITE_2IN_UNION, proofState: start.proofStateAddress, proofBuf: WSOL_MINT,
@@ -222,13 +225,12 @@ function populatedLedger(shardBytes, entries, snapOverrides = {}) {
       spent[1] = 1 + (i >> 8);
       spent[2] = i & 0xff;
       spent[31] = 1;
-      imt.insert(spent);
+      imt.claim(spent);
     }
   }
-  const depth = Math.max(...imt.shards.map((s) => imtActiveDepth(s.nextIdx())));
   return {
     imt,
-    sync: { ...ledgerSync(snapOverrides), getImt: () => imt, maxImtWitnessBytes: () => 72 + 32 * depth, prepareWitnessPair: (a, b) => [imt.buildWitness(a), imt.buildWitness(b)] },
+    sync: { ...ledgerSync(snapOverrides), getImt: () => imt, maxImtWitnessBytes: () => imtWitnessLen(entries) },
   };
 }
 
@@ -246,7 +248,7 @@ test("A quoted SDK two-input spend with a token fee, change backup and X-Wing ma
 
   const wit1 = imt.buildWitness(nf1);
   const wit2 = imt.buildWitness(nf2);
-  assert.equal(wit1.length, 72 + 32 * 9, "300 entries per shard: nine active levels");
+  assert.equal(wit1.length, 76 + 32 * 9, "300 entries per shard: nine active levels");
   const { finish, ...body } = twoInputTransfer(gw.op, { nf1, nf2, wit1, wit2, fee: BigInt(quote.totalFeeAtomic) });
   const res = await gw.handler(post("/v1/relay/vault", { ...body, quoteId: quote.quoteId }));
   const relay = await res.json();
@@ -273,7 +275,7 @@ test("A quoted SDK two-input spend with a token fee, change backup and X-Wing ma
     `preview ${preview.wireLength} B vs broadcast ${finishEntry.raw.length} B`);
 
   // A NullifierPage two entries from its boundary is sized with a second page account; the spend still fits,
-  // and so does a spend against full-depth shards (two 1,032 B witnesses) away from the boundary.
+  // and so does a spend against full-depth shards (two 1,036 B witnesses) away from the boundary.
   const quoteAndRelay = async (gateway, witnesses, liveNfCount) => {
     const quoted = await gateway.handler(post("/v1/quote", quoteBody));
     assert.equal(quoted.status, 200);
@@ -291,10 +293,10 @@ test("A quoted SDK two-input spend with a token fee, change backup and X-Wing ma
   const deepLedger = (snap) => ({ ...ledgerSync(snap), maxImtWitnessBytes: () => MAX_IMT_WITNESS_BYTES });
   const gwDeep = liveGateway({ pricingMode: "cost-recovery", sync: deepLedger({}), imt: fullWitness });
   const deepFinish = await quoteAndRelay(gwDeep, fullWitness, 0);
-  assert.equal(deepFinish.raw.length, 4_083, "two full-depth witnesses with X-Wing mail and a token fee: 13 bytes under the limit");
+  assert.equal(deepFinish.raw.length, 4_091, "two full-depth witnesses with X-Wing mail and a token fee: 5 bytes under the limit");
 
   // The one combination 4,096 bytes cannot carry: full-depth witnesses and a page rollover in the
-  // same settlement (4,116 B). It is refused when quoted, and a client that skips the quote is
+  // same settlement (4,124 B). It is refused when quoted, and a client that skips the quote is
   // refused before the first chunk is broadcast.
   const fullDepth = deepLedger({ nfCount: 254 });
   const gwFull = liveGateway({ pricingMode: "cost-recovery", sync: fullDepth, imt: fullWitness });
@@ -302,7 +304,7 @@ test("A quoted SDK two-input spend with a token fee, change backup and X-Wing ma
   const refused = await refusedQuote.json();
   assert.equal(refusedQuote.status, 422);
   assert.equal(refused.error, "TX_TOO_LARGE");
-  assert.deepEqual(refused.details, { wireBytes: 4_116, uniqueAccounts: 21, maxTxSize: 4_096 });
+  assert.deepEqual(refused.details, { wireBytes: 4_124, uniqueAccounts: 21, maxTxSize: 4_096 });
   assert.equal((await gwFull.handler(post("/v1/quote", { ...quoteBody, kemCount: 0 }))).status, 200, "the same spend with a compact memo fits");
   assert.equal((await gwFull.handler(post("/v1/quote", { ...quoteBody, suiteId: SUITE_1IN_UNION }))).status, 200, "and so does a one-input spend");
 
@@ -324,12 +326,12 @@ test("A quoted SDK two-input spend with a token fee, change backup and X-Wing ma
 test("A heavy swap's refundable rent is paid by its fee in both pricing modes, and the daily budget holds only what the operator has not got back", async () => {
   const routerIxData = new Uint8Array(64).fill(4);
   const rentOf = (space) => BigInt(space + 128) * 2575n;
-  const TICKET_RENT = rentOf(480);
+  const TICKET_RENT = rentOf(DEFI_TICKET_SIZE);
   // The accounts of a swap can belong to a mint its quote does not name, so they are priced at the largest the gateway funds.
   const ESCROW_ACCOUNT_RENT = rentOf(187);
-  // A 64-byte proof is one upload and one settlement; a failed direct relay may send two more transactions.
+  // A 64-byte proof is one upload and one settlement; a direct relay may send three more transactions.
   const SUCCESS_FEES = 2n * BASE_FEE;
-  const SPARE_FEES = 2n * BASE_FEE;
+  const SPARE_FEES = 3n * BASE_FEE;
   const openAndQuote = async (gw, nfByte, missingEscrowAtas) => {
     const routerAccs = routerAccounts(nf(nfByte), 12);
     const probe = heavyOpen(gw.op, nfByte, { routerAccs, routerIxData, relayerFee: 1n });
@@ -411,6 +413,89 @@ test("A heavy swap's refundable rent is paid by its fee in both pricing modes, a
     assert.equal((await relayVault(gw.handler, "heavy_open", open)).status, 500);
     assert.equal(await gw.policy.getDailySponsoredLamports(), 0n);
   }
+});
+
+test("No path opens a swap ticket whose rent nobody paid: the owner can cancel at once, and whoever sends that gets the rent", async (t) => {
+  const routerIxData = new Uint8Array(64).fill(4);
+  const rentOf = (space) => BigInt(space + 128) * 2575n;
+  // One escrow account is missing: its rent goes the same way as the ticket's.
+  const RENT = rentOf(DEFI_TICKET_SIZE) + rentOf(187);
+  const quoteBody = { operation: "heavy_swap", mint: USDC, nOut: 1, kemCount: 0, extraAtaCount: 1 };
+  const gateway = (policy) => {
+    const landed = [];
+    const gw = routedGateway({
+      ...policy,
+      executor: {
+        async findMissingAccounts(addresses) { return addresses.filter((a) => a !== usdcAta(gw.op.publicKey)).slice(0, 1); },
+        async relayVault(p) { landed.push(p.kind); return { status: "confirmed", signatures: p.proofBytes?.length ? ["u", "s"] : ["s"], finalSignature: "s", slot: 4 }; },
+      },
+    });
+    return Object.assign(gw, { landed });
+  };
+  const openWith = (gw, nfByte, relayerFee, extra = {}) => relayVault(gw.handler, "heavy_open", heavyOpen(gw.op, nfByte, { routerAccs: routerAccounts(nf(nfByte), 8), routerIxData, relayerFee }), extra);
+  /** What a fee in USDC is worth at 150 USD for a SOL. */
+  const worth = (atomic) => (atomic * 1_000_000_000n) / 150_000_000n;
+
+  let nfByte = 0xc0;
+  for (const [what, options] of Object.entries({
+    "sponsored relays": { pricingMode: "subsidized" },
+    "cost recovery": { pricingMode: "cost-recovery" },
+    "cost recovery at a discount of 90%": { pricingMode: "cost-recovery", policy: { marginBps: -9_000 } },
+  })) {
+    await t.test(what, async () => {
+      const gw = gateway(options);
+      const res = await gw.handler(post("/v1/quote", quoteBody));
+      const quote = await res.json();
+      assert.equal(res.status, 200, JSON.stringify(quote));
+      const fee = BigInt(quote.totalFeeAtomic);
+      assert.ok(worth(fee) >= RENT, `a fee worth ${worth(fee)} lamports pays the ${RENT} that others can take`);
+
+      for (const [short, extra] of [[0n, {}], [1n, {}], [fee - 1n, {}], [fee - 1n, { quoteId: quote.quoteId }]]) {
+        const refused = await openWith(gw, nfByte, short, extra);
+        assert.equal(refused.status, 402, `${short} of ${fee}`);
+      }
+      assert.deepEqual(gw.landed, []);
+      assert.equal(await gw.policy.getDailySponsoredLamports(), 0n);
+
+      assert.equal((await openWith(gw, nfByte, fee, { quoteId: quote.quoteId })).status, 200);
+      const spent = await gw.policy.getDailySponsoredLamports();
+      const toLedger = options.pricingMode === "subsidized" ? 0n : BigInt(quote.amortizedLedgerRentLamports) + BigInt(quote.amortizedKemRentLamports);
+      assert.ok(spent <= 2n * BASE_FEE + toLedger && spent < RENT, `${spent}: network fees, and what this fee gives to the budget for ledger rent`);
+
+      // The owner cancels through this gateway: it gets the rent, but no budget is given back for it, since the next one may be cancelled elsewhere.
+      const cancel = heavySettle(gw.op, nfByte, { routerAccs: routerAccounts(nf(nfByte), 8), routerIxData, cancelKey: CANCEL_KEY });
+      assert.equal((await relayVault(gw.handler, "heavy_settle", cancel, { proofBase64: undefined })).status, 200);
+      assert.equal(await gw.policy.getDailySponsoredLamports(), spent);
+      nfByte += 1;
+    });
+  }
+
+  await t.test("a mint with a fixed fee, which does not follow the rent", async () => {
+    for (const pricingMode of ["subsidized", "cost-recovery"]) {
+      const gw = gateway({ pricingMode, policy: { mintRates: { [USDC]: { flatFeeAtomic: "10" } } } });
+      const quoted = await gw.handler(post("/v1/quote", quoteBody));
+      assert.deepEqual([quoted.status, (await quoted.json()).error], [422, "UNPRICED_MINT"]);
+      const opened = await openWith(gw, nfByte, 10n);
+      assert.deepEqual([opened.status, (await opened.json()).error], [422, "UNPRICED_MINT"]);
+      assert.deepEqual(gw.landed, []);
+    }
+  });
+
+  await t.test("rent that a fee does not bring in counts as spent, and is never taken for a deposit that comes back", async () => {
+    const gw = gateway({ pricingMode: "cost-recovery" });
+    const quote = await gw.policy.quoteAsync(quoteBody);
+    const terms = await gw.policy.checkRelay({
+      operation: "heavy_swap", suiteId: SUITE_1IN_UNION, feeMint: USDC, feeDest: usdcAta(gw.op.publicKey), feeAmount: BigInt(quote.totalFeeAtomic),
+      nOut: 1, kemCount: 0, missingAtaCount: 1, proofBytes: 64,
+    });
+    assert.equal(terms.rent, RENT);
+    assert.ok(terms.repaid >= RENT);
+    // As if the token's own transfer fee had eaten all of it.
+    const hold = await gw.policy.hold("op_unpaid", { ...terms, repaid: 0n });
+    assert.ok((await gw.policy.getDailySponsoredLamports()) >= RENT);
+    await gw.policy.settleHold(hold, "confirmed", 2);
+    assert.equal(await gw.policy.getDailySponsoredLamports(), RENT + 2n * BASE_FEE);
+  });
 });
 
 test("A card relay creates the recipient's token account and, in a fee-paying relay that creates it, the operator's missing fee token account for that mint; nothing else", async () => {
@@ -616,7 +701,7 @@ test("An honest SDK client is not rejected by the account checks: every instruct
       paysFee: fee > 0n,
       ix: ixSpendMasp({
         programId: PID, payer: op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, liveNextSeq: 8, liveNfCount: 0, nf1: nextNf(),
-        imtWit1: new Uint8Array(72), ...(useCheckpoint ? { useCheckpoint: true, targetSeq: 8 } : {}), ...assetOf(token), ...fields(recipientOf(token), false),
+        imtWit1: blankWitness(0), ...(useCheckpoint ? { useCheckpoint: true, targetSeq: 8 } : {}), ...assetOf(token), ...fields(recipientOf(token), false),
         ...feeFields(op, token, fee), memoPage1: 0, ctPage: 0, proofBuf: { address: WSOL_MINT, autoClose: true }, proofInline: new Uint8Array(0),
       }),
     }), (gw, built) => relayVault(gw.handler, "spend", built.ix));
@@ -634,7 +719,7 @@ test("An honest SDK client is not rejected by the account checks: every instruct
       });
       const ix = ixFinishResumableSpend({
         programId: PID, payer: op.publicKey, epoch: 0, suiteId, proofState: start.proofStateAddress, proofBuf: WSOL_MINT, liveNextSeq: 8,
-        liveNfCount: 0, nf1, imtWit1: new Uint8Array(72), ...(nf2 ? { nf2: { nf: nf2, imtWit: new Uint8Array(72) } } : {}),
+        liveNfCount: 0, nf1, imtWit1: blankWitness(0), ...(nf2 ? { nf2: { nf: nf2, imtWit: blankWitness(0) } } : {}),
         ...assetOf(token), ...fields(recipient, true), ...feeFields(op, token, fee), memoPage1: 0, ctPage: 0,
       });
       return { paysFee: fee > 0n, ix, start: start.instruction, suiteId };
@@ -648,13 +733,13 @@ test("An honest SDK client is not rejected by the account checks: every instruct
   for (const fee of [0n, BIG_FEE]) for (const change of [false, true]) for (const useCheckpoint of [false, true]) for (const refundLeftover of [false, true]) {
     const label = `fee=${fee} change=${change} checkpoint=${useCheckpoint} refundLeftover=${refundLeftover}`;
     const escrowFields = (op, nf1) => {
-      const escrowAuth = escrowAuthPda(PID, 0, nf1).address;
+      const escrowAuth = escrowOf(nf1);
       return {
         programId: PID, payer: op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, targetSeq: 8, useCheckpoint, liveNextSeq: 8, liveNfCount: 0,
-        nf1, imtWit1: new Uint8Array(72), ...(change ? { cmChg: DIGEST, sb55: CHANGE_BACKUP } : {}), swapInAmount: 1_000_000n, relayerFee: fee,
-        minOut: 1n, refundLeftover, srcAssetId: deriveAssetId(USDC), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
+        nf1, imtWit1: blankWitness(0), ...(change ? { cmChg: DIGEST, sb55: CHANGE_BACKUP } : {}), swapInAmount: 1_000_000n, relayerFee: fee,
+        minOut: 1n, refundLeftover, srcAssetId: deriveAssetId(USDC, 6), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
         escrowSrcAta: usdcAta(escrowAuth), escrowDstAta: deriveAssociatedTokenAddress(escrowAuth, WSOL_MINT, SPL_TOKEN_PROGRAM_ID),
-        dstAssetId: deriveAssetId(WSOL_MINT), routerProg: ROUTER_PROGRAM, recBundle: new Uint8Array(146).fill(1),
+        dstAssetId: deriveAssetId(WSOL_MINT, 9), routerProg: ROUTER_PROGRAM, recBundle: new Uint8Array(146).fill(1), escrowSalt: ESCROW_SALT, cancelHash: ticketCancelHash(CANCEL_KEY),
         feeAta: fee > 0n ? usdcAta(op.publicKey) : undefined, proofInline: new Uint8Array(0),
       };
     };
@@ -674,7 +759,6 @@ test("An honest SDK client is not rejected by the account checks: every instruct
         const routerAccs = routerAccounts(nf1, 10);
         const { routerIxHash, routerAccsHash } = hashRouterSpec(routerIxData, routerAccs);
         const ix = ixOpenDefiEscrow({ ...escrowFields(gw.op, nf1), expirySlot: 100_000n, nRouter: routerAccs.length, routerIxHash, routerAccsHash, memoPage: 0 });
-        if (!CHAIN_ACCOUNTS.has(ix.keys[7].pubkey)) CHAIN_ACCOUNTS.set(ix.keys[7].pubkey, vaultAccountData());
         const res = await relayVault(gw.handler, "heavy_open", ix);
         assert.equal(res.status, 402, `ixOpenDefiEscrow ${label} (${gw.policy.config.pricingMode})`);
         assert.equal((await res.json()).error, "FEE_REQUIRED");
@@ -686,7 +770,6 @@ test("An honest SDK client is not rejected by the account checks: every instruct
       const routerAccs = routerAccounts(nf1, 10);
       const { routerIxHash, routerAccsHash } = hashRouterSpec(routerIxData, routerAccs);
       const ix = ixOpenDefiEscrow({ ...escrowFields(op, nf1), expirySlot: 100_000n, nRouter: routerAccs.length, routerIxHash, routerAccsHash, memoPage: 0 });
-      if (!CHAIN_ACCOUNTS.has(ix.keys[7].pubkey)) CHAIN_ACCOUNTS.set(ix.keys[7].pubkey, vaultAccountData());
       return {
         paysFee: fee > 0n,
         ix,
@@ -694,17 +777,18 @@ test("An honest SDK client is not rejected by the account checks: every instruct
     }, (gw, built) => relayVault(gw.handler, "heavy_open", built.ix));
   }
 
-  // 0x0E SettleDefiEscrow: router execution, router execution across a page rollover, and the refund form.
+  // 0x0E SettleDefiEscrow: router execution, router execution across a page rollover, the owner's cancellation, and the refund form.
   for (const [label, build] of [
     ["router execution", (op) => heavySettle(op, 0x71, { routerAccs: routerAccounts(nf(0x71), 20), routerIxData })],
     ["router execution with rollover pages", (op) => heavySettle(op, 0x72, { routerAccs: routerAccounts(nf(0x72), 20), routerIxData, liveNextSeq: 255, memoPage2: 1 })],
+    ["cancelled by its owner", (op) => heavySettle(op, 0x74, { routerAccs: routerAccounts(nf(0x74), 20), routerIxData, cancelKey: CANCEL_KEY })],
     ["refund after expiry", (op) => {
       const nf1 = nf(0x73);
-      const escrowAuth = escrowAuthPda(PID, 0, nf1).address;
+      const escrowAuth = escrowOf(nf1);
       const ix = ixSettleDefiEscrow({
-        programId: PID, payer: op.publicKey, epoch: 0, nf1, srcAssetId: deriveAssetId(USDC), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
+        programId: PID, payer: op.publicKey, epoch: 0, nf1, escrowSalt: ESCROW_SALT, srcAssetId: deriveAssetId(USDC, 6), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
         escrowSrcAta: usdcAta(escrowAuth), escrowDstAta: deriveAssociatedTokenAddress(escrowAuth, WSOL_MINT, SPL_TOKEN_PROGRAM_ID),
-        dstAssetId: deriveAssetId(WSOL_MINT), dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID, liveNextSeq: 8, refundLeftover: true, memoPage1: 0,
+        dstAssetId: deriveAssetId(WSOL_MINT, 9), dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID, liveNextSeq: 8, refundLeftover: true, memoPage1: 0,
       });
       CHAIN_ACCOUNTS.set(ix.keys[4].pubkey, ticketFor(ix, nf1, { routerAccs: routerAccounts(nf1, 20), routerIxData, expirySlot: 999n }));
       return ix;
@@ -732,7 +816,7 @@ test("An honest SDK client is not rejected by the account checks: every instruct
     }
     for (const cold of [false, true]) {
       cardCases.push(["ixCardReclaim", `${token ? "USDC" : "SOL"} ${cold ? "cold signature" : "inactivity"}`, account, (op, cardPdaAddress) => ixCardReclaim({
-        ...cardFields(op, cardPdaAddress), reclaimDest, coldSig: cold ? signCardReclaim(cardPdaAddress, reclaimDest) : undefined,
+        ...cardFields(op, cardPdaAddress), reclaimDest, coldSig: cold ? signCardReclaim(reclaimDest) : undefined,
       })]);
     }
   }
@@ -754,7 +838,7 @@ test("An honest SDK client is not rejected by the account checks: every instruct
     "ixStartResumableSpend + ixFinishResumableSpend": 96,
     ixExecViaEscrowMasp: 24,
     ixOpenDefiEscrow: 8,
-    ixSettleDefiEscrow: 6,
+    ixSettleDefiEscrow: 8,
     ixCardPay: 8,
     ixCardReclaim: 8,
     ixCardSwap: 2,

@@ -15,6 +15,7 @@ import {
   TOKEN_2022_PROGRAM_ID,
 } from "@audren-xyz/gateway-core";
 import {
+  clusterId,
   COMPACT_MEMO_PAGE_SIZE,
   CT_PAGE_HDR,
   CT_PAGE_SIZE,
@@ -23,6 +24,8 @@ import {
   MASP_ACT_BP_OFF,
   MASP_POOL_SIZE,
   MASP_ROOTS_OFF,
+  POOL_CFG_AUTH_VERSION_OFF,
+  POOL_CFG_CLUSTER_ID_OFF,
   POOL_CONFIG_SIZE,
 } from "@audren-xyz/sdk";
 import { runGatewayConformance } from "../dist/index.js";
@@ -38,6 +41,8 @@ function makeEmptyEpochMap(addrs) {
 
   const cfg = new Uint8Array(POOL_CONFIG_SIZE);
   cfg.set(TE.encode(MAGIC.CFG), 0);
+  cfg[POOL_CFG_AUTH_VERSION_OFF] = 1;
+  cfg.set(clusterId("devnet"), POOL_CFG_CLUSTER_ID_OFF);
 
   const memo0 = new Uint8Array(COMPACT_MEMO_PAGE_SIZE);
   memo0.set(TE.encode(MAGIC.CMP), 0);
@@ -81,7 +86,7 @@ test("Live HTTP Gateway v1 server passes 10/10 @audren-xyz/gateway-conformance",
   const pid = DEFAULT_PROGRAM_ID;
   const addrs = createGmaAddressDeriver(pid);
   const accMap = makeEmptyEpochMap(addrs);
-  const sync = new GmaSyncEngine({ async getMultipleAccounts(a) { return a.map((k) => accMap.get(k) ?? null); } }, addrs);
+  const sync = new GmaSyncEngine({ async getMultipleAccounts(a) { return a.map((k) => accMap.get(k) ?? null); } }, addrs, { cluster: "devnet" });
   const handler = createGatewayHandler({
     sync,
     pool: new ProofBufSlotAllocator({ programId: pid, feePayer: pid }),
@@ -103,12 +108,36 @@ test("Live HTTP Gateway v1 server passes 10/10 @audren-xyz/gateway-conformance",
   assert.equal(report.passed, 10);
 });
 
+test("A gateway of another protocol version, or one that serves another cluster's pool than it names, does not conform", async () => {
+  const gateway = () => mixedMintGateway("2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo");
+  const altered = (path, change) => {
+    const handler = gateway();
+    return async (req) => {
+      const res = await handler(req);
+      if (new URL(req.url).pathname !== path || res.status !== 200) return res;
+      return new Response(JSON.stringify({ ...(await res.json()), ...change }), { status: 200, headers: res.headers });
+    };
+  };
+  const pool = await (await gateway()(new Request("http://gw.test/v1/ledger/pages?limit=1"))).json();
+  const config = Buffer.from(pool.configBase64, "base64");
+  const onMainnet = Buffer.from(config);
+  onMainnet.set(clusterId("mainnet-beta"), POOL_CFG_CLUSTER_ID_OFF);
+  for (const [path, change, what] of [
+    ["/v1/info", { protocolVersion: 1 }, /unexpected info payload/],
+    ["/v1/ledger/pages", { configBase64: onMainnet.toString("base64") }, /names devnet, but the PoolConfig belongs to a pool on another cluster/],
+    ["/v1/ledger/pages", { configBase64: config.subarray(0, 256).toString("base64") }, /PoolConfig has 256 B instead of 288/],
+  ]) {
+    const report = await runServerTest(altered(path, change));
+    assert.deepEqual(report.checks.filter((c) => !c.ok).map((c) => what.test(c.detail)), [true], JSON.stringify(report.checks, null, 2));
+  }
+});
+
 test("Token-2022-only allowlist gateway passes 10/10 conformance (incl. 200 OK on Token-2022 card_pay)", async () => {
   const pid = DEFAULT_PROGRAM_ID;
   const t22Mint = "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo";
   const addrs = createGmaAddressDeriver(pid);
   const accMap = makeEmptyEpochMap(addrs);
-  const sync = new GmaSyncEngine({ async getMultipleAccounts(a) { return a.map((k) => accMap.get(k) ?? null); } }, addrs);
+  const sync = new GmaSyncEngine({ async getMultipleAccounts(a) { return a.map((k) => accMap.get(k) ?? null); } }, addrs, { cluster: "devnet" });
 
   const t22MintBytes = new Uint8Array(82);
   t22MintBytes[44] = 6;
@@ -159,7 +188,7 @@ function mixedMintGateway(t22Mint, policyOverrides = {}) {
   const pid = DEFAULT_PROGRAM_ID;
   const addrs = createGmaAddressDeriver(pid);
   const accMap = makeEmptyEpochMap(addrs);
-  const sync = new GmaSyncEngine({ async getMultipleAccounts(a) { return a.map((k) => accMap.get(k) ?? null); } }, addrs);
+  const sync = new GmaSyncEngine({ async getMultipleAccounts(a) { return a.map((k) => accMap.get(k) ?? null); } }, addrs, { cluster: "devnet" });
   const wsol = "So11111111111111111111111111111111111111112";
   const mintBytes = new Uint8Array(82);
   mintBytes[44] = 6;
@@ -256,7 +285,7 @@ test("An operator-signed gateway must reject malformed relays itself: 400 passes
   const op = parseOperatorSecretKey("5a".repeat(32));
   const addrs = createGmaAddressDeriver(pid);
   const accMap = makeEmptyEpochMap(addrs);
-  const sync = new GmaSyncEngine({ async getMultipleAccounts(a) { return a.map((k) => accMap.get(k) ?? null); } }, addrs);
+  const sync = new GmaSyncEngine({ async getMultipleAccounts(a) { return a.map((k) => accMap.get(k) ?? null); } }, addrs, { cluster: "devnet" });
   const rpcMethods = [];
   // The operator's RPC: nothing in a conformance run may reach a transaction send.
   const executor = new SolanaRpcRelayExecutor({
@@ -306,7 +335,7 @@ test("A run fits the default rate limit of the gateway it tests, and waits out a
   const accMap = makeEmptyEpochMap(addrs);
   const mints = ["So11111111111111111111111111111111111111112", "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU", "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo", "9n4nbM75f5Ui33ZbPYXn59EwSgE8CGsHtAeTH5YFeJ9E", "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU", "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"];
   const build = (maxRequestsPerMinute) => createGatewayHandler({
-    sync: new GmaSyncEngine({ async getMultipleAccounts(a) { return a.map((k) => accMap.get(k) ?? null); } }, addrs),
+    sync: new GmaSyncEngine({ async getMultipleAccounts(a) { return a.map((k) => accMap.get(k) ?? null); } }, addrs, { cluster: "devnet" }),
     pool: new ProofBufSlotAllocator({ programId: pid, feePayer: pid }),
     policy: new GatewayPolicyEngine({
       cluster: "devnet", programId: pid, poolPda: addrs.maspPoolPda, poolConfigPda: addrs.poolConfigPda, feePayer: pid,
@@ -348,7 +377,7 @@ test("Time the run waits out a rate limit is not held against the gateway", asyn
   const addrs = createGmaAddressDeriver(pid);
   const accMap = makeEmptyEpochMap(addrs);
   const handlerWith = (maxRequestsPerMinute) => createGatewayHandler({
-    sync: new GmaSyncEngine({ async getMultipleAccounts(a) { return a.map((k) => accMap.get(k) ?? null); } }, addrs),
+    sync: new GmaSyncEngine({ async getMultipleAccounts(a) { return a.map((k) => accMap.get(k) ?? null); } }, addrs, { cluster: "devnet" }),
     pool: new ProofBufSlotAllocator({ programId: pid, feePayer: pid }),
     policy: new GatewayPolicyEngine({
       cluster: "devnet", programId: pid, poolPda: addrs.maspPoolPda, poolConfigPda: addrs.poolConfigPda, feePayer: pid,
@@ -433,7 +462,7 @@ test("F51: a redirect from the gateway under test is a failed check and is never
   }
   // The gateway can also answer honestly at first and redirect only a request with a body.
   const later = await listen(t, (req, res) => {
-    if (req.method === "GET") return json(res, 200, { protocol: "audren-gateway/v1", protocolVersion: 1, zeroIndexerGma: true, mintPolicy: "any", supportedMints: ["chosen by the gateway"] });
+    if (req.method === "GET") return json(res, 200, { protocol: "audren-gateway/v1", protocolVersion: 2, zeroIndexerGma: true, mintPolicy: "any", supportedMints: ["chosen by the gateway"] });
     res.writeHead(307, { location: `${internal.url}/api` });
     res.end();
   });

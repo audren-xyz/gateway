@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   AudrenLedgerState,
+  base58Encode,
   bytesToHex,
   GatewayHttpError,
   GmaSyncEngine,
@@ -14,8 +15,9 @@ import {
   UpstreamError,
 } from "../dist/index.js";
 import { ForestPeaks, NullifierTree } from "../dist/ledger-state.js";
-import { digestToBytes, LEAF_PAGE_HDR, NF_PAGE_HDR, COMPACT_MEMO_HDR, verifyImtNonMembershipBytes } from "@audren-xyz/sdk";
-import { post } from "./fixtures.mjs";
+import { clusterId, COMPACT_MEMO_HDR, digestToBytes, IMT_LOG_OFF, IMT_ROOTS_OFF, imtShardOf, LEAF_PAGE_HDR, NF_PAGE_HDR, parseImtShard, SYSTEM_PROGRAM_ID, verifyImtUnspent } from "@audren-xyz/sdk";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { nativeSpendIx, post, vaultBody } from "./fixtures.mjs";
 import { routedGateway } from "./relay-harness.mjs";
 import { commitment, hexOf, nullifier, SimulatedLedger, stateOf } from "./simulated-ledger.mjs";
 
@@ -41,48 +43,171 @@ const replay = (seq) => {
   return hexOf({ forestRoots: forest.forestRoots(), forestBasePos: forest.forestBasePos() });
 };
 
-test("Nullifier trees give the SDK's roots, witnesses and errors, however the nullifiers are batched", () => {
+test("Nullifier trees give the SDK's roots, witnesses and queues, however nullifiers are batched, raced and folded", () => {
   const next = rng(7);
+  let raced = 0;
   for (let round = 0; round < 12; round++) {
-    const reference = new ImtClient();
+    const ledger = new SimulatedLedger();
     let tree = new NullifierTree();
     let n = round * 10_000;
+    const accountOf = (id) => parseImtShard(ledger.shards.get(id).data);
     for (let step = 0; step < 14; step++) {
       // Few shards, so that they grow deep and one batch lands in the same shard many times.
       const batch = Array.from({ length: next(40) }, () => nullifier(n++, next(3)));
-      const byShard = new Map();
-      for (const nf of batch) {
-        reference.insert(nf);
-        byShard.set(nf[0], [...(byShard.get(nf[0]) ?? []), nf]);
+      for (let at = 0; at < batch.length;) {
+        const together = batch.slice(at, (at += 1 + next(4)));
+        ledger.race(...together);
+        for (const id of new Set(together.map(imtShardOf))) {
+          const { pending, foldWitnesses } = ledger.imt.shards[id];
+          if (pending.length > 20 || (pending.length > 0 && next(6) === 0)) ledger.fold(id, foldWitnesses.call(ledger.imt.shards[id], 1 + next(pending.length)));
+        }
       }
       const before = tree;
       const rootsBefore = before.shards.slice(0, 3).map((s) => bytesToHex(s.root()));
-      tree = tree.with(new Map([...byShard].map(([id, list]) => [id, tree.shards[id].plus(list)])));
+      const changed = new Map();
+      for (const id of ledger.shards.keys()) {
+        const grown = tree.shards[id].plus(batch.filter((nf) => imtShardOf(nf) === id));
+        assert.ok(grown.isComparableTo(accountOf(id)));
+        changed.set(id, grown.matchedTo(accountOf(id)));
+      }
+      tree = tree.with(changed);
       assert.deepEqual(before.shards.slice(0, 3).map((s) => bytesToHex(s.root())), rootsBefore, "the earlier version is untouched");
       for (let id = 0; id < 4; id++) {
-        assert.equal(tree.shards[id].nextIdx(), reference.shards[id].nextIdx());
-        assert.equal(bytesToHex(tree.shards[id].root()), bytesToHex(reference.shards[id].root()));
+        const [shard, reference] = [tree.shards[id], ledger.imt.shards[id]];
+        assert.deepEqual([shard.nextIdx(), shard.claimed()], [reference.nextIdx(), reference.claimed()]);
+        assert.deepEqual(shard.pending.map(bytesToHex), reference.pending.map(bytesToHex));
+        assert.equal(bytesToHex(shard.root()), bytesToHex(reference.root()));
+        raced += shard.pending.length;
         const probe = nullifier(`probe-${n}-${id}`, id);
         const witness = tree.buildWitness(probe);
         assert.equal(bytesToHex(witness), bytesToHex(reference.buildWitness(probe)));
-        assert.ok(verifyImtNonMembershipBytes(tree.shards[id].root(), tree.shards[id].nextIdx(), probe, witness));
+        assert.ok(verifyImtUnspent({ shardId: id, nextIdx: shard.nextIdx(), root: shard.root(), pending: [...shard.pending] }, probe, witness));
+        const folds = shard.foldWitnesses(1 + next(40));
+        assert.deepEqual(folds.map(bytesToHex), reference.foldWitnesses(folds.length).map(bytesToHex));
+      }
+      for (const nf of batch) {
+        assert.ok(tree.contains(nf), "spent, in the tree or waiting");
+        assert.throws(() => tree.buildWitness(nf), /already present/);
       }
       if (batch.length > 0) {
-        assert.ok(tree.contains(batch[0]));
-        assert.throws(() => tree.buildWitness(batch[0]), /already present/);
-        assert.throws(() => tree.shards[batch[0][0]].plus([batch[0]]), /already present/);
+        const id = imtShardOf(batch[0]);
+        const twice = tree.shards[id].plus([batch[0]]);
+        assert.equal(twice.isComparableTo(accountOf(id)), false, "the account never counts a nullifier twice");
       }
       assert.equal(tree.contains(nullifier("never spent", 1)), false);
-      assert.equal(tree.countNewShards([nullifier(1, 0), nullifier(1, 200), nullifier(2, 200)]), reference.countNewShards([nullifier(1, 0), nullifier(1, 200), nullifier(2, 200)]));
+      const three = [nullifier(1, 0), nullifier(1, 40), nullifier(2, 40)];
+      assert.equal(tree.countNewShards(three), ledger.imt.countNewShards(three));
     }
   }
-  const twice = nullifier("twice", 9);
-  assert.throws(() => new NullifierTree().shards[9].plus([twice, twice]), /already present/);
+  assert.ok(raced > 100, `${raced} nullifiers were seen waiting`);
   for (const edge of [new Uint8Array(32), new Uint8Array(32).fill(0xff)]) {
     assert.throws(() => new ImtClient().buildWitness(edge));
     assert.throws(() => new NullifierTree().buildWitness(edge));
-    assert.throws(() => new NullifierTree().shards[edge[0]].plus([edge]));
   }
+});
+
+test("A witness serves its spend while others land in the shard, and both witnesses of a pair are made from the same trees", async () => {
+  const at = async (waiting) => {
+    const ledger = new SimulatedLedger().addNotes(1).spend(nullifier("first", 13));
+    if (waiting > 0) ledger.race(...Array.from({ length: waiting + 1 }, (_, i) => nullifier(`waiting-${i}`, 13)));
+    const engine = new GmaSyncEngine(ledger.provider(), ledger.addrs);
+    const pair = [nullifier("a", 13), nullifier("b", 13)];
+    const { witnesses, nfCount, shards } = await engine.freshWitnesses(pair);
+    assert.deepEqual(witnesses.map(bytesToHex), pair.map((nf) => bytesToHex(ledger.imt.buildWitness(nf))));
+    assert.deepEqual([nfCount, [...shards.keys()], shards.get(13).pending.length], [ledger.counts.nf, [13], waiting]);
+    assert.equal(engine.isNullifierSpent(pair[0]), false, "a witness spends nothing");
+    return { ledger, pair, witnesses };
+  };
+  const spendBoth = ({ ledger, pair, witnesses }) => pair.forEach((nf, i) => ledger.claim(nf, witnesses[i]));
+  const others = (ledger, count) => ledger.spend(...Array.from({ length: count }, (_, i) => nullifier(`other-${i}`, 13)));
+  // How many other spends may land first: `IMT_RING` less the pair's own first one, and less what waited already.
+  for (const [waiting, most] of [[0, 31], [20, 11]]) {
+    for (const [count, lands] of [[most, true], [most + 1, false]]) {
+      const pair = await at(waiting);
+      others(pair.ledger, count);
+      // The queue holds 32, so somebody makes room for two; that keeps no witness from working.
+      const shard = pair.ledger.imt.shards[13];
+      if (shard.pending.length > 30) pair.ledger.fold(13, shard.foldWitnesses(2));
+      if (lands) spendBoth(pair);
+      else assert.throws(() => spendBoth(pair), { code: 7_141 }, `${count} others after ${waiting} that waited`);
+      assert.equal(pair.pair.every((nf) => pair.ledger.imt.contains(nf)), lands);
+    }
+  }
+
+  // A second witness that counts on the first input being in the tree works only while nobody else spends.
+  const counting = async (foreign) => {
+    const { ledger, pair, witnesses } = await at(0);
+    const [a, b] = pair;
+    const alone = new SimulatedLedger().spend(nullifier("first", 13), a);
+    others(ledger, foreign);
+    spendBoth({ ledger, pair: [a, b], witnesses: [witnesses[0], alone.imt.buildWitness(b)] });
+  };
+  await counting(0);
+  await assert.rejects(counting(1), { code: 7_141 });
+  const same = await at(0);
+  others(same.ledger, 1);
+  spendBoth(same);
+});
+
+test("A nullifier that waits to be put into the tree is spent, and the sync follows it there", async () => {
+  const ledger = new SimulatedLedger().addNotes(4).spendMany(5);
+  const engine = new GmaSyncEngine(ledger.provider(), ledger.addrs);
+  await engine.sync();
+  const [a, b, c] = ["a", "b", "c"].map((name) => nullifier(name, 21));
+  ledger.race(a, b, c);
+  const { nfRootHex } = await engine.sync();
+  assert.deepEqual(engine.getImt().shards[21].pending.map(bytesToHex), [b, c].map(bytesToHex));
+  for (const nf of [a, b, c]) {
+    assert.equal(engine.isNullifierSpent(nf), true);
+    await assert.rejects(engine.freshWitnesses([nullifier("free", 21), nf]), (e) => e.status === 409 && e.code === "NULLIFIER_ALREADY_SPENT");
+  }
+  // On the wire: no witness for it, whether it is asked for alone, first or second.
+  const { handler } = routedGateway({ sync: engine });
+  const ask = async (body) => { const res = await handler(post("/v1/witness", body)); return { http: res.status, ...(await res.json()) }; };
+  const [spent, free] = [bytesToHex(c), bytesToHex(nullifier("free", 21))];
+  for (const body of [{ nf0Hex: spent }, { nf0Hex: spent, nf1Hex: free }, { nf0Hex: free, nf1Hex: spent }]) {
+    const { http, error, message } = await ask(body);
+    assert.deepEqual([http, error], [409, "NULLIFIER_ALREADY_SPENT"]);
+    assert.match(message, /spent already/);
+  }
+  assert.deepEqual([(await ask({ nf0Hex: free, nf1Hex: free })).http, (await ask({ nf0Hex: free })).http], [400, 200]);
+
+  // The queue is emptied by nobody's payment, so no page grows; the sync still sees it.
+  assert.equal(ledger.fold(21, engine.getImt().shards[21].foldWitnesses(32)), 2);
+  assert.notEqual((await engine.sync()).nfRootHex, nfRootHex);
+  assert.deepEqual([engine.getImt().shards[21].pending.length, engine.isNullifierSpent(c)], [0, true]);
+  assert.deepEqual(stateOf(engine), await freshState(ledger));
+});
+
+test("A gateway refuses the pool of another cluster, says so in its health report, and asks a local cluster for its own name", async () => {
+  const ledger = new SimulatedLedger({ cluster: "devnet" }).addNotes(3);
+  const wrong = new GmaSyncEngine(ledger.provider(), ledger.addrs, { cluster: "mainnet-beta" });
+  await assert.rejects(wrong.sync(), (e) => e.status === 503 && e.code === "WRONG_CLUSTER" && /set up for mainnet-beta/.test(e.message) && /funds are safe/.test(e.message));
+  assert.equal(wrong.getLedger(), null);
+  const { handler, op, calls } = routedGateway({ sync: wrong });
+  const health = await handler(new Request("https://gw.test/v1/health"));
+  const { ready, blockers } = await health.json();
+  assert.equal(ready, false);
+  assert.match(blockers.join(), /pool of another cluster/);
+  for (const [path, body] of [
+    ["/v1/ledger/pages"],
+    ["/v1/witness", { nf0Hex: "33".repeat(32) }],
+    ["/v1/quote", { operation: "exit", mint: SYSTEM_PROGRAM_ID }],
+    ["/v1/relay/vault", vaultBody(nativeSpendIx(op, 0x33))],
+  ]) {
+    const res = await handler(body ? post(path, body) : new Request(`https://gw.test${path}`));
+    assert.deepEqual([res.status, (await res.json()).error], [503, "WRONG_CLUSTER"], path);
+  }
+  assert.equal(calls.vault, 0);
+
+  const right = new GmaSyncEngine(ledger.provider(), ledger.addrs, { cluster: "devnet" });
+  assert.equal((await right.sync()).nextSeq, 3);
+
+  const local = base58Encode(sha256(new TextEncoder().encode("local cluster")));
+  const localLedger = new SimulatedLedger({ cluster: local }).addNotes(3);
+  const localnet = (genesis) => new GmaSyncEngine({ ...localLedger.provider(), getGenesisHash: async () => genesis }, localLedger.addrs, { cluster: "localnet" });
+  assert.equal((await localnet(local).sync()).nextSeq, 3);
+  await assert.rejects(localnet(base58Encode(clusterId("devnet"))).sync(), { code: "WRONG_CLUSTER" });
 });
 
 test("Forest peaks follow the SDK's forest through every append, and undo reaches as far as RootHistory does", () => {
@@ -131,14 +256,6 @@ test("F17: a ledger that grows step by step is the ledger read in one go, and wh
   assert.equal(bytesToHex(rebuilt.forestSnapshotHash()), engine.snapshot().forestRootHex);
   assert.equal(engine.isNullifierSpent(nullifier(5)), true);
   assert.equal(engine.isNullifierSpent(nullifier("unspent")), false);
-
-  // Two notes of the same shard: the second witness is for the tree with the first one in it.
-  const [a, b] = [nullifier("a", 77), nullifier("b", 77)];
-  const [w0, w1] = engine.prepareWitnessPair(a, b);
-  assert.equal(bytesToHex(w0), bytesToHex(ledger.imt.buildWitness(a)));
-  ledger.imt.insert(a);
-  assert.equal(bytesToHex(w1), bytesToHex(ledger.imt.buildWitness(b)));
-  assert.equal(engine.isNullifierSpent(a), false, "preparing a witness spends nothing");
 });
 
 test("F17: a refresh reads and hashes what is new, not the pool's history", async () => {
@@ -348,6 +465,29 @@ test("A node that lags does not take the gateway back, and a ledger that was rep
   assert.equal((await reset.sync()).nextSeq, 1);
 });
 
+test("A shard as it was before a fold that is known changes nothing, and one that never held these nullifiers is refused", async () => {
+  const nfs = (from, count) => Array.from({ length: count }, (_, i) => nullifier(`lag-${from + i}`, 3));
+  const ledger = new SimulatedLedger().addNotes(8).spend(...nfs(0, 5)).race(...nfs(5, 4));
+  const at = ledger.addrs.imtShardPda(3).address;
+  const old = ledger.accountOf.get(at)().slice();
+  let shown = null;
+  const provider = ledger.provider({ onCall: (_n, keys) => (shown && keys.includes(at) ? ledger.read(keys).map((data, i) => (keys[i] === at ? shown : data)) : undefined) });
+  const engine = new GmaSyncEngine(provider, ledger.addrs);
+  await engine.sync();
+  ledger.fold(3, engine.getImt().shards[3].foldWitnesses(1));
+  await engine.sync();
+  const newest = stateOf(engine);
+  const { folded } = ledger.shards.get(3);
+  shown = old;
+  await engine.sync();
+  assert.deepEqual(stateOf(engine), newest);
+  assert.equal(engine.getImt().shards[3].nextIdx() - 1, folded, "the fold stays known");
+
+  const other = new SimulatedLedger().addNotes(8).spend(...nfs(100, 5)).race(...nfs(105, 4));
+  shown = other.accountOf.get(at)();
+  await assert.rejects(engine.sync(), /does not hold the nullifiers/);
+});
+
 test("An answer from before the current state does not make that state any younger, and does not have the node asked again at once", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
   const ledger = new SimulatedLedger().addNotes(513);
@@ -397,17 +537,17 @@ test("A request for one page looks up that page, and pages of another snapshot a
   }
 });
 
-test("Whoever asks the engine for the whole ledger gets paths to every note and the shards that were read", async () => {
-  const ledger = new SimulatedLedger().addNotes(16).spendMany(1);
+test("Whoever asks the engine for the whole ledger gets paths to every note, and every spent nullifier where the chain has it", async () => {
+  const ledger = new SimulatedLedger().addNotes(16).spendMany(1).race(nullifier("x", 30), nullifier("y", 30));
   const engine = new GmaSyncEngine(ledger.provider(), ledger.addrs);
   await engine.sync();
   const whole = engine.getLedger();
   const none = new Uint32Array(8);
   const height = (forest) => forest.witnessFor(none, none, none, 1n, [0, 0], 0).height;
   assert.equal(height(engine.getForest()), height(whole.forest));
-  assert.equal(whole.imtShards.size, whole.imt.shards.filter((shard) => shard.nextIdx() > 1).length);
-  const [[id, shard]] = whole.imtShards;
-  assert.deepEqual([...shard.root], [...whole.imt.shards[id].root()]);
+  const trees = (imt) => imt.shards.map((shard) => [bytesToHex(shard.root()), shard.pending.map(bytesToHex)]);
+  assert.deepEqual(trees(whole.imt), trees(engine.getImt()));
+  assert.deepEqual(whole.imt.shards[30].pending.map(bytesToHex), [bytesToHex(nullifier("y", 30))]);
   ledger.addNotes(1);
   await engine.sync();
   assert.equal(engine.getForest().nextSeq, 17);
@@ -427,12 +567,16 @@ test("State that does not match the chain is never served: leaves, nullifiers, s
     "a memo on a full page": (l) => (l.pages.memo[1][COMPACT_MEMO_HDR + 20] ^= 1),
     "a memo on the last page": (l) => (l.pages.memo[2][COMPACT_MEMO_HDR + 20] ^= 1),
     "a mail": (l) => (l.pages.ct[1][400] ^= 1),
+    "the order in which a shard was spent into": (l) => { const at = [...l.pages.nf[0].keys()].filter((i) => i >= NF_PAGE_HDR && (i - NF_PAGE_HDR) % 32 === 0 && (l.pages.nf[0][i] & 63) === 5); const [x, y] = at.map((i) => l.pages.nf[0].slice(i, i + 32)); l.pages.nf[0].set(y, at[0]); l.pages.nf[0].set(x, at[1]); },
+    "a shard's root": (l) => { const { data, folded } = l.shards.get(5); data[32] ^= 1; data[IMT_ROOTS_OFF + (folded % 32) * 32] ^= 1; },
+    "a shard's root, but not the ring of its roots": (l) => (l.shards.get(5).data[32] ^= 1),
+    "a nullifier that waits in a shard": (l) => { l.race(nullifier("x", 5), nullifier("y", 5)); const s = l.shards.get(5); s.data[IMT_LOG_OFF + (s.folded % 32) * 32 + 9] ^= 1; },
   };
   for (const [what, flip] of Object.entries(flips)) {
     const ledger = build();
     const engine = new GmaSyncEngine(ledger.provider(), ledger.addrs);
     flip(ledger);
-    await assert.rejects(engine.sync(), /mismatch/, what);
+    await assert.rejects(engine.sync(), /mismatch|does not match PoolConfig|does not hold the nullifiers|contradict each other/, what);
     assert.equal(engine.getRawPages(), null, what);
     assert.equal(engine.snapshot().nextSeq, 0, what);
   }
@@ -442,7 +586,7 @@ test("State that does not match the chain is never served: leaves, nullifiers, s
   await engine.sync();
   const verified = stateOf(engine);
   ledger.pages.nf[1][NF_PAGE_HDR + 40] ^= 1;
-  await assert.rejects(engine.sync(), /mismatch/);
+  await assert.rejects(engine.sync(), /mismatch|does not hold the nullifiers/);
   assert.deepEqual(stateOf(engine), verified, "the last verified ledger stays");
   ledger.pages.nf[1][NF_PAGE_HDR + 40] ^= 1;
   await engine.sync();
@@ -454,20 +598,6 @@ test("State that does not match the chain is never served: leaves, nullifiers, s
   await assert.rejects(new GmaSyncEngine(swapped.provider(), swapped.addrs).sync(), /epoch\/id mismatch/);
   swapped.accountOf.set(leaf1, () => null);
   await assert.rejects(new GmaSyncEngine(swapped.provider(), swapped.addrs).sync(), /Missing LeafPage #1/);
-});
-
-test("Memos and mails that were read before PoolConfig vouched for them are checked when it does", async () => {
-  const ledger = new SimulatedLedger({ authenticated: false }).addNotes(10).addMemos(400).addMails(30);
-  const engine = new GmaSyncEngine(ledger.provider(), ledger.addrs);
-  await engine.sync();
-  const twin = new SimulatedLedger().addNotes(10).addMemos(400).addMails(30);
-  ledger.authenticated = true;
-  ledger.heads = twin.heads;
-  await engine.sync();
-  assert.deepEqual(stateOf(engine), await freshState(twin));
-  ledger.addNotes(1).addMemos(3).addMails(1);
-  await engine.sync();
-  assert.deepEqual(stateOf(engine), await freshState(ledger));
 });
 
 test("A first read that takes too long stops with a plain message, and the next one goes on from there", async (t) => {
@@ -509,7 +639,7 @@ test("A witness and the roots it is returned with are of one ledger, however tha
     const sync = new GmaSyncEngine(ledger.provider(), ledger.addrs);
     await sync.sync();
     const { handler } = routedGateway({ sync });
-    const rootAt = new Map([[sync.snapshot().nfCount, bytesToHex(sync.getImt().shards[0xee].root())]]);
+    const rootAt = new Map([[sync.snapshot().nfCount, bytesToHex(sync.getImt().shards[0xee & 63].root())]]);
     ledger.spend(Uint8Array.from({ length: 32 }, (_, i) => (i === 0 ? 0xee : 1)));
     // Another request reads the ledger again just before this one asks for it.
     let update;
@@ -518,7 +648,7 @@ test("A witness and the roots it is returned with are of one ledger, however tha
     const res = await (await handler(post("/v1/witness", { nf0Hex: absent }))).json();
     assert.equal(res.error, undefined, res.message);
     await update;
-    rootAt.set(sync.snapshot().nfCount, bytesToHex(sync.getImt().shards[0xee].root()));
+    rootAt.set(sync.snapshot().nfCount, bytesToHex(sync.getImt().shards[0xee & 63].root()));
     assert.equal(rootAt.size, 2);
     assert.equal(res.shard0RootHex, rootAt.get(res.nfCount), `after ${turns} turns`);
   }

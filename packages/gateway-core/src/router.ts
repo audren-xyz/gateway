@@ -16,19 +16,20 @@ import {
   CARD_RECLAIM_SIG_LEN,
   CARD_RESHIELD_TAIL_LEN,
   DEFI_TICKET_SIZE,
+  bytesEqual,
   hexToBytes,
+  imtShardOf,
   IX_TAG,
-  maspPoolPda,
+  MAGIC,
   MAX_TICKET_EXPIRY_SLOTS,
-  parseAssetVault,
   parseCardState,
   parseDefiTicket,
-  poolConfigPda,
-  rootHistPda,
+  PROTOCOL_VERSION,
   SUITE_1IN_UNION,
   SUITE_2IN_UNION,
   type AssetIdKb,
   type DigestKb,
+  type ParsedAssetVault,
   type ParsedDefiTicket,
 } from "@audren-xyz/sdk";
 import {
@@ -44,6 +45,7 @@ import {
   GatewayHttpError,
   isAudrenProgramErrorCode,
   OnChainFailureError,
+  settlementFailureText,
   signatureOf,
   UpstreamError,
 } from "./errors.js";
@@ -54,6 +56,7 @@ import {
   attesterSignatureRequired,
   solRecipientRefusal,
   ticketSettlementLayout,
+  ticketVaults,
   TOKEN_ACCOUNT_READ_BYTES,
   tokenAccountRefusal,
 } from "./instruction-auth.js";
@@ -65,6 +68,7 @@ import {
   type LedgerOpens,
   type LedgerPageRef,
 } from "./ledger-rent.js";
+import { LedgerReadError } from "./ledger-pages.js";
 import { computeToken2022TransferFee, scheduledTransferFeeMayApply, type OnChainMintInfo } from "./mint-inspector.js";
 import { deriveAssociatedTokenAddress, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID } from "./pda.js";
 import {
@@ -86,7 +90,7 @@ import {
   type SignatureOutcome,
   STALE_PROOF_ACCOUNT_MS,
 } from "./rpc-executor.js";
-import { refuseExpiredProof, verifyFixedAccounts, verifySettlementAccounts } from "./settlement-accounts.js";
+import { refuseExpiredProof, verifyFixedAccounts, verifySettlementAccounts, verifyVaultAccounts, type VaultAccounts } from "./settlement-accounts.js";
 import { renewKey, renewWhileRunning } from "./leases.js";
 import { SharedReads } from "./shared-reads.js";
 import { assertAudrenOnlyTransaction } from "./tx-inspect.js";
@@ -537,8 +541,9 @@ function isTokenProgram(pk: string | undefined): boolean {
 }
 
 const VALID_VAULT_KINDS = new Set<string>(["spend", "resumable_spend", "transact", "escrow", "heavy_open", "heavy_settle", "exit"]);
+/** The key behind a ticket's `cancel_hash`, as `0x0E` mode 2 carries it. */
+const TICKET_CANCEL_KEY_LEN = 32;
 const VALID_CARD_OPCODES = new Set<number>([IX_TAG.CardPay, IX_TAG.CardReclaim, IX_TAG.CardSwap]);
-const CARD_MAGIC = "AUDRCRD1";
 /** Maximum notes per epoch (`889,192,448`) and safety headroom before refusing new DeFi ticket opens. */
 const MAX_EPOCH_NOTES = 889_192_448;
 const DEFI_EPOCH_CAPACITY_HEADROOM = 256;
@@ -714,7 +719,7 @@ export function createGatewayHandler(
       out = settlementOutcome(
         422,
         "SETTLEMENT_FAILED",
-        `A relayed transaction was included on Solana and failed${code !== undefined ? ` with Audren program error ${code}` : ""}. Refresh pool state and rebuild the request.`,
+        `A relayed transaction was included on Solana and failed${code !== undefined ? ` with Audren program error ${code}` : ""}. ${settlementFailureText(code)}`,
         { signature: err.signature, ...(code !== undefined ? { programErrorCode: code } : {}) },
       );
     } else if (err instanceof UpstreamError && err.kind === "rpc" && err.method === "sendTransaction" && err.rpcCode === RPC_PREFLIGHT_FAILURE) {
@@ -724,28 +729,26 @@ export function createGatewayHandler(
       out = settlementOutcome(
         422,
         "SETTLEMENT_REJECTED",
-        code !== undefined
-          ? `Solana preflight simulation rejected the transaction with Audren program error ${code}. Refresh pool state and rebuild the request.`
-          : "Solana preflight simulation rejected the transaction (the failure was not an Audren program error: for example a missing or frozen token account, or a router program that failed). Check the accounts the settlement names and rebuild the request.",
+        `Solana refused the transaction before it was sent${code !== undefined ? ` (Audren program error ${code})` : ""}. ${settlementFailureText(code)}`,
         code !== undefined ? { programErrorCode: code } : {},
       );
     } else if (err instanceof UpstreamError && isAudrenProgramErrorCode(err.programErrorCode)) {
       out = settlementOutcome(
         422,
         "SETTLEMENT_REJECTED",
-        `Solana preflight simulation rejected the transaction with Audren program error ${err.programErrorCode}. Refresh pool state and rebuild the request.`,
+        `Solana refused the transaction before it was sent (Audren program error ${err.programErrorCode}). ${settlementFailureText(err.programErrorCode)}`,
         { programErrorCode: err.programErrorCode },
       );
     } else {
       const errorId = newErrorId();
-      const upstream = err instanceof UpstreamError;
+      const upstream = err instanceof UpstreamError || err instanceof LedgerReadError;
       log({
         level: "error",
         errorId,
         route,
         name: err instanceof Error ? err.name : typeof err,
         message: err instanceof Error ? err.message : String(err),
-        ...(upstream && err.upstreamDetail ? { upstreamDetail: err.upstreamDetail } : {}),
+        ...(err instanceof UpstreamError && err.upstreamDetail ? { upstreamDetail: err.upstreamDetail } : {}),
         ...(err instanceof Error && err.stack ? { stack: err.stack } : {}),
       });
       out = upstream
@@ -916,7 +919,7 @@ export function createGatewayHandler(
         const snap = await deps.sync.syncWithTtl(PUBLIC_LEDGER_MAX_AGE_MS, { priority: "public" }).catch(() => deps.sync.snapshot());
         return json({
           protocol: "audren-gateway/v1",
-          protocolVersion: 1,
+          protocolVersion: PROTOCOL_VERSION,
           cluster: deps.policy.config.cluster,
           epoch: deps.policy.config.epoch,
           programId: deps.policy.config.programId,
@@ -959,7 +962,7 @@ export function createGatewayHandler(
           syncFailed = true;
           snap = deps.sync.snapshot();
           const errorId = (describeError(err, route).body.details as { errorId?: string } | undefined)?.errorId;
-          blockers.push(`Unable to sync pool state from Solana RPC${errorId ? ` (ref ${errorId})` : ""}.`);
+          blockers.push(err instanceof GatewayHttpError ? err.message : `Unable to sync pool state from Solana RPC${errorId ? ` (ref ${errorId})` : ""}.`);
         }
         let opBalance: bigint | undefined;
         if (deps.executor.getOperatorBalanceLamports) {
@@ -1216,7 +1219,7 @@ export function createGatewayHandler(
           const newShards =
             body.newImtShards ??
             (deps.policy.config.pricingMode !== "subsidized"
-              ? Math.min(nullifiers, deps.sync.getImt().shards.filter((shard) => shard.nextIdx() <= 1).length)
+              ? Math.min(nullifiers, deps.sync.getImt().shards.filter((shard) => shard.claimed() === 0).length)
               : 0);
           const ledgerOpens: LedgerOpens | undefined = isCardOp
             ? undefined
@@ -1315,53 +1318,15 @@ export function createGatewayHandler(
         // Read together, so that the witness and the roots and counts it is returned with are of one ledger.
         const snap = deps.sync.snapshot();
         const imt = deps.sync.getImt();
-        const nf0 = hexToBytes(firstHex);
-        const s0 = nf0[0];
-        if (secondHex) {
-          const nf1 = hexToBytes(secondHex);
-          const s1 = nf1[0];
-          let w0: Uint8Array;
-          let w1: Uint8Array;
-          try {
-            [w0, w1] = deps.sync.prepareWitnessPair(nf0, nf1);
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (/already present|already spent|duplicate/i.test(msg)) {
-              throw new GatewayHttpError(409, "NULLIFIER_ALREADY_SPENT", msg);
-            }
-            throw err;
-          }
-          return json({
-            epoch: snap.epoch,
-            forestRootHex: snap.forestRootHex,
-            cmRootHex: snap.cmRootHex,
-            nfRootHex: snap.nfRootHex,
-            nextSeq: snap.nextSeq,
-            nfCount: snap.nfCount,
-            leafPageSeq: snap.leafPageSeq,
-            nfPageSeq: snap.nfPageSeq,
-            memoPageSeq: snap.memoPageSeq,
-            ctPageSeq: snap.ctPageSeq,
-            checkpointSeqs: snap.checkpointSeqs,
-            paused: snap.paused,
-            shard0: s0,
-            shard0RootHex: bytesToHex(imt.shards[s0].root()),
-            shard1: s1,
-            shard1RootHex: bytesToHex(imt.shards[s1].root()),
-            witness0Base64: toB64(w0),
-            witness1Base64: toB64(w1),
-          });
+        const nullifiers = [firstHex, ...(secondHex ? [secondHex] : [])].map(hexToBytes);
+        if (secondHex && bytesEqual(nullifiers[0], nullifiers[1])) {
+          return json({ error: "INVALID_REQUEST", message: "nf0Hex and nf1Hex are the same nullifier; a spend takes two different notes." }, 400);
         }
-        let w0: Uint8Array;
-        try {
-          w0 = imt.buildWitness(nf0);
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          if (/already present|already spent/i.test(msg)) {
-            throw new GatewayHttpError(409, "NULLIFIER_ALREADY_SPENT", msg);
-          }
-          throw err;
+        if (nullifiers.some((nf) => deps.sync.isNullifierSpent(nf))) {
+          throw new GatewayHttpError(409, "NULLIFIER_ALREADY_SPENT", "This note is spent already, so there is no witness for it. Sync your wallet and choose another note.");
         }
+        // Both witnesses are made from the trees as they are: of two in one shard, the program queues the second.
+        const [first, second] = nullifiers.map((nf) => ({ shard: imtShardOf(nf), witness: toB64(imt.buildWitness(nf)) }));
         return json({
           epoch: snap.epoch,
           forestRootHex: snap.forestRootHex,
@@ -1375,9 +1340,11 @@ export function createGatewayHandler(
           ctPageSeq: snap.ctPageSeq,
           checkpointSeqs: snap.checkpointSeqs,
           paused: snap.paused,
-          shard0: s0,
-          shard0RootHex: bytesToHex(imt.shards[s0].root()),
-          witness0Base64: toB64(w0),
+          shard0: first.shard,
+          shard0RootHex: bytesToHex(imt.shards[first.shard].root()),
+          ...(second ? { shard1: second.shard, shard1RootHex: bytesToHex(imt.shards[second.shard].root()) } : {}),
+          witness0Base64: first.witness,
+          ...(second ? { witness1Base64: second.witness } : {}),
         });
       }
 
@@ -1450,7 +1417,7 @@ export function createGatewayHandler(
             } else if (settled) {
               const { attempt, live } = settled;
               const code = isAudrenProgramErrorCode(live.programErrorCode) ? live.programErrorCode : undefined;
-              const error = `The final transaction was included on Solana and failed${code !== undefined ? ` with Audren program error ${code}` : ""}.`;
+              const error = `The final transaction was included on Solana and failed${code !== undefined ? ` with Audren program error ${code}` : ""}. ${settlementFailureText(code)}`;
               current = ended({ status: "failed", error, finalSignature: attempt.signature, slot: live.slot ?? rec.slot }, lostToLedger(live) ? waitsOf(() => false) : undefined);
             } else if (settled === null) {
               // Solana dropped it, which is not the client's doing; only this payment waits before the operator pays for it again.
@@ -1962,11 +1929,23 @@ export function createGatewayHandler(
         }
         return deps.executor.getAccountInfo(address, { maxDataBytes: size + 1, priority: "relay" });
       };
-      const refuseAttestedVault = async (address: string): Promise<void> => {
-        const info = await viaRpc("inspect the destination AssetVault", () => readAccount(address, ASSET_VAULT_SIZE));
-        if (info?.owner !== deps.policy.config.programId || info.data.length !== ASSET_VAULT_SIZE) return;
-        const { depositAttester } = parseAssetVault(info.data);
-        if (depositAttester !== SYSTEM_PROGRAM_ID) throw attesterSignatureRequired(depositAttester);
+      /** Checks that an instruction names the vault of each of its mints, and what belongs to it. `mintInfo` is what the mint account says. */
+      const checkVaults = (
+        label: string,
+        vaults: ReadonlyArray<{ at: VaultAccounts; mintInfo: OnChainMintInfo | undefined }>,
+        accounts: readonly RelayAccountMeta[],
+        code?: string,
+      ) =>
+        Promise.all(
+          vaults.map(async ({ at, mintInfo }) => {
+            // Everybody knows the vault of SOL; that of a token says itself which token it is for.
+            const account = at.mint === SYSTEM_PROGRAM_ID ? null : await viaRpc("inspect the asset vault", () => readAccount(accounts[at.vault].pubkey, ASSET_VAULT_SIZE));
+            const { programId, epoch } = deps.policy.config;
+            return verifyVaultAccounts({ label, at, accounts, programId, epoch, account, decimals: mintInfo?.decimals, code });
+          }),
+        );
+      const refuseAttestedVault = (vault: ParsedAssetVault | null): void => {
+        if (vault && vault.depositAttester !== SYSTEM_PROGRAM_ID) throw attesterSignatureRequired(vault.depositAttester);
       };
       const currentSlot = async (): Promise<bigint> => {
         if (!deps.executor.getSlot) {
@@ -2061,11 +2040,13 @@ export function createGatewayHandler(
           let snap = await requireFreshLedger("relay");
 
           if (kind === "heavy_settle") {
-            // `[0x0E, 1]` refunds an expired ticket; `[0x0E, 0, hasMemoPage2, ...router data]` executes the swap.
+            // `[0x0E, 0, hasMemoPage2, ...router data]` executes the swap; `[0x0E, 1]` refunds an expired ticket, and
+            // `[0x0E, 2, cancel key]` one whose owner gives up the swap.
             const settleMode = settlementIxBytes[1];
             const wellFormed =
               settlementIxBytes[0] === IX_TAG.SettleDefiEscrow &&
               ((settleMode === 1 && settlementIxBytes.length === 2) ||
+                (settleMode === 2 && settlementIxBytes.length === 2 + TICKET_CANCEL_KEY_LEN) ||
                 (settleMode === 0 && settlementIxBytes.length >= 3 && settlementIxBytes[2] <= 1));
             if (!wellFormed || settlementAccounts.length < 18) {
               throw new GatewayHttpError(
@@ -2078,21 +2059,24 @@ export function createGatewayHandler(
               throw new GatewayHttpError(
                 503,
                 "POOL_PAUSED",
-                "Pool is currently paused; swap settlements are suspended, though expired tickets can still be refunded (mode=1).",
+                "Pool is currently paused; swap settlements are suspended. Your funds are safe in the swap's escrow, and refunds stay open: with the swap's cancel key at any time (mode=2), or without one after the ticket expires (mode=1).",
               );
             }
             // Anyone may settle a ticket, so whatever is wrong with this request is found out before it locks the ticket.
             verifySettlementAccounts({
               label: "0x0E SettleDefiEscrow",
-              layout: ticketSettlementLayout(programId, epoch, settlementAccounts),
+              layout: ticketSettlementLayout(programId, epoch),
               accounts: settlementAccounts,
               programId,
               epoch,
               cursor: snap,
             });
-            await viaRpc("inspect the escrow mints", async () => {
-              await deps.policy.assertRelayableMint(settlementAccounts[7].pubkey, settlementAccounts[8].pubkey);
-              await deps.policy.assertRelayableMint(settlementAccounts[14].pubkey, settlementAccounts[15].pubkey);
+            const vaults = await viaRpc("inspect the escrow mints", async () => {
+              const [src, dst] = ticketVaults(settlementAccounts);
+              return [
+                { at: src, mintInfo: await deps.policy.assertRelayableMint(src.mint, src.tokenProgram) },
+                { at: dst, mintInfo: await deps.policy.assertRelayableMint(dst.mint, dst.tokenProgram) },
+              ];
             });
             assertAccountLocks("0x0E SettleDefiEscrow", settlementAccounts, deps.policy.config.feePayer, programId, maxAccountLocks);
             const subjects: RelaySubject[] = [{ kind: "ticket", id: settlementAccounts[4].pubkey }];
@@ -2118,7 +2102,8 @@ export function createGatewayHandler(
                 memo: pageAfter("memo", settlementAccounts[17].pubkey, snap.memoPageSeq),
               },
             });
-            if (settleMode === 0) await refuseAttestedVault(settlementAccounts[12].pubkey);
+            const [, dst] = await checkVaults("0x0E SettleDefiEscrow", vaults, settlementAccounts);
+            if (settleMode === 0) refuseAttestedVault(dst.vault);
             // The swap's output, and a refund of what the router left over, each append a note; the
             // instruction names a second leaf page exactly when both can be needed at a page's end.
             const secondLeafPage = ledgerPageRef(programId, epoch, "leaf", (snap.nextSeq >>> 8) + 1).address;
@@ -2311,7 +2296,7 @@ export function createGatewayHandler(
           const mintInfos = new Map<string, OnChainMintInfo | undefined>();
           await viaRpc("inspect the relay's mints", async () => {
             const inspected = new Set<string>();
-            for (const m of plan.visibleMints) {
+            for (const m of plan.vaults) {
               const key = `${m.mint}|${m.tokenProgram}`;
               if (inspected.has(key)) continue;
               inspected.add(key);
@@ -2325,9 +2310,11 @@ export function createGatewayHandler(
               mintInfos.set(key, await deps.policy.assertRelayableMint(spec.mint, tp));
             }
           });
-          if (plan.ticketSwapInAmount !== undefined && plan.visibleMints.length > 0) {
-            const src = plan.visibleMints[0];
-            const srcInfo = mintInfos.get(`${src.mint}|${src.tokenProgram}`);
+          const mintInfoOf = (asset: { mint: string; tokenProgram: string }) => mintInfos.get(`${asset.mint}|${asset.tokenProgram}`);
+          const [srcAsset] = plan.vaults;
+          const [srcVault] = await checkVaults(`${kind} settlement`, plan.vaults.map((at) => ({ at, mintInfo: mintInfoOf(at) })), settlementAccounts);
+          if (plan.ticketSwapInAmount !== undefined && srcAsset) {
+            const srcInfo = mintInfoOf(srcAsset);
             if (srcInfo?.hasTransferFee) {
               // Evaluate reachable 2-hop open + timeout-refund fee paths:
               // 1. Open under active schedule, refund under active schedule.
@@ -2369,45 +2356,14 @@ export function createGatewayHandler(
                 }
               }
             }
-            if (plan.ticketSrcVault) {
-              const vaultInfo = await viaRpc("inspect the source AssetVault", () =>
-                readAccount(plan.ticketSrcVault!, ASSET_VAULT_SIZE),
+            const minDeposit = srcVault?.vault?.minDeposit ?? 0n;
+            if (plan.ticketSwapInAmount < minDeposit) {
+              throw new GatewayHttpError(
+                422,
+                "SWAP_BELOW_VAULT_MINIMUM",
+                `0x0D OpenDefiEscrow swapInAmount (${plan.ticketSwapInAmount}) is below the source AssetVault minimum (${minDeposit}).`,
+                { swapInAmount: plan.ticketSwapInAmount.toString(), minDeposit: minDeposit.toString() },
               );
-              if (!vaultInfo || vaultInfo.owner !== programId || vaultInfo.data.length !== ASSET_VAULT_SIZE) {
-                throw new GatewayHttpError(
-                  422,
-                  "INVALID_SOURCE_VAULT",
-                  "0x0D OpenDefiEscrow source AssetVault is missing or not a valid Audren AssetVault.",
-                  { srcVault: plan.ticketSrcVault },
-                );
-              }
-              let parsedVault: ReturnType<typeof parseAssetVault>;
-              try {
-                parsedVault = parseAssetVault(vaultInfo.data);
-              } catch {
-                throw new GatewayHttpError(
-                  422,
-                  "INVALID_SOURCE_VAULT",
-                  "0x0D OpenDefiEscrow source AssetVault account data is malformed.",
-                  { srcVault: plan.ticketSrcVault },
-                );
-              }
-              if (parsedVault.epoch !== epoch) {
-                throw new GatewayHttpError(
-                  422,
-                  "INVALID_SOURCE_VAULT",
-                  `0x0D OpenDefiEscrow source AssetVault epoch (${parsedVault.epoch}) does not match gateway epoch (${epoch}).`,
-                  { srcVault: plan.ticketSrcVault },
-                );
-              }
-              if (plan.ticketSwapInAmount < parsedVault.minDeposit) {
-                throw new GatewayHttpError(
-                  422,
-                  "SWAP_BELOW_VAULT_MINIMUM",
-                  `0x0D OpenDefiEscrow swapInAmount (${plan.ticketSwapInAmount}) is below the source AssetVault minimum (${parsedVault.minDeposit}).`,
-                  { swapInAmount: plan.ticketSwapInAmount.toString(), minDeposit: parsedVault.minDeposit.toString() },
-                );
-              }
             }
           }
           // Everything the settlement cannot succeed without is looked up once, here, and the answer
@@ -2430,8 +2386,6 @@ export function createGatewayHandler(
           );
           // Whoever the settlement pays has to be able to take it, or it fails after the operator has paid for
           // the proof. That the account exists does not say so.
-          const [srcAsset] = plan.visibleMints;
-          const fixedAccount = (role: string): string | undefined => plan.layout.fixed.find((f) => f.role === role)?.pubkey;
           const refusePayout = (address: string, why: string | undefined): void => {
             if (why === undefined) return;
             throw new GatewayHttpError(422, "RECIPIENT_CANNOT_RECEIVE", `The recipient account ${why}, so the settlement cannot pay it. Nothing was sent; pay another account.`, {
@@ -2440,7 +2394,8 @@ export function createGatewayHandler(
           };
           if (recipient && deps.executor.getAccountInfo) {
             const { address, isTokenAccount } = recipient;
-            const isVault = address === fixedAccount(isTokenAccount ? "vault token account" : "vault authority");
+            const ownIndex = isTokenAccount ? srcAsset?.token : srcAsset?.authority;
+            const isVault = ownIndex !== undefined && address === settlementAccounts[ownIndex].pubkey;
             refusePayout(address, isVault ? "is the vault the payment comes from" : undefined);
             if (isTokenAccount) {
               const account = missing.has(address) ? null : await viaRpc("inspect the recipient", () => readAccount(address, TOKEN_ACCOUNT_READ_BYTES));
@@ -2471,9 +2426,8 @@ export function createGatewayHandler(
             );
           }
           // An `ImtShard` no nullifier has been written to yet is created, and its rent paid, by the settlement.
-          const shardsUsed = new Set(nullifiers.map((nf) => nf[0]));
           const imtShards = deps.sync.getImt().shards;
-          const newShards = [...shardsUsed].filter((shard) => imtShards[shard].nextIdx() <= 1);
+          const newShards = [...new Set(nullifiers.map(imtShardOf))].filter((shard) => imtShards[shard].claimed() === 0);
           // Ledger pages this settlement is the first to need are opened inside it.
           const ledgerOpens = ledgerOpensFor(
             programId,
@@ -2524,7 +2478,7 @@ export function createGatewayHandler(
               cmBob: pv.cmBob,
               hasBob: pv.hasBob,
               pubTotal: pv.pubTotal,
-              pubAsset: pv.pubAsset,
+              pubAsset: srcVault?.assetId ?? [0, 0],
               proofBytes,
             });
             if (!verified) {
@@ -2551,7 +2505,7 @@ export function createGatewayHandler(
             nOut: plan.nOut,
             kemCount: plan.kemCount,
             missingAtaCount,
-            assetMints: plan.visibleMints.map((m) => m.mint),
+            assetMints: plan.vaults.map((v) => v.mint),
             proofBytes: proofBytes.length,
             ledgerOpens,
             feeMintInfo: mintInfos.get(`${plan.feeMint}|${plan.feeTokenProgram}`),
@@ -2734,12 +2688,12 @@ export function createGatewayHandler(
             !cardInfo ||
             cardInfo.owner !== deps.policy.config.programId ||
             cardInfo.data.length !== CARD_ACCOUNT_SIZE ||
-            new TextDecoder().decode(cardInfo.data.subarray(0, 8)) !== CARD_MAGIC
+            new TextDecoder().decode(cardInfo.data.subarray(0, 8)) !== MAGIC.CARD
           ) {
             throw new GatewayHttpError(
               400,
               "INVALID_CARD_ACCOUNT",
-              "CardAccount at index 1 is missing, closed, or not a valid active 288-byte Audren CardAccount.",
+              "CardAccount at index 1 is missing, closed, or not an open Audren Card.",
             );
           }
           const cardAssetKind = cardInfo.data[72];
@@ -2830,6 +2784,7 @@ export function createGatewayHandler(
             }
           }
 
+          let dstMintInfo: OnChainMintInfo | undefined;
           if (cardOpcode === IX_TAG.CardSwap) {
             // 0x12 accounts: payer, card, card token account, destination token account, source mint,
             // source token program, destination mint, destination token program, router program, ...
@@ -2843,7 +2798,7 @@ export function createGatewayHandler(
               throw new GatewayHttpError(400, "INVALID_CARD_ACCOUNTS", "0x12 CardSwap account #7 must be SPL Token or Token-2022.");
             }
             // The mint the card swaps into is relayed under the same mint policy as the one it holds.
-            await viaRpc("inspect the destination mint", () => deps.policy.assertRelayableMint(accounts[6].pubkey, accounts[7].pubkey));
+            dstMintInfo = await viaRpc("inspect the destination mint", () => deps.policy.assertRelayableMint(accounts[6].pubkey, accounts[7].pubkey));
           }
 
           const card = parseCardState(cardInfo.data);
@@ -2857,8 +2812,12 @@ export function createGatewayHandler(
             expectedEpoch: deps.policy.config.epoch,
             currentSlot: () => viaRpc("read the current slot", currentSlot),
           });
-          // The Vault's place among the six Vault accounts at the end, which have just been checked.
-          if (reShields) await refuseAttestedVault(accounts[accounts.length - 3].pubkey);
+          if (reShields) {
+            // The Vault's place is among the six pool accounts at the end; the swap pays straight into its token account.
+            const at = { mint: accounts[6].pubkey, tokenProgram: accounts[7].pubkey, vault: accounts.length - 3, token: 3 };
+            const [dst] = await checkVaults("0x12 CardSwap", [{ at, mintInfo: dstMintInfo }], accounts, "INVALID_CARD_ACCOUNTS");
+            refuseAttestedVault(dst.vault);
+          }
 
           // The recipient's account is looked up once, here; the gateway's own fee account is looked
           // up by the fee quote, and created exactly when the quote priced it.

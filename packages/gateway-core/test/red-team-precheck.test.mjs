@@ -3,8 +3,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  createGmaAddressDeriver,
-  DEFAULT_PROGRAM_ID,
   deriveAssociatedTokenAddress,
   GmaSyncEngine,
   InMemoryCounterStore,
@@ -19,14 +17,8 @@ import {
 } from "../dist/index.js";
 import {
   ASSET_KIND,
-  ASSET_VAULT_SIZE,
   CARD_PROOF_LEN,
-  CHECKPOINT_RING_SIZE,
-  COMPACT_MEMO_PAGE_SIZE,
-  CT_PAGE_HDR,
-  CT_PAGE_SIZE,
   deriveAssetId,
-  digestToBytes,
   hashRouterSpec,
   ixCardPay,
   ixCardReclaim,
@@ -36,22 +28,18 @@ import {
   ixOpenDefiEscrow,
   ixSpendMasp,
   ixStartResumableSpend,
-  LEAF_PAGE_HDR,
-  LEAF_PAGE_SIZE,
-  MAGIC,
-  MASP_ACT_BP_OFF,
-  MASP_POOL_SIZE,
-  MASP_ROOTS_OFF,
-  POOL_CONFIG_SIZE,
-  RedundantForestClient,
+  ticketCancelHash,
 } from "@audren-xyz/sdk";
-import { b64, CHAIN_ACCOUNTS, ledgerSync, post, signCardIx, signCardReclaim, usedLedger } from "./fixtures.mjs";
+import { blankWitness, b64, CHAIN_ACCOUNTS, ledgerSync, post, signCardIx, signCardReclaim, usedLedger } from "./fixtures.mjs";
 import {
   assetOf,
+  atomicSwap,
+  CANCEL_KEY,
   CHANGE_BACKUP,
   COMPACT_MEMO,
   DIGEST,
   directExit,
+  ESCROW_SALT,
   heavyOpen,
   heavySettle,
   newKey,
@@ -70,77 +58,14 @@ import {
   vaultAccountData,
   XWING_MAIL,
 } from "./relay-harness.mjs";
+import { SimulatedLedger } from "./simulated-ledger.mjs";
 
-const TE = new TextEncoder();
+const SALTED = { escrowSalt: ESCROW_SALT, cancelHash: ticketCancelHash(CANCEL_KEY) };
 
+/** A synced ledger of `leafCount` notes with one checkpoint, taken after the first `pinnedSeq` of them. */
 function buildSyncWithCheckpoint({ leafCount = 300, pinnedSeq = 10 }) {
-  const forest = new RedundantForestClient();
-  const leafPages = [];
-  const numLeafPages = Math.ceil(leafCount / 256);
-  for (let p = 0; p < numLeafPages; p++) {
-    const buf = new Uint8Array(LEAF_PAGE_SIZE);
-    buf.set(TE.encode(MAGIC.LEAF), 0);
-    const dv = new DataView(buf.buffer);
-    dv.setUint32(8, 0, true);
-    dv.setUint32(12, p, true);
-    const count = Math.min(256, leafCount - p * 256);
-    dv.setUint16(16, count, true);
-    for (let i = 0; i < count; i++) {
-      const idx = p * 256 + i;
-      const cm = [idx + 1, 2, 3, 4, 5, 6, 7, 8];
-      forest.append(cm);
-      buf.set(digestToBytes(cm), LEAF_PAGE_HDR + i * 32);
-    }
-    leafPages.push(buf);
-  }
-  const pool = new Uint8Array(MASP_POOL_SIZE);
-  pool.set(TE.encode(MAGIC.POOL), 0);
-  const pdv = new DataView(pool.buffer);
-  pdv.setUint32(8, 0, true);
-  pool[14] = forest.sealedCount;
-  pdv.setUint32(16, forest.nextSeq, true);
-  pool.set(forest.digits, 20);
-  for (let i = 0; i < 44; i++) pdv.setUint32(MASP_ACT_BP_OFF + i * 4, forest.activeBasePos[i], true);
-  for (let i = 0; i < 256; i++) pool.set(digestToBytes(forest.roots[i]), MASP_ROOTS_OFF + i * 32);
-
-  const cfg = new Uint8Array(POOL_CONFIG_SIZE);
-  cfg.set(TE.encode(MAGIC.CFG), 0);
-
-  const ckpt = new Uint8Array(CHECKPOINT_RING_SIZE);
-  ckpt.set(TE.encode(MAGIC.CKPT), 0);
-  const kdv = new DataView(ckpt.buffer);
-  ckpt[13] = 1;
-  ckpt[14] = 1;
-  kdv.setBigUint64(16, 420n, true);
-  kdv.setUint32(64, pinnedSeq, true);
-  kdv.setBigUint64(68, 420n, true);
-
-  const memo0 = new Uint8Array(COMPACT_MEMO_PAGE_SIZE);
-  memo0.set(TE.encode(MAGIC.CMP), 0);
-  const ct0 = new Uint8Array(CT_PAGE_SIZE);
-  ct0.set(TE.encode(MAGIC.CTP), 0);
-  new DataView(ct0.buffer).setUint16(16, CT_PAGE_HDR, true);
-
-  const addrs = createGmaAddressDeriver(DEFAULT_PROGRAM_ID, { epoch: 0 });
-  const engine = new GmaSyncEngine(
-    {
-      async getMultipleAccounts(list) {
-        return list.map((k) => {
-          if (k === addrs.maspPoolPda) return pool;
-          if (k === addrs.poolConfigPda) return cfg;
-          if (k === addrs.checkpointRingPda) return ckpt;
-          for (let p = 0; p < leafPages.length; p++) {
-            if (k === addrs.leafPagePda(p).address) return leafPages[p];
-          }
-          if (k === addrs.memoPagePda(0).address) return memo0;
-          if (k === addrs.ctPagePda(0).address) return ct0;
-          return null;
-        });
-      },
-    },
-    addrs,
-  );
-  return engine;
+  const ledger = new SimulatedLedger().addNotes(pinnedSeq).pinCheckpoint().addNotes(leafCount - pinnedSeq);
+  return new GmaSyncEngine(ledger.provider(), ledger.addrs);
 }
 
 test("1a: getForestSnapshotAt enforces useCheckpoint vs RootHistory exclusivity", async () => {
@@ -163,8 +88,8 @@ test("1b: router rejects paused pools pre-upload while preserving soft-pause exi
   const softGw = routedGateway({ sync: usedLedger({ paused: 1 }) });
   const privSpend = ixSpendMasp({
     programId: PID, payer: softGw.op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, liveNextSeq: 8, liveNfCount: 1,
-    nf1: nf(0x91), imtWit1: new Uint8Array(104), cmChg: DIGEST, sb55: CHANGE_BACKUP, memoPage1: 0,
-    assetKind: ASSET_KIND.NATIVE_SOL, assetId: deriveAssetId(SYSTEM_PROGRAM_ID),
+    nf1: nf(0x91), imtWit1: blankWitness(1), cmChg: DIGEST, sb55: CHANGE_BACKUP, memoPage1: 0,
+    assetKind: ASSET_KIND.NATIVE_SOL, assetId: deriveAssetId(SYSTEM_PROGRAM_ID, 9),
     proofBuf: { address: WSOL_MINT, autoClose: true }, proofInline: new Uint8Array(0),
   });
   const softPrivRes = await relayVault(softGw.handler, "spend", privSpend);
@@ -220,12 +145,12 @@ test("1c: router rejects mismatched or all-zero boundRelayer before upload on 0x
   const recip = newKey();
   const start = ixStartResumableSpend({
     programId: PID, payer: gw.op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, pstateNonce: 1n, nf1: nfA,
-    pubAmount: 1_000_000n, recipient: recip, assetId: deriveAssetId(SYSTEM_PROGRAM_ID), proofBuf: WSOL_MINT,
+    pubAmount: 1_000_000n, recipient: recip, assetId: deriveAssetId(SYSTEM_PROGRAM_ID, 9), proofBuf: WSOL_MINT,
     boundRelayer: foreignRelayer,
   });
   const finish = ixFinishResumableSpend({
     programId: PID, payer: gw.op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, proofState: start.proofStateAddress,
-    proofBuf: WSOL_MINT, liveNextSeq: 8, liveNfCount: 1, nf1: nfA, imtWit1: new Uint8Array(104), hasChg: false,
+    proofBuf: WSOL_MINT, liveNextSeq: 8, liveNfCount: 1, nf1: nfA, imtWit1: blankWitness(1), hasChg: false,
     hasBob: false, pubAmount: 1_000_000n, recipient: recip, ...assetOf(false),
   });
   const r13 = await gw.handler(post("/v1/relay/vault", {
@@ -242,12 +167,12 @@ test("1c: router rejects mismatched or all-zero boundRelayer before upload on 0x
   const { routerIxHash, routerAccsHash } = hashRouterSpec(routerIxData, routerAccs);
   const openForeign = ixOpenDefiEscrow({
     programId: PID, payer: gw.op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, targetSeq: 8, liveNextSeq: 8, liveNfCount: 1,
-    nf1: nf(0x84), imtWit1: new Uint8Array(72), swapInAmount: 1_000_000n, relayerFee: 5_000_000n, minOut: 1n,
+    nf1: nf(0x84), imtWit1: blankWitness(0), swapInAmount: 1_000_000n, relayerFee: 5_000_000n, minOut: 1n,
     expirySlot: 100_000n, refundLeftover: true, nRouter: routerAccs.length,
-    srcAssetId: deriveAssetId(USDC), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
+    srcAssetId: deriveAssetId(USDC, 6), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
     escrowSrcAta: routerAccs[0].pubkey, escrowDstAta: routerAccs[1].pubkey,
-    dstAssetId: deriveAssetId(WSOL_MINT), routerProg: ROUTER_PROGRAM, routerIxHash, routerAccsHash,
-    recBundle: new Uint8Array(146).fill(1), feeAta: usdcAta(gw.op.publicKey),
+    dstAssetId: deriveAssetId(WSOL_MINT, 9), routerProg: ROUTER_PROGRAM, routerIxHash, routerAccsHash,
+    recBundle: new Uint8Array(146).fill(1), ...SALTED, feeAta: usdcAta(gw.op.publicKey),
     proofInline: new Uint8Array(0), boundRelayer: foreignRelayer,
   });
   const r0d = await relayVault(gw.handler, "heavy_open", openForeign);
@@ -268,12 +193,12 @@ test("1d: 0x0D validates expirySlot range and applies mintPolicy to ensureAtas d
       escrowAuth,
       ix: ixOpenDefiEscrow({
         programId: PID, payer: gw.op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, targetSeq: 8, liveNextSeq: 8, liveNfCount: 1,
-        nf1: nf(nfByte), imtWit1: new Uint8Array(72), swapInAmount: 1_000_000n, relayerFee: 5_000_000n, minOut: 1n,
+        nf1: nf(nfByte), imtWit1: blankWitness(0), swapInAmount: 1_000_000n, relayerFee: 5_000_000n, minOut: 1n,
         expirySlot, refundLeftover: true, nRouter: routerAccs.length,
-        srcAssetId: deriveAssetId(USDC), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
+        srcAssetId: deriveAssetId(USDC, 6), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
         escrowSrcAta: routerAccs[0].pubkey, escrowDstAta: routerAccs[1].pubkey,
-        dstAssetId: deriveAssetId(WSOL_MINT), routerProg: ROUTER_PROGRAM, routerIxHash, routerAccsHash,
-        recBundle: new Uint8Array(146).fill(1), feeAta: usdcAta(gw.op.publicKey), proofInline: new Uint8Array(0),
+        dstAssetId: deriveAssetId(WSOL_MINT, 9), routerProg: ROUTER_PROGRAM, routerIxHash, routerAccsHash,
+        recBundle: new Uint8Array(146).fill(1), ...SALTED, feeAta: usdcAta(gw.op.publicKey), proofInline: new Uint8Array(0),
       }),
     };
   };
@@ -311,12 +236,12 @@ test("1e: 0x13/0x14 rejects invalid ttlSlots, forbidden flags/extFlags, tampered
       programId: PID, payer: gw.op.publicKey, epoch: 0, suiteId: SUITE_2IN_UNION, pstateNonce: 1n,
       ttlSlots: overrides.ttlSlots ?? 600n, nf1, nf2, cmChg: DIGEST, cmBob: DIGEST,
       pubAmount: 1_000_000n, relayerFee: 100_000n, recipient: recip, feeDest,
-      assetId: deriveAssetId(USDC), sb55: CHANGE_BACKUP, bobCh55: COMPACT_MEMO, proofBuf: WSOL_MINT,
+      assetId: deriveAssetId(USDC, 6), sb55: CHANGE_BACKUP, bobCh55: COMPACT_MEMO, proofBuf: WSOL_MINT,
     });
     const finish = ixFinishResumableSpend({
       programId: PID, payer: gw.op.publicKey, epoch: 0, suiteId: SUITE_2IN_UNION,
       proofState: start.proofStateAddress, proofBuf: WSOL_MINT, liveNextSeq: 8, liveNfCount: 1,
-      nf1, imtWit1: new Uint8Array(104), nf2: { nf: nf2, imtWit: new Uint8Array(104) },
+      nf1, imtWit1: blankWitness(1), nf2: { nf: nf2, imtWit: blankWitness(1) },
       hasChg: true, hasBob: true, pubAmount: 1_000_000n, relayerFee: 100_000n,
       recipient: overrides.finishRecipient ?? recip, feeDest: overrides.finishFeeDest ?? feeDest,
       ...assetOf(true), sb55: overrides.finishSb55 ?? CHANGE_BACKUP, bobCh55: overrides.finishBobCh55 ?? COMPACT_MEMO,
@@ -472,12 +397,12 @@ test("1f: 0x04 and 0x05 reject invalid flags, zero amounts, and router firewall 
   const escAccs = routerAccounts(nf05, 8);
   const badRouter05 = ixExecViaEscrowMasp({
     programId: PID, payer: gw.op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, targetSeq: 8, liveNextSeq: 8, liveNfCount: 1,
-    nf1: nf05, imtWit1: new Uint8Array(72), swapInAmount: 1_000n, relayerFee: 0n, minOut: 1n, refundLeftover: true,
-    srcAssetId: deriveAssetId(USDC), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
+    nf1: nf05, imtWit1: blankWitness(0), swapInAmount: 1_000n, relayerFee: 0n, minOut: 1n, refundLeftover: true,
+    srcAssetId: deriveAssetId(USDC, 6), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
     escrowSrcAta: escAccs[0].pubkey, escrowDstAta: escAccs[1].pubkey,
-    dstAssetId: deriveAssetId(WSOL_MINT), dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID,
+    dstAssetId: deriveAssetId(WSOL_MINT, 9), dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID,
     routerProg: PID, routerAccs: escAccs, routerIxData: new Uint8Array(8).fill(1),
-    recBundle: new Uint8Array(146).fill(1), memoPage1: 0, proofInline: new Uint8Array(0),
+    recBundle: new Uint8Array(146).fill(1), escrowSalt: ESCROW_SALT, memoPage1: 0, proofInline: new Uint8Array(0),
   });
   assert.throws(
     () => parseSettlementPlan({ kind: "escrow", settlementIxBytes: badRouter05.data, settlementAccounts: badRouter05.keys }),
@@ -486,17 +411,47 @@ test("1f: 0x04 and 0x05 reject invalid flags, zero amounts, and router firewall 
 
   const foreign05 = ixExecViaEscrowMasp({
     programId: PID, payer: gw.op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, targetSeq: 8, liveNextSeq: 8, liveNfCount: 1,
-    nf1: nf05, imtWit1: new Uint8Array(72), swapInAmount: 1_000n, relayerFee: 0n, minOut: 1n, refundLeftover: true,
-    srcAssetId: deriveAssetId(USDC), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
+    nf1: nf05, imtWit1: blankWitness(0), swapInAmount: 1_000n, relayerFee: 0n, minOut: 1n, refundLeftover: true,
+    srcAssetId: deriveAssetId(USDC, 6), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
     escrowSrcAta: escAccs[0].pubkey, escrowDstAta: escAccs[1].pubkey,
-    dstAssetId: deriveAssetId(WSOL_MINT), dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID,
+    dstAssetId: deriveAssetId(WSOL_MINT, 9), dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID,
     routerProg: ROUTER_PROGRAM, routerAccs: escAccs, routerIxData: new Uint8Array(8).fill(1),
-    recBundle: new Uint8Array(146).fill(1), memoPage1: 0, proofInline: new Uint8Array(0), boundRelayer: newKey(),
+    recBundle: new Uint8Array(146).fill(1), escrowSalt: ESCROW_SALT, memoPage1: 0, proofInline: new Uint8Array(0), boundRelayer: newKey(),
   });
   const r05 = await relayVault(gw.handler, "escrow", foreign05);
   assert.equal(r05.status, 400);
   assert.equal((await r05.json()).error, "RELAYER_MISMATCH");
   assert.equal(gw.calls.vault, 0);
+});
+
+test("1g: a swap whose header has no escrow salt, or whose ticket nobody could cancel, is refused before anything is sent", async () => {
+  const gw = routedGateway();
+  const without = (bytes, at, length) => Uint8Array.from([...bytes.subarray(0, at), ...bytes.subarray(at + length)]);
+  const refused = async (kind, ix) => {
+    const res = await relayVault(gw.handler, kind, ix);
+    const { error, message } = await res.json();
+    assert.deepEqual([res.status, error], [400, "INVALID_SETTLEMENT_IX"], message);
+    return message;
+  };
+  const routerIxData = new Uint8Array(16).fill(1);
+  const routerAccs = routerAccounts(nf(0x57), 8);
+  const swap = atomicSwap(gw.op, 0x56);
+  const open = heavyOpen(gw.op, 0x57, { routerAccs, routerIxData, relayerFee: 5_000_000n });
+  assert.deepEqual(swap.data.slice(72, 104), ESCROW_SALT);
+  assert.deepEqual([open.data.slice(320, 352), open.data.slice(352, 384)], [SALTED.escrowSalt, SALTED.cancelHash]);
+  await refused("escrow", { ...swap, data: without(swap.data, 72, 32) });
+  await refused("heavy_open", { ...open, data: without(open.data, 320, 32) });
+  await refused("heavy_open", { ...open, data: without(open.data, 320, 64) });
+  assert.match(await refused("heavy_open", { ...open, data: open.data.slice().fill(0, 352, 384) }), /cancel_hash.*Nothing was sent and your funds are safe/);
+
+  // Another salt means another escrow authority: the accounts named here are then not this swap's.
+  for (const [kind, ix, at] of [["escrow", swap, 72], ["heavy_open", open, 320]]) {
+    const res = await relayVault(gw.handler, kind, { ...ix, data: ix.data.slice().fill(9, at, at + 32) });
+    assert.deepEqual([res.status, (await res.json()).error], [400, "INVALID_SETTLEMENT_ACCOUNTS"], kind);
+  }
+  assert.equal(gw.calls.vault, 0);
+  assert.equal(await gw.policy.getDailySponsoredLamports(), 0n);
+  for (const [kind, ix] of [["escrow", swap], ["heavy_open", open]]) assert.equal((await relayVault(gw.handler, kind, ix)).status, 200, `${kind}, as the SDK builds it`);
 });
 
 test("Alpha #1 & #2 Gateway guards: refuse 0x0D near epoch capacity and refuse Token-2022 2-hop dust rounding to zero", async () => {
@@ -533,12 +488,13 @@ test("Alpha #1 & #2 Gateway guards: refuse 0x0D near epoch capacity and refuse T
   const { routerIxHash, routerAccsHash } = hashRouterSpec(routerIxData, rAccs);
   const dustOpen = ixOpenDefiEscrow({
     programId: PID, payer: t22Gw.op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, targetSeq: 8, liveNextSeq: 8, liveNfCount: 1,
-    nf1: nfT22, imtWit1: new Uint8Array(72), swapInAmount: 2n, relayerFee: 5_000_000n, minOut: 1n, expirySlot: 100_000n,
-    refundLeftover: true, nRouter: rAccs.length, srcAssetId: deriveAssetId(t22Mint), srcMint: t22Mint, srcTokProg: t22Prog,
-    escrowSrcAta: rAccs[0].pubkey, escrowDstAta: rAccs[1].pubkey, dstAssetId: deriveAssetId(WSOL_MINT),
-    routerProg: ROUTER_PROGRAM, routerIxHash, routerAccsHash, recBundle: new Uint8Array(146).fill(1),
+    nf1: nfT22, imtWit1: blankWitness(0), swapInAmount: 2n, relayerFee: 5_000_000n, minOut: 1n, expirySlot: 100_000n,
+    refundLeftover: true, nRouter: rAccs.length, srcAssetId: deriveAssetId(t22Mint, 6), srcMint: t22Mint, srcTokProg: t22Prog,
+    escrowSrcAta: rAccs[0].pubkey, escrowDstAta: rAccs[1].pubkey, dstAssetId: deriveAssetId(WSOL_MINT, 9),
+    routerProg: ROUTER_PROGRAM, routerIxHash, routerAccsHash, recBundle: new Uint8Array(146).fill(1), ...SALTED,
     feeAta: usdcAta(t22Gw.op.publicKey), proofInline: new Uint8Array(0),
   });
+  CHAIN_ACCOUNTS.set(dustOpen.keys[7].pubkey, vaultAccountData({ mint: t22Mint, tokenProgram: t22Prog, assetKind: ASSET_KIND.TOKEN_2022 }));
   const rDust = await relayVault(t22Gw.handler, "heavy_open", dustOpen);
   assert.equal(rDust.status, 422);
   assert.equal((await rDust.json()).error, "DUST_SWAP_AMOUNT");
@@ -653,12 +609,13 @@ test("Round 2 Blue Team: scheduled Token-2022 fees, 64-merge RootHistory cap, ch
   const { routerIxHash: rihS, routerAccsHash: rahS } = hashRouterSpec(routerIxData, rAccsSched);
   const schedOpen = ixOpenDefiEscrow({
     programId: PID, payer: schedGw.op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, targetSeq: 8, liveNextSeq: 8, liveNfCount: 1,
-    nf1: nfSched, imtWit1: new Uint8Array(72), swapInAmount: 3n, relayerFee: 5_000_000n, minOut: 1n, expirySlot: 100_000n,
-    refundLeftover: true, nRouter: rAccsSched.length, srcAssetId: deriveAssetId(t22Mint), srcMint: t22Mint, srcTokProg: t22Prog,
-    escrowSrcAta: rAccsSched[0].pubkey, escrowDstAta: rAccsSched[1].pubkey, dstAssetId: deriveAssetId(WSOL_MINT),
-    routerProg: ROUTER_PROGRAM, routerIxHash: rihS, routerAccsHash: rahS, recBundle: new Uint8Array(146).fill(1),
+    nf1: nfSched, imtWit1: blankWitness(0), swapInAmount: 3n, relayerFee: 5_000_000n, minOut: 1n, expirySlot: 100_000n,
+    refundLeftover: true, nRouter: rAccsSched.length, srcAssetId: deriveAssetId(t22Mint, 6), srcMint: t22Mint, srcTokProg: t22Prog,
+    escrowSrcAta: rAccsSched[0].pubkey, escrowDstAta: rAccsSched[1].pubkey, dstAssetId: deriveAssetId(WSOL_MINT, 9),
+    routerProg: ROUTER_PROGRAM, routerIxHash: rihS, routerAccsHash: rahS, recBundle: new Uint8Array(146).fill(1), ...SALTED,
     feeAta: usdcAta(schedGw.op.publicKey), proofInline: new Uint8Array(0),
   });
+  CHAIN_ACCOUNTS.set(schedOpen.keys[7].pubkey, vaultAccountData({ mint: t22Mint, tokenProgram: t22Prog, assetKind: ASSET_KIND.TOKEN_2022 }));
   const rSched = await relayVault(schedGw.handler, "heavy_open", schedOpen);
   assert.equal(rSched.status, 422);
   assert.equal((await rSched.json()).error, "DUST_SWAP_AMOUNT");
@@ -674,16 +631,14 @@ test("Round 2 Blue Team: scheduled Token-2022 fees, 64-merge RootHistory cap, ch
   const minVaultGw = routedGateway();
   const rAccsMin = routerAccounts(nf(0x34), 8);
   const openBelowMin = heavyOpen(minVaultGw.op, 0x34, { routerAccs: rAccsMin, routerIxData, relayerFee: 5_000_000n, swapInAmount: 500n });
-  const vaultRaw = new Uint8Array(ASSET_VAULT_SIZE);
-  vaultRaw.set(TE.encode(MAGIC.VAULT), 0);
-  new DataView(vaultRaw.buffer).setBigUint64(128, 10_000n, true); // minDeposit = 10,000
-  CHAIN_ACCOUNTS.set(openBelowMin.keys[7].pubkey, { owner: PID, lamports: 3_000_000n, data: vaultRaw });
+  const sourceVault = openBelowMin.keys[7].pubkey;
+  CHAIN_ACCOUNTS.set(sourceVault, vaultAccountData({ minDeposit: 10_000n }));
   try {
     const rBelowMin = await relayVault(minVaultGw.handler, "heavy_open", openBelowMin);
     assert.equal(rBelowMin.status, 422);
     assert.equal((await rBelowMin.json()).error, "SWAP_BELOW_VAULT_MINIMUM");
   } finally {
-    CHAIN_ACCOUNTS.delete(openBelowMin.keys[7].pubkey);
+    CHAIN_ACCOUNTS.set(sourceVault, vaultAccountData());
   }
 
   // LOW #1: 0x05 atomic swap is NOT blocked by 0x0D's EPOCH_NEAR_CAPACITY headroom
@@ -706,12 +661,12 @@ test("Round 2 Blue Team: scheduled Token-2022 fees, 64-merge RootHistory cap, ch
   const escAccs = routerAccounts(nf05, 8);
   const atomic05 = ixExecViaEscrowMasp({
     programId: PID, payer: nearCap05Gw.op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, targetSeq: nearCapSeq,
-    liveNextSeq: nearCapSeq, liveNfCount: 1, nf1: nf05, imtWit1: new Uint8Array(72), swapInAmount: 1_000n,
-    relayerFee: 0n, minOut: 1n, refundLeftover: false, srcAssetId: deriveAssetId(USDC), srcMint: USDC,
+    liveNextSeq: nearCapSeq, liveNfCount: 1, nf1: nf05, imtWit1: blankWitness(0), swapInAmount: 1_000n,
+    relayerFee: 0n, minOut: 1n, refundLeftover: false, srcAssetId: deriveAssetId(USDC, 6), srcMint: USDC,
     srcTokProg: SPL_TOKEN_PROGRAM_ID, escrowSrcAta: escAccs[0].pubkey, escrowDstAta: escAccs[1].pubkey,
-    dstAssetId: deriveAssetId(WSOL_MINT), dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID,
+    dstAssetId: deriveAssetId(WSOL_MINT, 9), dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID,
     routerProg: ROUTER_PROGRAM, routerAccs: escAccs, routerIxData: new Uint8Array(8).fill(1),
-    recBundle: new Uint8Array(146).fill(1), memoPage1: 0, proofInline: new Uint8Array(0),
+    recBundle: new Uint8Array(146).fill(1), escrowSalt: ESCROW_SALT, memoPage1: 0, proofInline: new Uint8Array(0),
   });
   const r05Cap = await relayVault(nearCap05Gw.handler, "escrow", atomic05);
   assert.equal(r05Cap.status, 200, "atomic 0x05 swap must NOT be blocked by 0x0D ticket epoch-capacity guard");
@@ -747,7 +702,7 @@ test("Round 2 Blue Team: scheduled Token-2022 fees, 64-merge RootHistory cap, ch
   const reclaimBase = ixCardReclaim({
     programId: PID, payer: liveCardGw.op.publicKey, cardPda: liveCard.cardPdaAddress, assetKind: ASSET_KIND.SPL_TOKEN,
     cardAta: liveCard.cardAta, mint: USDC, tokenProg: SPL_TOKEN_PROGRAM_ID, reclaimDest: WSOL_MINT,
-    coldSig: signCardReclaim(liveCard.cardPdaAddress, WSOL_MINT),
+    coldSig: signCardReclaim(WSOL_MINT),
   });
   const rTrailing = await liveCardGw.handler(post("/v1/relay/card", {
     instructionBase64: b64(reclaimBase.data),
@@ -798,27 +753,25 @@ test("Round 2 Blue Team: scheduled Token-2022 fees, 64-merge RootHistory cap, ch
   });
   const ckpt256Spend = ixSpendMasp({
     programId: PID, payer: ckpt256Gw.op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, useCheckpoint: true, targetSeq: 255,
-    liveNextSeq: 256, liveNfCount: 0, nf1: nf(0x36), imtWit1: new Uint8Array(104), cmChg: DIGEST, sb55: CHANGE_BACKUP,
-    memoPage1: 0, assetKind: ASSET_KIND.NATIVE_SOL, assetId: deriveAssetId(SYSTEM_PROGRAM_ID),
+    liveNextSeq: 256, liveNfCount: 0, nf1: nf(0x36), imtWit1: blankWitness(1), cmChg: DIGEST, sb55: CHANGE_BACKUP,
+    memoPage1: 0, assetKind: ASSET_KIND.NATIVE_SOL, assetId: deriveAssetId(SYSTEM_PROGRAM_ID, 9),
     proofBuf: { address: WSOL_MINT, autoClose: true }, proofInline: new Uint8Array(0),
   });
   const r256 = await relayVault(ckpt256Gw.handler, "spend", ckpt256Spend);
   assert.equal(r256.status, 200, "checkpoint refresh 255->256 must succeed with refreshed leaf page planning");
   assert.ok(openedDuringRelay.some((p) => p.kind === "leaf" && p.pageId === 1), "refreshed 255->256 spend must open LeafPage #1");
 
-  // Round 3 MEDIUM #4: missing source AssetVault on 0x0D MUST be rejected with 422 INVALID_SOURCE_VAULT pre-upload!
+  // Round 3 MEDIUM #4: a source AssetVault that is not there is refused with 422 VAULT_NOT_FOUND pre-upload!
   const missingVaultGw = routedGateway();
-  const rAccsMissing = routerAccounts(nf(0x37), 8);
-  const openMissingVault = heavyOpen(missingVaultGw.op, 0x37, { routerAccs: rAccsMissing, routerIxData, relayerFee: 5_000_000n, seedSrcVault: false });
-  const prevVault = CHAIN_ACCOUNTS.get(openMissingVault.keys[7].pubkey);
-  CHAIN_ACCOUNTS.delete(openMissingVault.keys[7].pubkey);
+  const openMissingVault = heavyOpen(missingVaultGw.op, 0x37, { routerAccs: routerAccounts(nf(0x37), 8), routerIxData, relayerFee: 5_000_000n });
+  CHAIN_ACCOUNTS.delete(sourceVault);
   try {
     const rMissingVault = await relayVault(missingVaultGw.handler, "heavy_open", openMissingVault);
     assert.equal(rMissingVault.status, 422);
-    assert.equal((await rMissingVault.json()).error, "INVALID_SOURCE_VAULT");
+    assert.equal((await rMissingVault.json()).error, "VAULT_NOT_FOUND");
     assert.equal(missingVaultGw.calls.vault, 0);
   } finally {
-    if (prevVault) CHAIN_ACCOUNTS.set(openMissingVault.keys[7].pubkey, prevVault);
+    CHAIN_ACCOUNTS.set(sourceVault, vaultAccountData());
   }
 
   // Round 3 MEDIUM #5: custom executor without getSlot MUST NOT allow expired 0x04 validUntilSlot or 0x0D expirySlot!
@@ -869,13 +822,13 @@ test("Round 2 Blue Team: scheduled Token-2022 fees, 64-merge RootHistory cap, ch
   const { routerIxHash: rihV, routerAccsHash: rahV } = hashRouterSpec(routerIxData, rAccsSolv);
   const solventOpen = ixOpenDefiEscrow({
     programId: PID, payer: solventGw.op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, targetSeq: 8, liveNextSeq: 8, liveNfCount: 1,
-    nf1: nfSolv, imtWit1: new Uint8Array(72), swapInAmount: 3n, relayerFee: 5_000_000n, minOut: 1n, expirySlot: 1_060n,
-    refundLeftover: true, nRouter: rAccsSolv.length, srcAssetId: deriveAssetId(t22MintSolvent), srcMint: t22MintSolvent, srcTokProg: t22Prog,
-    escrowSrcAta: rAccsSolv[0].pubkey, escrowDstAta: rAccsSolv[1].pubkey, dstAssetId: deriveAssetId(WSOL_MINT),
-    routerProg: ROUTER_PROGRAM, routerIxHash: rihV, routerAccsHash: rahV, recBundle: new Uint8Array(146).fill(1),
+    nf1: nfSolv, imtWit1: blankWitness(0), swapInAmount: 3n, relayerFee: 5_000_000n, minOut: 1n, expirySlot: 1_060n,
+    refundLeftover: true, nRouter: rAccsSolv.length, srcAssetId: deriveAssetId(t22MintSolvent, 6), srcMint: t22MintSolvent, srcTokProg: t22Prog,
+    escrowSrcAta: rAccsSolv[0].pubkey, escrowDstAta: rAccsSolv[1].pubkey, dstAssetId: deriveAssetId(WSOL_MINT, 9),
+    routerProg: ROUTER_PROGRAM, routerIxHash: rihV, routerAccsHash: rahV, recBundle: new Uint8Array(146).fill(1), ...SALTED,
     feeAta: deriveAssociatedTokenAddress(solventGw.op.publicKey, t22MintSolvent, t22Prog), proofInline: new Uint8Array(0),
   });
-  CHAIN_ACCOUNTS.set(solventOpen.keys[7].pubkey, vaultAccountData());
+  CHAIN_ACCOUNTS.set(solventOpen.keys[7].pubkey, vaultAccountData({ mint: t22MintSolvent, tokenProgram: t22Prog, assetKind: ASSET_KIND.TOKEN_2022 }));
   try {
     const rSolv = await relayVault(solventGw.handler, "heavy_open", solventOpen);
     assert.equal(rSolv.status, 200, "solvent 3-unit ticket with 250 bps active and 4,000 bps activating 431,000 slots later must be accepted");

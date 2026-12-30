@@ -3,20 +3,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  ASSET_KIND, assetVaultPda, deriveAssetId, escrowAuthPda, imtShardPda, nfPagePda, SUITE_1IN_UNION, vaultAtaPda, vaultAuthPda,
+  ASSET_KIND, assetVaultPda, deriveAssetId, deriveNativeSolAssetId, imtShardOf, imtShardPda, nfPagePda, SUITE_1IN_UNION, vaultAtaPda, vaultAuthPda,
 } from "@audren-xyz/sdk";
-import { deriveAssociatedTokenAddress, SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, WSOL_MINT } from "../dist/index.js";
+import { deriveAssociatedTokenAddress, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, WSOL_MINT } from "../dist/index.js";
 import { b64, post } from "./fixtures.mjs";
 import {
-  atomicSwap, createdAtas, directExit, heavyOpen, heavySettle, liveGateway, mockChain, newKey, nf, PID, relayVault, resumableSpend, routerAccounts,
+  atomicSwap, createdAtas, directExit, escrowOf, heavyOpen, heavySettle, liveGateway, mockChain, newKey, nf, PID, relayVault, resumableSpend, routerAccounts,
   tokenAccountData, USDC, usdcAta, vaultAccountData,
 } from "./relay-harness.mjs";
 
 const PROOF = b64(new Uint8Array(15_103).fill(7));
-const [USDC_ID, WSOL_ID] = [deriveAssetId(USDC), deriveAssetId(WSOL_MINT)];
+const [USDC_ID, WSOL_ID] = [deriveAssetId(USDC, 6), deriveAssetId(WSOL_MINT, 9)];
 const [SRC_VAULT, DST_VAULT] = [assetVaultPda(PID, 0, USDC_ID).address, assetVaultPda(PID, 0, WSOL_ID).address];
 const [SRC_VAULT_ATA, DST_VAULT_ATA] = [vaultAtaPda(PID, 0, USDC_ID).address, vaultAtaPda(PID, 0, WSOL_ID).address];
-const escrowOf = (nfByte) => escrowAuthPda(PID, 0, nf(nfByte)).address;
+const escrowAt = (nfByte) => escrowOf(nf(nfByte));
 const wsolAta = (owner) => deriveAssociatedTokenAddress(owner, WSOL_MINT, SPL_TOKEN_PROGRAM_ID);
 const routerIxData = new Uint8Array(8).fill(3);
 
@@ -75,7 +75,7 @@ test("The escrow accounts of a swap must be clean accounts of its escrow authori
   for (const [i, kind] of ["escrow", "heavy_open"].entries()) {
     await t.test(kind, async () => {
       const nfByte = 0xb0 + i;
-      const owner = escrowOf(nfByte);
+      const owner = escrowAt(nfByte);
       for (const [side, address, mint] of [["source", usdcAta(owner), USDC], ["destination", wsolAta(owner), WSOL_MINT]]) {
         for (const [what, account] of [
           ["frozen", tokenAccountData({ mint, owner, state: 2 })],
@@ -99,9 +99,9 @@ test("The escrow accounts of a swap must be clean accounts of its escrow authori
     });
   }
   await t.test("one that nobody creates is named, with what to ask for", async () => {
-    const out = await attempt("heavy_open", 0xb2, { missing: [wsolAta(escrowOf(0xb2))] });
+    const out = await attempt("heavy_open", 0xb2, { missing: [wsolAta(escrowAt(0xb2))] });
     refusedFree(out, 400, "INVALID_SETTLEMENT_ACCOUNTS", "missing");
-    assert.match(out.message, new RegExp(`ensureAtas \\(owner ${escrowOf(0xb2)}, mint ${WSOL_MINT}`));
+    assert.match(out.message, new RegExp(`ensureAtas \\(owner ${escrowAt(0xb2)}, mint ${WSOL_MINT}`));
   });
 });
 
@@ -113,9 +113,9 @@ test("A swap route that uses the pool's own accounts is refused before the uploa
     ["the source vault's authority", route(vaultAuthPda(PID, 0, USDC_ID).address, false)],
     ["the source vault's token account", route(SRC_VAULT_ATA)],
     ["the destination vault's token account", route(DST_VAULT_ATA)],
-    ["the escrow authority as writable", route(escrowOf(0xb8))],
+    ["the escrow authority as writable", route(escrowAt(0xb8))],
     // Neither exists before this very settlement creates it, so nothing but its address tells what it is.
-    ["the nullifier shard", route(imtShardPda(PID, 0, 0xb8).address)],
+    ["the nullifier shard", route(imtShardPda(PID, 0, imtShardOf(nf(0xb8))).address)],
     ["the nullifier page", route(nfPagePda(PID, 0, 0).address)],
     ["any account of the Audren program", route(DST_VAULT, false)],
   ]) {
@@ -124,6 +124,36 @@ test("A swap route that uses the pool's own accounts is refused before the uploa
   }
   const { ix } = await attempt("escrow", 0xb8);
   refusedFree(await attempt("escrow", 0xb8, { missing: [ix.keys[16].pubkey] }), 400, "INVALID_SETTLEMENT_ACCOUNTS", "a swap program that does not exist");
+});
+
+test("Native SOL named with a token program and token accounts, which the program refuses, never gets to the upload", async (t) => {
+  const sol = deriveNativeSolAssetId();
+  const vaultAccounts = [assetVaultPda(PID, 0, sol).address, vaultAuthPda(PID, 0, sol).address, vaultAtaPda(PID, 0, sol).address, SYSTEM_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID];
+  /** `ix`, whose source vault is account #`vault` and whose source escrow is #`escrow`, as if its mint were the System Program. */
+  const asSol = (ix, nfByte, vault, escrow) => {
+    [...vaultAccounts.entries()].forEach(([i, pubkey]) => { ix.keys[vault + i] = { ...ix.keys[vault + i], pubkey }; });
+    if (escrow) ix.keys[escrow] = { ...ix.keys[escrow], pubkey: deriveAssociatedTokenAddress(escrowAt(nfByte), SYSTEM_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID) };
+    return ix;
+  };
+  const cases = {
+    escrow: (op) => asSol(atomicSwap(op, 0xb1), 0xb1, 6, 12),
+    heavy_open: (op) => {
+      const ix = asSol(heavyOpen(op, 0xb2, { routerAccs: routerAccounts(nf(0xb2), 8), routerIxData, relayerFee: 50_000_000n }), 0xb2, 7, 13);
+      ix.keys[16] = { ...ix.keys[16], pubkey: op.publicKey };
+      return ix;
+    },
+    exit: (op) => asSol(directExit(op, { nfByte: 0xb3, token: true, recipient: newKey() }), 0xb3, 6),
+  };
+  for (const [kind, build] of Object.entries(cases)) {
+    await t.test(kind, async () => {
+      const chain = mockChain();
+      const gw = liveGateway({ chain, pricingMode: kind === "heavy_open" ? "cost-recovery" : "subsidized" });
+      const res = await relayVault(gw.handler, kind, build(gw.op), { proofBase64: PROOF });
+      refusedFree({ chain, http: res.status, ...(await res.json()) }, 400, "INVALID_SETTLEMENT_ACCOUNTS", kind);
+    });
+  }
+  const plain = await attempt("exit", 0xb4, { token: false, recipient: newKey() });
+  assert.equal(plain.http, 200, `native SOL as it is: ${plain.message}`);
 });
 
 test("What a vault does not let out is refused before the upload, for a withdrawal and for a swap", async () => {

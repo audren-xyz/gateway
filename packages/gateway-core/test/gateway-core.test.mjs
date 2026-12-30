@@ -1,5 +1,5 @@
 import test from "node:test";
-import { holdLamports, remoteStore } from "./relay-harness.mjs";
+import { CANCEL_KEY, ESCROW_SALT, holdLamports, remoteStore } from "./relay-harness.mjs";
 import assert from "node:assert/strict";
 import {
   AudrenLedgerState,
@@ -60,46 +60,33 @@ import {
   buildAndSignV2Transaction,
   buildSetComputeUnitLimitIx,
   buildSystemTransferIx,
-  CHECKPOINT_RING_SIZE,
   COMPACT_MEMO_CAP,
-  COMPACT_MEMO_ENTRY,
-  COMPACT_MEMO_HDR,
   COMPACT_MEMO_PAGE_SIZE,
-  computeHistoryChainStep,
-  CT_PAGE_HDR,
   CT_PAGE_SIZE,
   digestToBytes,
-  DOM_MEMO_CHAIN,
   generateEd25519Signer,
-  IMT_SHARD_SIZE,
+  imtWitnessLen,
   ixExecViaEscrowMasp,
   ixFinishResumableSpend,
   ixOpenDefiEscrow,
   ixSpendMasp,
   ixStartResumableSpend,
-  LEAF_PAGE_HDR,
   LEAF_PAGE_SIZE,
   MAGIC,
   MASP_ACT_BP_OFF,
   MASP_POOL_SIZE,
   MASP_ROOTS_OFF,
-  MEMO_FLAG,
-  NF_PAGE_HDR,
-  NF_PAGE_SIZE,
   nfPagePda,
-  POOL_CFG_AUTH_MEMO_COUNT_OFF,
-  POOL_CFG_AUTH_VERSION_OFF,
-  POOL_CFG_AUTH_VERSION_V1,
-  POOL_CFG_MEMO_HEAD_OFF,
-  POOL_CONFIG_SIZE,
   ASSET_KIND,
   deriveNativeSolAssetId,
   deriveAssetId,
   SPEND_FLAGS,
   STEALTH_XWING_MAIL_LEN,
+  ticketCancelHash,
 } from "@audren-xyz/sdk";
 
 import {
+  blankWitness,
   b64,
   cardAccountData,
   cardPayIx,
@@ -111,8 +98,10 @@ import {
   relayExecutorMock,
   rentInspector,
   rpcFetch,
+  poolConfigData,
   usedLedger,
   vaultBody,
+  witnessesFrom,
 } from "./fixtures.mjs";
 
 import { SimulatedLedger } from "./simulated-ledger.mjs";
@@ -125,117 +114,25 @@ function emptyChain({ method, params }) {
   return result === undefined ? undefined : Response.json({ jsonrpc: "2.0", id: 1, result });
 }
 
-function buildMockEpochAccounts({ leafCount = 225, spentNfs = [], memoCount = 0 } = {}) {
-  const forest = new RedundantForestClient();
-  const imt = new ImtClient();
-
-  const leafPage = new Uint8Array(LEAF_PAGE_SIZE);
-  leafPage.set(TE.encode(MAGIC.LEAF), 0);
-  const ldv = new DataView(leafPage.buffer);
-  ldv.setUint32(8, 0, true);
-  ldv.setUint32(12, 0, true);
-  ldv.setUint16(16, leafCount, true);
-  for (let i = 0; i < leafCount; i++) {
-    const cm = [i + 1, 2, 3, 4, 5, 6, 7, 8];
-    forest.append(cm);
-    leafPage.set(digestToBytes(cm), LEAF_PAGE_HDR + i * 32);
-  }
-
-  const nfPage = new Uint8Array(NF_PAGE_SIZE);
-  nfPage.set(TE.encode(MAGIC.NF_PAGE), 0);
-  const ndv = new DataView(nfPage.buffer);
-  ndv.setUint32(8, 0, true);
-  ndv.setUint32(12, 0, true);
-  ndv.setUint16(16, spentNfs.length, true);
-  const touchedShards = new Map();
-  for (let i = 0; i < spentNfs.length; i++) {
-    const nf = spentNfs[i];
-    imt.insert(nf);
-    nfPage.set(nf, NF_PAGE_HDR + i * 32);
-    touchedShards.set(nf[0], true);
-  }
-
-  const shardAccounts = new Map();
-  for (const s of touchedShards.keys()) {
-    const sh = imt.shards[s];
-    const buf = new Uint8Array(IMT_SHARD_SIZE);
-    buf.set(TE.encode(MAGIC.IMT), 0);
-    const sdv = new DataView(buf.buffer);
-    sdv.setUint32(8, 0, true);
-    buf[12] = s;
-    sdv.setUint32(16, sh.nextIdx(), true);
-    buf.set(sh.root(), 32);
-    shardAccounts.set(s, buf);
-  }
-
-  const pool = new Uint8Array(MASP_POOL_SIZE);
-  pool.set(TE.encode(MAGIC.POOL), 0);
-  const pdv = new DataView(pool.buffer);
-  pdv.setUint32(8, 0, true);
-  pool[14] = forest.sealedCount;
-  pdv.setUint32(16, forest.nextSeq, true);
-  pool.set(forest.digits, 20);
-  pdv.setUint32(32, spentNfs.length, true);
-  for (let i = 0; i < 44; i++) pdv.setUint32(MASP_ACT_BP_OFF + i * 4, forest.activeBasePos[i], true);
-  for (let i = 0; i < 256; i++) pool.set(digestToBytes(forest.roots[i]), MASP_ROOTS_OFF + i * 32);
-
-  const cfg = new Uint8Array(POOL_CONFIG_SIZE);
-  cfg.set(TE.encode(MAGIC.CFG), 0);
-  const cdv = new DataView(cfg.buffer);
-  cdv.setUint32(8, 0, true);
-  cfg[13] = 0; // PAUSE_LIVE
-
-  const ckpt = new Uint8Array(CHECKPOINT_RING_SIZE);
-  ckpt.set(TE.encode(MAGIC.CKPT), 0);
-  const kdv = new DataView(ckpt.buffer);
-  kdv.setUint32(8, 0, true);
-  ckpt[13] = 1; // head = 1
-  ckpt[14] = 1; // count = 1
-  kdv.setBigUint64(16, 420n, true); // last_pin_slot
-  // Entry 0 at CKPT_RING_HDR (64): seq = leafCount, slot = 420
-  kdv.setUint32(64, leafCount, true);
-  kdv.setBigUint64(68, 420n, true);
-
-  const memo0 = new Uint8Array(COMPACT_MEMO_PAGE_SIZE);
-  memo0.set(TE.encode(MAGIC.CMP), 0);
-  new DataView(memo0.buffer).setUint16(16, memoCount, true);
-
-  const ct0 = new Uint8Array(CT_PAGE_SIZE);
-  ct0.set(TE.encode(MAGIC.CTP), 0);
-  new DataView(ct0.buffer).setUint16(16, CT_PAGE_HDR, true);
-
-  return { pool, cfg, ckpt, leafPage, nfPage, memo0, ct0, shardAccounts, forest, imt };
+/** A ledger with this much on it, and a checkpoint of its newest note. */
+function epochOf({ leafCount = 225, spentNfs = [], memoCount = 0 } = {}) {
+  const ledger = new SimulatedLedger();
+  ledger.addNotes(leafCount).addMemos(memoCount).spend(...spentNfs).pinCheckpoint();
+  return ledger;
 }
 
 test("A fresh witness is refused with 409 for a nullifier that has been spent, and built for one that has not", async () => {
   const addrs = createGmaAddressDeriver(DEFAULT_PROGRAM_ID, { epoch: 0 });
   const spent = new Uint8Array(32).fill(0x11);
-  const mock = buildMockEpochAccounts({ leafCount: 4, spentNfs: [spent] });
+  const ledger = epochOf({ leafCount: 4, spentNfs: [spent] });
   const priorities = [];
   const engine = new GmaSyncEngine(
-    {
-      async getMultipleAccounts(list, opts) {
-        priorities.push(opts?.priority);
-        return list.map((k) => {
-          if (k === addrs.maspPoolPda) return mock.pool;
-          if (k === addrs.poolConfigPda) return mock.cfg;
-          if (k === addrs.checkpointRingPda) return mock.ckpt;
-          if (k === addrs.leafPagePda(0).address) return mock.leafPage;
-          if (k === addrs.nfPagePda(0).address) return mock.nfPage;
-          if (k === addrs.memoPagePda(0).address) return mock.memo0;
-          if (k === addrs.ctPagePda(0).address) return mock.ct0;
-          for (const [shard, data] of mock.shardAccounts) {
-            if (k === addrs.imtShardPda(shard).address) return data;
-          }
-          return null;
-        });
-      },
-    },
+    { async getMultipleAccounts(list, opts) { priorities.push(opts?.priority); return ledger.read(list); } },
     addrs,
   );
   let outcome;
   try {
-    outcome = await engine.freshWitnesses(spent);
+    outcome = await engine.freshWitnesses([spent]);
   } catch (e) {
     outcome = e;
   }
@@ -243,42 +140,25 @@ test("A fresh witness is refused with 409 for a nullifier that has been spent, a
   assert.equal(outcome.status, 409);
   assert.equal(outcome.code, "NULLIFIER_ALREADY_SPENT");
   const unspent = new Uint8Array(32).fill(0x33);
-  const fresh = await engine.freshWitnesses(unspent, new Uint8Array(32).fill(0x34));
-  assert.equal((fresh.wit1.length - 72) % 32, 0);
-  assert.equal((fresh.wit2.length - 72) % 32, 0);
+  const fresh = await engine.freshWitnesses([unspent, spent.with(0, 0x51)]);
+  assert.deepEqual(fresh.witnesses.map((w) => w.length), [imtWitnessLen(0), imtWitnessLen(1)], "an unused shard, and the one the spent nullifier is in");
+  assert.deepEqual([fresh.nfCount, [...fresh.shards.keys()]], [1, [0x33, 0x11]]);
   assert.ok(priorities.every((p) => p === "relay"), "a settlement's ledger read uses the calls reserved for relays");
 });
 
-test("GmaSyncEngine verifies O(1) Forest + 256-Shard IMT via NullifierPage, names the pages to open from 85% full, and relays adaptive 4/8/12 kB & ML-DSA-44", async () => {
+test("GmaSyncEngine verifies O(1) Forest + 64-Shard IMT via NullifierPage, names the pages to open from 85% full, and relays adaptive 4/8/12 kB & ML-DSA-44", async () => {
   const pid = DEFAULT_PROGRAM_ID;
   const addrs = createGmaAddressDeriver(pid, { epoch: 0 });
   const nfA = new Uint8Array(32).fill(0x11);
   const nfB = new Uint8Array(32).fill(0x22);
-  const mock = buildMockEpochAccounts({ leafCount: 225, spentNfs: [nfA, nfB], memoCount: 112 }); // 87.9% leaf, 87.5% memo!
-
-  const provider = {
-    async getMultipleAccounts(list) {
-      return list.map((k) => {
-        if (k === addrs.maspPoolPda) return mock.pool;
-        if (k === addrs.poolConfigPda) return mock.cfg;
-        if (k === addrs.checkpointRingPda) return mock.ckpt;
-        if (k === addrs.leafPagePda(0).address) return mock.leafPage;
-        if (k === addrs.nfPagePda(0).address) return mock.nfPage;
-        if (k === addrs.memoPagePda(0).address) return mock.memo0;
-        if (k === addrs.ctPagePda(0).address) return mock.ct0;
-        for (const [s, d] of mock.shardAccounts) {
-          if (k === addrs.imtShardPda(s).address) return d;
-        }
-        return null;
-      });
-    },
-  };
+  const ledger = epochOf({ leafCount: 225, spentNfs: [nfA, nfB], memoCount: 112 }); // 87.9% leaf, 87.5% memo!
+  const provider = { getMultipleAccounts: async (list) => ledger.read(list) };
 
   const sync = new GmaSyncEngine(provider, addrs);
   const snap = await sync.sync();
   assert.equal(snap.nextSeq, 225);
   assert.equal(snap.nfCount, 2);
-  assert.equal(snap.forestRootHex, bytesToHex(mock.forest.snapshotHash()));
+  assert.equal(snap.forestRootHex, bytesToHex(ledger.forest.snapshotHash()));
   assert.deepEqual(snap.checkpointSeqs, [225]);
   assert.ok(snap.leafPageFillPct >= 85 && snap.memoPageFillPct >= 85);
   assert.deepEqual(
@@ -289,12 +169,11 @@ test("GmaSyncEngine verifies O(1) Forest + 256-Shard IMT via NullifierPage, name
 
   // The program moves on to the next memo or mail page when one fills, whether or not that page
   // exists yet. A missing current page is the first thing to open, and never stops the sync.
-  const missingActive = new GmaSyncEngine(
-    { getMultipleAccounts: async (list) => (await provider.getMultipleAccounts(list)).map((acc, i) => ([addrs.memoPagePda(0).address, addrs.ctPagePda(0).address].includes(list[i]) ? null : acc)) },
-    addrs,
-  );
+  const full = epochOf({ leafCount: 225, memoCount: COMPACT_MEMO_CAP });
+  const unopened = [addrs.memoPagePda(1).address, addrs.ctPagePda(0).address];
+  const missingActive = new GmaSyncEngine({ getMultipleAccounts: async (list) => full.read(list).map((acc, k) => (unopened.includes(list[k]) ? null : acc)) }, addrs);
   const gap = await missingActive.sync();
-  assert.deepEqual(gap.pagesToOpen.map((p) => [p.kind, p.pageId]), [["leaf", 1], ["memo", 0], ["ct", 0]]);
+  assert.deepEqual(gap.pagesToOpen.map((p) => [p.kind, p.pageId]), [["leaf", 1], ["memo", 1], ["ct", 0]]);
   assert.equal(gap.pages.activeMemoPageExists, false);
   assert.equal(gap.pages.activeCtPageExists, false);
 
@@ -302,7 +181,7 @@ test("GmaSyncEngine verifies O(1) Forest + 256-Shard IMT via NullifierPage, name
   const opEd = parseOperatorSecretKey("11".repeat(32), "ed25519");
   const nfNew = new Uint8Array(32).fill(0x55);
   const witNew = sync.getImt().buildWitness(nfNew);
-  assert.equal(witNew.length, 72, "Empty shard Depth-30 witness is 72 B (72 + 0*32)");
+  assert.equal(witNew.length, 76, "the witness of an empty shard is only its header");
   const baseIx = ixSpendMasp({
     programId: pid,
     payer: opEd.publicKey,
@@ -328,7 +207,7 @@ test("GmaSyncEngine verifies O(1) Forest + 256-Shard IMT via NullifierPage, name
     programId: pid,
     operatorSigner: opEd,
     maxTxSize: SOLANA_TX_V1_MAX_SIZE,
-    refreshWitness: async (n1) => ({ wit1: sync.getImt().buildWitness(n1), nfCount: 2 }),
+    refreshWitness: witnessesFrom(() => sync.getImt(), () => 2),
     async fetch(_u, init) {
       const body = JSON.parse(String(init?.body ?? "{}"));
       if (body.method === "getLatestBlockhash") return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: { blockhash: WSOL_MINT } } }));
@@ -367,7 +246,7 @@ test("GmaSyncEngine verifies O(1) Forest + 256-Shard IMT via NullifierPage, name
     programId: pid,
     operatorSigner: opEd,
     maxTxSize: SOLANA_TX_SIZE_12KB,
-    refreshWitness: async (n1) => ({ wit1: sync.getImt().buildWitness(n1), nfCount: 2 }),
+    refreshWitness: witnessesFrom(() => sync.getImt(), () => 2),
     async fetch(_u, init) {
       const body = JSON.parse(String(init?.body ?? "{}"));
       if (body.method === "getLatestBlockhash") return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: { blockhash: WSOL_MINT } } }));
@@ -406,7 +285,7 @@ test("GmaSyncEngine verifies O(1) Forest + 256-Shard IMT via NullifierPage, name
     programId: pid,
     operatorSigner: opPq,
     maxTxSize: SOLANA_TX_SIZE_12KB,
-    refreshWitness: async (n1) => ({ wit1: sync.getImt().buildWitness(n1), nfCount: 2 }),
+    refreshWitness: witnessesFrom(() => sync.getImt(), () => 2),
     async fetch(_u, init) {
       const body = JSON.parse(String(init?.body ?? "{}"));
       if (body.method === "getLatestBlockhash") return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: { blockhash: WSOL_MINT } } }));
@@ -441,27 +320,8 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
   const pid = DEFAULT_PROGRAM_ID;
   const addrs = createGmaAddressDeriver(pid);
   const op = parseOperatorSecretKey("33".repeat(32));
-  const mock = buildMockEpochAccounts({ leafCount: 5 });
-  const sync = new GmaSyncEngine(
-    {
-      async getMultipleAccounts(list) {
-        return list.map((k) =>
-          k === addrs.maspPoolPda
-            ? mock.pool
-            : k === addrs.poolConfigPda
-              ? mock.cfg
-              : k === addrs.leafPagePda(0).address
-                ? mock.leafPage
-                : k === addrs.memoPagePda(0).address
-                  ? mock.memo0
-                  : k === addrs.ctPagePda(0).address
-                    ? mock.ct0
-                    : null,
-        );
-      },
-    },
-    addrs,
-  );
+  const ledger = epochOf({ leafCount: 5 });
+  const sync = new GmaSyncEngine({ getMultipleAccounts: async (list) => ledger.read(list) }, addrs);
   await sync.sync();
 
   // Token-2022 TransferFee (5%) + PermanentDelegate parsing
@@ -561,7 +421,7 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
     liveNextSeq: 5,
     liveNfCount: 0,
     nf1: new Uint8Array(32).fill(9),
-    imtWit1: new Uint8Array(72),
+    imtWit1: blankWitness(0),
     relayerFee: 50_000n,
     assetKind: ASSET_KIND.NATIVE_SOL,
     assetId: deriveNativeSolAssetId(),
@@ -588,7 +448,7 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
     baseIxBytes: xwingSpendIx.data,
     baseAccounts: xwingSpendIx.keys,
     operator: op.publicKey,
-    freshWit1: new Uint8Array(72),
+    freshWitnesses: [blankWitness(0)],
     freshNfCount: 0,
     proofInlineTail: new Uint8Array(16).fill(0xab),
     proofBuf: { address: WSOL_MINT, autoClose: true },
@@ -611,7 +471,7 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
     liveNextSeq: 5,
     liveNfCount: 0,
     nf1: new Uint8Array(32).fill(7),
-    imtWit1: new Uint8Array(104),
+    imtWit1: blankWitness(1),
     pubAmount: 1000n,
     relayerFee: 0n,
     assetKind: ASSET_KIND.NATIVE_SOL,
@@ -636,15 +496,15 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
 
   // Witness endpoint supports both 1-in and 2-in, including checkpointSeqs on single-input!
   const w1 = await (await handler(new Request("https://gw.test/v1/witness", { method: "POST", body: JSON.stringify({ nf0Hex: "aa".repeat(32) }) }))).json();
-  assert.equal(Buffer.from(w1.witness0Base64, "base64").length, 72);
+  assert.equal(Buffer.from(w1.witness0Base64, "base64").length, 76);
   assert.ok(Array.isArray(w1.checkpointSeqs), "Single-input /v1/witness MUST include checkpointSeqs");
   const w2 = await (await handler(new Request("https://gw.test/v1/witness", { method: "POST", body: JSON.stringify({ nf0Hex: "aa".repeat(32), nf1Hex: "bb".repeat(32) }) }))).json();
-  assert.equal(Buffer.from(w2.witness1Base64, "base64").length, 72);
+  assert.equal(Buffer.from(w2.witness1Base64, "base64").length, 76);
   assert.ok(Array.isArray(w2.checkpointSeqs));
 
   // Unused imports check
   assert.ok(AudrenLedgerState && hexToBytes("0011").length === 2 && SUITE_2IN_UNION === 3 && SOLANA_TX_SIZE_SIMD_0742 === 8192);
-  assert.ok(USDC_MINT_MAINNET && deriveAssociatedTokenAddress(op.publicKey, USDC_MINT_MAINNET) && deriveAssetId(USDC_MINT_MAINNET));
+  assert.ok(USDC_MINT_MAINNET && deriveAssociatedTokenAddress(op.publicKey, USDC_MINT_MAINNET) && deriveAssetId(USDC_MINT_MAINNET, 6));
   assert.ok(measureV1TxSize({ feePayer: op.publicKey, instructions: [], heapSize: SOLANA_TX_V1_ZK_HEAP_SIZE }).fits);
   const v1WithHeap = compileAndSignV1Tx({
     signer: op,
@@ -692,8 +552,8 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
     liveNextSeq: 255,
     liveNfCount: 255,
     nf1: nf1R,
-    imtWit1: new Uint8Array(72),
-    nf2: { nf: nf2R, imtWit: new Uint8Array(72) },
+    imtWit1: blankWitness(0),
+    nf2: { nf: nf2R, imtWit: blankWitness(0) },
     hasChg: true,
     hasBob: true,
     relayerFee: 50_000n,
@@ -723,9 +583,9 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
     programId: pid,
     operatorSigner: op,
     maxTxSize: SOLANA_TX_V1_MAX_SIZE,
-    refreshWitness: async () => {
+    refreshWitness: async (nullifiers) => {
       sentAtRefresh.push(sentResumable.length);
-      return { wit1: new Uint8Array(72), wit2: new Uint8Array(72), nfCount: 255 };
+      return witnessesFrom(() => new ImtClient(), () => 255)(nullifiers);
     },
     async fetch(_u, init) {
       const body = JSON.parse(String(init?.body ?? "{}"));
@@ -775,23 +635,24 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
     liveNextSeq: 10,
     liveNfCount: 255,
     nf1: new Uint8Array(32).fill(1),
-    imtWit1: new Uint8Array(72),
+    imtWit1: blankWitness(0),
     swapInAmount: 100n,
     relayerFee: 500n,
     minOut: 90n,
     refundLeftover: false,
-    srcAssetId: deriveAssetId(USDC_MINT_MAINNET),
+    srcAssetId: deriveAssetId(USDC_MINT_MAINNET, 6),
     srcMint: USDC_MINT_MAINNET,
     srcTokProg: SPL_TOKEN_PROGRAM_ID,
     escrowSrcAta: op.publicKey,
     escrowDstAta: WSOL_MINT,
-    dstAssetId: deriveAssetId(WSOL_MINT),
+    dstAssetId: deriveAssetId(WSOL_MINT, 9),
     dstMint: WSOL_MINT,
     dstTokProg: SPL_TOKEN_PROGRAM_ID,
     routerProg: USDC_MINT_MAINNET,
     routerAccs: [{ pubkey: op.publicKey, isSigner: false, isWritable: false }],
     routerIxData: new Uint8Array([1]),
     recBundle: new Uint8Array(146).fill(1),
+    escrowSalt: ESCROW_SALT,
     feeAta: op.publicKey,
     memoPage1: 0,
     proofInline: new Uint8Array(0),
@@ -805,7 +666,7 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
     baseIxBytes: escCkpt.data,
     baseAccounts: escCkpt.keys,
     operator: op.publicKey,
-    freshWit1: new Uint8Array(72),
+    freshWitnesses: [blankWitness(0)],
     freshNfCount: 256,
     proofInlineTail: new Uint8Array(0),
   });
@@ -822,23 +683,25 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
     liveNextSeq: 10,
     liveNfCount: 255,
     nf1: new Uint8Array(32).fill(1),
-    imtWit1: new Uint8Array(72),
+    imtWit1: blankWitness(0),
     swapInAmount: 100n,
     relayerFee: 500n,
     minOut: 90n,
     expirySlot: 1000n,
     refundLeftover: false,
     nRouter: 1,
-    srcAssetId: deriveAssetId(USDC_MINT_MAINNET),
+    srcAssetId: deriveAssetId(USDC_MINT_MAINNET, 6),
     srcMint: USDC_MINT_MAINNET,
     srcTokProg: SPL_TOKEN_PROGRAM_ID,
     escrowSrcAta: op.publicKey,
     escrowDstAta: WSOL_MINT,
-    dstAssetId: deriveAssetId(WSOL_MINT),
+    dstAssetId: deriveAssetId(WSOL_MINT, 9),
     routerProg: USDC_MINT_MAINNET,
     routerIxHash: new Uint8Array(32),
     routerAccsHash: new Uint8Array(32),
     recBundle: new Uint8Array(146).fill(1),
+    escrowSalt: ESCROW_SALT,
+    cancelHash: ticketCancelHash(CANCEL_KEY),
     feeAta: op.publicKey,
     proofInline: new Uint8Array(0),
   });
@@ -851,7 +714,7 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
     baseIxBytes: openCkpt.data,
     baseAccounts: openCkpt.keys,
     operator: op.publicKey,
-    freshWit1: new Uint8Array(72),
+    freshWitnesses: [blankWitness(0)],
     freshNfCount: 256,
     proofInlineTail: new Uint8Array(0),
   });
@@ -905,27 +768,8 @@ test("Setup instructions are refused, an intermediate timeout cleans up and thro
   const addrs = createGmaAddressDeriver(pid, { epoch: 0 });
   const op = parseOperatorSecretKey("44".repeat(32));
   const spentNf = new Uint8Array(32).fill(0xaa);
-  const mock = buildMockEpochAccounts({ leafCount: 8, spentNfs: [spentNf] });
-  const sync = new GmaSyncEngine(
-    {
-      async getMultipleAccounts(list) {
-        return list.map((k) => {
-          if (k === addrs.maspPoolPda) return mock.pool;
-          if (k === addrs.poolConfigPda) return mock.cfg;
-          if (k === addrs.checkpointRingPda) return mock.ckpt;
-          if (k === addrs.leafPagePda(0).address) return mock.leafPage;
-          if (k === addrs.nfPagePda(0).address) return mock.nfPage;
-          if (k === addrs.memoPagePda(0).address) return mock.memo0;
-          if (k === addrs.ctPagePda(0).address) return mock.ct0;
-          for (const [s, d] of mock.shardAccounts) {
-            if (k === addrs.imtShardPda(s).address) return d;
-          }
-          return null;
-        });
-      },
-    },
-    addrs,
-  );
+  const ledger = epochOf({ leafCount: 8, spentNfs: [spentNf] });
+  const sync = new GmaSyncEngine({ getMultipleAccounts: async (list) => ledger.read(list) }, addrs);
   await sync.sync();
 
   const inspector = {
@@ -1015,8 +859,8 @@ test("Setup instructions are refused, an intermediate timeout cleans up and thro
     liveNextSeq: 8,
     liveNfCount: 1,
     nf1: nfFresh,
-    imtWit1: new Uint8Array(72),
-    nf2: { nf: nfFresh2, imtWit: new Uint8Array(72) },
+    imtWit1: blankWitness(0),
+    nf2: { nf: nfFresh2, imtWit: blankWitness(0) },
     hasChg: false,
     hasBob: false,
     relayerFee: BigInt(qNative.totalFeeAtomic) * 2n,
@@ -1079,7 +923,7 @@ test("Setup instructions are refused, an intermediate timeout cleans up and thro
     liveNextSeq: 8,
     liveNfCount: 1,
     nf1: spentNf,
-    imtWit1: new Uint8Array(72),
+    imtWit1: blankWitness(0),
     pubAmount: 500_000n,
     relayerFee: BigInt(qNative.totalFeeAtomic),
     assetKind: ASSET_KIND.NATIVE_SOL,
@@ -1111,7 +955,7 @@ test("Setup instructions are refused, an intermediate timeout cleans up and thro
     programId: pid,
     operatorSigner: op,
     confirmTimeoutMs: 50,
-    refreshWitness: async () => ({ wit1: new Uint8Array(72), wit2: new Uint8Array(72), nfCount: 1 }),
+    refreshWitness: witnessesFrom(() => new ImtClient(), () => 1),
     async fetch(_u, init) {
       const body = JSON.parse(String(init?.body ?? "{}"));
       if (body.method === "getLatestBlockhash") return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: { blockhash: WSOL_MINT } } }));
@@ -1519,14 +1363,14 @@ test("parseSettlementPlan validUntilSlot (0x04/0x05/0x13), strict wire guards, f
   const { signer: op } = generateEd25519Signer();
   const pid = "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt";
   const usdcMint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
-  const solAsset = deriveAssetId(SYSTEM_PROGRAM_ID);
+  const solAsset = deriveAssetId(SYSTEM_PROGRAM_ID, 9);
   const nf1 = new Uint8Array(32).fill(0x31);
   const nf2 = new Uint8Array(32).fill(0x32);
 
   // 1. 0x04 SpendMasp with validUntilSlot + relayerFee parses exact offsets & validUntilSlot!
   const ix04 = ixSpendMasp({
     programId: pid, payer: op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION,
-    targetSeq: 7, liveNextSeq: 7, liveNfCount: 0, nf1, imtWit1: new Uint8Array(72),
+    targetSeq: 7, liveNextSeq: 7, liveNfCount: 0, nf1, imtWit1: blankWitness(0),
     pubAmount: 500_000n, relayerFee: 10_000n, assetKind: ASSET_KIND.NATIVE_SOL, assetId: solAsset,
     recipient: op.publicKey, feeDest: op.publicKey, proofInline: new Uint8Array(32),
     validUntilSlot: 482_500n,
@@ -1549,8 +1393,8 @@ test("parseSettlementPlan validUntilSlot (0x04/0x05/0x13), strict wire guards, f
   const ix14 = ixFinishResumableSpend({
     programId: pid, payer: op.publicKey, epoch: 0, suiteId: SUITE_2IN_UNION,
     proofState: proofStateAddress, proofBuf: op.publicKey, autoCloseProof: true,
-    liveNextSeq: 7, liveNfCount: 0, nf1, imtWit1: new Uint8Array(72),
-    nf2: { nf: nf2, imtWit: new Uint8Array(72) }, hasChg: false, hasBob: false,
+    liveNextSeq: 7, liveNfCount: 0, nf1, imtWit1: blankWitness(0),
+    nf2: { nf: nf2, imtWit: blankWitness(0) }, hasChg: false, hasBob: false,
     pubAmount: 500_000n, relayerFee: 12_000n, assetKind: ASSET_KIND.NATIVE_SOL, assetId: solAsset,
     recipient: op.publicKey, feeDest: op.publicKey,
   });
@@ -1567,11 +1411,11 @@ test("parseSettlementPlan validUntilSlot (0x04/0x05/0x13), strict wire guards, f
   // 3. 0x05 ExecViaEscrowMasp with validUntilSlot parses trailing validUntilSlot!
   const ix05 = ixExecViaEscrowMasp({
     programId: pid, payer: op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, targetSeq: 7, liveNextSeq: 7, liveNfCount: 0,
-    nf1, imtWit1: new Uint8Array(72), swapInAmount: 100n, relayerFee: 5n, minOut: 50n, refundLeftover: true,
+    nf1, imtWit1: blankWitness(0), swapInAmount: 100n, relayerFee: 5n, minOut: 50n, refundLeftover: true,
     srcAssetId: solAsset, srcMint: usdcMint, srcTokProg: SPL_TOKEN_PROGRAM_ID,
     escrowSrcAta: op.publicKey, escrowDstAta: WSOL_MINT, dstAssetId: solAsset,
     dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID, routerProg: op.publicKey,
-    routerAccs: [{ pubkey: WSOL_MINT, isSigner: false, isWritable: false }], routerIxData: new Uint8Array([1, 2]), recBundle: new Uint8Array(146).fill(1), memoPage1: 0,
+    routerAccs: [{ pubkey: WSOL_MINT, isSigner: false, isWritable: false }], routerIxData: new Uint8Array([1, 2]), recBundle: new Uint8Array(146).fill(1), escrowSalt: ESCROW_SALT, memoPage1: 0,
     proofInline: new Uint8Array(16), validUntilSlot: 482_700n,
   });
   const p05 = parseSettlementPlan({
@@ -1616,7 +1460,7 @@ test("parseSettlementPlan validUntilSlot (0x04/0x05/0x13), strict wire guards, f
   // The relayed instruction carries no inline proof bytes: the whole proof travels in proofBase64.
   const ix04Relay = ixSpendMasp({
     programId: pid, payer: op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION,
-    targetSeq: 7, liveNextSeq: 7, liveNfCount: 0, nf1, imtWit1: new Uint8Array(72),
+    targetSeq: 7, liveNextSeq: 7, liveNfCount: 0, nf1, imtWit1: blankWitness(0),
     pubAmount: 500_000n, relayerFee: 10_000n, assetKind: ASSET_KIND.NATIVE_SOL, assetId: solAsset,
     recipient: op.publicKey, feeDest: op.publicKey, proofInline: new Uint8Array(0),
     validUntilSlot: 482_500n,
@@ -1710,8 +1554,7 @@ test("GET /v1/ledger/pages serves paginated public raw pages verified locally wi
   const op = parseOperatorSecretKey(JSON.stringify(Array.from(new Uint8Array(32).fill(0x7c))));
   const poolRaw = new Uint8Array(MASP_POOL_SIZE);
   poolRaw.set(new TextEncoder().encode(MAGIC.POOL), 0);
-  const cfgRaw = new Uint8Array(POOL_CONFIG_SIZE);
-  cfgRaw.set(new TextEncoder().encode(MAGIC.CFG), 0);
+  const cfgRaw = poolConfigData();
   const leaf0 = new Uint8Array(LEAF_PAGE_SIZE);
   leaf0.set(new TextEncoder().encode(MAGIC.LEAF), 0);
   const leaf1 = new Uint8Array(LEAF_PAGE_SIZE);
@@ -1821,8 +1664,7 @@ test("GET /v1/ledger/pages serves paginated public raw pages verified locally wi
   emptyPool.set(emptyForest.digits, 20);
   for (let i = 0; i < emptyForest.activeBasePos.length; i++) epdv.setUint32(MASP_ACT_BP_OFF + i * 4, emptyForest.activeBasePos[i], true);
   for (let i = 0; i < emptyForest.roots.length; i++) emptyPool.set(digestToBytes(emptyForest.roots[i]), MASP_ROOTS_OFF + i * 32);
-  const emptyCfg = new Uint8Array(POOL_CONFIG_SIZE);
-  emptyCfg.set(new TextEncoder().encode(MAGIC.CFG), 0);
+  const emptyCfg = poolConfigData();
   const ttlEngine = new GmaSyncEngine(
     {
       async getMultipleAccounts(keys) {
@@ -1878,7 +1720,7 @@ test("A proof is verified before any upload, a card relay that never broadcast r
   const pid = DEFAULT_PROGRAM_ID;
   const op = parseOperatorSecretKey(JSON.stringify(Array.from(new Uint8Array(32).fill(0x88))));
   const alice = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x33));
-  const solAsset = deriveAssetId(SYSTEM_PROGRAM_ID);
+  const solAsset = deriveAssetId(SYSTEM_PROGRAM_ID, 9);
   const dep = sealSelfBackupRandom(alice.selfBackupKey, alice.ownerPk, 1_000_000_000n, solAsset);
   const forest = new RedundantForestClient();
   const pos = forest.append(dep.cm);
@@ -1921,7 +1763,7 @@ test("A proof is verified before any upload, a card relay that never broadcast r
     liveNextSeq: 1,
     liveNfCount: 0,
     nf1: proved.nf1,
-    imtWit1: new Uint8Array(72),
+    imtWit1: blankWitness(0),
     cmChg: chg.cm,
     pubAmount: 600_000_000n,
     relayerFee: 0n,
@@ -2132,8 +1974,8 @@ test("A proof is verified before any upload, a card relay that never broadcast r
     liveNextSeq: 1,
     liveNfCount: 0,
     nf1: proved.nf1,
-    imtWit1: new Uint8Array(72),
-    nf2: { nf: new Uint8Array(32).fill(0x44), imtWit: new Uint8Array(72) },
+    imtWit1: blankWitness(0),
+    nf2: { nf: new Uint8Array(32).fill(0x44), imtWit: blankWitness(0) },
     assetKind: ASSET_KIND.NATIVE_SOL,
     assetId: solAsset,
   });
@@ -2164,7 +2006,7 @@ test("0x05 fail-closed verify, heavy_settle timeout -> submitted, post-broadcast
   const op = generateEd25519Signer().signer;
   const imt = new ImtClient();
   const spentNf = new Uint8Array(32).fill(0x99);
-  imt.insert(spentNf);
+  imt.claim(spentNf);
 
   const policy = new GatewayPolicyEngine({
     programId: pid,
@@ -2183,11 +2025,6 @@ test("0x05 fail-closed verify, heavy_settle timeout -> submitted, post-broadcast
     getImt: () => imt,
     getLedger: () => null,
     getForestSnapshotAt: () => ({ forestRoots: new RedundantForestClient().forestRoots(), forestBasePos: new RedundantForestClient().forestBasePos() }),
-    prepareWitnessPair: (nf0, nf1) => {
-      const w0 = imt.buildWitness(nf0);
-      const w1 = imt.buildWitness(nf1);
-      return [w0, w1];
-    },
     isNullifierSpent: (nf) => nf.every((b) => b === 0x99),
     snapshot: () => ({
       epoch: 0,
@@ -2311,11 +2148,11 @@ test("0x05 fail-closed verify, heavy_settle timeout -> submitted, post-broadcast
     liveNextSeq: 1,
     liveNfCount: 1,
     nf1: new Uint8Array(32).fill(0x41),
-    imtWit1: new Uint8Array(72),
+    imtWit1: blankWitness(0),
     pubAmount: 100_000n,
     relayerFee: 0n,
     assetKind: ASSET_KIND.NATIVE_SOL,
-    assetId: deriveAssetId(SYSTEM_PROGRAM_ID),
+    assetId: deriveAssetId(SYSTEM_PROGRAM_ID, 9),
     recipient: op.publicKey,
     proofBuf: { address: op.publicKey, autoClose: true },
     proofInline: new Uint8Array(0),
@@ -2500,21 +2337,8 @@ test("Pubkeys, byte lengths, proofs and compute limits are bounded before any de
   // Forest snapshots are memoised per ledger state, and spent nullifiers are an O(1) lookup.
   const addrs = createGmaAddressDeriver(DEFAULT_PROGRAM_ID, { epoch: 0 });
   const spent = new Uint8Array(32).fill(0x77);
-  const mock = buildMockEpochAccounts({ leafCount: 12, spentNfs: [spent] });
-  const engine = new GmaSyncEngine({
-    async getMultipleAccounts(list) {
-      return list.map((k) => {
-        if (k === addrs.maspPoolPda) return mock.pool;
-        if (k === addrs.poolConfigPda) return mock.cfg;
-        if (k === addrs.leafPagePda(0).address) return mock.leafPage;
-        if (k === addrs.nfPagePda(0).address) return mock.nfPage;
-        if (k === addrs.memoPagePda(0).address) return mock.memo0;
-        if (k === addrs.ctPagePda(0).address) return mock.ct0;
-        for (const [sh, d] of mock.shardAccounts) if (k === addrs.imtShardPda(sh).address) return d;
-        return null;
-      });
-    },
-  }, addrs);
+  const ledger = epochOf({ leafCount: 12, spentNfs: [spent] });
+  const engine = new GmaSyncEngine({ getMultipleAccounts: async (list) => ledger.read(list) }, addrs);
   await engine.sync();
   const snapA = engine.getForestSnapshotAt(10);
   assert.ok(snapA);
@@ -2742,7 +2566,7 @@ test("The mint allow-list applies on every relay path, 503 when the ledger canno
   const handler = mk(allowlistPolicy);
 
   // Subsidized Vault relay of a mint outside the allow-list.
-  const usdcAsset = deriveAssetId(usdc);
+  const usdcAsset = deriveAssetId(usdc, 6);
   const recipientAta = deriveAssociatedTokenAddress(op.publicKey, usdc, SPL_TOKEN_PROGRAM_ID);
   const usdcIx = nativeSpendIx(op, 0x31, { assetKind: ASSET_KIND.SPL_TOKEN, assetId: usdcAsset, mint: usdc, tokenProg: SPL_TOKEN_PROGRAM_ID, recipient: recipientAta });
   const blocked = await handler(post("/v1/relay/vault", vaultBody(usdcIx)));
@@ -3455,100 +3279,17 @@ test("Item 3.5: Whole-card lock contention (maxConcurrentCard >= 2), in-flight o
 
 test("Item 4: Owner-verified session page cache, single cold retry on corruption, SolanaRpcGmaProvider owner check, and /v1/ledger/pages snapshotId interop", async () => {
   const addrs = createGmaAddressDeriver(DEFAULT_PROGRAM_ID, { epoch: 0 });
-  const forest = new RedundantForestClient();
-
-  // Build 260 leaves (LeafPage #0 full [256], LeafPage #1 active [4]) and 130 authenticated memos (MemoPage #0 full [128], MemoPage #1 active [2])
-  const leafPages = [new Uint8Array(LEAF_PAGE_SIZE), new Uint8Array(LEAF_PAGE_SIZE)];
-  for (let p = 0; p < 2; p++) {
-    leafPages[p].set(TE.encode(MAGIC.LEAF), 0);
-    const dv = new DataView(leafPages[p].buffer);
-    dv.setUint32(8, 0, true);
-    dv.setUint32(12, p, true);
-    dv.setUint16(16, p === 0 ? 256 : 4, true);
-  }
-  for (let i = 0; i < 260; i++) {
-    const cm = [i + 1, 11, 22, 33, 44, 55, 66, 77];
-    forest.append(cm);
-    const p = Math.floor(i / 256);
-    const slot = i % 256;
-    leafPages[p].set(digestToBytes(cm), LEAF_PAGE_HDR + slot * 32);
-  }
-
-  const memoPages = [new Uint8Array(COMPACT_MEMO_PAGE_SIZE), new Uint8Array(COMPACT_MEMO_PAGE_SIZE)];
-  let memoHead = new Uint8Array(32);
-  for (let p = 0; p < 2; p++) {
-    memoPages[p].set(TE.encode(MAGIC.CMP), 0);
-    const dv = new DataView(memoPages[p].buffer);
-    dv.setUint32(8, 0, true);
-    dv.setUint32(12, p, true);
-    const count = p === 0 ? COMPACT_MEMO_CAP : 2;
-    dv.setUint16(16, count, true);
-    for (let i = 0; i < count; i++) {
-      const ord = p * COMPACT_MEMO_CAP + i;
-      const off = COMPACT_MEMO_HDR + i * COMPACT_MEMO_ENTRY;
-      memoPages[p][off] = 0; // canonical tree_idx = 0
-      dv.setUint32(off + 1, ord, true);
-      memoPages[p][off + 5] = MEMO_FLAG.DEPOSIT_SB;
-      memoPages[p][off + 6] = ord & 0xff;
-      memoPages[p][off + 9] = (ord * 7) & 0xff;
-      memoHead = computeHistoryChainStep(
-        DOM_MEMO_CHAIN,
-        DEFAULT_PROGRAM_ID,
-        0,
-        ord,
-        memoHead,
-        memoPages[p].subarray(off, off + COMPACT_MEMO_ENTRY),
-      );
-    }
-  }
-
-  const ctPage0 = new Uint8Array(CT_PAGE_SIZE);
-  ctPage0.set(TE.encode(MAGIC.CTP), 0);
-  new DataView(ctPage0.buffer).setUint16(16, CT_PAGE_HDR, true);
-
-  const pool = new Uint8Array(MASP_POOL_SIZE);
-  pool.set(TE.encode(MAGIC.POOL), 0);
-  const pdv = new DataView(pool.buffer);
-  pool[14] = forest.sealedCount;
-  pdv.setUint32(16, forest.nextSeq, true);
-  pool.set(forest.digits, 20);
-  for (let i = 0; i < 44; i++) pdv.setUint32(MASP_ACT_BP_OFF + i * 4, forest.activeBasePos[i], true);
-  for (let i = 0; i < 256; i++) pool.set(digestToBytes(forest.roots[i]), MASP_ROOTS_OFF + i * 32);
-
-  const mkCfg = (authMemoCount, headBytes, authVer = POOL_CFG_AUTH_VERSION_V1) => {
-    const cfg = new Uint8Array(POOL_CONFIG_SIZE);
-    cfg.set(TE.encode(MAGIC.CFG), 0);
-    const cdv = new DataView(cfg.buffer);
-    cdv.setUint32(160, 1, true); // activeMemoPage = 1
-    cdv.setUint32(164, 0, true); // activeCtPage = 0
-    if (authVer === POOL_CFG_AUTH_VERSION_V1) {
-      cfg.set(headBytes, POOL_CFG_MEMO_HEAD_OFF);
-      cdv.setUint32(POOL_CFG_AUTH_MEMO_COUNT_OFF, authMemoCount, true);
-      cfg[POOL_CFG_AUTH_VERSION_OFF] = POOL_CFG_AUTH_VERSION_V1;
-    }
-    return cfg;
-  };
-  let currentCfg = mkCfg(130, memoHead, POOL_CFG_AUTH_VERSION_V1);
-
-  const store = () =>
-    new Map([
-      [addrs.maspPoolPda, pool],
-      [addrs.poolConfigPda, currentCfg],
-      [addrs.leafPagePda(0).address, leafPages[0]],
-      [addrs.leafPagePda(1).address, leafPages[1]],
-      [addrs.memoPagePda(0).address, memoPages[0]],
-      [addrs.memoPagePda(1).address, memoPages[1]],
-      [addrs.ctPagePda(0).address, ctPage0],
-    ]);
+  // LeafPage #0 and MemoPage #0 are full, the pages after them hold 4 notes and 2 memos.
+  const ledger = new SimulatedLedger().addNotes(260).addMemos(COMPACT_MEMO_CAP + 2);
 
   // 1. Owner-verified provider caches completed LeafPage #0 & MemoPage #0 on sync 1 and skips fetching them on sync 2!
   const fetchedHistory = [];
   const ownedProvider = {
-    async getMultipleAccounts(keys) { return keys.map((k) => store().get(k) ?? null); },
+    async getMultipleAccounts(keys) { return ledger.read(keys); },
     async getMultipleAccountsOwned(keys, expectedOwner) {
       assert.equal(expectedOwner, DEFAULT_PROGRAM_ID);
       fetchedHistory.push([...keys]);
-      return keys.map((k) => store().get(k) ?? null);
+      return ledger.read(keys);
     },
   };
   const cachedSync = new GmaSyncEngine(ownedProvider, addrs);
@@ -3571,7 +3312,7 @@ test("Item 4: Owner-verified session page cache, single cold retry on corruption
     {
       async getMultipleAccounts(keys) {
         rawFetched.push([...keys]);
-        return keys.map((k) => store().get(k) ?? null);
+        return ledger.read(keys);
       },
     },
     addrs,
@@ -3597,7 +3338,7 @@ test("Item 4: Owner-verified session page cache, single cold retry on corruption
         jsonrpc: "2.0",
         id: 1,
         result: {
-          value: [{ data: [Buffer.from(pool).toString("base64"), "base64"], owner: SYSTEM_PROGRAM_ID }],
+          value: [{ data: [Buffer.from(ledger.pool()).toString("base64"), "base64"], owner: SYSTEM_PROGRAM_ID }],
         },
       }),
   );
@@ -3606,7 +3347,7 @@ test("Item 4: Owner-verified session page cache, single cold retry on corruption
     /owner mismatch/i,
   );
 
-  // 5. GET /v1/ledger/pages snapshotId interop: omitted (old client) works, matching works, mismatched (even with same nextSeq!) returns 409 SNAPSHOT_CHANGED!
+  // 5. GET /v1/ledger/pages snapshotId interop: omitted works, matching works, mismatched (even with same nextSeq!) returns 409 SNAPSHOT_CHANGED!
   const op = parseOperatorSecretKey("6e".repeat(32));
   const policy = new GatewayPolicyEngine({
     programId: DEFAULT_PROGRAM_ID,
@@ -3624,14 +3365,14 @@ test("Item 4: Owner-verified session page cache, single cold retry on corruption
     logger: () => {},
   });
 
-  // Old client omitting snapshotId
+  // Without a snapshotId
   const p0 = await handler(new Request("https://gw.test/v1/ledger/pages?limit=1"));
   assert.equal(p0.status, 200);
   const p0Json = await p0.json();
   assert.equal(p0Json.snapshotNextSeq, 260);
   assert.equal(p0Json.snapshotId, snap1.snapshotId);
 
-  // New client passing matching snapshotId
+  // With the matching snapshotId
   const p1 = await handler(new Request(`https://gw.test/v1/ledger/pages?fromLeafPage=1&snapshotNextSeq=260&snapshotId=${p0Json.snapshotId}`));
   assert.equal(p1.status, 200);
 
@@ -3640,13 +3381,13 @@ test("Item 4: Owner-verified session page cache, single cold retry on corruption
   assert.equal(badSnapId.status, 400);
   assert.equal((await badSnapId.json()).error, "INVALID_REQUEST");
 
-  // Simulate history catch-up advancing PoolConfig (authVersion 0 -> 1 or authMemoCount change) WITHOUT changing nextSeq!
-  currentCfg = mkCfg(0, new Uint8Array(32), 0); // different snapshotId, identical nextSeq=260!
+  // Another memo without another note: a different snapshot with the same nextSeq.
+  ledger.addMemos(1);
   cachedSync.ledgerChanged();
   const shifted = await handler(
     new Request(`https://gw.test/v1/ledger/pages?fromLeafPage=1&snapshotNextSeq=260&snapshotId=${p0Json.snapshotId}`),
   );
-  assert.equal(shifted.status, 409, "changed PoolConfig auth state with same nextSeq MUST return 409 SNAPSHOT_CHANGED");
+  assert.equal(shifted.status, 409, "a snapshot is known by its id, not by its number of notes");
   const shiftedJson = await shifted.json();
   assert.equal(shiftedJson.error, "SNAPSHOT_CHANGED");
   assert.equal(shiftedJson.details.snapshotNextSeq, 260);
@@ -3655,26 +3396,16 @@ test("Item 4: Owner-verified session page cache, single cold retry on corruption
 
 test("Hardening regression: GmaSyncEngine finishes on the header it read when MaspPool advances mid-sync", async () => {
   const addrs = createGmaAddressDeriver(DEFAULT_PROGRAM_ID);
-  const s1 = buildMockEpochAccounts({ leafCount: 1 });
-  const s2 = buildMockEpochAccounts({ leafCount: 2 });
-  const leaf0Key = addrs.leafPagePda(0).address;
-  const memo0Key = addrs.memoPagePda(0).address;
-  const ct0Key = addrs.ctPagePda(0).address;
+  const s1 = epochOf({ leafCount: 1 });
+  const s2 = epochOf({ leafCount: 2 });
 
   let headerReads = 0;
   const racingProvider = {
     async getMultipleAccounts(keys) {
       if (keys[0] === addrs.maspPoolPda) headerReads++;
       // The first header read returns s1 (nextSeq=1) while the leaf page already holds s2's second leaf.
-      const cur = headerReads === 1 ? s1 : s2;
-      return keys.map((k) => {
-        if (k === addrs.maspPoolPda) return cur.pool;
-        if (k === addrs.poolConfigPda) return cur.cfg;
-        if (k === leaf0Key) return s2.leafPage;
-        if (k === memo0Key) return cur.memoPage;
-        if (k === ct0Key) return cur.ctPage;
-        return null;
-      });
+      const [header, page] = [headerReads === 1 ? s1 : s2, s2];
+      return keys.map((k) => (k === addrs.leafPagePda(0).address ? page : header).read([k])[0]);
     },
   };
   const sync = new GmaSyncEngine(racingProvider, addrs);

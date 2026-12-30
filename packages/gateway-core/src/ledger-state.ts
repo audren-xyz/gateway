@@ -3,9 +3,10 @@
  * and never rebuilt from the first note.
  *
  * `ForestPeaks` holds the 256 forest roots and what is needed to undo the last 256 appends, as the
- * on-chain `RootHistory` does. `NullifierShard` holds one indexed nullifier tree in flat arrays,
- * about 72 bytes per spent note. Both are changed by making the next version, so a request that is
- * reading one version is never shown half of the next.
+ * on-chain `RootHistory` does. `NullifierShard` holds the spent notes of one shard: an indexed tree in
+ * flat arrays, about 72 bytes per spent note, and the short queue of those not folded into it yet. Both
+ * are changed by making the next version, so a request that is reading one version is never shown half
+ * of the next.
  */
 
 import {
@@ -27,8 +28,12 @@ import {
   HIST_MERGES_CAP,
   HIST_OPS_CAP,
   IMT_DEPTH,
+  IMT_RING,
   IMT_SHARDS,
+  IMT_WITNESS_HDR,
   imtActiveDepth,
+  imtShardOf,
+  imtWitnessLen,
   MERKLE_DEPTH_4ARY,
   SEALED_SLOTS,
   sha256Slices,
@@ -36,6 +41,7 @@ import {
   UNOCCUPIED_ROOT,
   utf8,
   type DigestKb,
+  type ParsedImtShard,
   type ParsedMaspPool,
 } from "@audren-xyz/sdk";
 
@@ -196,11 +202,13 @@ function hashNode(level: number, left: Uint8Array, right: Uint8Array): Uint8Arra
 }
 
 /**
- * One of the 256 indexed nullifier trees (`ImtShard`), byte-for-byte what the SDK's `ImtShardClient`
- * computes. It never changes: `plus` returns the tree after more nullifiers. Leaf hashes are not
- * stored, since a leaf and its successor give them back in one hash.
+ * One of the 64 nullifier shards (`ImtShard`), byte-for-byte what the SDK's `ImtShardClient` computes. A
+ * nullifier in it is spent, in the tree or `pending`. It never changes: `plus` and `matchedTo` return the
+ * next version. Leaf hashes are not stored, since a leaf and its successor give them back in one hash.
  */
 export class NullifierShard {
+  /** Spent but not in the tree yet, oldest first (at most `IMT_RING`). */
+  pending: readonly Uint8Array[] = [];
   /** Leaf values by index, 32 bytes each. Leaf 0 is the zero sentinel. */
   private values = new Uint8Array(32);
   /** Index of each leaf's successor by value; 0 for the largest. */
@@ -216,6 +224,11 @@ export class NullifierShard {
     return this.successors.length;
   }
 
+  /** Nullifiers spent into this shard so far, in the tree or not. */
+  claimed(): number {
+    return this.nextIdx() - 1 + this.pending.length;
+  }
+
   root(): Uint8Array {
     if (!this.rootHash) {
       const depth = imtActiveDepth(this.nextIdx());
@@ -226,33 +239,93 @@ export class NullifierShard {
     return this.rootHash.slice();
   }
 
+  /** Whether `nullifier` is spent: in the tree or pending. */
   contains(nullifier: Uint8Array): boolean {
+    return this.inTree(nullifier) || this.pending.some((nf) => bytesEqual(nf, nullifier));
+  }
+
+  /** Witness that `nullifier` is not spent, made from the tree as it is now. The program reads and dates it by its `base`. */
+  buildWitness(nullifier: Uint8Array): Uint8Array {
+    if (nullifier.length !== 32) throw new RangeError(`IMT nullifier must be exactly 32 bytes (got ${nullifier.length})`);
+    if (this.contains(nullifier)) throw new Error("Nullifier already present in IMT shard");
+    return this.treeWitness(nullifier);
+  }
+
+  /** Witnesses that make `FoldNullifiers` move the oldest pending nullifiers, up to `max` of them, into the tree. */
+  foldWitnesses(max: number): Uint8Array[] {
+    let shard: NullifierShard = this;
+    return this.pending.slice(0, max).map((nullifier) => {
+      const witness = shard.treeWitness(nullifier);
+      shard = shard.withInTree([nullifier]);
+      return witness;
+    });
+  }
+
+  /**
+   * This shard after `added` are spent into it in that order. All but the last `IMT_RING` of its claims are in
+   * the account's tree for certain; `matchedTo` tells about those.
+   */
+  plus(added: readonly Uint8Array[]): NullifierShard {
+    const queue = [...this.pending, ...added.map((nf) => nf.slice())];
+    return this.folding(queue, Math.max(0, queue.length - IMT_RING));
+  }
+
+  /**
+   * Whether `account` was read at a moment this shard can be compared with: later by fewer than `IMT_RING` folds, or
+   * earlier by folds alone. A node that lags can miss a fold that was seen before, and nothing else shows that it does.
+   */
+  isComparableTo(account: ParsedImtShard): boolean {
+    if (account.nextIdx < this.nextIdx()) return account.claimed === this.claimed();
+    return account.claimed >= this.claimed() && account.nextIdx - 1 - this.claimed() < IMT_RING;
+  }
+
+  /** This shard with those of its nullifiers in the tree that `account` has there. Throws when the account holds other nullifiers. */
+  matchedTo(account: ParsedImtShard): NullifierShard {
+    const lags = account.nextIdx < this.nextIdx();
+    const shard = lags ? this : this.folding(this.pending, Math.min(this.pending.length, account.nextIdx - this.nextIdx()));
+    const folded = shard.nextIdx() - 1;
+    if (
+      (!lags && !bytesEqual(shard.root(), account.roots[folded % IMT_RING])) ||
+      !shard.pending.every((nf, i) => bytesEqual(nf, account.log[(folded + i) % IMT_RING]))
+    ) {
+      throw new Error(`ImtShard #${account.shard} holds other nullifiers`);
+    }
+    return shard;
+  }
+
+  /** The next version: the first `count` of `queue` go into the tree, and the rest wait. */
+  private folding(queue: readonly Uint8Array[], count: number): NullifierShard {
+    const out = this.withInTree(queue.slice(0, count));
+    out.pending = queue.slice(count);
+    return out;
+  }
+
+  private inTree(nullifier: Uint8Array): boolean {
     return bytesEqual(this.value(this.sorted[this.predecessor(nullifier)]), nullifier);
   }
 
-  /** Non-membership witness of `nullifier` (`72 + 32 x` the tree's active depth bytes), as the program reads it. */
-  buildWitness(nullifier: Uint8Array): Uint8Array {
-    if (nullifier.length !== 32) throw new RangeError(`IMT nullifier must be exactly 32 bytes (got ${nullifier.length})`);
+  private treeWitness(nullifier: Uint8Array): Uint8Array {
     const low = this.sorted[this.predecessor(nullifier)];
-    if (bytesEqual(this.value(low), nullifier)) throw new Error("Nullifier already present in IMT shard");
     if (bytesCompare(nullifier, this.successorValue(low)) >= 0) throw new Error("Invalid IMT non-membership interval");
-    const depth = imtActiveDepth(this.nextIdx());
-    const out = new Uint8Array(72 + depth * 32);
+    const base = this.nextIdx() - 1;
+    const depth = imtActiveDepth(base + 1);
+    const out = new Uint8Array(imtWitnessLen(base));
     out.set(this.value(low), 0);
     out.set(this.successorValue(low), 32);
     const dv = new DataView(out.buffer);
     dv.setUint32(64, this.successors[low], true);
     dv.setUint32(68, low, true);
-    for (let k = 0, at = low; k < depth; k++, at >>>= 1) out.set(this.node(k, at ^ 1), 72 + k * 32);
+    dv.setUint32(72, base, true);
+    for (let k = 0, at = low; k < depth; k++, at >>>= 1) out.set(this.node(k, at ^ 1), IMT_WITNESS_HDR + k * 32);
     return out;
   }
 
   /**
-   * This tree after `added` are spent into it in that order. Only the leaves that change and the nodes
-   * above them are hashed. Throws on a nullifier the tree already holds.
+   * A copy with `added` put into the tree in that order. Only the leaves that change and the nodes above
+   * them are hashed. Throws on a nullifier the tree already holds.
    */
-  plus(added: readonly Uint8Array[]): NullifierShard {
-    if (added.length === 0) return this;
+  private withInTree(added: readonly Uint8Array[]): NullifierShard {
+    if (added.length === 0) return Object.assign(new NullifierShard(), this);
     const before = this.nextIdx();
     const count = before + added.length;
     const out = new NullifierShard();
@@ -266,20 +339,28 @@ export class NullifierShard {
     const fresh = Array.from(added, (_, i) => before + i).sort((a, b) => bytesCompare(out.value(a), out.value(b)));
     if (bytesEqual(out.value(fresh[fresh.length - 1]), LAST_VALUE)) throw new Error("Invalid IMT non-membership interval");
     out.sorted = new Uint32Array(count);
-    for (let i = 0, a = 0, b = 0; i < count; i++) {
-      const takeOld = a < before && (b === fresh.length || bytesCompare(out.value(this.sorted[a]), out.value(fresh[b])) <= 0);
-      out.sorted[i] = takeOld ? this.sorted[a++] : fresh[b++];
-      if (i > 0 && bytesEqual(out.value(out.sorted[i - 1]), out.value(out.sorted[i]))) throw new Error("Nullifier already present in IMT shard");
-    }
+    let copied = 0;
+    const places = fresh.map((leaf, i) => {
+      const after = this.predecessor(out.value(leaf)) + 1;
+      if (bytesEqual(this.value(this.sorted[after - 1]), out.value(leaf)) || (i > 0 && bytesEqual(out.value(fresh[i - 1]), out.value(leaf)))) {
+        throw new Error("Nullifier already present in IMT shard");
+      }
+      out.sorted.set(this.sorted.subarray(copied, after), copied + i);
+      out.sorted[after + i] = leaf;
+      copied = after;
+      return after + i;
+    });
+    out.sorted.set(this.sorted.subarray(copied), copied + fresh.length);
 
     out.successors = new Uint32Array(count);
     out.successors.set(this.successors);
     const changed: number[] = [];
-    for (let i = 0; i < count; i++) {
-      const leaf = out.sorted[i];
-      const successor = i + 1 < count ? out.sorted[i + 1] : 0;
-      if (leaf >= before || out.successors[leaf] !== successor) changed.push(leaf);
-      out.successors[leaf] = successor;
+    for (const place of places) {
+      const leaf = out.sorted[place];
+      const low = out.sorted[place - 1];
+      out.successors[low] = leaf;
+      out.successors[leaf] = place + 1 < count ? out.sorted[place + 1] : 0;
+      changed.push(low, leaf);
     }
 
     const depth = imtActiveDepth(count);
@@ -325,7 +406,7 @@ export class NullifierShard {
 
 const EMPTY_SHARD = new NullifierShard();
 
-/** All 256 nullifier trees of an epoch at one moment. A nullifier belongs to the tree its first byte names. */
+/** All nullifier shards of an epoch at one moment. */
 export class NullifierTree {
   readonly shards: readonly NullifierShard[];
 
@@ -333,30 +414,31 @@ export class NullifierTree {
     this.shards = shards ?? new Array<NullifierShard>(IMT_SHARDS).fill(EMPTY_SHARD);
   }
 
+  /** The shard `nullifier` belongs to. */
+  shardFor(nullifier: Uint8Array): NullifierShard {
+    return this.shards[imtShardOf(nullifier)];
+  }
+
+  /** Whether `nullifier` is spent: in a tree or pending. */
   contains(nullifier: Uint8Array): boolean {
-    return this.shards[nullifier[0]].contains(nullifier);
+    return this.shardFor(nullifier).contains(nullifier);
   }
 
-  /** True once a nullifier has been spent into the shard, which is when its on-chain account exists. */
-  isShardOpen(shardId: number): boolean {
-    return this.shards[shardId].nextIdx() > 1;
-  }
-
-  /** How many shards these nullifiers would be the first to use. */
+  /** How many shards these nullifiers would be the first to use. A shard's account is created by the first spend into it. */
   countNewShards(nullifiers: readonly Uint8Array[]): number {
-    return new Set(nullifiers.map((nf) => nf[0]).filter((id) => !this.isShardOpen(id))).size;
+    return new Set(nullifiers.map(imtShardOf).filter((id) => this.shards[id].claimed() === 0)).size;
   }
 
   buildWitness(nullifier: Uint8Array): Uint8Array {
-    return this.shards[nullifier[0]].buildWitness(nullifier);
+    return this.shardFor(nullifier).buildWitness(nullifier);
   }
 
-  /** SHA-256 over the 256 shard roots. */
+  /** SHA-256 over the roots of all shards. */
   hash(): Uint8Array {
     return sha256Slices(...this.shards.map((shard) => shard.root()));
   }
 
-  /** These trees with some of them replaced by a later version. */
+  /** These shards with some of them replaced by a later version. */
   with(changed: ReadonlyMap<number, NullifierShard>): NullifierTree {
     return changed.size === 0 ? this : new NullifierTree(this.shards.map((shard, id) => changed.get(id) ?? shard));
   }

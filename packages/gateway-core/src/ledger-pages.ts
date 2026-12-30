@@ -98,18 +98,6 @@ export function rewindPage(kind: PageKind, raw: Uint8Array, count: number): Uint
   return out;
 }
 
-/** Position of the note a memo or mail belongs to. */
-function notePosition(kind: "memo" | "ct", record: Uint8Array): number {
-  return viewOf(record).getUint32(kind === "memo" ? 1 : 4, true);
-}
-
-/** How many of a memo or mail page's first `count` records belong to notes before `nextSeq`: the rest came later. */
-export function countBefore(kind: "memo" | "ct", raw: Uint8Array, count: number, nextSeq: number): number {
-  let n = 0;
-  while (n < count && notePosition(kind, recordAt(kind, raw, n)) < nextSeq) n += 1;
-  return n;
-}
-
 function checkRecord(kind: "memo" | "ct", record: Uint8Array, nextSeq: number): void {
   const wellFormed =
     kind === "memo"
@@ -119,42 +107,36 @@ function checkRecord(kind: "memo" | "ct", record: Uint8Array, nextSeq: number): 
         record[3] === KEM_MODE_XWING &&
         record[11] === 0 &&
         bytesEqual(record.subarray(8, 8 + VIEW_TAG_LEN), record.subarray(CT_REC_HDR + XWING_CT_LEN, CT_REC_HDR + XWING_CT_LEN + VIEW_TAG_LEN));
-  if (!wellFormed || notePosition(kind, record) >= nextSeq) throw new LedgerReadError(`Invalid ${PAGE_FORMATS[kind].name} record`, false);
+  const notePosition = viewOf(record).getUint32(kind === "memo" ? 1 : 4, true);
+  if (!wellFormed || notePosition >= nextSeq) throw new LedgerReadError(`Invalid ${PAGE_FORMATS[kind].name} record`, false);
 }
 
-/** How far the memo or mail stream has been read, and the head of its hash chain in `PoolConfig` up to `hashed`. */
+/** How far the memo or mail stream has been read, and the head of its hash chain up to there, as `PoolConfig` holds it. */
 export interface RecordLog {
   seen: number;
-  hashed: number;
   head: Uint8Array;
 }
 
-export const EMPTY_LOG: RecordLog = { seen: 0, hashed: 0, head: new Uint8Array(32) };
+export const EMPTY_LOG: RecordLog = { seen: 0, head: new Uint8Array(32) };
 
-/** Reads the first `count` records of a page into `log`: checks the new ones and hashes those `PoolConfig` vouches for. */
+/** Reads the first `count` records of a page into `log`, checking and hashing the new ones. */
 export function extendLog(
   log: RecordLog,
   kind: "memo" | "ct",
   pageId: number,
   raw: Uint8Array,
   count: number,
-  ledger: { programId: Uint8Array; epoch: number; nextSeq: number; authenticated: number },
+  ledger: { programId: Uint8Array; epoch: number; nextSeq: number },
 ): RecordLog {
   const tag = kind === "memo" ? DOM_MEMO_CHAIN : DOM_MAIL_CHAIN;
-  let { seen, hashed, head } = log;
-  for (let slot = 0; slot < count; slot++) {
-    const ordinal = pageId * PAGE_FORMATS[kind].capacity + slot;
-    const record = recordAt(kind, raw, slot);
-    if (ordinal === seen) {
-      checkRecord(kind, record, ledger.nextSeq);
-      seen += 1;
-    }
-    if (ordinal === hashed && ordinal < ledger.authenticated) {
-      head = computeHistoryChainStep(tag, ledger.programId, ledger.epoch, ordinal, head, record);
-      hashed += 1;
-    }
+  const pageStart = pageId * PAGE_FORMATS[kind].capacity;
+  let { seen, head } = log;
+  for (; seen < pageStart + count; seen++) {
+    const record = recordAt(kind, raw, seen - pageStart);
+    checkRecord(kind, record, ledger.nextSeq);
+    head = computeHistoryChainStep(tag, ledger.programId, ledger.epoch, seen, head, record);
   }
-  return { seen, hashed, head };
+  return { seen, head };
 }
 
 /** SHA-256 digests in one growing buffer, 32 bytes each. */

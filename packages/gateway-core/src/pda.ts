@@ -1,5 +1,5 @@
 /**
- * Canonical Solana Base58 + PDA Derivation for Zero-Indexer `gMA` Gateways (`audren_*`).
+ * Canonical Solana Base58 + PDA Derivation for Zero-Indexer `gMA` Gateways (`audren2_*`).
  * Delegates directly to `@audren-xyz/sdk` for 100% single-source-of-truth parity with the on-chain program.
  */
 

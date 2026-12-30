@@ -63,6 +63,18 @@ const largeLedger = (deps) => {
 };
 const PAGES = "GET /v1/ledger/pages?limit=100 HTTP/1.1\r\nHost: gw.test\r\n\r\n";
 
+test("a client that computes a proof between two requests keeps its connection", async (t) => {
+  const { connect } = await gateway(t);
+  const request = "GET /health HTTP/1.1\r\nHost: gw.test\r\n\r\n";
+  const client = connect(request);
+  await until(() => client.received.includes("\r\n\r\n"), "first answer");
+  await wait(7_000);
+  assert.equal(client.closed, false);
+  const before = client.received.length;
+  client.socket.write(request);
+  await until(() => client.received.length > before, "second answer on the same connection");
+});
+
 test("F10: a client over its rate limit is answered without waiting for its body", async (t) => {
   const { connect } = await gateway(t, { prepare: (deps) => (deps.policy.checkRateLimit = async () => false) });
   const client = connect(`${UPLOAD}5\r\n{"op"\r\n`);

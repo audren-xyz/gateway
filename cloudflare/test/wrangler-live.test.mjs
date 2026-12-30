@@ -15,16 +15,19 @@ import {
 import {
   ASSET_KIND,
   CHECKPOINT_RING_SIZE,
+  clusterId,
   COMPACT_MEMO_PAGE_SIZE,
   CT_PAGE_HDR,
   CT_PAGE_SIZE,
-  deriveAssetId,
+  deriveNativeSolAssetId,
   digestToBytes,
   ixSpendMasp,
   MAGIC,
   MASP_ACT_BP_OFF,
   MASP_POOL_SIZE,
   MASP_ROOTS_OFF,
+  POOL_CFG_AUTH_VERSION_OFF,
+  POOL_CFG_CLUSTER_ID_OFF,
   POOL_CONFIG_SIZE,
   SUITE_1IN_UNION,
   SYSTEM_PROGRAM_ID,
@@ -33,6 +36,8 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfDir = path.resolve(__dirname, "..");
 const PROGRAM_ID = DEFAULT_PROGRAM_ID;
+/** Genesis hash of the local cluster the mock RPC speaks for. */
+const LOCAL_GENESIS_HASH = "4Nd1mBQtrMJVYVfKf2PJy9NZUZdTAsp7D4xWLs4gDB4T";
 const TEST_RELAYER_SECRET_KEY = "44".repeat(32);
 
 function toB64(buf) {
@@ -59,6 +64,8 @@ function buildMockSolanaAccounts() {
 
   const cfg = new Uint8Array(POOL_CONFIG_SIZE);
   cfg.set(TE.encode(MAGIC.CFG), 0);
+  cfg[POOL_CFG_AUTH_VERSION_OFF] = 1;
+  cfg.set(clusterId(LOCAL_GENESIS_HASH), POOL_CFG_CLUSTER_ID_OFF);
 
   const ckpt = new Uint8Array(CHECKPOINT_RING_SIZE);
   ckpt.set(TE.encode(MAGIC.CKPT), 0);
@@ -131,6 +138,8 @@ test("The Worker boots under wrangler dev with a test operator key, serves the r
       result = (Number(body.params?.[0] ?? 165) + 128) * 2575;
     } else if (body.method === "getEpochInfo") {
       result = { epoch: 800, slotIndex: 1, slotsInEpoch: 432000 };
+    } else if (body.method === "getGenesisHash") {
+      result = LOCAL_GENESIS_HASH;
     } else if (body.method === "sendTransaction") {
       rpcSendCount += 1;
       result = `MockCfSig${rpcSendCount}${"1".repeat(40)}`;
@@ -173,6 +182,7 @@ test("The Worker boots under wrangler dev with a test operator key, serves the r
 
     const info = await (await fetch(`${baseUrl}/v1/info`)).json();
     assert.equal(info.protocol, "audren-gateway/v1");
+    assert.equal(info.protocolVersion, 2);
     assert.equal(info.zeroIndexerGma, true);
     assert.equal(info.mintPolicy, "any");
     assert.equal(info.maxConcurrentProofs, 4);
@@ -203,7 +213,7 @@ test("The Worker boots under wrangler dev with a test operator key, serves the r
         body: JSON.stringify({ nf0Hex: "aa".repeat(32), nf1Hex: "bb".repeat(32) }),
       })
     ).json();
-    assert.equal(Buffer.from(wit.witness0Base64, "base64").length, 72);
+    assert.equal(Buffer.from(wit.witness0Base64, "base64").length, 76);
 
     // A POST over 512 KiB is refused with 413 and the CORS headers.
     const hugeRes = await fetch(`${baseUrl}/v1/quote`, {
@@ -226,11 +236,11 @@ test("The Worker boots under wrangler dev with a test operator key, serves the r
       liveNextSeq: 0,
       liveNfCount: 0,
       nf1: new Uint8Array(32).fill(0x77),
-      imtWit1: new Uint8Array(72),
+      imtWit1: new Uint8Array(76),
       pubAmount: 1_000_000n,
       relayerFee: 10_000_000n,
       assetKind: ASSET_KIND.NATIVE_SOL,
-      assetId: deriveAssetId(SYSTEM_PROGRAM_ID),
+      assetId: deriveNativeSolAssetId(),
       recipient: info.feePayer,
       feeDest: info.feePayer,
       proofBuf: { address: info.feePayer, autoClose: true },
