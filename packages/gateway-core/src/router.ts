@@ -44,6 +44,8 @@ import {
   ConfirmationTimeoutError,
   GatewayHttpError,
   isAudrenProgramErrorCode,
+  isRpcOutage,
+  LedgerReadError,
   OnChainFailureError,
   settlementFailureText,
   signatureOf,
@@ -68,7 +70,6 @@ import {
   type LedgerOpens,
   type LedgerPageRef,
 } from "./ledger-rent.js";
-import { LedgerReadError } from "./ledger-pages.js";
 import { computeToken2022TransferFee, scheduledTransferFeeMayApply, type OnChainMintInfo } from "./mint-inspector.js";
 import { deriveAssociatedTokenAddress, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID } from "./pda.js";
 import {
@@ -83,7 +84,6 @@ import {
 } from "./pool-and-policy.js";
 import {
   MAX_COMPUTE_UNIT_LIMIT,
-  MAX_IMT_WITNESS_BYTES,
   measureSpendRelay,
   parseSettlementPlan,
   type ParsedSettlementPlan,
@@ -309,6 +309,8 @@ const holdFromStore = (h: OperationBudgetHold): BudgetHold => ({
  * operator its fees, but nobody has to wait for it. Without the mark a failure counts.
  */
 const lostToLedger = (failure: unknown): boolean => (failure as { ledgerMoved?: unknown } | null | undefined)?.ledgerMoved === true;
+/** Whether the gateway itself could not go on: its Solana RPC failed, or it answered with a 5xx of its own. No request brings that about. */
+const failedByGateway = (err: unknown): boolean => isRpcOutage(err) || (err instanceof GatewayHttpError && err.status >= 500);
 /** Who is counted for a failure under `key`: a client, or the note, ticket or Card of the relay. */
 const isClientWait = (key: string): boolean => key.startsWith("client|");
 
@@ -577,6 +579,10 @@ const LEDGER_MAX_AGE_MS = 2_000;
 const MAX_NOTES_SINCE_READ = 1_024;
 /** What an unused entry of the checkpoint ring reads. */
 const NO_CHECKPOINT = 0xffff_ffff;
+/** The `targetSeq` of a proof against whatever the ledger holds when the program checks it. */
+const LIVE_FOREST = 0xffff_ffff;
+/** Notes that others may add while a proof is uploaded, usually in 10 to 20 seconds: the program must still accept the proof after them. */
+const NOTES_DURING_UPLOAD = 32;
 /**
  * `/v1/info`, `/v1/health` and `/v1/quote` answer from the last verified ledger while it is younger
  * than this; only then do they ask for a new read, at public priority, so polling them causes at most
@@ -694,6 +700,9 @@ export function createGatewayHandler(
       if (seen) return seen;
     }
     let out: { status: number; body: Record<string, unknown> };
+    /** The Audren program's error code of a failed transaction. A swap's router program may return the same number, which then means something else. */
+    const audrenCode = ({ programErrorCode, raisedBy = deps.policy.config.programId }: UpstreamError | OnChainFailureError): number | undefined =>
+      isAudrenProgramErrorCode(programErrorCode) && raisedBy === deps.policy.config.programId ? programErrorCode : undefined;
     /** A settlement outcome Solana decided: reported to the client and logged under the same id. */
     const settlementOutcome = (status: number, code: string, message: string, details: Record<string, unknown>) => {
       const errorId = newErrorId();
@@ -715,7 +724,7 @@ export function createGatewayHandler(
         { signature: err.signature },
       );
     } else if (err instanceof OnChainFailureError) {
-      const code = isAudrenProgramErrorCode(err.programErrorCode) ? err.programErrorCode : undefined;
+      const code = audrenCode(err);
       out = settlementOutcome(
         422,
         "SETTLEMENT_FAILED",
@@ -725,7 +734,7 @@ export function createGatewayHandler(
     } else if (err instanceof UpstreamError && err.kind === "rpc" && err.method === "sendTransaction" && err.rpcCode === RPC_PREFLIGHT_FAILURE) {
       // Solana simulated the transaction and refused to broadcast it: the request, not the RPC, is
       // what failed, whichever program reported the error.
-      const code = isAudrenProgramErrorCode(err.programErrorCode) ? err.programErrorCode : undefined;
+      const code = audrenCode(err);
       out = settlementOutcome(
         422,
         "SETTLEMENT_REJECTED",
@@ -1286,7 +1295,7 @@ export function createGatewayHandler(
             publicAmount: isExit,
             relayerFee: quote.pricingMode === "cost-recovery",
             tokenAsset,
-            witnessBytes: Math.min(MAX_IMT_WITNESS_BYTES, deps.sync.maxImtWitnessBytes() + 32),
+            witnessBytes: deps.sync.maxImtWitnessBytes(),
             liveNextSeq: snap.nextSeq,
             liveNfCount: snap.nfCount,
             ataCreations: requestedAtas + (tokenAsset && quote.feeAtaExists === false ? 1 : 0),
@@ -1870,7 +1879,7 @@ export function createGatewayHandler(
             }
             await recorded;
             const spentFees = sent.length > 0;
-            const blameless = ownDoing || lostToLedger(err);
+            const blameless = ownDoing || lostToLedger(err) || failedByGateway(err);
             // The hold itself says who waits, for whoever has to end it later.
             if (blameless && reservation) reservation.waits = [];
             if (spentFees) deps.sync.ledgerChanged();
@@ -2458,12 +2467,12 @@ export function createGatewayHandler(
                 "Settlement instruction is missing a verifiable proof context; refusing to upload.",
               );
             }
-            const forestSnap = deps.sync.getForestSnapshotAt(pv.targetSeq, { useCheckpoint: pv.useCheckpoint });
+            const forestSnap = deps.sync.getForestSnapshotAt(pv.targetSeq, { useCheckpoint: pv.useCheckpoint, notesToCome: NOTES_DURING_UPLOAD });
             if (!forestSnap) {
               throw new GatewayHttpError(
                 422,
                 "INVALID_PROOF",
-                `Target forest snapshot (targetSeq=${pv.targetSeq}) is not available on-chain; refresh pool state and re-prove.`,
+                `The proof was made against ${pv.targetSeq === LIVE_FOREST ? "whatever the ledger holds when it lands" : `the ledger as of note ${pv.targetSeq}`}, which the program will not accept by the time the proof is uploaded. Nothing was sent and your funds are safe. Sync the ledger, make the proof again with targetSeq set to the ledger's current nextSeq, and send it soon after.`,
               );
             }
             const verified = await verifyProof({

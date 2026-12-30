@@ -5,12 +5,13 @@ import assert from "node:assert/strict";
 import {
   ASSET_KIND, assetVaultPda, deriveAssetId, deriveNativeSolAssetId, imtShardOf, imtShardPda, nfPagePda, SUITE_1IN_UNION, vaultAtaPda, vaultAuthPda,
 } from "@audren-xyz/sdk";
-import { deriveAssociatedTokenAddress, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, WSOL_MINT } from "../dist/index.js";
+import { deriveAssociatedTokenAddress, GmaSyncEngine, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, WSOL_MINT } from "../dist/index.js";
 import { b64, post } from "./fixtures.mjs";
 import {
-  atomicSwap, createdAtas, directExit, escrowOf, heavyOpen, heavySettle, liveGateway, mockChain, newKey, nf, PID, relayVault, resumableSpend, routerAccounts,
+  atomicSwap, createdAtas, directExit, escrowOf, heavyOpen, heavySettle, liveGateway, mockChain, newKey, nf, PID, preflightError, relayVault, resumableSpend, routerAccounts,
   tokenAccountData, USDC, usdcAta, vaultAccountData,
 } from "./relay-harness.mjs";
+import { SimulatedLedger } from "./simulated-ledger.mjs";
 
 const PROOF = b64(new Uint8Array(15_103).fill(7));
 const [USDC_ID, WSOL_ID] = [deriveAssetId(USDC, 6), deriveAssetId(WSOL_MINT, 9)];
@@ -230,7 +231,7 @@ test("The settlement of a two-step swap that needs an attester says so, and what
   chain.fetch = async (url, init) => {
     const { id, method } = JSON.parse(String(init.body));
     if (method !== "sendTransaction") return fetch(url, init);
-    return Response.json({ jsonrpc: "2.0", id, error: { code: -32_002, message: "Transaction simulation failed: custom program error: 0x1bec" } });
+    return Response.json({ jsonrpc: "2.0", id, error: preflightError(7_148) });
   };
   const gw = liveGateway({ chain });
   const nfByte = 0xca;
@@ -239,4 +240,29 @@ test("The settlement of a two-step swap that needs an attester says so, and what
   const body = await res.json();
   assert.deepEqual([res.status, body.error], [422, "DEPOSIT_ATTESTER_REQUIRED"], JSON.stringify(body));
   assert.match(body.message, /funds are safe/);
+});
+
+test("A proof that the program will not accept any more once it is uploaded is refused while that is free, and one against a checkpoint is not", async () => {
+  const ledger = new SimulatedLedger().addNotes(100).pinCheckpoint().addNotes(900).addMemos(8);
+  const sync = new GmaSyncEngine(ledger.provider(), ledger.addrs, { cluster: "mainnet-beta" });
+  const gw = liveGateway({ sync, refreshWitness: (nullifiers) => sync.freshWitnesses(nullifiers) });
+  const exit = async (nfByte, extra) => {
+    const res = await relayVault(gw.handler, "exit", directExit(gw.op, { nfByte, recipient: newKey(), extra }), {});
+    return res.json();
+  };
+  for (const [nfByte, extra] of [[0x81, { targetSeq: 1_000 }], [0x82, { targetSeq: 900 }], [0x83, { targetSeq: 100, useCheckpoint: true }]]) {
+    assert.equal((await exit(nfByte, extra)).status, "confirmed", JSON.stringify(extra));
+  }
+  const sent = gw.chain.sent.length;
+  let oldest = 1_000;
+  while (sync.getForestSnapshotAt(oldest - 1, { useCheckpoint: false })) oldest -= 1;
+  assert.ok(oldest <= 1_000 - 168);
+  // Solana still accepts the first of these now, `undefined` stands for the live ledger, and the last is used as no checkpoint.
+  for (const targetSeq of [oldest, oldest - 1, undefined, 100]) {
+    const body = await exit(0x84, { targetSeq });
+    assert.equal(body.error, "INVALID_PROOF", `${targetSeq}: ${JSON.stringify(body)}`);
+    assert.match(body.message, /Nothing was sent and your funds are safe.*make the proof again/);
+  }
+  assert.equal(gw.chain.sent.length, sent);
+  assert.equal((await exit(0x84, { targetSeq: 1_000 })).status, "confirmed", "the same note, at once");
 });

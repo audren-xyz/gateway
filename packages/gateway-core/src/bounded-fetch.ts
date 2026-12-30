@@ -7,7 +7,7 @@
  */
 
 import type { UpstreamBudget } from "./counter-store.js";
-import { extractProgramErrorCode, GatewayHttpError, UpstreamError, type UpstreamName } from "./errors.js";
+import { extractProgramErrorCode, GatewayHttpError, programThatFailed, UpstreamError, type UpstreamName } from "./errors.js";
 
 export const DEFAULT_UPSTREAM_TIMEOUT_MS = 10_000;
 export const DEFAULT_UPSTREAM_MAX_BYTES = 256 * 1024;
@@ -145,7 +145,8 @@ export async function fetchJsonBounded(
  * operator funds and are refused once the upstream's per-minute ceiling is reached. `"lookup"` calls
  * are public calls about something the caller picked, such as a mint nobody configured: they can use
  * only part of that ceiling, so that a few callers cannot use up what everybody needs. `"relay"` calls
- * belong to a relay already in flight (or to scheduled maintenance) and are always sent, but still counted.
+ * belong to a relay, its checks included, or to scheduled maintenance: they are always sent, and count for at
+ * most a quarter of the ceiling.
  */
 export type RpcPriority = "public" | "lookup" | "relay";
 
@@ -196,13 +197,14 @@ export class JsonRpcClient {
     const j = raw as { result?: unknown; error?: { code?: unknown; message?: unknown; data?: unknown } };
     if (j.error !== undefined && j.error !== null) {
       const text = typeof j.error.message === "string" ? j.error.message : undefined;
-      const errValue = (j.error.data as { err?: unknown } | undefined)?.err;
+      const { err: errValue, logs } = (j.error.data ?? {}) as { err?: unknown; logs?: unknown };
       throw new UpstreamError({
         upstream: "rpc",
         method,
         kind: "rpc",
         rpcCode: typeof j.error.code === "number" ? j.error.code : undefined,
         programErrorCode: extractProgramErrorCode(errValue, text),
+        raisedBy: programThatFailed(logs),
         upstreamDetail: text,
       });
     }
@@ -235,6 +237,12 @@ function parseAccountValue(v: unknown, method: string): RpcAccountHead | null {
   return { owner: acc.owner, lamports: BigInt(Math.trunc(acc.lamports)), data: base64ToBytes(b64) };
 }
 
+/** The part of an RPC request that has a node which has not reached `slot` yet refuse it, instead of answering from before. */
+export const notBefore = (slot: number | undefined): { minContextSlot?: number } => (slot ? { minContextSlot: slot } : {});
+
+/** What such a node answers. */
+export const NODE_BEHIND_CODE = -32_016;
+
 /**
  * Reads up to `maxDataBytes` leading bytes of each account with one `getMultipleAccounts` call
  * (`<= 100` addresses). The RPC is asked for a `dataSlice`, so the response size is bounded by the
@@ -245,14 +253,14 @@ export async function readAccountHeads(
   rpc: JsonRpcClient,
   addresses: string[],
   maxDataBytes: number,
-  opts?: RpcCallOptions,
+  opts?: RpcCallOptions & { minContextSlot?: number },
 ): Promise<Array<RpcAccountHead | null>> {
   if (addresses.length === 0) return [];
   if (addresses.length > 100) throw new RangeError("readAccountHeads accepts at most 100 addresses");
   const perAccount = Math.ceil(maxDataBytes / 3) * 4 + 256;
   const r = await rpc.call<{ value?: unknown }>(
     "getMultipleAccounts",
-    [addresses, { encoding: "base64", commitment: "confirmed", dataSlice: { offset: 0, length: maxDataBytes } }],
+    [addresses, { encoding: "base64", commitment: "confirmed", dataSlice: { offset: 0, length: maxDataBytes }, ...notBefore(opts?.minContextSlot) }],
     { ...opts, maxBytes: opts?.maxBytes ?? Math.max(DEFAULT_UPSTREAM_MAX_BYTES, addresses.length * perAccount + 1_024) },
   );
   const vals = r?.value;

@@ -3,116 +3,15 @@
 // not enough it ends as nobody's fault.
 import test from "node:test";
 import assert from "node:assert/strict";
-import {
-  COMPACT_MEMO_CAP, COMPACT_MEMO_PAGE_SIZE, CT_PAGE_CAP, CT_PAGE_SIZE, ctPagePda, IX_TAG, LEAF_PAGE_SIZE, leafPagePda, MAGIC, MASP_POOL_SIZE, maspPoolPda,
-  memoPagePda, nfPagePda, poolConfigPda,
-} from "@audren-xyz/sdk";
+import { IX_TAG, LEAF_PAGE_SIZE, nfPagePda } from "@audren-xyz/sdk";
 import {
   GatewayHttpError, InMemoryCounterStore, InMemoryOperationStore, inspectSerializedTransaction, LedgerContentionError, parseSettlementPlan, verifySettlementAccounts,
 } from "../dist/index.js";
-import { blankWitness, OPEN_PAGES, poolConfigData, post, usedLedger, witnessesFrom } from "./fixtures.mjs";
+import { post, usedLedger, witnessesFrom } from "./fixtures.mjs";
+import { gatewayOn, movingChain, OPEN_TAG, page, seen } from "./moving-chain.mjs";
 import {
-  atomicSwap, audrenIx, BASE_FEE, BIG_PROOF, heavyOpen, heavySettle, liveGateway, mockChain, nf, PID, relayVault, resumableSpend, routerAccounts, transfer, XWING_MAIL,
+  atomicSwap, audrenIx, BASE_FEE, BIG_PROOF, failureLogs, heavyOpen, heavySettle, liveGateway, mockChain, nf, PID, preflightError, relayVault, resumableSpend, ROUTER_PROGRAM, routerAccounts, transfer, XWING_MAIL,
 } from "./relay-harness.mjs";
-
-const PAGE = { leaf: leafPagePda, memo: memoPagePda, ct: ctPagePda };
-const PAGE_SIZE = { leaf: LEAF_PAGE_SIZE, memo: COMPACT_MEMO_PAGE_SIZE, ct: CT_PAGE_SIZE };
-const OPEN_TAG = { leaf: 0x0b, memo: 0x08, ct: 0x07 };
-const page = (kind, id) => PAGE[kind](PID, 0, id).address;
-const account = (size, magic, u32s = {}, u16s = {}) => {
-  const data = new Uint8Array(size);
-  data.set(new TextEncoder().encode(magic));
-  const view = new DataView(data.buffer);
-  for (const [at, v] of Object.entries(u32s)) view.setUint32(Number(at), v, true);
-  for (const [at, v] of Object.entries(u16s)) view.setUint16(Number(at), v, true);
-  return { owner: PID, lamports: 1n, data };
-};
-const SETTLEMENTS = [0x04, 0x05, 0x0d, 0x14];
-
-/**
- * A Solana with a ledger that other payments move on. Like the program, it refuses a settlement that names
- * other pages than the ones its outputs go to now, or whose witness is not the current one. `onTx(tag, chain)`
- * runs before each transaction is looked at.
- */
-function movingChain({ notes, memos, mails, onTx = () => {}, slot = 1_000, ...start }) {
-  const accounts = new Map();
-  const chain = mockChain({ accounts });
-  const { fetch } = chain;
-  const ledger = { nextSeq: 8, memoPage: 0, memoCount: 8, ctPage: 0, witness: 1, closed: new Set(), ...start };
-  chain.ledger = ledger;
-  chain.refused = [];
-  chain.failWith = new Map();
-  chain.slot = slot;
-  chain.move = (changes) => {
-    Object.assign(ledger, changes);
-    accounts.set(maspPoolPda(PID, 0).address, account(MASP_POOL_SIZE, MAGIC.POOL, { 16: ledger.nextSeq }));
-    accounts.set(poolConfigPda(PID, 0).address, { owner: PID, lamports: 1n, data: poolConfigData({ memos: ledger.memoPage * COMPACT_MEMO_CAP, mails: ledger.ctPage * CT_PAGE_CAP }) });
-    for (const kind of ["leaf", "memo", "ct"]) {
-      for (let id = 0; id < 6; id++) {
-        // One that is closed does not exist yet: the mock's stand-in for an unknown account is not the program's.
-        if (ledger.closed.has(`${kind}${id}`)) accounts.delete(page(kind, id));
-        else accounts.set(page(kind, id), account(PAGE_SIZE[kind], MAGIC.LEAF, {}, { 16: kind === "memo" && id === ledger.memoPage ? ledger.memoCount : 0 }));
-      }
-    }
-  };
-  chain.move({});
-  // Told apart by its first byte, and unlike anything else in these instructions.
-  chain.witness = () => blankWitness(1).fill(0xa5, 0, 72).fill(ledger.witness, 0, 1);
-  chain.pagesNow = () => {
-    const leaf = ledger.nextSeq >>> 8;
-    return [
-      ...(notes > 0 ? [page("leaf", leaf)] : []),
-      ...((ledger.nextSeq & 255) + notes > 256 ? [page("leaf", leaf + 1)] : []),
-      ...(memos > 0 ? [page("memo", ledger.memoPage)] : []),
-      ...(memos > 1 && ledger.memoCount + memos > 128 ? [page("memo", ledger.memoPage + 1)] : []),
-      ...(mails > 0 ? [page("ct", ledger.ctPage)] : []),
-    ];
-  };
-  /** The error the program gives this settlement now, if any. */
-  const problem = (ix, entry) => {
-    const named = ix.accounts;
-    const pages = [0, 1, 2, 3, 4, 5].flatMap((id) => [page("leaf", id), page("memo", id), page("ct", id)]);
-    const got = named.filter((a) => pages.includes(a));
-    const want = chain.pagesNow();
-    if (got.join() !== want.join()) return got[0] !== want[0] ? 7_134 : 7_142;
-    const opened = entry.tx.instructions.filter((i) => i.programId === PID && Object.values(OPEN_TAG).includes(i.data[0])).map((i) => entry.tx.accountKeys[i.accountIndexes.at(-2)]);
-    const closed = [...ledger.closed].map((k) => page(k.slice(0, -1), Number(k.at(-1))));
-    if (want.some((p) => closed.includes(p) && !opened.includes(p))) return 7_104;
-    if (!Buffer.from(ix.data).includes(Buffer.from(chain.witness()))) return 7_141;
-    return undefined;
-  };
-  let blockhash = 0;
-  chain.fetch = async (url, init) => {
-    const { id, method, params } = JSON.parse(String(init.body));
-    if (method === "getSlot") return Response.json({ jsonrpc: "2.0", id, result: chain.slot });
-    // Every transaction gets a signature of its own.
-    if (method === "getLatestBlockhash") return Response.json({ jsonrpc: "2.0", id, result: { value: { blockhash: ctPagePda(PID, 9, blockhash++).address } } });
-    if (method === "getSignatureStatuses" && chain.failWith.has(params[0][0])) {
-      const err = { InstructionError: [0, { Custom: chain.failWith.get(params[0][0]) }] };
-      return Response.json({ jsonrpc: "2.0", id, result: { value: [{ slot: chain.slot, err, confirmationStatus: "confirmed" }] } });
-    }
-    if (method !== "sendTransaction") return fetch(url, init);
-    const res = await fetch(url, init);
-    const entry = chain.sent.at(-1);
-    const tag = entry.tx.instructions.filter((i) => i.programId === PID).at(-1).data[0];
-    await onTx(tag, chain, entry);
-    const code = SETTLEMENTS.includes(tag) ? problem(audrenIx(entry, tag), entry) : undefined;
-    if (code === undefined) return res;
-    chain.refused.push(code);
-    if (chain.landsAnyway) {
-      chain.failWith.set(entry.tx.signature, code);
-      return res;
-    }
-    chain.sent.pop();
-    return Response.json({ jsonrpc: "2.0", id, error: { code: -32_002, message: "Transaction simulation failed", data: { err: { InstructionError: [0, { Custom: code }] } } } });
-  };
-  return chain;
-}
-
-/** The ledger as the router saw it when it accepted the request. */
-const seen = (ledger = {}) => usedLedger({ ...ledger, pages: { ...OPEN_PAGES, nextLeafPageExists: true, nextMemoPageExists: true, ...ledger.pages } });
-const gatewayOn = (chain, extra = {}) => liveGateway({ chain, sync: seen(), imt: { buildWitness: () => chain.witness() }, ...extra });
-
 
 const relay = (gw, body) => gw.handler(post("/v1/relay/vault", body));
 const json = async (res) => ({ http: res.status, ...(await res.json()) });
@@ -209,11 +108,18 @@ test("A relay the ledger never lets through ends as nobody's fault, at a bounded
 
 test("A settlement that lands and fails for a ledger that moved is nobody's fault, whenever the gateway learns of it", async () => {
   const { executor } = liveGateway();
-  const statusOf = async (code) => {
-    executor.rpc.call = async () => ({ value: [{ slot: 9, err: code === null ? null : { InstructionError: [2, { Custom: code }] }, confirmationStatus: "confirmed" }] });
+  const statusOf = async (code, transaction = { meta: { logMessages: failureLogs(code ?? 1) } }) => {
+    executor.rpc.call = async (method) => (method === "getTransaction"
+      ? transaction
+      : { value: [{ slot: 9, err: code === null ? null : { InstructionError: [2, { Custom: code }] }, confirmationStatus: "confirmed" }] });
     return executor.checkSignatureStatus("sig");
   };
-  for (const code of [7_126, 7_134, 7_141, 7_142, 7_151]) assert.deepEqual(await statusOf(code), { status: "failed", slot: 9, programErrorCode: code, ledgerMoved: true });
+  for (const code of [7_126, 7_134, 7_141, 7_142, 7_151]) {
+    assert.deepEqual(await statusOf(code), { status: "failed", slot: 9, programErrorCode: code, ledgerMoved: true });
+    const byRouter = { meta: { logMessages: failureLogs(code, { raisedBy: ROUTER_PROGRAM }) } };
+    assert.deepEqual(await statusOf(code, byRouter), { status: "failed", slot: 9 }, "a router's code says nothing about the ledger");
+    assert.deepEqual(await statusOf(code, { meta: { logMessages: null } }), { status: "failed", slot: 9, programErrorCode: code }, "no log, no proof");
+  }
   for (const code of [7_101, 7_104, 7_124, 7_136, 1]) assert.equal((await statusOf(code)).ledgerMoved, undefined, `${code} can be the request's own doing`);
   assert.equal((await statusOf(null)).ledgerMoved, undefined);
 
@@ -254,7 +160,7 @@ test("A settlement the program refuses while the ledger stands still is not put 
       const { id, method, params } = JSON.parse(String(init.body));
       const isSettlement = method === "sendTransaction" && Buffer.from(params[0], "base64").includes(Buffer.from(nf(0x21))) ;
       if (!isSettlement) return fetch(url, init);
-      return Response.json({ jsonrpc: "2.0", id, error: { code: -32_002, message: "Transaction simulation failed", data: { err: { InstructionError: [0, { Custom: code }] } } } });
+      return Response.json({ jsonrpc: "2.0", id, error: preflightError(code) });
     };
     const gw = gatewayOn(chain);
     const { relayVault: run } = gw.executor;
@@ -320,8 +226,12 @@ test("The gateway decides how long the ProofState it pays for lives, and stops t
 });
 
 test("A direct settlement keeps room for the pages that can fill up while its proof is uploaded", async () => {
-  // Both pages roll over at once and neither next page is open, so the settlement grows by two accounts and two instructions.
-  const chain = movingChain({ notes: 2, memos: 2, mails: 0, onTx: (tag, c) => { if (tag === 0x09) c.move({ nextSeq: 255, memoCount: 127, closed: new Set(["leaf1", "memo1"]) }); } });
+  // Both pages roll over at once and neither next page is open, so the settlement grows by two accounts and two instructions,
+  // and the witness gets as long as was reckoned with.
+  let longer = 0;
+  const chain = movingChain({ notes: 2, memos: 2, mails: 0, onTx: (tag, c) => { if (tag === 0x09) { longer = 5 * 32; c.move({ nextSeq: 255, memoCount: 127, closed: new Set(["leaf1", "memo1"]) }); } } });
+  const { witness } = chain;
+  chain.witness = () => new Uint8Array([...witness(), ...new Uint8Array(longer)]);
   const gw = gatewayOn(chain);
   const { relayVault: execute } = gw.executor;
   gw.executor.relayVault = (p) => execute.call(gw.executor, { ...p, reserveLedgerAccount: async () => {} });

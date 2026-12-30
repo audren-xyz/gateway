@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { fetchJsonBounded } from "../dist/bounded-fetch.js";
 import { ByteCollector, createGmaAddressDeriver, DEFAULT_PROGRAM_ID, JsonRpcClient, SolanaRpcMintInspector, SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, UpstreamBudget, USDC_MINT_MAINNET, WSOL_MINT } from "../dist/index.js";
+import { heavySettle, liveGateway, mockChain, nf, relayVault, routerAccounts } from "./relay-harness.mjs";
 
 const addrs = createGmaAddressDeriver(DEFAULT_PROGRAM_ID);
 /** The n-th valid address that has no meaning to the gateway. */
@@ -87,6 +88,38 @@ test("F11: the ceiling as a whole still holds for the calls everybody needs", as
   for (let i = 0; i < 4; i++) await inspector.accountExists(someAddress(i));
   await assert.rejects(inspector.accountExists(someAddress(9)), busy);
   await assert.rejects(inspector.inspectMint(someAddress(9)), busy);
+});
+
+test("The calls of relays, which are always sent, leave three quarters of the RPC ceiling to everybody else", async (t) => {
+  await t.test("counted by call", async () => {
+    const rpc = solana({}, classic);
+    const inspector = inspectorOver(rpc, 20, [USDC_MINT_MAINNET]);
+    for (let i = 0; i < 100; i++) await inspector.inspectMint(someAddress(i), "relay");
+    const sent = rpc.calls.length;
+    assert.ok(sent >= 100);
+    let answered = 0;
+    for (let i = 0; i < 40; i++) await inspector.accountExists(someAddress(5_000 + i)).then(() => (answered += 1), (err) => assert.equal(err.code, "UPSTREAM_BUSY"));
+    assert.equal(answered, 15);
+    await inspector.inspectMint(someAddress(9_000), "relay");
+    assert.ok(rpc.calls.length > sent + 15, "a relay is still never refused");
+  });
+  await t.test("requests to settle tickets that do not exist, from many addresses", async () => {
+    const missing = new Set();
+    const gw = liveGateway({ chain: mockChain({ missing }) });
+    let reads = 0;
+    const { fetchImpl } = gw.executor.rpc;
+    Object.assign(gw.executor.rpc, { budget: new UpstreamBudget({ name: "rpc", callsPerMinute: 100 }), fetchImpl: (...args) => { reads += 1; return fetchImpl(...args); } });
+    const answers = await Promise.all(Array.from({ length: 50 }, async (_, i) => {
+      const ix = heavySettle(gw.op, 1 + i, { routerAccs: routerAccounts(nf(1 + i), 8), routerIxData: new Uint8Array(8) });
+      missing.add(ix.keys[4].pubkey);
+      return (await (await relayVault(gw.handler, "heavy_settle", ix, { proofBase64: undefined })).json()).error;
+    }));
+    assert.deepEqual([...new Set(answers)], ["TICKET_NOT_OPEN"]);
+    assert.ok(reads >= 200, `${reads} reads`);
+    assert.equal(gw.chain.sent.length, 0);
+    for (let i = 0; i < 75; i++) await gw.executor.getSlot("public");
+    await assert.rejects(gw.executor.getSlot("public"), busy);
+  });
 });
 
 test("F11: quotes for a mint with a transfer fee share one read for five seconds, and a relay reads it live", async (t) => {

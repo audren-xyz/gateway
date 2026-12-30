@@ -75,6 +75,24 @@ export function recipientAccountData({ mint = USDC, owner = SYSTEM_PROGRAM_ID, s
 }
 
 /** A mock Solana RPC that records every broadcast transaction and lets a test hold back confirmations. */
+/**
+ * What Solana writes into the log of a transaction in which the Audren program fails with `code`, or a program it
+ * calls does: `raisedBy`, with `prints` as the entries of its own.
+ */
+export function failureLogs(code, { raisedBy = PID, prints = [] } = {}) {
+  const error = `failed: custom program error: 0x${code.toString(16)}`;
+  const inner = raisedBy === PID ? [] : [`Program ${raisedBy} invoke [2]`, ...prints, `Program ${raisedBy} consumed 900 of 900000 compute units`, `Program ${raisedBy} ${error}`];
+  return [
+    `Program ${SYSTEM_PROGRAM_ID} invoke [1]`, `Program ${SYSTEM_PROGRAM_ID} success`,
+    `Program ${PID} invoke [1]`, "Program log: Instruction", `Program ${SPL_TOKEN_PROGRAM_ID} invoke [2]`, `Program ${SPL_TOKEN_PROGRAM_ID} success`,
+    ...inner, `Program ${PID} consumed 4000 of 1000000 compute units`, `Program ${PID} ${error}`,
+  ];
+}
+/** What Solana's preflight answers for a transaction that fails with `code`. */
+export const preflightError = (code, logs = failureLogs(code)) => ({
+  code: -32_002, message: "Transaction simulation failed", data: { err: { InstructionError: [0, { Custom: code }] }, logs },
+});
+
 export function mockChain({ missing = new Set(), accounts = new Map() } = {}) {
   const sent = [];
   const chain = {
@@ -84,6 +102,8 @@ export function mockChain({ missing = new Set(), accounts = new Map() } = {}) {
     /** Signatures the chain reports as failed, and the program's error: by default a witness that another spend made stale. */
     failed: new Set(),
     failCode: 7_141,
+    /** The log of a transaction that failed, as `getTransaction` returns it; `null` for a node that has none. */
+    logsOf: () => failureLogs(chain.failCode),
     /** Decides, per broadcast transaction, whether it starts out unreported. */
     holdBack: () => false,
     /** The slot the node that gives out blockhashes has reached. */
@@ -113,6 +133,10 @@ export function mockChain({ missing = new Set(), accounts = new Map() } = {}) {
         return { slot: 77, err: null, confirmationStatus: "confirmed" };
       }),
     }),
+    getTransaction: ([signature]) => {
+      const logMessages = chain.logsOf(signature);
+      return logMessages && { slot: 77, meta: { err: { InstructionError: [0, { Custom: chain.failCode }] }, logMessages } };
+    },
     getMultipleAccounts: (params) => ({
       value: params[0].map((address) => {
         if (missing.has(address)) return null;
@@ -181,7 +205,7 @@ export const assetOf = (token) =>
 /** `0x04 SpendMasp` paying `pubAmount` to `recipient` in SOL or USDC, with an optional relayer fee. */
 export function directExit(op, { nfByte, token = false, recipient, pubAmount = 2_000_000n, fee = 0n, extra = {} }) {
   return ixSpendMasp({
-    programId: PID, payer: op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, liveNextSeq: 8, liveNfCount: 0, nf1: nf(nfByte),
+    programId: PID, payer: op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, targetSeq: 8, liveNextSeq: 8, liveNfCount: 0, nf1: nf(nfByte),
     imtWit1: blankWitness(1), pubAmount, recipient, relayerFee: fee, ...assetOf(token),
     ...(fee > 0n ? { feeDest: token ? usdcAta(op.publicKey) : op.publicKey } : {}),
     proofBuf: { address: WSOL_MINT, autoClose: true }, proofInline: new Uint8Array(0), ...extra,
@@ -194,7 +218,7 @@ export function directExit(op, { nfByte, token = false, recipient, pubAmount = 2
  */
 /** `0x04 SpendMasp` from one note to another person, with change: two notes and two memos. */
 export const transfer = (op, nfByte, { liveNextSeq = 8, ...extra } = {}) => ixSpendMasp({
-  programId: PID, payer: op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, liveNextSeq, liveNfCount: 1, nf1: nf(nfByte), imtWit1: blankWitness(1),
+  programId: PID, payer: op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, targetSeq: liveNextSeq, liveNextSeq, liveNfCount: 1, nf1: nf(nfByte), imtWit1: blankWitness(1),
   cmChg: DIGEST, cmBob: DIGEST, sb55: CHANGE_BACKUP, bobCh55: COMPACT_MEMO, memoPage1: 0, ...assetOf(false),
   proofBuf: { address: WSOL_MINT, autoClose: true }, proofInline: new Uint8Array(0), ...extra,
 });
@@ -205,7 +229,7 @@ export function resumableSpend(op, { xwing = false, ttlSlots, validUntilSlot, li
   const common = { programId: PID, payer: op.publicKey, epoch: 0, suiteId: SUITE_2IN_UNION, sb55: CHANGE_BACKUP };
   const output = pubAmount ? { pubAmount, recipient } : { cmBob: DIGEST, ...(xwing ? { bobXwing: XWING_MAIL } : { bobCh55: COMPACT_MEMO }) };
   const start = ixStartResumableSpend({
-    ...common, ...output, pstateNonce: 1n, nf1: nfA, nf2: nfB, cmChg: DIGEST, proofBuf: WSOL_MINT, assetId: assetOf(token).assetId,
+    ...common, ...output, targetSeq: liveNextSeq, pstateNonce: 1n, nf1: nfA, nf2: nfB, cmChg: DIGEST, proofBuf: WSOL_MINT, assetId: assetOf(token).assetId,
     ...(ttlSlots === undefined ? {} : { ttlSlots }),
     ...(validUntilSlot === undefined ? {} : { validUntilSlot }),
   });
@@ -304,7 +328,7 @@ export function heavyOpen(op, nfByte, { swapInAmount = 1_000_000n, relayerFee = 
     srcAssetId: deriveAssetId(USDC, 6), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
     escrowSrcAta: usdcAta(escrowAuth), escrowDstAta: deriveAssociatedTokenAddress(escrowAuth, WSOL_MINT, SPL_TOKEN_PROGRAM_ID),
     dstAssetId: deriveAssetId(WSOL_MINT, 9), routerProg: ROUTER_PROGRAM, routerIxHash, routerAccsHash,
-    recBundle, escrowSalt: ESCROW_SALT, cancelHash: ticketCancelHash(CANCEL_KEY), feeAta: relayerFee > 0n ? usdcAta(op.publicKey) : undefined, memoPage: 0,
+    recBundle, escrowSalt: ESCROW_SALT, cancelHash: ticketCancelHash(CANCEL_KEY), feeDest: relayerFee > 0n ? usdcAta(op.publicKey) : undefined, memoPage: 0,
     proofInline: new Uint8Array(0),
   });
   seedSwapAccounts(nf1);
@@ -404,6 +428,32 @@ export async function until(ready) {
     await new Promise((r) => setImmediate(r));
   }
   throw new Error("What this test waits for never happened");
+}
+
+/** Runs `work` on a clock that jumps ahead whenever nothing but time is waited for. */
+export async function onFastClock(t, work) {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  let done = false;
+  const result = work().finally(() => { done = true; });
+  result.catch(() => {});
+  while (!done) {
+    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+    if (!done) t.mock.timers.tick(200);
+  }
+  t.mock.timers.reset();
+  return result;
+}
+
+/** Collects who is made to wait, and why: the keys every failure is counted under from now on. */
+export function watchBlame({ policy }) {
+  const blamed = [];
+  const { settleHold, countFailure } = policy;
+  policy.settleHold = (hold, outcome, ...rest) => {
+    if (outcome === "failed") blamed.push(...(hold.waits ?? []).map((w) => w.key));
+    return settleHold.call(policy, hold, outcome, ...rest);
+  };
+  policy.countFailure = (waits) => { blamed.push(...waits.map((w) => w.key)); return countFailure.call(policy, waits); };
+  return blamed;
 }
 
 let holds = 0;

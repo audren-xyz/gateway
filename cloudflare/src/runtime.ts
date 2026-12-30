@@ -318,7 +318,7 @@ export function createCloudflareGatewayRuntime(
     autoCreateAtas,
     maxTxSize,
     txVersion,
-    refreshWitness: (nullifiers) => sync.freshWitnesses(nullifiers),
+    refreshWitness: (nullifiers, minContextSlot) => sync.freshWitnesses(nullifiers, minContextSlot),
   });
 
   const rawHandler = createGatewayHandler({

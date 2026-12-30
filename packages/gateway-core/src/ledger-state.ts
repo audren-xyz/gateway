@@ -136,6 +136,25 @@ export class ForestPeaks {
     return was.snapshot();
   }
 
+  /** Whether `RootHistory` still reaches the forest at `seq` once `more` notes have been added to this one. */
+  keeps(seq: number, more: number): boolean {
+    const back = this.nextSeq - seq;
+    if (back < 0 || back > this.appends.length || back + more > HIST_OPS_CAP) return false;
+    let merges = this.appends.slice(this.appends.length - back).filter((a) => a.mergedLevel >= 0).length;
+    // Which appends merge follows from the digits alone.
+    const digits = this.digits.slice();
+    for (let i = 0; i < more; i++) {
+      const level = digits.indexOf(4);
+      if (level >= 0) {
+        merges += 1;
+        digits[level] = 0;
+        if (level + 1 < digits.length) digits[level + 1] += 1;
+      }
+      digits[0] += 1;
+    }
+    return merges <= HIST_MERGES_CAP;
+  }
+
   /** Whether `MaspPool` holds exactly this forest. */
   matches(pool: ParsedMaspPool): boolean {
     return (
@@ -200,6 +219,9 @@ const LAST_VALUE = new Uint8Array(32).fill(0xff);
 function hashNode(level: number, left: Uint8Array, right: Uint8Array): Uint8Array {
   return sha256Slices(IMT_NODE_TAG, new Uint8Array([level]), left, right);
 }
+
+/** Length of the longest witness from a shard with `claimed` spends, all in its tree, and with up to `IMT_RING` more by the time it is used. */
+export const grownWitnessLen = (claimed: number): number => imtWitnessLen(claimed + IMT_RING);
 
 /**
  * One of the 64 nullifier shards (`ImtShard`), byte-for-byte what the SDK's `ImtShardClient` computes. A

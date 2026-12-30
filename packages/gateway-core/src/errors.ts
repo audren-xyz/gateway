@@ -118,6 +118,37 @@ export function extractProgramErrorCode(errValue: unknown, text?: string): numbe
   return undefined;
 }
 
+const LOG_FRAME = /^Program ([1-9A-HJ-NP-Za-km-z]{32,44}) (?:invoke \[(\d{1,3})\]|(success)|failed: .+)$/;
+
+/**
+ * The program that a transaction failed in, from the transaction's log: of programs that call each other the
+ * innermost, whose error the ones around it only pass on. `undefined` when there is no log, when it is cut short,
+ * or when it is not what Solana writes.
+ *
+ * A program can print any text, line breaks included. Solana puts `Program log: ` in front of what it prints, so
+ * only whole entries of Solana's own form are looked at, and they have to nest the way calls do.
+ */
+export function programThatFailed(logs: unknown): string | undefined {
+  if (!Array.isArray(logs)) return undefined;
+  const calls: string[] = [];
+  let failed: string | undefined;
+  for (const line of logs as unknown[]) {
+    if (typeof line !== "string" || line === "Log truncated") return undefined;
+    const [, program, depth, success] = LOG_FRAME.exec(line) ?? [];
+    if (program === undefined) continue;
+    if (depth !== undefined) {
+      // A program is only ever called again by itself.
+      const again = calls.includes(program) && calls.at(-1) !== program;
+      if (failed !== undefined || again || Number(depth) !== calls.length + 1) return undefined;
+      calls.push(program);
+      continue;
+    }
+    if (calls.pop() !== program || (success !== undefined && failed !== undefined)) return undefined;
+    if (success === undefined) failed ??= program;
+  }
+  return calls.length === 0 ? failed : undefined;
+}
+
 /**
  * A failed call to an upstream the gateway depends on. `message` never contains upstream text;
  * `upstreamDetail` does, and is only ever logged server-side.
@@ -129,6 +160,8 @@ export class UpstreamError extends Error {
   readonly httpStatus?: number;
   readonly rpcCode?: number;
   readonly programErrorCode?: number;
+  /** The program that returned `programErrorCode`, when the transaction's log proves it: see `programThatFailed`. */
+  readonly raisedBy?: string;
   readonly upstreamDetail?: string;
 
   constructor(opts: {
@@ -138,6 +171,7 @@ export class UpstreamError extends Error {
     httpStatus?: number;
     rpcCode?: number;
     programErrorCode?: number;
+    raisedBy?: string;
     upstreamDetail?: string;
   }) {
     const subject = opts.upstream === "rpc" ? `Solana RPC${opts.method ? ` ${opts.method}` : ""}` : "Price oracle";
@@ -149,6 +183,7 @@ export class UpstreamError extends Error {
     this.httpStatus = opts.httpStatus;
     this.rpcCode = opts.rpcCode;
     this.programErrorCode = opts.programErrorCode;
+    this.raisedBy = opts.raisedBy;
     this.upstreamDetail = opts.upstreamDetail?.slice(0, 2_048);
   }
 }
@@ -157,31 +192,71 @@ export class UpstreamError extends Error {
 export class OnChainFailureError extends Error {
   readonly signature: string;
   readonly programErrorCode?: number;
+  /** The program that returned `programErrorCode`, when the transaction's log proves it. It is looked up only where a program the client chose runs inside. */
+  readonly raisedBy?: string;
 
-  constructor(signature: string, programErrorCode?: number) {
+  constructor(signature: string, programErrorCode?: number, raisedBy?: string) {
     super(
       `Transaction ${signature} failed on-chain${programErrorCode !== undefined ? ` (program error ${programErrorCode})` : ""}`,
     );
     this.name = "OnChainFailureError";
     this.signature = signature;
     this.programErrorCode = programErrorCode;
+    this.raisedBy = raisedBy;
+  }
+}
+
+/**
+ * What Solana RPC returned does not fit together. With `contradicts`, it does not fit what this
+ * gateway verified before either; without it, the read was only incomplete and can be repeated.
+ */
+export class LedgerReadError extends Error {
+  readonly contradicts: boolean;
+
+  constructor(message: string, contradicts: boolean) {
+    super(message);
+    this.name = "LedgerReadError";
+    this.contradicts = contradicts;
   }
 }
 
 export class ConfirmationTimeoutError extends Error {
   readonly signature: string;
+  /** Solana RPC did not answer a single question about the transaction in all that time. */
+  readonly unanswered: boolean;
 
-  constructor(signature: string) {
+  constructor(signature: string, unanswered = false) {
     super(`Transaction ${signature} confirmation timed out`);
     this.name = "ConfirmationTimeoutError";
     this.signature = signature;
+    this.unanswered = unanswered;
   }
+}
+
+/** RPC error codes by which Solana refuses the very transaction it was sent. Any other says something about the node. */
+const TRANSACTION_REFUSED_CODES: ReadonlySet<number | undefined> = new Set([-32_002, -32_003, -32_013, -32_602]);
+
+/**
+ * Whether the gateway's own Solana RPC let it down: a read that failed or did not fit together, a transaction it
+ * did not take for a reason of its own. No request brings that about, so nobody is held to account for it, and it
+ * can be tried again.
+ */
+export function isRpcOutage(err: unknown): boolean {
+  if (err instanceof LedgerReadError) return true;
+  if (err instanceof ConfirmationTimeoutError) return err.unanswered;
+  if (!(err instanceof UpstreamError) || err.upstream !== "rpc") return false;
+  return err.method !== "sendTransaction" || err.kind !== "rpc" || !TRANSACTION_REFUSED_CODES.has(err.rpcCode);
 }
 
 /** Program error code carried by an upstream or on-chain failure, if any. */
 export function programErrorCodeOf(err: unknown): number | undefined {
   if (err instanceof UpstreamError || err instanceof OnChainFailureError) return err.programErrorCode;
   return undefined;
+}
+
+/** The program that the transaction's log proves to have raised the error of a failed transaction. */
+export function raisedByOf(err: unknown): string | undefined {
+  return err instanceof UpstreamError || err instanceof OnChainFailureError ? err.raisedBy : undefined;
 }
 
 /** The transaction a failure is about, when that transaction was sent. */

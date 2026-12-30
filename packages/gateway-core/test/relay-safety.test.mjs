@@ -61,6 +61,7 @@ import {
   XWING_MAIL,
   ticketFor,
   holdLamports,
+  onFastClock,
   until,
 } from "./relay-harness.mjs";
 
@@ -972,7 +973,7 @@ test("The report of a failed relay names every transaction it sent, and a final 
   }
 });
 
-test("A failure that two relays share tells neither what the other one sent", async () => {
+test("A failure that two relays share tells neither what the other one sent", (t) => onFastClock(t, async () => {
   const gw = liveGateway({ chain: mockChain() });
   const { refreshWitness } = gw.executor;
   const down = new UpstreamError({ upstream: "rpc", method: "getMultipleAccounts", kind: "timeout" });
@@ -990,9 +991,10 @@ test("A failure that two relays share tells neither what the other one sent", as
   assert.deepEqual(await Promise.all(responses.map(async (r) => (await r.json()).details.operationId)), ["uploaded", "nothing-sent"], "an error names its own relay");
   const spent = await gw.policy.getDailySponsoredLamports();
   assert.ok(spent > 0n);
-  assert.notEqual((await (await pay(0xd2)).json()).error, (await (await pay(0xd3)).json()).error, "only the note whose relay cost something has to wait");
+  const codes = [(await (await pay(0xd2)).json()).error, (await (await pay(0xd3)).json()).error];
+  assert.deepEqual(codes, ["RPC_UNAVAILABLE", "RPC_UNAVAILABLE"], "and neither note has to wait for what the gateway could not read");
   assert.equal(await gw.policy.getDailySponsoredLamports(), spent);
-});
+}));
 
 test("A send counts as refused only when the answer says so", async () => {
   const reply = (body, status = 200) => () => Response.json({ jsonrpc: "2.0", id: 1, ...body }, { status });
@@ -1099,7 +1101,7 @@ test("Waiting for a transaction the client signed takes few RPC calls, and none 
   });
   await t.test("at the ceiling it is still sent, and reported as it stands", async () => {
     const out = await forward(3);
-    assert.deepEqual([out.res.status, out.sent, out.polls], ["submitted", 1, 2], "the ceiling holds for the looks");
+    assert.deepEqual([out.res.status, out.sent, out.polls], ["submitted", 1, 3], "the ceiling holds for the looks");
     assert.ok(out.tookMs < 3_000, "and nothing waits for the next minute");
   });
 });

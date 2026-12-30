@@ -31,6 +31,7 @@ import {
   VIEW_TAG_LEN,
   XWING_CT_LEN,
 } from "@audren-xyz/sdk";
+import { LedgerReadError } from "./errors.js";
 
 export type PageKind = "leaf" | "nf" | "memo" | "ct";
 export const PAGE_KINDS: readonly PageKind[] = ["leaf", "nf", "memo", "ct"];
@@ -52,20 +53,6 @@ export const PAGE_FORMATS: Record<PageKind, PageFormat> = {
   memo: { name: "CompactMemoPage", magic: MAGIC.CMP, size: COMPACT_MEMO_PAGE_SIZE, header: COMPACT_MEMO_HDR, record: COMPACT_MEMO_ENTRY, capacity: COMPACT_MEMO_CAP, countAt: 16 },
   ct: { name: "CiphertextPage", magic: MAGIC.CTP, size: CT_PAGE_SIZE, header: CT_PAGE_HDR, record: CT_REC_TOTAL, capacity: CT_PAGE_CAP, countAt: 18 },
 };
-
-/**
- * What Solana RPC returned does not fit together. With `contradicts`, it does not fit what this
- * gateway verified before either; without it, the read was only incomplete and can be repeated.
- */
-export class LedgerReadError extends Error {
-  readonly contradicts: boolean;
-
-  constructor(message: string, contradicts: boolean) {
-    super(message);
-    this.name = "LedgerReadError";
-    this.contradicts = contradicts;
-  }
-}
 
 const viewOf = (raw: Uint8Array): DataView => new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
 

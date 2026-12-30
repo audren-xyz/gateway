@@ -2,11 +2,11 @@
 // ledger mirror, and shard accounts that change as the program changes them.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { CU_LIMITS, IMT_RING, IMT_SHARDS, imtShardOf, IX_TAG } from "@audren-xyz/sdk";
-import { GmaSyncEngine, inspectSerializedTransaction, parseSettlementPlan } from "../dist/index.js";
+import { CU_LIMITS, IMT_DEPTH, IMT_RING, IMT_SHARDS, imtShardOf, imtWitnessLen, IX_TAG } from "@audren-xyz/sdk";
+import { FOLD_FROM, GmaSyncEngine, inspectSerializedTransaction, parseSettlementPlan, SUITE_1IN_UNION, SUITE_2IN_UNION, SYSTEM_PROGRAM_ID } from "../dist/index.js";
 import { ProgramError } from "./onchain-shard.mjs";
 import {
-  atomicSwap, audrenIx, BASE_FEE, BIG_PROOF, directExit, heavyOpen, liveGateway, mockChain, newKey, nf, PID, relayVault, resumableSpend, routerAccounts, transfer, usdcAta,
+  atomicSwap, audrenIx, BASE_FEE, BIG_PROOF, directExit, heavyOpen, liveGateway, mockChain, newKey, nf, PID, preflightError, relayVault, resumableSpend, routerAccounts, transfer, usdcAta,
 } from "./relay-harness.mjs";
 import { post } from "./fixtures.mjs";
 import { nullifier, SimulatedLedger } from "./simulated-ledger.mjs";
@@ -74,14 +74,14 @@ function racing(spends, { used = USED, onTx = () => {}, onCall, landsAnyway = fa
         throw err;
       }
       chain.log.push(err.code);
-      if (!landsAnyway) return Response.json({ jsonrpc: "2.0", id, error: { code: -32_002, message: "Transaction simulation failed", data: { err: { InstructionError: [0, { Custom: err.code }] } } } });
+      if (!landsAnyway) return Response.json({ jsonrpc: "2.0", id, error: preflightError(err.code) });
       chain.failCode = err.code;
       chain.failed.add(tx.signature);
     }
     return fetch(url, init);
   };
   const sync = new GmaSyncEngine(ledger.provider({ onCall: (_n, keys) => onCall?.(keys, ledger) }), ledger.addrs, { cluster: "mainnet-beta" });
-  return { ...liveGateway({ chain, sync, refreshWitness: (nullifiers) => sync.freshWitnesses(nullifiers), ...options }), ledger, sync };
+  return { ...liveGateway({ chain, sync, refreshWitness: (nullifiers, minContextSlot) => sync.freshWitnesses(nullifiers, minContextSlot), ...options }), ledger, sync };
 }
 const answer = async (res) => { const body = await res.json(); return { got: [res.status, body.error ?? body.status], body }; };
 
@@ -104,25 +104,26 @@ const foldsIn = (chain) => chain.sent.filter((entry) => audrenIx(entry, FOLD)).m
   return { folds: own.map(({ data }) => [data[5], data[6]]), units: tx.computeUnitLimit };
 });
 
-test("What waits in a shard is folded before a settlement that spends there, in a transaction of its own, and otherwise there is no fold", async (t) => {
+test("When many wait in a shard they are folded before a settlement that spends there, in a transaction of its own, and otherwise there is no fold", async (t) => {
   for (const [kind, { tag, spends, send, pricingMode }] of Object.entries(KINDS)) {
     await t.test(kind, async () => {
       const quiet = racing(spends, { pricingMode });
-      quiet.ledger.race(...foreign(5, (imtShardOf(spends[0]) + 7) % IMT_SHARDS));
+      quiet.ledger.race(...foreign(FOLD_FROM + 1, (imtShardOf(spends[0]) + 7) % IMT_SHARDS));
+      for (const spend of spends) quiet.ledger.race(...foreign(FOLD_FROM, imtShardOf(spend)));
       assert.deepEqual((await answer(await send(quiet))).got, [200, "confirmed"]);
-      assert.deepEqual(quiet.chain.log, [tag], "what waits in another shard is not this relay's business");
+      assert.deepEqual(quiet.chain.log, [tag], "neither one less than that nor what waits in another shard");
+      for (const spend of spends) assert.equal(await isSpent(quiet, spend), true);
 
       const busy = racing(spends, { pricingMode });
-      for (const spend of spends) busy.ledger.race(...foreign(4, imtShardOf(spend)));
+      for (const spend of spends) busy.ledger.race(...foreign(FOLD_FROM + 1, imtShardOf(spend)));
       const { got, body } = await answer(await send(busy));
       assert.deepEqual(got, [200, "confirmed"], JSON.stringify(body));
       assert.deepEqual(busy.chain.log, [FOLD, tag]);
-      const each = spends.map((spend) => [imtShardOf(spend), 3]);
-      assert.deepEqual(foldsIn(busy.chain), [{ folds: each, units: 3 * each.length * CU_LIMITS.FOLD_NULLIFIERS }]);
-      for (const spend of spends) {
-        const { folded, claimed } = busy.ledger.shards.get(imtShardOf(spend));
-        assert.deepEqual([folded, claimed], [USED + 5, USED + 5], "everything is in the tree, this spend too");
-      }
+      const [{ folds, units }, ...others] = foldsIn(busy.chain);
+      const moved = folds.reduce((sum, [, n]) => sum + n, 0);
+      assert.deepEqual([others.length, folds[0][0], moved, units], [0, imtShardOf(spends[0]), 11, 11 * CU_LIMITS.FOLD_NULLIFIERS], "as many as one transaction holds");
+      const { folded, claimed } = busy.ledger.shards.get(imtShardOf(spends[0]));
+      assert.deepEqual([folded, claimed], [USED + 1 + folds[0][1], USED + FOLD_FROM + 2]);
       assert.equal(body.signatures.length, busy.chain.sent.length, "the client sees the fold's transaction like any other");
     });
   }
@@ -141,22 +142,73 @@ async function nothingHeldAgainst(gw, spends, send) {
   assert.deepEqual((await answer(await send(gw))).got, [200, "confirmed"], "the same request again, at once");
 }
 
+test("A fold costs each spend it is made for less than the margin in its quote", async () => {
+  const { handler } = liveGateway({ pricingMode: "cost-recovery", policy: { marginBps: undefined } });
+  const at = { mint: SYSTEM_PROGRAM_ID, suiteId: SUITE_1IN_UNION };
+  for (const [spends, scope] of [[1, { ...at, operation: "exit" }], [1, { ...at, operation: "spend", nOut: 1 }], [1, { ...at, operation: "swap", nOut: 1 }],
+    [1, { ...at, operation: "heavy_swap", nOut: 1 }], [2, { ...at, operation: "spend", nOut: 1, isResumable: true, suiteId: SUITE_2IN_UNION }]]) {
+    const quote = await (await handler(post("/v1/quote", scope))).json();
+    const costs = [quote.baseFeeLamports, quote.amortizedLedgerRentLamports, quote.amortizedKemRentLamports, quote.ataCreationRentLamports, quote.escrowTicketRentLamports, quote.ledgerOpenRentLamports];
+    const margin = Number(quote.quotedLamportsTotal) - costs.reduce((sum, cost) => sum + Number(cost), 0);
+    assert.ok(margin >= (2 * spends * Number(BASE_FEE)) / 3, `${scope.operation}: ${margin} lamports, twice over`);
+  }
+  const { executor } = liveGateway();
+  const deepest = new Uint8Array(imtWitnessLen(2 ** IMT_DEPTH - 1));
+  new DataView(deepest.buffer).setUint32(72, 2 ** IMT_DEPTH - 1 - FOLD_FROM, true);
+  const full = { claimed: () => 2 ** IMT_DEPTH - 1, pending: Array(FOLD_FROM).fill(nf(1)), foldWitnesses: (max) => Array(Math.min(max, FOLD_FROM)).fill(deepest) };
+  assert.equal(executor.foldIxs(new Map([[1, full]]), FOLD_FROM).ixs[0].data[6], 3, "a third of a transaction each, in the deepest tree there can be");
+  // And that is all it costs: a hundred spends that queue up in one shard, whose tree takes 11 to a transaction.
+  const gw = racing(TRANSFER.spends);
+  gw.ledger.race(...foreign(2, SHARD));
+  const mine = Array.from({ length: 100 }, (_, i) => Uint8Array.from(nf(0x11), (byte, at) => (at === 31 ? i : byte)));
+  const { shards } = gw.ledger;
+  for (const spend of mine) {
+    const { witnesses, shards: seen } = await gw.sync.freshWitnesses([spend]);
+    const { ixs } = gw.executor.foldIxs(seen, FOLD_FROM);
+    for (const ix of ixs) { gw.ledger.runFold(ix); gw.chain.log.push(FOLD); }
+    gw.ledger.settle([[spend, ixs.length > 0 ? (await gw.sync.freshWitnesses([spend])).witnesses[0] : witnesses[0]]]);
+  }
+  assert.ok(shards.get(SHARD).claimed >= USED + 100);
+  assert.ok(gw.chain.log.length <= Math.ceil(100 / 11), `${gw.chain.log.length} folds`);
+});
+
+/** A payout of a whole note: nothing in it leaves room that a longer witness could take. */
+const EXIT = {
+  tag: 0x04, spends: [nf(0x11)],
+  send: (gw) => relayVault(gw.handler, "exit", directExit(gw.op, { nfByte: 0x11, token: true, recipient: usdcAta(newKey()) }), { proofBase64: BIG_PROOF }),
+};
+
 test("In a small shard, whose tree a fold makes several levels deeper, the settlement behind the fold still fits its transaction", async (t) => {
-  const small = {
-    ...KINDS,
-    "0x04 exit to a token account": {
-      tag: 0x04, spends: [nf(0x11)],
-      send: (gw) => relayVault(gw.handler, "exit", directExit(gw.op, { nfByte: 0x11, token: true, recipient: usdcAta(newKey()) }), { proofBase64: BIG_PROOF }),
-    },
-  };
-  for (const [kind, { tag, spends, send, pricingMode }] of Object.entries(small)) {
-    for (const [used, waiting] of [[1, 3], [1, 7], [2, 14], [5, 20]]) {
+  for (const [kind, { tag, spends, send, pricingMode }] of Object.entries({ ...KINDS, "0x04 exit": EXIT })) {
+    for (const [used, waiting] of [[1, FOLD_FROM], [2, 20], [5, IMT_RING - 1]]) {
       await t.test(`${kind}: ${used + 1} in the tree, ${waiting} waiting`, async () => {
         const gw = racing(spends, { used, pricingMode });
         for (const spend of spends) gw.ledger.race(...foreign(waiting + 1, imtShardOf(spend)));
         const { got, body } = await answer(await send(gw));
         assert.deepEqual(got, [200, "confirmed"], JSON.stringify(body));
         assert.deepEqual(gw.chain.log, [FOLD, tag]);
+      });
+    }
+  }
+});
+
+test("In a small shard the settlement still fits its transaction after other spends made the tree several levels deeper during the upload", async (t) => {
+  for (const [kind, { tag, spends, send, pricingMode }] of Object.entries({ ...KINDS, "0x04 exit": EXIT })) {
+    for (const [used, more] of [[0, 1], [1, 3], [2, 6], [3, 13], [1, IMT_RING], [31, IMT_RING]]) {
+      await t.test(`${kind}: ${used} spent before, ${more} during the upload`, async () => {
+        let uploading = true;
+        const gw = racing(spends, {
+          used, pricingMode,
+          onTx: (now, ledger) => {
+            if (now !== IX_TAG.WriteProofChunk || !uploading) return;
+            uploading = false;
+            for (const spend of spends) ledger.spend(...foreign(more, imtShardOf(spend)));
+          },
+        });
+        const { got, body } = await answer(await send(gw));
+        assert.deepEqual(got, [200, "confirmed"], JSON.stringify(body));
+        assert.deepEqual([uploading, ...gw.chain.log], [false, tag]);
+        assert.ok(gw.chain.sent.every(({ raw }) => raw.length <= 4_096));
       });
     }
   }
@@ -169,7 +221,7 @@ test("A settlement that no longer fits because its shard grew by several levels 
     onTx: (tag, ledger) => {
       if (tag !== IX_TAG.WriteProofChunk || grown) return;
       grown = true;
-      ledger.spend(...foreign(70, SHARD));
+      ledger.spend(...foreign(1_200, SHARD));
     },
   });
   const { got, body } = await answer(await TRANSFER.send(gw));
@@ -188,7 +240,7 @@ test("A settlement whose deadline passes during the fold in front of it is held 
       throw new ProgramError(7_136);
     }),
   });
-  gw.ledger.race(...foreign(4, SHARD));
+  gw.ledger.race(...foreign(FOLD_FROM + 1, SHARD));
   const { got, body } = await answer(await TRANSFER.send(gw));
   assert.deepEqual(got, [409, "LEDGER_CONTENTION"], JSON.stringify(body));
   assert.deepEqual(gw.chain.log, [FOLD, 7_136]);
@@ -203,7 +255,7 @@ test("A node that shows a shard as it was before a fold stops no relay", async (
     onTx: (tag) => { if (tag === IX_TAG.WriteProofChunk) lags = true; },
     onCall: (keys, ledger) => (lags && keys.includes(at()) ? ledger.read(keys).map((data, i) => (keys[i] === at() ? old : data)) : undefined),
   });
-  gw.ledger.race(...foreign(6, SHARD));
+  gw.ledger.race(...foreign(FOLD_FROM + 3, SHARD));
   await gw.sync.sync();
   old = gw.ledger.accountOf.get(at())().slice();
   gw.ledger.fold(SHARD, gw.sync.getImt().shards[SHARD].foldWitnesses(2));
@@ -230,6 +282,13 @@ test("A full queue is folded and the settlement sent again", async (t) => {
     assert.deepEqual((await answer(await TRANSFER.send(gw))).got, [200, "confirmed"]);
     assert.deepEqual(gw.chain.log, [FOLD, 0x04], "the gateway saw it and never sent a settlement that could not land");
   });
+  await t.test("both queues of two notes were full, and a transaction holds a fold of one", async () => {
+    const { tag, spends, send } = KINDS["0x14 of two notes"];
+    const gw = racing(spends);
+    for (const spend of spends) gw.ledger.race(...foreign(IMT_RING + 1, imtShardOf(spend)));
+    assert.deepEqual((await answer(await send(gw))).got, [200, "confirmed"]);
+    assert.deepEqual(gw.chain.log, [FOLD, 7_151, FOLD, tag], "the other one is next");
+  });
   await t.test("somebody else folds first", async () => {
     let done = false;
     const gw = racing(TRANSFER.spends, {
@@ -239,7 +298,7 @@ test("A full queue is folded and the settlement sent again", async (t) => {
         foldAll(ledger, SHARD);
       },
     });
-    gw.ledger.race(...foreign(4, SHARD));
+    gw.ledger.race(...foreign(FOLD_FROM + 1, SHARD));
     assert.deepEqual((await answer(await TRANSFER.send(gw))).got, [200, "confirmed"]);
     assert.deepEqual(gw.chain.log, [FOLD, 0x04], "a fold of what is folded already does nothing, and harms nothing");
   });
@@ -300,7 +359,9 @@ test("Two notes whose nullifiers share a shard are spent together: the second on
   assert.deepEqual((await answer(await send(gw))).got, [409, "NULLIFIER_ALREADY_SPENT"], "a nullifier that waits is spent");
   assert.deepEqual(gw.chain.log, [0x14], "nothing was sent for it");
 
-  // The next spend in that shard folds them, and they are still spent.
+  // Once more of them wait, the next spend in that shard folds them, and they are still spent.
+  gw.ledger.race(...foreign(FOLD_FROM - 2, 9));
+  gw.sync.ledgerChanged();
   const next = foreign(2, 9);
   assert.deepEqual((await answer(await gw.handler(post("/v1/relay/vault", resumableSpend(gw.op, { nullifiers: next }))))).got, [200, "confirmed"]);
   assert.deepEqual(gw.chain.log, [0x14, FOLD, 0x14]);
@@ -314,13 +375,13 @@ test("A fold is paid from the budget of its relay, and a relay whose budget has 
     assert.deepEqual((await answer(await TRANSFER.send(gw))).got, [200, "confirmed"]);
     return gw.policy.getDailySponsoredLamports();
   };
-  const [without, withFold] = [await counted(racing(TRANSFER.spends), 1), await counted(racing(TRANSFER.spends), 4)];
+  const [without, withFold] = [await counted(racing(TRANSFER.spends), 1), await counted(racing(TRANSFER.spends), FOLD_FROM + 1)];
   assert.equal(withFold - without, BASE_FEE, "one more transaction, on the books");
 
   const tight = racing(TRANSFER.spends);
   const { relayVault: run } = tight.executor;
   tight.executor.relayVault = (p) => run.call(tight.executor, { ...p, maxTxs: 6 });
-  tight.ledger.race(...foreign(4, SHARD));
+  tight.ledger.race(...foreign(FOLD_FROM + 1, SHARD));
   assert.deepEqual((await answer(await TRANSFER.send(tight))).got, [200, "confirmed"]);
   assert.ok(tight.chain.sent.length <= 6, `${tight.chain.sent.length} transactions`);
 });

@@ -233,6 +233,13 @@ test("Forest peaks follow the SDK's forest through every append, and undo reache
     reached += 1;
   }
   assert.ok(reached >= 168, `${reached} of the last notes can be reached`);
+  // What it says of notes to come is what they will do.
+  const later = new ForestPeaks(peaks);
+  for (let more = 0; more <= 90; more++) {
+    for (let seq = end - 260; seq <= end; seq++) assert.equal(peaks.keeps(seq, more), later.at(seq) !== null, `targetSeq ${seq} after ${more} more`);
+    later.append(commitment(end + more));
+  }
+  assert.equal(peaks.keeps(end + 1, 0), false);
   assert.equal(bytesToHex(peaks.hash()), bytesToHex(reference.snapshotHash()), "undoing changes nothing");
 });
 
@@ -298,6 +305,8 @@ test("F36: every targetSeq in the RootHistory window is answered without replayi
   assert.deepEqual(hexOf(snaps[159]), replay(live - 160));
   assert.deepEqual(hexOf(engine.getForestSnapshotAt(5_000, { useCheckpoint: true })), replay(5_000), "a pinned forest comes from the CheckpointRing");
   assert.equal(engine.getForestSnapshotAt(5_000, { useCheckpoint: false }), null);
+  const lasting = (seq, useCheckpoint) => engine.getForestSnapshotAt(seq, { useCheckpoint, notesToCome: 32 }) !== null;
+  assert.deepEqual([lasting(live, false), lasting(live - 130, false), lasting(live - 225, false), lasting(0xffff_ffff, false), lasting(5_000, true)], [true, true, false, false, true]);
   assert.equal(engine.getForestSnapshotAt(4_999), null);
   for (const nonsense of [-1, 1.5, Number.NaN, live + 1]) assert.equal(engine.getForestSnapshotAt(nonsense), null);
 });

@@ -25,7 +25,6 @@ import {
   CT_PAGE_CAP,
   digestFromBytes,
   imtShardOf,
-  imtWitnessLen,
   parseCheckpointRing,
   parseImtShard,
   parseMaspPool,
@@ -36,15 +35,14 @@ import {
   type ParsedPoolConfig,
   type PdaResult,
 } from "@audren-xyz/sdk";
-import { base64ToBytes, JsonRpcClient, LEDGER_BATCH_MAX_BYTES, type RpcPriority } from "./bounded-fetch.js";
+import { base64ToBytes, JsonRpcClient, LEDGER_BATCH_MAX_BYTES, NODE_BEHIND_CODE, notBefore, type RpcPriority } from "./bounded-fetch.js";
 import { isPubkeyString, LruMap } from "./bounds.js";
 import type { UpstreamBudget } from "./counter-store.js";
-import { GatewayHttpError, UpstreamError } from "./errors.js";
+import { GatewayHttpError, LedgerReadError, UpstreamError } from "./errors.js";
 import {
   countRecords,
   EMPTY_LOG,
   extendLog,
-  LedgerReadError,
   PAGE_FORMATS,
   PAGE_KINDS,
   PageStore,
@@ -54,7 +52,7 @@ import {
   type RecordLog,
 } from "./ledger-pages.js";
 import type { LedgerPageRef, LedgerPageState } from "./ledger-rent.js";
-import { ForestPeaks, NullifierTree, pinnedForest, type ForestSnapshot, type NullifierShard } from "./ledger-state.js";
+import { ForestPeaks, grownWitnessLen, NullifierTree, pinnedForest, type ForestSnapshot, type NullifierShard } from "./ledger-state.js";
 
 /** Fill of a page, in percent, from which the page after it is worth opening ahead of need. */
 export const PREOPEN_FILL_PCT = 85;
@@ -91,8 +89,14 @@ export const CT_PAGE_MAILS = CT_PAGE_CAP;
 /** Who a ledger read is for: a relay the operator will pay for, a public read route, or old pages a caller picked (`"lookup"`). */
 export type LedgerReadPriority = RpcPriority;
 
+/** With `minContextSlot`, a node that has not reached that slot must refuse to answer. */
+export interface LedgerReadOptions {
+  priority?: LedgerReadPriority;
+  minContextSlot?: number;
+}
+
 export interface GmaAccountProvider {
-  getMultipleAccounts(addresses: string[], opts?: { priority?: LedgerReadPriority }): Promise<Array<Uint8Array | null>>;
+  getMultipleAccounts(addresses: string[], opts?: LedgerReadOptions): Promise<Array<Uint8Array | null>>;
   /**
    * Optional program-owner-verified batch read: returns account data only when `acc.owner === expectedOwner`
    * (or `null` when absent; throws if a populated account is owned by another program).
@@ -101,7 +105,7 @@ export interface GmaAccountProvider {
   getMultipleAccountsOwned?(
     addresses: string[],
     expectedOwner: string,
-    opts?: { priority?: LedgerReadPriority },
+    opts?: LedgerReadOptions,
   ): Promise<Array<Uint8Array | null>>;
   /** The genesis hash of the cluster behind this provider. Only a `localnet` gateway asks: its cluster has no other name. */
   getGenesisHash?(): Promise<string>;
@@ -217,6 +221,8 @@ interface LedgerTip {
 interface LedgerRead {
   promise: Promise<GmaSyncSnapshot>;
   priority: LedgerReadPriority;
+  /** The slot that whoever answers must have reached; 0 for any. */
+  minContextSlot: number;
   startedAtMs: number;
   /** When its next step must be done. Every step moves it forward. */
   dueAtMs: number;
@@ -403,7 +409,7 @@ export class GmaSyncEngine {
     if (!v) return null;
     const from: Record<PageKind, number> = { leaf: range.fromLeafPage, nf: range.fromNfPage, memo: range.fromMemoPage, ct: range.fromCtPage };
     const { raw, lists, missing } = this.pagesOf(v, (kind) => from[kind], range.limit);
-    const fetched = await this.fetchAccounts(missing.map(({ kind, pageId }) => this.pageAddress(kind, pageId)), "lookup");
+    const fetched = await this.fetchAccounts(missing.map(({ kind, pageId }) => this.pageAddress(kind, pageId)), { priority: "lookup" });
     missing.forEach(({ kind, pageId }, i) => {
       const page = fetched[i];
       if (!page || !v.store.matches(kind, pageId, page)) {
@@ -452,11 +458,16 @@ export class GmaSyncEngine {
    * - `useCheckpoint === true`: requires an explicit `targetSeq !== 0xffffffff` present in `CheckpointRing`.
    * - `useCheckpoint === false`: requires `targetSeq === 0xffffffff`, or one that `RootHistory` still
    *   reaches: at most 256 appends and 64 merges back.
+   *
+   * With `notesToCome` it is also `null` for a forest that the program no longer accepts once that many notes have been
+   * added: the live one from the first of them, another when it leaves `RootHistory`. A checkpoint is not affected.
    */
-  getForestSnapshotAt(targetSeq: number, opts?: { useCheckpoint?: boolean }): ForestSnapshot | null {
+  getForestSnapshotAt(targetSeq: number, opts?: { useCheckpoint?: boolean; notesToCome?: number }): ForestSnapshot | null {
     const v = this.verified;
     if (!v) return null;
     const { forest } = v.progress;
+    const notesToCome = opts?.useCheckpoint ? 0 : (opts?.notesToCome ?? 0);
+    if (notesToCome > 0 && !forest.keeps(targetSeq, notesToCome)) return null;
     const pinned = opts?.useCheckpoint !== false && v.snapshot.checkpointSeqs.includes(targetSeq);
     if (opts?.useCheckpoint === true && !pinned) return null;
     if (targetSeq === 0xffff_ffff || targetSeq === forest.nextSeq) return forest.snapshot();
@@ -473,12 +484,9 @@ export class GmaSyncEngine {
     return this.getImt().contains(nf);
   }
 
-  /**
-   * Length in bytes of the longest non-membership witness any shard of the last verified ledger produces
-   * once its pending nullifiers are folded.
-   */
+  /** Length in bytes of the longest witness a spend can need by the time it is settled, in whichever shard. */
   maxImtWitnessBytes(): number {
-    return imtWitnessLen(Math.max(...this.getImt().shards.map((shard) => shard.claimed())));
+    return grownWitnessLen(Math.max(...this.getImt().shards.map((shard) => shard.claimed())));
   }
 
   /**
@@ -500,11 +508,13 @@ export class GmaSyncEngine {
    * share a shard, the program queues the second, while a witness that counted on the first would fail as soon as
    * another spend landed between the two. A nullifier that turns out to be spent, because another spend of the same
    * note landed since the request was checked, is `409 NULLIFIER_ALREADY_SPENT`: no witness exists for it.
+   * With `minContextSlot` the ledger is no older than that slot.
    */
   async freshWitnesses(
     nullifiers: readonly Uint8Array[],
+    minContextSlot?: number,
   ): Promise<{ witnesses: Uint8Array[]; nfCount: number; shards: ReadonlyMap<number, NullifierShard> }> {
-    const { nfCount } = await this.sync({ priority: "relay" });
+    const { nfCount } = await this.sync({ priority: "relay", minContextSlot });
     if (nullifiers.some((nf) => this.isNullifierSpent(nf))) {
       throw new GatewayHttpError(
         409,
@@ -529,15 +539,16 @@ export class GmaSyncEngine {
    * Full verified `gMA` sync, verifying `MaspPool` and every `ImtShard` that may have changed. Concurrent
    * callers share one read. A read started for a public route goes through the RPC ceiling and can be
    * refused by it; a relay that finds such a read failed starts its own, which is always sent. A read
-   * that stopped making progress, because the request that started it was cancelled, is replaced.
+   * that stopped making progress, because the request that started it was cancelled, is replaced. One that
+   * lets a node answer from before `minContextSlot` is not taken either.
    */
-  async sync(opts?: { priority?: LedgerReadPriority }): Promise<GmaSyncSnapshot> {
-    const priority = opts?.priority ?? "relay";
+  async sync(opts?: LedgerReadOptions): Promise<GmaSyncSnapshot> {
+    const { priority = "relay", minContextSlot = 0 } = opts ?? {};
     for (;;) {
       const read = this.read;
-      if (!read) return this.outcome(this.startRead(priority));
+      if (!read) return this.outcome(this.startRead(priority, minContextSlot));
       // A read that began before this gateway's last transaction may not show it, so nobody uses its answer.
-      const outdated = read.startedAtMs <= this.changedAtMs;
+      const outdated = read.startedAtMs <= this.changedAtMs || read.minContextSlot < minContextSlot;
       try {
         const snap = await this.outcome(read);
         if (!outdated) return snap;
@@ -580,9 +591,9 @@ export class GmaSyncEngine {
     this.changedAtMs = Date.now();
   }
 
-  private startRead(priority: LedgerReadPriority): LedgerRead {
+  private startRead(priority: LedgerReadPriority, minContextSlot: number): LedgerRead {
     const now = Date.now();
-    const read = { priority, startedAtMs: now, dueAtMs: now, abandoned: false } as LedgerRead;
+    const read = { priority, minContextSlot, startedAtMs: now, dueAtMs: now, abandoned: false } as LedgerRead;
     read.promise = this.runSync(read).finally(() => {
       if (this.read === read) this.read = null;
     });
@@ -622,17 +633,17 @@ export class GmaSyncEngine {
     this.step(read);
   }
 
-  private async fetchAccounts(keys: string[], priority: LedgerReadPriority, onBatch?: () => void): Promise<Array<Uint8Array | null>> {
+  private async fetchAccounts(keys: string[], opts: LedgerReadOptions, onBatch?: () => void): Promise<Array<Uint8Array | null>> {
     const out: Array<Uint8Array | null> = [];
     for (let i = 0; i < keys.length; i += ACCOUNTS_PER_READ) {
       const batch = keys.slice(i, i + ACCOUNTS_PER_READ);
       onBatch?.();
       const res = this.provider.getMultipleAccountsOwned
-        ? await this.provider.getMultipleAccountsOwned(batch, this.addrs.programId, { priority })
-        : await this.provider.getMultipleAccounts(batch, { priority });
+        ? await this.provider.getMultipleAccountsOwned(batch, this.addrs.programId, opts)
+        : await this.provider.getMultipleAccounts(batch, opts);
       onBatch?.();
       if (res.length !== batch.length) {
-        throw new Error(`Truncated RPC getMultipleAccounts response (expected ${batch.length}, got ${res.length})`);
+        throw new LedgerReadError(`Truncated RPC getMultipleAccounts response (expected ${batch.length}, got ${res.length})`, false);
       }
       out.push(...res);
     }
@@ -640,7 +651,8 @@ export class GmaSyncEngine {
   }
 
   private readAccounts(read: LedgerRead, keys: string[]): Promise<Array<Uint8Array | null>> {
-    return this.fetchAccounts(keys, read.priority, () => this.step(read));
+    const { priority, minContextSlot } = read;
+    return this.fetchAccounts(keys, { priority, ...notBefore(minContextSlot) }, () => this.step(read));
   }
 
   private pageAddress(kind: PageKind, pageId: number): string {
@@ -693,12 +705,12 @@ export class GmaSyncEngine {
     }
     const raw = await this.readAccounts(read, [...headerKeys, ...pageKeys]);
     const [poolRaw, cfgRaw] = raw;
-    if (!poolRaw) throw new Error(`MaspPool (${addrs.maspPoolPda}) missing on RPC`);
-    if (!cfgRaw) throw new Error(`PoolConfig (${addrs.poolConfigPda}) missing on RPC`);
+    if (!poolRaw) throw new LedgerReadError(`MaspPool (${addrs.maspPoolPda}) missing on RPC`, false);
+    if (!cfgRaw) throw new LedgerReadError(`PoolConfig (${addrs.poolConfigPda}) missing on RPC`, false);
     const pool = parseMaspPool(poolRaw);
     const config = parsePoolConfig(cfgRaw);
     if (pool.epoch !== addrs.epoch || config.epoch !== addrs.epoch) {
-      throw new Error(`Epoch mismatch on RPC: pool=${pool.epoch}, cfg=${config.epoch}, expected=${addrs.epoch}`);
+      throw new LedgerReadError(`Epoch mismatch on RPC: pool=${pool.epoch}, cfg=${config.epoch}, expected=${addrs.epoch}`, false);
     }
     const pages = {} as Record<PageKind, Array<Uint8Array | null>>;
     PAGE_KINDS.forEach((kind, k) => (pages[kind] = raw.slice(headerKeys.length + k * TIP_PAGES, headerKeys.length + (k + 1) * TIP_PAGES)));
@@ -979,14 +991,19 @@ export class SolanaRpcGmaProvider implements GmaAccountProvider {
   private async fetchAccountsInternal(
     addresses: string[],
     expectedOwner: string | undefined,
-    opts?: { priority?: LedgerReadPriority },
+    opts?: LedgerReadOptions,
   ): Promise<Array<Uint8Array | null>> {
     if (addresses.length === 0) return [];
-    const r = await this.rpc.call<{ value?: unknown }>(
-      "getMultipleAccounts",
-      [addresses, { encoding: "base64", commitment: "confirmed" }],
-      { maxBytes: LEDGER_BATCH_MAX_BYTES, timeoutMs: 20_000, priority: opts?.priority ?? "relay" },
-    );
+    const r = await this.rpc
+      .call<{ value?: unknown }>(
+        "getMultipleAccounts",
+        [addresses, { encoding: "base64", commitment: "confirmed", ...notBefore(opts?.minContextSlot) }],
+        { maxBytes: LEDGER_BATCH_MAX_BYTES, timeoutMs: 20_000, priority: opts?.priority ?? "relay" },
+      )
+      .catch((err: unknown) => {
+        if (err instanceof UpstreamError && err.rpcCode === NODE_BEHIND_CODE) throw new LedgerReadError(`Solana RPC has not reached slot ${opts?.minContextSlot} yet`, false);
+        throw err;
+      });
     const vals = r?.value;
     if (!Array.isArray(vals)) {
       throw new UpstreamError({ upstream: "rpc", method: "getMultipleAccounts", kind: "malformed" });
@@ -999,8 +1016,9 @@ export class SolanaRpcGmaProvider implements GmaAccountProvider {
       if (typeof first !== "string" || first.length === 0) return null;
       if (expectedOwner !== undefined) {
         if (typeof entry.owner !== "string" || entry.owner !== expectedOwner) {
-          throw new Error(
+          throw new LedgerReadError(
             `Account ${addresses[idx]} owner mismatch (got ${String(entry.owner ?? "missing")}, expected ${expectedOwner})`,
+            false,
           );
         }
       }
@@ -1008,14 +1026,14 @@ export class SolanaRpcGmaProvider implements GmaAccountProvider {
     });
   }
 
-  async getMultipleAccounts(addresses: string[], opts?: { priority?: LedgerReadPriority }): Promise<Array<Uint8Array | null>> {
+  async getMultipleAccounts(addresses: string[], opts?: LedgerReadOptions): Promise<Array<Uint8Array | null>> {
     return this.fetchAccountsInternal(addresses, this.expectedOwner, opts);
   }
 
   async getMultipleAccountsOwned(
     addresses: string[],
     expectedOwner: string,
-    opts?: { priority?: LedgerReadPriority },
+    opts?: LedgerReadOptions,
   ): Promise<Array<Uint8Array | null>> {
     return this.fetchAccountsInternal(addresses, expectedOwner, opts);
   }

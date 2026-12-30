@@ -740,7 +740,7 @@ test("An honest SDK client is not rejected by the account checks: every instruct
         minOut: 1n, refundLeftover, srcAssetId: deriveAssetId(USDC, 6), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
         escrowSrcAta: usdcAta(escrowAuth), escrowDstAta: deriveAssociatedTokenAddress(escrowAuth, WSOL_MINT, SPL_TOKEN_PROGRAM_ID),
         dstAssetId: deriveAssetId(WSOL_MINT, 9), routerProg: ROUTER_PROGRAM, recBundle: new Uint8Array(146).fill(1), escrowSalt: ESCROW_SALT, cancelHash: ticketCancelHash(CANCEL_KEY),
-        feeAta: fee > 0n ? usdcAta(op.publicKey) : undefined, proofInline: new Uint8Array(0),
+        feeDest: fee > 0n ? usdcAta(op.publicKey) : undefined, proofInline: new Uint8Array(0),
       };
     };
     await expectRelayed("ixExecViaEscrowMasp", label, (op) => {

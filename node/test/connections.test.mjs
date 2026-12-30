@@ -4,9 +4,11 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
+import { Duplex } from "node:stream";
 import test from "node:test";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
+import { BytesInFlight } from "../dist/limits.js";
 import { createNodeGatewayDepsFromEnv, startNodeGatewayServer } from "../dist/server.js";
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -125,6 +127,41 @@ test("F10: connections are limited per address, and a request that never ends is
   await until(() => many.filter((c) => c.closed).length === 19, "64 connections stay open for one address");
   await until(() => [...stalled, ...many].every((c) => c.closed), "all of them are closed in the end", 12_000);
   assert.equal((await fetch(`${url}/v1/info`)).status, 200, "and there is room again");
+});
+
+test("The holder of a wide IPv6 network does not get more connections or memory by changing address", async (t) => {
+  const { server, url } = await gateway(t);
+  /** Connections from these addresses, as the operating system would hand them to the server. */
+  const arrive = (addresses) => addresses.map((remoteAddress) => {
+    const socket = Object.assign(new Duplex({ read() {}, write: (_c, _e, done) => done() }), { remoteAddress, setTimeout() {}, setNoDelay() {}, setKeepAlive() {}, ref() {}, unref() {} });
+    socket.on("error", () => {});
+    server.emit("connection", socket);
+    return socket;
+  });
+  t.after(() => server.closeAllConnections());
+  const open = (sockets) => sockets.filter((s) => !s.destroyed).length;
+  const range = (count, address) => Array.from({ length: count }, (_, i) => address(i));
+  const one64 = arrive(range(80, (i) => `2001:db8:1:100::${(i + 1).toString(16)}`));
+  assert.equal(open(one64), 64);
+  const one56 = arrive(range(200, (i) => `2001:db8:1:1${(i + 1).toString(16).padStart(2, "0")}::1`));
+  assert.equal(open(one64) + open(one56), 128, "one address in each /64 of a /56");
+  const one48 = arrive(range(250, (i) => `2001:db8:1:${(i + 2).toString(16)}00::1`));
+  assert.equal(open(one64) + open(one56) + open(one48), 256, "one address in each /56 of a /48");
+  assert.equal(open(arrive(["2001:db8:2::1", "198.51.100.7"])), 2, "others are let in");
+  assert.equal((await fetch(`${url}/v1/info`)).status, 200);
+  for (const s of [...one64, ...one56, ...one48]) s.destroy();
+  await wait(50);
+  assert.equal(open(arrive(range(100, (i) => `2001:db8:1:1${i.toString(16).padStart(2, "0")}::2`))), 100, "and there is room again");
+
+  const MB = 1024 * 1024;
+  const memory = new BytesInFlight();
+  const hold = (address) => { const part = memory.open(`v6:2001:db8:${address}`); return { part, fits: part.resize(12 * MB) }; };
+  const taken = ["1:100", "1:100", "1:100", "1:101", "1:200", "1:300"].map(hold);
+  assert.deepEqual(taken.map(({ fits }) => fits), [true, true, false, false, true, true], "24 MB for a /64, less than 36 for a /56, 48 for a /48");
+  assert.equal(hold("1:400").fits, false);
+  assert.equal(hold("2:100").fits, true);
+  for (const { part } of taken) part.release();
+  assert.equal(hold("1:400").fits, true);
 });
 
 test("F18: answers nobody reads are limited per client, and their memory comes back", async (t) => {

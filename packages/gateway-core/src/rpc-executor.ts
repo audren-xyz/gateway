@@ -34,7 +34,7 @@ import {
   IMT_DEPTH,
   IMT_WITNESS_HDR,
   imtShardOf,
-  imtWitnessLen,
+  IMT_RING,
   ixFoldNullifiers,
   maspPoolPda,
   MAX_PSTATE_TTL_SLOTS,
@@ -93,7 +93,7 @@ import {
   SYSTEM_PROGRAM_ID,
   TOKEN_2022_PROGRAM_ID,
 } from "./pda.js";
-import { base64ToBytes, JsonRpcClient, readAccountHeads, type RpcAccountHead } from "./bounded-fetch.js";
+import { base64ToBytes, JsonRpcClient, NODE_BEHIND_CODE, readAccountHeads, type RpcAccountHead } from "./bounded-fetch.js";
 import { MAX_PROOF_CHUNK_BYTES, PROOF_BUF_GROWTH_BYTES } from "./bounds.js";
 import type { GatewayCounterStore, UpstreamBudget } from "./counter-store.js";
 import { TOKEN_ACCOUNT_READ_BYTES, tokenAccountRefusal } from "./instruction-auth.js";
@@ -107,14 +107,18 @@ import {
   type LedgerCursorState,
   type LedgerPageRef,
 } from "./ledger-rent.js";
-import type { NullifierShard } from "./ledger-state.js";
+import { grownWitnessLen, type NullifierShard } from "./ledger-state.js";
 import { deriveQuoteKey } from "./quote-token.js";
 import {
   ConfirmationTimeoutError,
   extractProgramErrorCode,
   GatewayHttpError,
+  isAudrenProgramErrorCode,
+  isRpcOutage,
   OnChainFailureError,
   programErrorCodeOf,
+  programThatFailed,
+  raisedByOf,
   signatureOf,
   UpstreamError,
 } from "./errors.js";
@@ -163,22 +167,20 @@ export const MAX_COMPUTE_UNIT_LIMIT = 1_400_000;
 export const MAX_IMT_WITNESS_BYTES = IMT_WITNESS_HDR + IMT_DEPTH * 32;
 /** Where a `CompactMemoPage` keeps the number of its memos (u16). */
 const MEMO_PAGE_COUNT_OFFSET = 16;
-/** One more IMT level: the most a shard's witness can grow from one insertion to the next. */
-const IMT_LEVEL_BYTES = 32;
 /** Pending nullifiers one transaction has the compute for to move into their trees. */
 const FOLDS_PER_TX = Math.floor(MAX_COMPUTE_UNIT_LIMIT / CU_LIMITS.FOLD_NULLIFIERS);
+/**
+ * So many nullifiers wait in a shard before a settlement folds them first; as many more can still land there before
+ * it does. A fold moves as many as its transaction holds, at least three in the deepest tree, so it costs every
+ * spend a third of a transaction fee at most, which the margin in its quote covers.
+ */
+export const FOLD_FROM = IMT_RING / 2;
 const NF_PAGE_ENTRIES = 256;
 
-/**
- * Stand-ins for the witnesses of `ledger` as long as they can get before the settlement: once everything that waits
- * in their shards is folded into the trees, and one level deeper still.
- */
+/** Stand-ins for the witnesses of `ledger`, as long as they can get before the settlement. */
 function grownWitnesses({ witnesses, shards }: LiveWitness, plan: ParsedSettlementPlan): Uint8Array[] {
   const nullifiers = nullifiersOf(plan);
-  return witnesses.map((witness, i) => {
-    const folded = imtWitnessLen(shards.get(imtShardOf(nullifiers[i]))?.claimed() ?? 0);
-    return new Uint8Array(Math.min(MAX_IMT_WITNESS_BYTES, Math.max(witness.length, folded) + IMT_LEVEL_BYTES));
-  });
+  return witnesses.map((witness, i) => new Uint8Array(Math.max(witness.length, grownWitnessLen(shards.get(imtShardOf(nullifiers[i]))?.claimed() ?? 0))));
 }
 
 const nullifiersOf = (plan: ParsedSettlementPlan): Uint8Array[] => (plan.nf2 ? [plan.nf1, plan.nf2] : [plan.nf1]);
@@ -380,9 +382,14 @@ const SETTLE_SENDS = 8;
 const SETTLE_PAID_SENDS = 2;
 /** No settlement is sent again after this long: the client is waiting, and the relay's locks and proof accounts are not kept for ever. */
 const SETTLE_RETRY_MS = 90_000;
-/** Pauses in a row for a node that does not show yet why a settlement was refused: 0.4 s, then twice as long each time. */
+/** Pauses in a row for a node that does not show yet why a settlement was refused, or the log of a transaction: 0.4 s, then twice as long each time. */
 const LEDGER_LAG_WAITS = 3;
 const LEDGER_LAG_PAUSE_MS = 400;
+/** The longest pause between two tries while Solana RPC fails; the first is as short as `LEDGER_LAG_PAUSE_MS`. */
+const RPC_OUTAGE_PAUSE_MAX_MS = 5_000;
+/** Most that is read to find the log of one transaction, which comes with the transaction and every call in it. */
+const TRANSACTION_READ_MAX_BYTES = 1024 * 1024;
+const pauseFor = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 /** Slots a transaction sent now may need to land. */
 const LANDING_SLOTS = 32n;
 /** A `ProofState` lives at least this long (five minutes or more), whatever the client asked for: the time a relay may need to settle it. */
@@ -404,8 +411,9 @@ const OPEN_PAGE_BYTES = 18;
  * a new ledger page nobody told the executor how to count. It is thrown only when the program refused a witness the
  * gateway made or had no room for the nullifier, when a settlement built again from the ledger came out different
  * from the one the program refused or outgrew a transaction, or when Solana accepted the settlement and the ledger moved before it landed,
- * so no request can bring it about by itself. It is nobody's fault: `ledgerMoved` tells the caller to put neither
- * the note nor the client on a cooldown for it.
+ * so no request can bring it about by itself. A swap runs a program that the client chose, which can return the same
+ * codes: there it takes the transaction's log to show that the Audren program raised the error, and the ledger to show
+ * that it moved. It is nobody's fault: `ledgerMoved` tells the caller to put neither the note nor the client on a cooldown for it.
  */
 export class LedgerContentionError extends GatewayHttpError {
   readonly ledgerMoved = true;
@@ -419,6 +427,9 @@ export class LedgerContentionError extends GatewayHttpError {
     this.cause = cause;
   }
 }
+
+const DEADLINE_PASSED =
+  "The deadline of this payment passed while other payments, or Solana RPC, held up the gateway that was settling it. Your notes were not spent and your funds are safe. Make the payment again with a later deadline; there is no need to wait.";
 
 /** A `ProofBuf` or `ProofState` still there this long after a sweep first met it belongs to no live relay: none runs half as long. */
 export const STALE_PROOF_ACCOUNT_MS = 900_000;
@@ -1914,7 +1925,7 @@ export function parseSettlementPlan(params: {
         escrowSrcAta: escSrcAta,
         escrowDstAta: escDstAta,
         recBundle,
-        feeAta: feeDest,
+        feeDest,
         routerProg,
         routerIxData,
         routerAccs,
@@ -2176,7 +2187,7 @@ export function parseSettlementPlan(params: {
               escrowSrcAta: escSrcAta,
               escrowDstAta: escDstAta,
               recBundle,
-              feeAta: feeDest,
+              feeDest,
               routerProg,
               routerIxHash,
               routerAccsHash,
@@ -2455,14 +2466,15 @@ export function spliceFreshFinishResumableIx(params: {
 interface LiveWitness {
   witnesses: readonly Uint8Array[];
   nfCount: number;
-  shards: ReadonlyMap<number, Pick<NullifierShard, "claimed" | "foldWitnesses">>;
+  shards: ReadonlyMap<number, Pick<NullifierShard, "claimed" | "pending" | "foldWitnesses">>;
 }
 
-export type LiveWitnessRefresher = (nullifiers: readonly Uint8Array[]) => Promise<LiveWitness>;
+/** With `minContextSlot` the ledger it answers from must be no older than that slot. */
+export type LiveWitnessRefresher = (nullifiers: readonly Uint8Array[], minContextSlot?: number) => Promise<LiveWitness>;
 
 /** What a settlement is built against. */
 interface SettlementLedger extends LiveWitness {
-  /** `undefined` when the ledger's cursor could not be read: the settlement then keeps the pages it came with, which were checked when the relay was accepted. */
+  /** `undefined` when Solana shows no pool to read them from: the settlement then keeps the pages it came with, which were checked when the relay was accepted. */
   pages?: SettlementPages;
   /** Pages it is the first to need, opened in the settlement's own transaction. */
   opens: readonly LedgerPageRef[];
@@ -2487,7 +2499,7 @@ export type SignatureOutcome = {
   programErrorCode?: number;
   /** Of one that is `not_found`: whether it can no longer land. Absent when that is not known. */
   expired?: boolean;
-  /** The transaction failed only because another settlement changed the ledger first, as in `LedgerContentionError`. */
+  /** The transaction failed only because another settlement changed the ledger first, as in `LedgerContentionError`; its log proves that the Audren program said so. */
   ledgerMoved?: true;
 };
 
@@ -2517,8 +2529,7 @@ export interface ProofAccountSweepResult {
 const isTransactionError = (v: unknown): boolean =>
   typeof v === "string" ? v !== "" : typeof v === "object" && v !== null && !Array.isArray(v) && Object.keys(v).length === 1;
 
-/** A node that has not reached the `minContextSlot` of the request yet. */
-const NODE_BEHIND_CODE = -32_016;
+/** Tries, and the pause between them, for a node that has not reached the `minContextSlot` of a transaction yet. */
 const NODE_BEHIND_RETRIES = 10;
 const NODE_BEHIND_PAUSE_MS = 800;
 
@@ -2702,7 +2713,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
         return;
       } catch (err) {
         if (!(err instanceof UpstreamError) || err.rpcCode !== NODE_BEHIND_CODE || attempt >= NODE_BEHIND_RETRIES) throw err;
-        await new Promise((res) => setTimeout(res, NODE_BEHIND_PAUSE_MS));
+        await pauseFor(NODE_BEHIND_PAUSE_MS);
       }
     }
   }
@@ -2757,10 +2768,12 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     if (!this.confirmOnChain) return undefined;
     const startedAt = Date.now();
     const deadline = startedAt + timeoutMs;
+    let unanswered = true;
     while (Date.now() < deadline) {
       let st: Awaited<ReturnType<SolanaRpcRelayExecutor["readSignatureStatus"]>>["seen"] = null;
       try {
         ({ seen: st } = await this.readSignatureStatus(signature, priority, priority === "public" ? Math.max(1, Math.min(5_000, deadline - Date.now())) : undefined));
+        unanswered = false;
       } catch (err) {
         if (priority === "public" && err instanceof GatewayHttpError) break;
         // Any other lookup that failed says nothing about the transaction.
@@ -2768,21 +2781,56 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       if (priority === "public" && Date.now() > deadline) break;
       // Only a confirmed outcome counts, good or bad: a block that is merely processed can still be dropped.
       if (st?.confirmed) {
-        if (st.err !== null) throw new OnChainFailureError(signature, extractProgramErrorCode(st.err));
         this.restsOn(st.slot);
+        if (st.err !== null) throw new OnChainFailureError(signature, extractProgramErrorCode(st.err));
         return st.slot;
       }
       const now = Date.now();
       const pause = Math.min(CONFIRM_POLL_MAX_MS, Math.max(CONFIRM_POLL_MS, (now - startedAt) / 6));
       await new Promise((res) => setTimeout(res, Math.max(0, Math.min(pause, deadline - now))));
     }
-    throw new ConfirmationTimeoutError(signature);
+    throw new ConfirmationTimeoutError(signature, unanswered);
+  }
+
+  /**
+   * The program that a transaction in a block failed in, as its log tells: see `programThatFailed`. `undefined` when
+   * the log does not, or when Solana RPC keeps none; throws while it cannot be asked.
+   */
+  private async readFailedProgram(signature: string, priority: "public" | "relay"): Promise<string | undefined> {
+    for (let look = 0; ; look++) {
+      try {
+        const tx = await this.rpc.call<{ meta?: { logMessages?: unknown } | null } | null>(
+          "getTransaction",
+          [signature, { encoding: "base64", commitment: "confirmed", maxSupportedTransactionVersion: this.txVersion }],
+          { priority, maxBytes: TRANSACTION_READ_MAX_BYTES },
+        );
+        if (tx) return programThatFailed(tx.meta?.logMessages);
+        // The status of a transaction is known a moment before the transaction itself.
+        if (look >= LEDGER_LAG_WAITS) return undefined;
+      } catch (err) {
+        // The node keeps no transactions, or this one is too much to read: it will be the next time, too.
+        if (err instanceof UpstreamError && (err.kind === "too_large" || (err.kind === "rpc" && err.rpcCode !== NODE_BEHIND_CODE))) return undefined;
+        if (!isRpcOutage(err) || look >= LEDGER_LAG_WAITS) throw err;
+      }
+      await pauseFor(LEDGER_LAG_PAUSE_MS * 2 ** look);
+    }
+  }
+
+  /**
+   * The failure of a transaction that ran a program the client chose, with the program that raised the error. That
+   * program can return any code, so none is taken for the Audren program's own unless `raisedByOf` says so.
+   */
+  private async attributed(failure: unknown): Promise<unknown> {
+    if (!(failure instanceof OnChainFailureError) || !isAudrenProgramErrorCode(failure.programErrorCode)) return failure;
+    const raisedBy = await this.readFailedProgram(failure.signature, "relay").catch(() => undefined);
+    return new OnChainFailureError(failure.signature, failure.programErrorCode, raisedBy);
   }
 
   /**
    * What Solana says about a transaction. Of one it does not know, `expired` tells whether it can still land,
    * when its `lastValidBlockHeight` is given: it cannot once the chain has finalized a later block. Slots do
-   * not tell, because not every slot has a block.
+   * not tell, because not every slot has a block. Of one that failed with a code that a ledger which moved on explains,
+   * the log has to tell that the Audren program raised it; when that cannot be asked, this throws, and nothing is decided.
    */
   async checkSignatureStatus(signature: string, lastValidBlockHeight?: number): Promise<SignatureOutcome> {
     let { seen: st } = await this.readSignatureStatus(signature, "public");
@@ -2797,8 +2845,12 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     }
     if (st.confirmed && st.err !== null) {
       const programErrorCode = extractProgramErrorCode(st.err);
+      const failed = { status: "failed", slot: st.slot } as const;
+      if (!LEDGER_RACE_ERRORS.has(programErrorCode ?? 0)) return { ...failed, programErrorCode };
+      const raisedBy = await this.readFailedProgram(signature, "public");
+      if (raisedBy === undefined) return { ...failed, programErrorCode };
       // Solana's preflight had accepted it, with a witness and pages read from the ledger just before.
-      return { status: "failed", slot: st.slot, programErrorCode, ...(LEDGER_RACE_ERRORS.has(programErrorCode ?? 0) ? { ledgerMoved: true } : {}) };
+      return raisedBy === (this.programId ?? DEFAULT_PROGRAM_ID) ? { ...failed, programErrorCode, ledgerMoved: true } : failed;
     }
     if (st.confirmed) return { status: "confirmed", slot: st.slot };
     return { status: "submitted", slot: st.slot };
@@ -2915,19 +2967,20 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
   }
 
   /** The leading `size` bytes of accounts of the Audren program; `null` for one that does not exist or is not the program's. */
-  private async readProgramAccounts(addresses: string[], size: number): Promise<(Uint8Array | null)[]> {
-    const heads = await readAccountHeads(this.rpc, addresses, size, { priority: "relay" });
+  private async readProgramAccounts(addresses: string[], size: number, minContextSlot?: number): Promise<(Uint8Array | null)[]> {
+    const heads = await readAccountHeads(this.rpc, addresses, size, { priority: "relay", minContextSlot });
     return heads.map((a) => (a && a.owner === this.programId ? a.data : null));
   }
 
-  /** Where the ledger's next notes, memos and mails go, or `null` when that cannot be read. */
-  private async readLedgerCursor(): Promise<LedgerCursorState | null> {
+  /** Where the ledger's next notes, memos and mails go, or `null` when Solana shows no pool there. Throws while Solana RPC cannot be asked. */
+  private async readLedgerCursor(minContextSlot?: number): Promise<LedgerCursorState | null> {
     const programId = this.programId!;
     const { epoch } = this;
     try {
       const [poolData, configData] = await this.readProgramAccounts(
         [maspPoolPda(programId, epoch).address, poolConfigPda(programId, epoch).address],
         Math.max(MASP_POOL_SIZE, POOL_CONFIG_SIZE),
+        minContextSlot,
       );
       if (!poolData || !configData) return null;
       const { nextSeq, nfCount, leafPageCount: leafPages } = parseMaspPool(poolData);
@@ -2941,6 +2994,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
           ledgerPageRef(programId, epoch, "ct", ctPageSeq + 1).address,
         ],
         MEMO_PAGE_COUNT_OFFSET + 2,
+        minContextSlot,
       );
       return {
         nextSeq,
@@ -2957,16 +3011,21 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
           nextCtPageExists: nextCt !== null,
         },
       };
-    } catch {
+    } catch (err) {
+      if (isRpcOutage(err)) throw err;
       return null;
     }
   }
 
-  /** The ledger as it is now, as far as the settlement `plan` depends on it. `planned` are the pages the router counted for it. */
+  /**
+   * The ledger as it is now, as far as the settlement `plan` depends on it, and no older than `minContextSlot`.
+   * `planned` are the pages the router counted for it.
+   */
   private async readSettlementLedger(
     plan: ParsedSettlementPlan,
     settlementIxBytes: Uint8Array,
     planned: readonly LedgerPageRef[],
+    minContextSlot?: number,
   ): Promise<SettlementLedger> {
     if (!this.refreshWitness) {
       const { imtWit1Start, imtWit1Len, imtWit2Len } = plan.offsets;
@@ -2983,8 +3042,8 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     }
     const appends = { nullifiers: 0, notes: plan.nOut, compactMemos: plan.compactMemos, mails: plan.kemCount, newShards: [] };
     const [witness, cursor] = await Promise.all([
-      this.refreshWitness(nullifiersOf(plan)),
-      plan.nOut + plan.compactMemos + plan.kemCount > 0 ? this.readLedgerCursor() : null,
+      this.refreshWitness(nullifiersOf(plan), minContextSlot),
+      plan.nOut + plan.compactMemos + plan.kemCount > 0 ? this.readLedgerCursor(minContextSlot) : null,
     ]);
     if (!cursor) return { ...witness, opens: planned };
     return {
@@ -3022,12 +3081,14 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
 
   /**
    * The instructions that move what waits in the queues of `shards` into their trees, oldest first, as much as one
-   * transaction holds. Spends that raced each other leave nullifiers there, and a full queue takes no more.
+   * transaction holds, the longest queue first; nothing for one shorter than `from`. Spends that raced each other
+   * leave nullifiers there, and a full queue takes no more.
    */
-  private foldIxs(shards: SettlementLedger["shards"]): { ixs: CompiledIx[]; computeUnits: number } {
+  private foldIxs(shards: SettlementLedger["shards"], from: number): { ixs: CompiledIx[]; computeUnits: number } {
     const ixs: CompiledIx[] = [];
     let folds = 0;
-    for (const [shard, state] of shards) {
+    for (const [shard, state] of [...shards].sort(([, a], [, b]) => b.pending.length - a.pending.length)) {
+      if (state.pending.length < from) break;
       const witnesses = state.foldWitnesses(FOLDS_PER_TX - folds);
       const fold = (n: number): CompiledIx =>
         ixFoldNullifiers({ programId: this.programId!, epoch: this.epoch, shard, witnesses: witnesses.slice(0, n) });
@@ -3103,21 +3164,31 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     });
   }
 
-  /** Whether the ledger has gone on to other pages than the leaf and memo page a `0x0E SettleDefiEscrow` names. */
-  private async settlePagesMoved(accounts: readonly RelayAccountMeta[]): Promise<boolean> {
-    const cursor = await this.readLedgerCursor();
-    if (!cursor) return false;
-    const now = settlementPagesAt({ nOut: 1, compactMemos: 1, kemCount: 0 }, this.programId!, this.epoch, cursor).accounts;
-    return now.some((page, i) => accounts[SETTLE_LEAF_PAGE_ACCOUNT_INDEX + i]?.pubkey !== page);
+  /**
+   * Whether the ledger has gone on to other pages than the leaf and memo page a `0x0E SettleDefiEscrow` names, looked
+   * at `looks` times at most; `undefined` when it cannot be read.
+   */
+  private async settlePagesMoved(accounts: readonly RelayAccountMeta[], looks: number): Promise<boolean | undefined> {
+    for (let look = 1; ; look++) {
+      const cursor = await this.readLedgerCursor(this.restsOnSlot).catch(() => null);
+      const now = cursor && settlementPagesAt({ nOut: 1, compactMemos: 1, kemCount: 0 }, this.programId!, this.epoch, cursor).accounts;
+      const moved = now?.some((page, i) => accounts[SETTLE_LEAF_PAGE_ACCOUNT_INDEX + i]?.pubkey !== page);
+      if (moved || look >= looks) return moved;
+      await pauseFor(LEDGER_LAG_PAUSE_MS * 2 ** (look - 1));
+    }
   }
 
   /**
    * Sends the settlement of a relay whose proof is on Solana, and sends it again, built anew from the
    * ledger, while other settlements get there first: one that fills a leaf, memo, mail or nullifier page moves
-   * its outputs to the next page, and many at once in the same `ImtShard` fill the shard's queue. What waits
-   * in the queue is folded into the tree first, in a transaction of its own; the witnesses stay valid through that.
+   * its outputs to the next page, and many at once in the same `ImtShard` fill the shard's queue. When
+   * `FOLD_FROM` or more wait there they are folded into the tree first, in a transaction of its own; the witnesses
+   * stay valid through that.
    * It gives up when the program would no longer accept it, after `SETTLE_SENDS` sends or
    * `SETTLE_RETRY_MS`, or when one more that lands and fails would cost more than the relay's budget holds.
+   *
+   * The upload is paid for by now, so a read or a send that fails because of Solana RPC is repeated for as long.
+   * What is read is never from before the transactions this gateway saw confirmed.
    */
   private async settle(p: {
     plan: ParsedSettlementPlan;
@@ -3139,43 +3210,72 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
   }): Promise<{ signature: string; slot?: number }> {
     const { plan, params } = p;
     const planned = params.openPages ?? [];
-    const paidLimit = Math.max(SETTLE_PAID_SENDS, (params.maxTxs ?? 0) - p.signatures.length - p.closes);
+    /** The router program of a swap runs inside `0x05`, and can end it with any error code. */
+    const runsClientProgram = plan.discriminant === IX_TAG.ExecViaEscrowMasp;
+    const paidBefore = p.signatures.length;
+    /** Transactions sent here so far. One that Solana refuses in its preflight is none. */
+    const paid = (): number => p.signatures.length - paidBefore;
+    const paidLimit = Math.max(SETTLE_PAID_SENDS, (params.maxTxs ?? 0) - paidBefore - p.closes);
     const startedAt = Date.now();
     let ledger = p.ledger;
-    /** The last send the program refused in a way that a change of the ledger explains. */
-    let refused: { error: unknown; code: number; witnesses: readonly Uint8Array[]; accounts: string; waited: boolean } | undefined;
+    /**
+     * The last send that was refused in a way that a change of the ledger explains. `proven` tells that the
+     * Audren program itself refused it.
+     */
+    let refused: { error: unknown; code: number; proven: boolean; witnesses: readonly Uint8Array[]; accounts: string; waited: boolean } | undefined;
     let sends = 0;
-    let paid = 0;
     let lags = 0;
+    let outages = 0;
     /** Whether the shards' queues were already emptied for the next send. */
     let folded = false;
+    /** Set once a fold, a ledger that moved or a failing Solana RPC has held up the settlement: a deadline that passes then is not the client's doing. */
+    let delayed = false;
+    const outOfTime = async (): Promise<boolean> =>
+      Date.now() - startedAt > SETTLE_RETRY_MS ||
+      (p.validUntil !== undefined && (await this.getSlot("relay").catch(() => 0n)) + LANDING_SLOTS > p.validUntil);
+    const sitOut = async (outage: unknown): Promise<void> => {
+      if (await outOfTime()) throw outage;
+      delayed = true;
+      await pauseFor(Math.min(RPC_OUTAGE_PAUSE_MAX_MS, LEDGER_LAG_PAUSE_MS * 2 ** outages));
+      outages += 1;
+    };
 
     for (;;) {
-      ledger ??= await this.readSettlementLedger(plan, params.settlementIxBytes, planned);
+      if (!ledger) {
+        try {
+          ledger = await this.readSettlementLedger(plan, params.settlementIxBytes, planned, this.restsOnSlot);
+        } catch (error) {
+          // That the note is spent is an answer. Anything else says that there was none.
+          if (!isRpcOutage(error) && !(error instanceof GatewayHttpError && error.status >= 500)) throw error;
+          await sitOut(error);
+          continue;
+        }
+      }
       const ix = p.build(ledger);
       const accounts = ix.keys.map((k) => k.pubkey).join();
-      const folds = this.foldIxs(ledger.shards);
+      const folds = this.foldIxs(ledger.shards, refused?.code === ERR_NULLIFIER_QUEUE_FULL ? 1 : FOLD_FROM);
       // One paid transaction always stays for the settlement itself.
-      const canFold = !folded && folds.ixs.length > 0 && paid + 1 < paidLimit;
+      const canFold = !folded && folds.ixs.length > 0 && paid() + 1 < paidLimit;
       if (refused && !refused.waited) {
-        const before = refused;
-        const shardRace = SHARD_RACE_ERRORS.has(refused.code);
+        const { error, code, proven, witnesses } = refused;
+        const shardRace = SHARD_RACE_ERRORS.has(code);
+        const queueFull = code === ERR_NULLIFIER_QUEUE_FULL && (folded || folds.ixs.length > 0);
         const differs = shardRace
-          ? (refused.code === ERR_NULLIFIER_QUEUE_FULL && (canFold || folded)) || ledger.witnesses.some((witness, i) => !bytesEqual(witness, before.witnesses[i]))
+          ? (queueFull && (canFold || folded)) || ledger.witnesses.some((witness, i) => !bytesEqual(witness, witnesses[i]))
           : accounts !== refused.accounts;
         // Only a settlement that comes out different now is known to have been refused because the ledger moved,
-        // or one that Solana's preflight had accepted before it landed.
-        const moved = shardRace || differs || (LEDGER_RACE_ERRORS.has(refused.code) && signatureOf(refused.error) !== undefined);
-        if (!differs && (!LEDGER_RACE_ERRORS.has(refused.code) || lags >= LEDGER_LAG_WAITS)) {
-          throw moved ? new LedgerContentionError(refused.error) : refused.error;
-        }
-        const expired = async () => p.validUntil !== undefined && (await this.getSlot("relay").catch(() => 0n)) + LANDING_SLOTS > p.validUntil;
-        if (sends >= SETTLE_SENDS || paid >= paidLimit || Date.now() - startedAt > SETTLE_RETRY_MS || (await expired())) {
-          throw moved ? new LedgerContentionError(refused.error) : refused.error;
-        }
+        // or one that Solana's preflight had accepted before it landed. Where a client's program runs, both the
+        // log and the ledger have to say so.
+        const moved = runsClientProgram
+          ? proven && (differs || queueFull)
+          : shardRace || differs || (LEDGER_RACE_ERRORS.has(code) && signatureOf(error) !== undefined);
+        delayed ||= moved;
+        const ended = moved ? new LedgerContentionError(error) : error;
+        if (!differs && (!proven || !LEDGER_RACE_ERRORS.has(code) || lags >= LEDGER_LAG_WAITS)) throw ended;
+        if (sends >= SETTLE_SENDS || paid() >= paidLimit || (await outOfTime())) throw ended;
         if (!differs) {
           // The node that answered does not show the change yet.
-          await new Promise((res) => setTimeout(res, LEDGER_LAG_PAUSE_MS * 2 ** lags));
+          await pauseFor(LEDGER_LAG_PAUSE_MS * 2 ** lags);
           lags += 1;
           refused.waited = true;
           ledger = undefined;
@@ -3193,29 +3293,38 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       if (!this.measure(ixs, SOLANA_TX_V1_ZK_HEAP_SIZE).fits) throw new LedgerContentionError(refused?.error);
 
       if (canFold) {
-        paid += 1;
         folded = true;
         const done = await this.sendAndConfirm(folds.ixs, folds.computeUnits, undefined, undefined, p.sent(false)).then(() => true, () => false);
         // A witness lasts for `IMT_RING` claims, and those that waited when it was made count among them: one made now
         // lasts longer. When the fold fails, the settlement is sent all the same, as only a full queue keeps it out.
         if (done) {
+          delayed = true;
           ledger = undefined;
           continue;
         }
       }
       const opens = this.accountsOpened(plan, ledger);
       try {
-        sends += 1;
         return await this.sendAndConfirm(ixs, p.computeUnits(ledger.opens.length), undefined, SOLANA_TX_V1_ZK_HEAP_SIZE, p.sent(true), async (signature, lastValidBlockHeight) =>
           params.onSettlementSigned?.({ signature, lastValidBlockHeight, opens }),
         );
-      } catch (error) {
+      } catch (failure) {
+        if (signatureOf(failure) === undefined && isRpcOutage(failure)) {
+          await sitOut(failure);
+          ledger = undefined;
+          continue;
+        }
+        sends += 1;
+        const error = runsClientProgram ? await this.attributed(failure) : failure;
         const code = programErrorCodeOf(error);
-        if (signatureOf(error) !== undefined) paid += 1;
-        // Its deadline passed during a fold, or while it was being sent again.
-        if ((refused || paid > 0) && code === ERR_EXPIRED) throw new LedgerContentionError(error);
-        if (!this.refreshWitness || code === undefined || !POSSIBLE_LEDGER_RACE_ERRORS.has(code)) throw error;
-        refused = { error, code, witnesses: ledger.witnesses, accounts, waited: false };
+        const raisedBy = raisedByOf(error);
+        const proven = !runsClientProgram || raisedBy === this.programId;
+        if (proven && delayed && code === ERR_EXPIRED) {
+          throw new LedgerContentionError(error, plan.validUntilSlot ?? plan.ticketExpirySlot ? DEADLINE_PASSED : undefined);
+        }
+        const swapFailed = !proven && raisedBy !== undefined;
+        if (!this.refreshWitness || code === undefined || !POSSIBLE_LEDGER_RACE_ERRORS.has(code) || swapFailed) throw error;
+        refused = { error, code, proven, witnesses: ledger.witnesses, accounts, waited: false };
         ledger = undefined;
         folded = false;
       }
@@ -3275,7 +3384,9 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
             uploadTxCount: 0,
           };
         }
-        const code = programErrorCodeOf(err);
+        // In mode 0 the router program of the swap runs inside.
+        const error = settleIx.data[1] === 0 ? await this.attributed(err) : err;
+        const code = settleIx.data[1] !== 0 || raisedByOf(error) === this.programId ? programErrorCodeOf(error) : undefined;
         if (code === ERR_ATTESTER_REQUIRED) {
           throw new GatewayHttpError(
             422,
@@ -3283,14 +3394,18 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
             "This swap cannot be settled through a gateway: every deposit of the token it pays out needs the signature of that vault's deposit attester. Your funds are safe in the swap's escrow. Send the settlement yourself with the attester's signature, or wait until the ticket expires, when the amount returns to your Vault.",
           );
         }
-        const landed = signatureOf(err) !== undefined && LEDGER_RACE_ERRORS.has(code ?? 0);
-        if (landed || (code !== undefined && POSSIBLE_LEDGER_RACE_ERRORS.has(code) && (await this.settlePagesMoved(accs)))) {
+        const race = LEDGER_RACE_ERRORS.has(code ?? 0);
+        if (
+          POSSIBLE_LEDGER_RACE_ERRORS.has(code ?? 0) &&
+          // Of one that Solana's preflight had accepted, nothing else explains it when the pages cannot be read.
+          ((await this.settlePagesMoved(accs, race ? 1 + LEDGER_LAG_WAITS : 1)) ?? (race && signatureOf(error) !== undefined))
+        ) {
           throw new LedgerContentionError(
-            err,
+            error,
             "Other payments moved the ledger on to a new page before this swap settled, so it was not completed. Your funds are safe in the swap's escrow. Refresh pool state (GET /v1/info), rebuild the settlement with the current pages and send it again; there is no need to wait.",
           );
         }
-        throw err;
+        throw error;
       }
     }
 
@@ -3876,7 +3991,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
       if (err instanceof ConfirmationTimeoutError) {
         return { status: "submitted", signatures: [err.signature], finalSignature: err.signature };
       }
-      throw err;
+      throw params.serializedTxBytes[0] === IX_TAG.CardSwap ? await this.attributed(err) : err;
     }
   }
 
@@ -3999,7 +4114,7 @@ export class SolanaRpcRelayExecutor implements RelayExecutor {
     const [ticketData] = await this.readProgramAccounts([address], DEFI_TICKET_SIZE);
     if (!ticketData) return null;
     const ticket = parseDefiTicket(ticketData);
-    const cursor = await this.readLedgerCursor();
+    const cursor = await this.readLedgerCursor(this.restsOnSlot);
     if (!cursor) throw new UpstreamError({ upstream: "rpc", method: "getMultipleAccounts", kind: "malformed" });
     const [src, dst] = (await this.readProgramAccounts([ticket.srcVault, ticket.dstVault], ASSET_VAULT_SIZE)).map((data) => {
       if (!data) throw new UpstreamError({ upstream: "rpc", method: "getMultipleAccounts", kind: "malformed" });

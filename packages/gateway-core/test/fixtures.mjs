@@ -52,7 +52,7 @@ export const blankWitness = (base) => {
 /** The executor's `refreshWitness` over the nullifier trees `imtNow()` returns, or over anything that builds witnesses. */
 export const witnessesFrom = (imtNow, nfCount) => async (nullifiers) => {
   const imt = imtNow();
-  const quiet = { claimed: () => 1, foldWitnesses: () => [] };
+  const quiet = { claimed: () => 1, pending: [], foldWitnesses: () => [] };
   return {
     witnesses: nullifiers.map((nf) => imt.buildWitness(nf)),
     nfCount: nfCount(),

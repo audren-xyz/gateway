@@ -1,4 +1,4 @@
-# `@audren-xyz/gateway-conformance` (`v2.0.0`)
+# `@audren-xyz/gateway-conformance` (`v2.1.0`)
 
 Black-box HTTP conformance runner for any live `audren-gateway/v1` deployment.
 

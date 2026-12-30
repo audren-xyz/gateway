@@ -172,7 +172,7 @@ test("1c: router rejects mismatched or all-zero boundRelayer before upload on 0x
     srcAssetId: deriveAssetId(USDC, 6), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
     escrowSrcAta: routerAccs[0].pubkey, escrowDstAta: routerAccs[1].pubkey,
     dstAssetId: deriveAssetId(WSOL_MINT, 9), routerProg: ROUTER_PROGRAM, routerIxHash, routerAccsHash,
-    recBundle: new Uint8Array(146).fill(1), ...SALTED, feeAta: usdcAta(gw.op.publicKey),
+    recBundle: new Uint8Array(146).fill(1), ...SALTED, feeDest: usdcAta(gw.op.publicKey),
     proofInline: new Uint8Array(0), boundRelayer: foreignRelayer,
   });
   const r0d = await relayVault(gw.handler, "heavy_open", openForeign);
@@ -198,7 +198,7 @@ test("1d: 0x0D validates expirySlot range and applies mintPolicy to ensureAtas d
         srcAssetId: deriveAssetId(USDC, 6), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
         escrowSrcAta: routerAccs[0].pubkey, escrowDstAta: routerAccs[1].pubkey,
         dstAssetId: deriveAssetId(WSOL_MINT, 9), routerProg: ROUTER_PROGRAM, routerIxHash, routerAccsHash,
-        recBundle: new Uint8Array(146).fill(1), ...SALTED, feeAta: usdcAta(gw.op.publicKey), proofInline: new Uint8Array(0),
+        recBundle: new Uint8Array(146).fill(1), ...SALTED, feeDest: usdcAta(gw.op.publicKey), proofInline: new Uint8Array(0),
       }),
     };
   };
@@ -234,7 +234,7 @@ test("1e: 0x13/0x14 rejects invalid ttlSlots, forbidden flags/extFlags, tampered
     const nf2 = nf(0x62);
     const start = ixStartResumableSpend({
       programId: PID, payer: gw.op.publicKey, epoch: 0, suiteId: SUITE_2IN_UNION, pstateNonce: 1n,
-      ttlSlots: overrides.ttlSlots ?? 600n, nf1, nf2, cmChg: DIGEST, cmBob: DIGEST,
+      nf1, nf2, cmChg: DIGEST, cmBob: DIGEST,
       pubAmount: 1_000_000n, relayerFee: 100_000n, recipient: recip, feeDest,
       assetId: deriveAssetId(USDC, 6), sb55: CHANGE_BACKUP, bobCh55: COMPACT_MEMO, proofBuf: WSOL_MINT,
     });
@@ -252,7 +252,9 @@ test("1e: 0x13/0x14 rejects invalid ttlSlots, forbidden flags/extFlags, tampered
 
   // Invalid ttlSlots = 0 and > 3600
   for (const badTtl of [0n, 3_601n]) {
-    const { start, finish } = buildPair({ ttlSlots: badTtl });
+    const { start, finish } = buildPair();
+    assert.equal(new DataView(start.data.buffer, start.data.byteOffset).getBigUint64(13, true), 600n);
+    new DataView(start.data.buffer, start.data.byteOffset).setBigUint64(13, badTtl, true);
     assert.throws(
       () => parseSettlementPlan({ kind: "resumable_spend", startIxBytes: start.data, startAccounts: start.keys, settlementIxBytes: finish.data, settlementAccounts: finish.keys }),
       (e) => e?.status === 400 && e?.code === "INVALID_SETTLEMENT_IX",
@@ -322,13 +324,14 @@ test("1g: 0x0F CardPay and 0x12 CardSwap reject expired taps, invalid flags/amou
   assert.equal(rExpPay.status, 422);
   assert.equal((await rExpPay.json()).error, "CARD_TAP_EXPIRED");
 
-  // Invalid 0x0F: fee > 0 with bind_payer (flags=2)
+  // Invalid 0x0F: fee > 0 with bind_payer (flags=2), which the SDK builds for nobody.
   const badBind = ixCardPay({
     programId: PID, payer: gw.op.publicKey, cardPda: card.cardPdaAddress, assetKind: ASSET_KIND.SPL_TOKEN,
     cardAta: card.cardAta, mint: USDC, tokenProg: SPL_TOKEN_PROGRAM_ID, recipient: card.recipientAta,
-    feeDest: usdcAta(gw.op.publicKey), flags: 2, leafIdx: 3, amount: 1_000n, fee: 500n, expirySlot: 900_000n,
+    feeDest: usdcAta(gw.op.publicKey), flags: 0, leafIdx: 3, amount: 1_000n, fee: 500n, expirySlot: 900_000n,
     proof: new Uint8Array(CARD_PROOF_LEN),
   });
+  badBind.data[1] = 2;
   const rBadBind = await relayCard(gw.handler, badBind);
   assert.equal(rBadBind.status, 400);
   assert.equal((await rBadBind.json()).error, "INVALID_CARD_INSTRUCTION");
@@ -345,14 +348,17 @@ test("1g: 0x0F CardPay and 0x12 CardSwap reject expired taps, invalid flags/amou
   assert.equal(rExpSwap.status, 422);
   assert.equal((await rExpSwap.json()).error, "CARD_TAP_EXPIRED");
 
-  // 0x12 CardSwap router firewall: routerProg === Audren program ID
+  // 0x12 CardSwap router firewall: routerProg === Audren program ID, which the SDK refuses to build
   const badRouterSwap = ixCardSwap({
     programId: PID, payer: gw.op.publicKey, cardPda: card.cardPdaAddress, cardAta: card.cardAta, dstAta: newKey(),
     srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID, dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID,
-    routerProg: PID, routerAccs: [{ pubkey: newKey(), isSigner: false, isWritable: true }],
+    routerProg: ROUTER_PROGRAM, routerAccs: [{ pubkey: newKey(), isSigner: false, isWritable: true }],
     flags: 0, leafIdx: 3, maxIn: 5n, minOut: 1n, expirySlot: 900_000n, proof: new Uint8Array(CARD_PROOF_LEN),
     routerIxData: new Uint8Array(8).fill(1),
   });
+  const routerAccount = badRouterSwap.keys.filter((k) => k.pubkey === ROUTER_PROGRAM);
+  assert.equal(routerAccount.length, 1);
+  routerAccount[0].pubkey = PID;
   const rBadRouter = await relayCard(gw.handler, badRouterSwap);
   assert.equal(rBadRouter.status, 400);
   assert.equal((await rBadRouter.json()).error, "INVALID_CARD_ACCOUNTS");
@@ -401,9 +407,10 @@ test("1f: 0x04 and 0x05 reject invalid flags, zero amounts, and router firewall 
     srcAssetId: deriveAssetId(USDC, 6), srcMint: USDC, srcTokProg: SPL_TOKEN_PROGRAM_ID,
     escrowSrcAta: escAccs[0].pubkey, escrowDstAta: escAccs[1].pubkey,
     dstAssetId: deriveAssetId(WSOL_MINT, 9), dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID,
-    routerProg: PID, routerAccs: escAccs, routerIxData: new Uint8Array(8).fill(1),
+    routerProg: ROUTER_PROGRAM, routerAccs: escAccs, routerIxData: new Uint8Array(8).fill(1),
     recBundle: new Uint8Array(146).fill(1), escrowSalt: ESCROW_SALT, memoPage1: 0, proofInline: new Uint8Array(0),
   });
+  badRouter05.keys.find((k) => k.pubkey === ROUTER_PROGRAM).pubkey = PID;
   assert.throws(
     () => parseSettlementPlan({ kind: "escrow", settlementIxBytes: badRouter05.data, settlementAccounts: badRouter05.keys }),
     (e) => e?.status === 400 && e?.code === "INVALID_SETTLEMENT_IX",
@@ -492,7 +499,7 @@ test("Alpha #1 & #2 Gateway guards: refuse 0x0D near epoch capacity and refuse T
     refundLeftover: true, nRouter: rAccs.length, srcAssetId: deriveAssetId(t22Mint, 6), srcMint: t22Mint, srcTokProg: t22Prog,
     escrowSrcAta: rAccs[0].pubkey, escrowDstAta: rAccs[1].pubkey, dstAssetId: deriveAssetId(WSOL_MINT, 9),
     routerProg: ROUTER_PROGRAM, routerIxHash, routerAccsHash, recBundle: new Uint8Array(146).fill(1), ...SALTED,
-    feeAta: usdcAta(t22Gw.op.publicKey), proofInline: new Uint8Array(0),
+    feeDest: usdcAta(t22Gw.op.publicKey), proofInline: new Uint8Array(0),
   });
   CHAIN_ACCOUNTS.set(dustOpen.keys[7].pubkey, vaultAccountData({ mint: t22Mint, tokenProgram: t22Prog, assetKind: ASSET_KIND.TOKEN_2022 }));
   const rDust = await relayVault(t22Gw.handler, "heavy_open", dustOpen);
@@ -613,7 +620,7 @@ test("Round 2 Blue Team: scheduled Token-2022 fees, 64-merge RootHistory cap, ch
     refundLeftover: true, nRouter: rAccsSched.length, srcAssetId: deriveAssetId(t22Mint, 6), srcMint: t22Mint, srcTokProg: t22Prog,
     escrowSrcAta: rAccsSched[0].pubkey, escrowDstAta: rAccsSched[1].pubkey, dstAssetId: deriveAssetId(WSOL_MINT, 9),
     routerProg: ROUTER_PROGRAM, routerIxHash: rihS, routerAccsHash: rahS, recBundle: new Uint8Array(146).fill(1), ...SALTED,
-    feeAta: usdcAta(schedGw.op.publicKey), proofInline: new Uint8Array(0),
+    feeDest: usdcAta(schedGw.op.publicKey), proofInline: new Uint8Array(0),
   });
   CHAIN_ACCOUNTS.set(schedOpen.keys[7].pubkey, vaultAccountData({ mint: t22Mint, tokenProgram: t22Prog, assetKind: ASSET_KIND.TOKEN_2022 }));
   const rSched = await relayVault(schedGw.handler, "heavy_open", schedOpen);
@@ -826,7 +833,7 @@ test("Round 2 Blue Team: scheduled Token-2022 fees, 64-merge RootHistory cap, ch
     refundLeftover: true, nRouter: rAccsSolv.length, srcAssetId: deriveAssetId(t22MintSolvent, 6), srcMint: t22MintSolvent, srcTokProg: t22Prog,
     escrowSrcAta: rAccsSolv[0].pubkey, escrowDstAta: rAccsSolv[1].pubkey, dstAssetId: deriveAssetId(WSOL_MINT, 9),
     routerProg: ROUTER_PROGRAM, routerIxHash: rihV, routerAccsHash: rahV, recBundle: new Uint8Array(146).fill(1), ...SALTED,
-    feeAta: deriveAssociatedTokenAddress(solventGw.op.publicKey, t22MintSolvent, t22Prog), proofInline: new Uint8Array(0),
+    feeDest: deriveAssociatedTokenAddress(solventGw.op.publicKey, t22MintSolvent, t22Prog), proofInline: new Uint8Array(0),
   });
   CHAIN_ACCOUNTS.set(solventOpen.keys[7].pubkey, vaultAccountData({ mint: t22MintSolvent, tokenProgram: t22Prog, assetKind: ASSET_KIND.TOKEN_2022 }));
   try {

@@ -653,7 +653,7 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
     routerIxData: new Uint8Array([1]),
     recBundle: new Uint8Array(146).fill(1),
     escrowSalt: ESCROW_SALT,
-    feeAta: op.publicKey,
+    feeDest: op.publicKey,
     memoPage1: 0,
     proofInline: new Uint8Array(0),
   });
@@ -702,7 +702,7 @@ test("Policy hardening: dynamic SPL & Token-2022 Card+Vault support, PermanentDe
     recBundle: new Uint8Array(146).fill(1),
     escrowSalt: ESCROW_SALT,
     cancelHash: ticketCancelHash(CANCEL_KEY),
-    feeAta: op.publicKey,
+    feeDest: op.publicKey,
     proofInline: new Uint8Array(0),
   });
   const planOpen = parseSettlementPlan({ kind: "heavy_open", settlementIxBytes: openCkpt.data, settlementAccounts: openCkpt.keys });
@@ -1413,7 +1413,7 @@ test("parseSettlementPlan validUntilSlot (0x04/0x05/0x13), strict wire guards, f
     programId: pid, payer: op.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, targetSeq: 7, liveNextSeq: 7, liveNfCount: 0,
     nf1, imtWit1: blankWitness(0), swapInAmount: 100n, relayerFee: 5n, minOut: 50n, refundLeftover: true,
     srcAssetId: solAsset, srcMint: usdcMint, srcTokProg: SPL_TOKEN_PROGRAM_ID,
-    escrowSrcAta: op.publicKey, escrowDstAta: WSOL_MINT, dstAssetId: solAsset,
+    escrowSrcAta: op.publicKey, escrowDstAta: WSOL_MINT, dstAssetId: solAsset, feeDest: op.publicKey,
     dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID, routerProg: op.publicKey,
     routerAccs: [{ pubkey: WSOL_MINT, isSigner: false, isWritable: false }], routerIxData: new Uint8Array([1, 2]), recBundle: new Uint8Array(146).fill(1), escrowSalt: ESCROW_SALT, memoPage1: 0,
     proofInline: new Uint8Array(16), validUntilSlot: 482_700n,

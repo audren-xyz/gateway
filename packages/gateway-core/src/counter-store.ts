@@ -217,7 +217,7 @@ export class UpstreamBudget {
   readonly callsPerMinute: number;
 
   constructor(opts: { store?: GatewayCounterStore; name: string; callsPerMinute: number }) {
-    this.store = opts.store ?? new InMemoryCounterStore({ maxKeys: 8 });
+    this.store = opts.store ?? new InMemoryCounterStore({ maxKeys: 16 });
     this.name = opts.name;
     this.callsPerMinute = Math.max(1, Math.floor(opts.callsPerMinute));
   }
@@ -245,10 +245,15 @@ export class UpstreamBudget {
   }
 
   /**
-   * Counts a call that must not be refused (a relay already in flight, or its cleanup) so that it
-   * still shrinks the budget left for calls that can be refused.
+   * Counts a call that is made whatever the ceiling: for a relay, its checks included, or its cleanup. It shrinks
+   * the budget left for calls that can be refused, but all of them together by a quarter at most: anybody can ask
+   * for relays that are then refused, and that must not keep the others from being answered.
    */
   async record(nowMs = Date.now()): Promise<void> {
-    await this.store.add(this.key(nowMs), 1, Number.MAX_SAFE_INTEGER, 120_000);
+    const key = this.key(nowMs);
+    await this.store.apply([
+      { op: "add", key: `${key}|relay`, amount: 1, limit: Math.floor(this.callsPerMinute / 4), ttlMs: 120_000 },
+      { op: "add", key, amount: 1, limit: Number.MAX_SAFE_INTEGER, ttlMs: 120_000 },
+    ]);
   }
 }

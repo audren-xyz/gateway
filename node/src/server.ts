@@ -49,11 +49,12 @@ import {
 import {
   answerDeadlineMs,
   BytesInFlight,
+  HeldByNetwork,
   HEADERS_TIMEOUT_MS,
   KEEP_ALIVE_TIMEOUT_MS,
   MAX_BODY_BYTES,
   MAX_CONNECTIONS,
-  MAX_CONNECTIONS_PER_CLIENT,
+  MAX_CONNECTIONS_PER_NETWORK,
   REQUEST_TIMEOUT_MS,
   Tally,
   TIMEOUT_CHECK_INTERVAL_MS,
@@ -211,7 +212,7 @@ function createNodeGatewayDeps(opts: {
     autoCreateAtas: opts.autoCreateAtas ?? true,
     maxTxSize,
     txVersion,
-    refreshWitness: (nullifiers) => sync.freshWitnesses(nullifiers),
+    refreshWitness: (nullifiers, minContextSlot) => sync.freshWitnesses(nullifiers, minContextSlot),
   });
 
   return {
@@ -285,22 +286,13 @@ function toWebRequest(
   return new Request(url, init);
 }
 
-/** Closes connections beyond `MAX_CONNECTIONS_PER_CLIENT` from one address. */
+/** Closes connections beyond `MAX_CONNECTIONS_PER_NETWORK`. */
 function limitConnectionsPerClient(server: http.Server): void {
-  const open = new Map<string, number>();
+  const open = new HeldByNetwork(MAX_CONNECTIONS_PER_NETWORK);
   server.on("connection", (socket) => {
     const client = rateLimitKeyForAddress(socket.remoteAddress);
-    const count = (open.get(client) ?? 0) + 1;
-    if (count > MAX_CONNECTIONS_PER_CLIENT) {
-      socket.destroy();
-      return;
-    }
-    open.set(client, count);
-    socket.once("close", () => {
-      const left = (open.get(client) ?? 1) - 1;
-      if (left > 0) open.set(client, left);
-      else open.delete(client);
-    });
+    if (open.add(client, 1)) socket.once("close", () => open.add(client, -1));
+    else socket.destroy();
   });
 }
 
